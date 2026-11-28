@@ -657,7 +657,7 @@ test("a tie between projects says fact lines are off, and the hosted line stops 
   t.after(() => workspace.cleanup());
   snapshot(workspace.root, [projectRepo("api", "shop"), projectRepo("ledger", "books")]);
   const run = await session(workspace);
-  assert.match(run.stdout, /Carrick fact lines are off in this folder: its repos are in 2 projects with no majority/);
+  assert.match(run.stdout, /Carrick fact lines are off in this folder\. Its repos are in 2 projects and no one project has the most/);
   assert.match(run.stdout, /shop: 1 repo, books: 1 repo/);
   assert.doesNotMatch(run.stdout, /and fact lines/);
 });

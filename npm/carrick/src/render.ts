@@ -809,7 +809,7 @@ export function factsScopeSentence(choice: FactsProject, root: string): string |
   if (choice.project === null) {
     if (choice.reason !== "tie") return null;
     const counts = choice.projects.map((entry) => `${entry.slug}: ${entry.repos.length} repo${entry.repos.length === 1 ? "" : "s"}`).join(", ");
-    return `Carrick fact lines are off in this folder: its repos are in ${choice.projects.length} projects with no majority (${counts}), so no fact file is fetched. To turn them on, add all but one project's repos to "exclude" in ${root}/carrick-workspace.json, then run \`carrick refresh --workspace ${root}\`.`;
+    return `Carrick fact lines are off in this folder. Its repos are in ${choice.projects.length} projects and no one project has the most (${counts}). To turn them on, add the repos of all projects but one to "exclude" in ${root}/carrick-workspace.json, then run \`carrick refresh --workspace ${root}\`.`;
   }
   if (choice.others.length === 0) return null;
   const clauses = choice.others.map((other) => {
