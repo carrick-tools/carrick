@@ -13423,6 +13423,15 @@ fn excluded_line(excluded: crate::file_finder::ExcludedFiles) -> String {
     )
 }
 
+/// What a scan prints when it did not read minified bundles (carrick#5167):
+/// how many, so a library file missing from the index is never a silent
+/// decision.
+fn minified_line(files: usize) -> String {
+    format!(
+        "Left out {files} minified file(s): names ending .min.js, .min.mjs, .min.cjs or -min.js."
+    )
+}
+
 /// `repo_path` as every path of a scan is read from: canonical, so two runs
 /// that name one tree two ways normalise their paths alike.
 fn canonical_repo_path(repo_path: &str) -> String {
@@ -13600,6 +13609,9 @@ fn discover_with_positions(
         }
         if walk.excluded.patterns > 0 {
             info!("{}", excluded_line(walk.excluded));
+        }
+        if walk.minified > 0 {
+            info!("{}", minified_line(walk.minified));
         }
     }
 
