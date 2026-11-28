@@ -13428,7 +13428,7 @@ fn excluded_line(excluded: crate::file_finder::ExcludedFiles) -> String {
 /// decision.
 fn minified_line(files: usize) -> String {
     format!(
-        "Left out {files} minified file(s): names ending .min.js, .min.mjs, .min.cjs or -min.js."
+        "Left out {files} minified file(s) ending .min.js, .min.mjs, .min.cjs or -min.js (any case)."
     )
 }
 
