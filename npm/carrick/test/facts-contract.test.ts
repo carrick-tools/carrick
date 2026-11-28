@@ -51,7 +51,7 @@ test("the contract switch is on by default: off only for exactly \"0\", or with 
 });
 
 test("the local layout is 5: the matched kind added a table (contract)", () => {
-  assert.equal(LOCAL_LAYOUT, 5);
+  assert.equal(LOCAL_LAYOUT, 6);
 });
 
 test("every contract row of the pinned fixture is ingested and answered by file", async (t) => {

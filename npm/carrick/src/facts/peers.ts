@@ -69,8 +69,8 @@ export type PeerContext = {
   commits: Readonly<Record<string, string>> | null;
   memo: FileMemo;
   env?: NodeJS.ProcessEnv;
-  /** Answers already given in this call, by repo top, commit and files. */
-  proofs: Map<string, PeerStop | null>;
+  /** Answers already given in this call, by repo top, commit and files: each file's proof, or why none. */
+  proofs: Map<string, ReadonlyMap<string, boolean> | PeerStop>;
   /** Commits a clone answered it lacks in this call, by repo top and commit: not asked again (R36.3). */
   missing: Set<string>;
   /** A git call ran out of time in this call: no further git call, every proof false. */
@@ -93,17 +93,20 @@ export function inRepo(file: string): string | null {
   return parts.join("/");
 }
 
-/** Null when every file in `files` under `top` is its blob at `commit`, else why not. */
-function sameAsCommit(ctx: PeerContext, top: string, commit: string, files: readonly string[]): PeerStop | null {
+/**
+ * For each of `files` under `top`: whether it is its blob at `commit` (a file
+ * missing here is not). One `ls-tree` answers them all. Else why no file can
+ * be proven (git, or a repo folder that is no checkout's top).
+ */
+function sameAsCommit(ctx: PeerContext, top: string, commit: string, files: readonly string[]): ReadonlyMap<string, boolean> | PeerStop {
   const key = `${top}\0${commit}\0${files.join("\0")}`;
   const known = ctx.proofs.get(key);
   if (known !== undefined) return known;
-  const answer = ((): PeerStop | null => {
+  const answer = ((): ReadonlyMap<string, boolean> | PeerStop => {
     const wanted = new Map<string, string>();
     for (const file of files) {
       const bytes = ctx.memo.bytes(path.join(top, file));
-      if (bytes === null) return "peer_changed";
-      wanted.set(file, blobId(bytes, commit.length === 64));
+      if (bytes !== null) wanted.set(file, blobId(bytes, commit.length === 64));
     }
     const clone = `${top}\0${commit}`;
     if (ctx.gitFailed || ctx.missing.has(clone)) return "peer_git_failed";
@@ -126,18 +129,20 @@ function sameAsCommit(ctx: PeerContext, top: string, commit: string, files: read
       const match = /^\d+ blob ([0-9a-f]+)\t(.+)$/s.exec(entry);
       if (match) found.set(match[2]!, match[1]!);
     }
-    return [...wanted].every(([file, id]) => found.get(file) === id) ? null : "peer_changed";
+    return new Map(files.map((file) => [file, wanted.has(file) && found.get(file) === wanted.get(file)]));
   })();
   ctx.proofs.set(key, answer);
   return answer;
 }
 
 /**
- * Null when the line naming `others` may print: every peer file in a repo
- * checked out here reads as it did at the index commit. Else the stop word
- * of the first proof that fails; a proof that throws is `rule_failed`.
+ * For each of `others`, in order, whether its file reads here as it did at
+ * the index commit. Else the stop word that silences the whole line: a repo
+ * not checked out here, no index commit, git, or a path outside its repo. Only
+ * a file that differs is per caller (the caller says `peer_changed`); a proof
+ * that throws is `rule_failed`.
  */
-export function peersUnchanged(others: ReadonlyArray<{ repo: string; file: string }>, ctx: PeerContext): PeerStop | "rule_failed" | null {
+export function peersProven(others: ReadonlyArray<{ repo: string; file: string }>, ctx: PeerContext): { proven: boolean[] } | PeerStop | "rule_failed" {
   try {
     const byRepo = new Map<string, Set<string>>();
     for (const other of others) {
@@ -147,15 +152,17 @@ export function peersUnchanged(others: ReadonlyArray<{ repo: string; file: strin
       if (file === null) return "peer_changed";
       files.add(file);
     }
+    const same = new Map<string, ReadonlyMap<string, boolean>>();
     for (const [repo, files] of byRepo) {
       const place = ctx.checkouts.place(repo, ctx.at);
       if (place === null) return "peer_not_checked_out";
       const commit = indexedCommit(ctx.commits, repo);
       if (commit === null) return "peer_no_index_commit";
-      const stop = sameAsCommit(ctx, place.top, commit, [...files].sort());
-      if (stop !== null) return stop;
+      const answer = sameAsCommit(ctx, place.top, commit, [...files].sort());
+      if (typeof answer === "string") return answer;
+      same.set(repo, answer);
     }
-    return null;
+    return { proven: others.map((other) => same.get(other.repo)!.get(inRepo(other.file)!) === true) };
   } catch {
     return "rule_failed";
   }

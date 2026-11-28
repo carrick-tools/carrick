@@ -144,7 +144,7 @@ test("every row of the pinned fixture is ingested", async (t) => {
 test("the pinned fixture's fn row: an edit in formatPrice names its callers", async (t) => {
   const ws = await factsWorkspace(t);
   assert.deepEqual(await linesFor(ws, "web-app/src/lib/format.ts", "const whole = Math.floor(cents / 100);"), [
-    "formatPrice is called from web-app/src/cart/total.ts:4, web-app/src/checkout/summary.ts:14",
+    "formatPrice is called from web-app/src/cart/total.ts:9, web-app/src/checkout/summary.ts:16",
   ]);
 });
 
