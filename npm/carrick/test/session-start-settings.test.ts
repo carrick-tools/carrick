@@ -648,3 +648,33 @@ test("an allow entry init wrote, then taken out, is not added back by a session 
   assert.deepEqual(bringUpToDate(workspace.root, workspace.root, nextRelease()), []);
   assert.equal(fs.readFileSync(file, "utf8"), withoutAllow());
 });
+
+// Which project's fact lines a folder gets, said at session start (carrick#5171).
+const projectRepo = (name: string, slug: string) => ({ full_name: `example/${name}`, connected: true, project_slug: slug });
+
+test("a tie between projects says fact lines are off, and the hosted line stops claiming them", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  snapshot(workspace.root, [projectRepo("api", "shop"), projectRepo("ledger", "books")]);
+  const run = await session(workspace);
+  assert.match(run.stdout, /Carrick fact lines are off in this folder\. Its repos are in 2 projects and no one project has the most/);
+  assert.match(run.stdout, /shop: 1 repo, books: 1 repo/);
+  assert.doesNotMatch(run.stdout, /and fact lines/);
+});
+
+test("a project picked beside another's repo says edits there get no fact lines", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  snapshot(workspace.root, [projectRepo("api", "shop"), projectRepo("web", "shop"), projectRepo("ledger", "books")]);
+  const run = await session(workspace);
+  assert.match(run.stdout, /Carrick fact lines in this folder come from project shop\. ledger is in project books, so edits there get no fact lines\./);
+});
+
+test("one project, or fact lines switched off, says nothing about fact lines", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  snapshot(workspace.root, [projectRepo("api", "shop"), projectRepo("web", "shop")]);
+  assert.doesNotMatch((await session(workspace)).stdout, /fact lines (are off|in this folder)/);
+  snapshot(workspace.root, [projectRepo("api", "shop"), projectRepo("ledger", "books")]);
+  assert.doesNotMatch((await session(workspace, { CARRICK_FACT_LINES: "0" })).stdout, /fact lines (are off|in this folder)/);
+});

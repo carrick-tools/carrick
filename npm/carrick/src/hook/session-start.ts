@@ -21,8 +21,9 @@ import { readStdin } from "./stdin.ts";
 import { status } from "../cli.ts";
 import { resolveChannel } from "../channel.ts";
 import { createLogger } from "../log.ts";
-import { hostedLine, renderSessionStart } from "../render.ts";
-import { keptLines, lastSync } from "../hosted-snapshot.ts";
+import { factsScopeSentence, hostedLine, renderSessionStart } from "../render.ts";
+import { factsProject, keptLines, lastSync } from "../hosted-snapshot.ts";
+import { factsEnabled } from "../facts/enabled.ts";
 import { resolveRoot, rootNote } from "../root.ts";
 import { currentVersion } from "../update.ts";
 import { upgradeLines } from "./upgrade.ts";
@@ -170,6 +171,12 @@ async function main(): Promise<void> {
 
   // Detached and unwaited, and above the status read, whose failure returns early.
   if (choice.markerFound) startUsageSend(choice.root);
+  // Which project's fact lines this folder gets, said before the status read
+  // (it needs only the snapshot): off in a tie, partial beside another project.
+  if (choice.markerFound && factsEnabled()) {
+    const scope = factsScopeSentence(factsProject(choice.root), choice.root);
+    if (scope) lines.push(scope);
+  }
 
   const outcome = await status({ cwd: choice.root, workspace: choice.markerFound ? choice.root : null });
   if (!outcome.result) {
@@ -241,7 +248,8 @@ export function hostedSync(
   // A fact file and a local copy at different commits are stated first, from
   // the fact file's own commits (`generation.ts`); that sentence says what the
   // record's line would.
-  const hosted = generation ?? (sync ? hostedLine(sync, now) : null);
+  const factsOn = factsEnabled(env) && factsProject(root).project !== null;
+  const hosted = generation ?? (sync ? hostedLine(sync, now, factsOn) : null);
   const lines = hosted ? [hosted] : [];
   // Every kept repo's own sentence, from the record, whether or not the
   // hosted line has anything to say: a copy kept back for a reason other than

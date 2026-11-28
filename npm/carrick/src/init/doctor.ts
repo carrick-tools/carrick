@@ -33,7 +33,9 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 import { status as runStatus } from "../cli.ts";
-import { compilerLinesEnabled } from "../facts/enabled.ts";
+import { compilerLinesEnabled, factsEnabled } from "../facts/enabled.ts";
+import { factsProject } from "../hosted-snapshot.ts";
+import { factsScopeSentence } from "../render.ts";
 import { compilerCoverage } from "../held/coverage.ts";
 import { servicesWithRows } from "../held/runtime.ts";
 import { nativeEnv, resolveNativeBinary } from "../native.ts";
@@ -316,6 +318,20 @@ export function checkDeclaredPaths(repos: ConfiguredRepo[]): Line[] {
     lines.push(done(`Declared paths exist: ${checked} in ${configs} carrick.json file(s).`));
   }
   return lines;
+}
+
+/**
+ * Which project's fact lines this folder gets (carrick#5171). A tie is a
+ * finding, because config fixes it; a project picked beside another's repos is
+ * only said, since a folder may hold them on purpose. Nothing with fact lines
+ * off by the switch, or on and whole.
+ */
+export function checkFacts(workspace: string, env: NodeJS.ProcessEnv = process.env): Line[] {
+  if (!factsEnabled(env)) return [];
+  const choice = factsProject(workspace);
+  const sentence = factsScopeSentence(choice, workspace);
+  if (sentence === null) return [];
+  return [choice.project === null ? warn(sentence) : say(sentence)];
 }
 
 /**
@@ -915,6 +931,7 @@ export async function doctor(
     ...checkPathVersion(workspace, pathCarrick()),
     ...checkDeclaredPaths(repos),
     ...checkCompilerCoverage(workspace, repos, undefined, process.env, await typedServices(workspace)),
+    ...checkFacts(workspace),
     ...checkHooks(workspace, realMachine(), harnesses.claudeCode),
     ...checkCodexHooks(workspace, harnesses),
     ...checkTaskSkills(inspectTaskSkills(workspace), harnesses),

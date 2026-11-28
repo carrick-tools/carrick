@@ -19,7 +19,7 @@ import {
   type StatusResult,
   type StatusService,
 } from "./contract.ts";
-import type { GenerationGap, SyncRecord, SyncedRepo } from "./hosted-snapshot.ts";
+import type { FactsProject, GenerationGap, SyncRecord, SyncedRepo } from "./hosted-snapshot.ts";
 
 /** How many item lines one hook message carries before it says how many are left. */
 export const MAX_ITEM_LINES = 12;
@@ -777,8 +777,8 @@ const STALE_RECORD_MS = 60 * 60_000;
  * machine's copy. The one wording, for the session start and for the first
  * part-2 line of an edit or a Read.
  */
-function generationStatement(hosted: string, copy: string): string {
-  return `Carrick's MCP tools and fact lines read the hosted index: ${hosted}. The re-check, Read, uses and search lines read this machine's copy: ${copy}.`;
+function generationStatement(hosted: string, copy: string, factsOn: boolean): string {
+  return `Carrick's MCP tools${factsOn ? " and fact lines" : ""} read the hosted index: ${hosted}. The re-check, Read, uses and search lines read this machine's copy: ${copy}.`;
 }
 
 /**
@@ -794,7 +794,29 @@ export function generationSentence(gaps: readonly GenerationGap[], factBuiltAt: 
   };
   const facts = gaps.map((gap) => at(gap.repo, gap.fact, factBuiltAt, "built"));
   const copies = gaps.map((gap) => at(gap.repo, gap.local, gap.localIndexedAt, "scanned"));
-  return generationStatement(named(facts), named(copies));
+  return generationStatement(named(facts), named(copies), true);
+}
+
+/**
+ * What a folder's fact-line scope needs said, in one sentence per case, for
+ * session start and `carrick doctor`: a tie between projects (fact lines are
+ * off here and how to turn them on), or a project picked while other projects'
+ * repos are here (edits in those get no fact lines). Null when `choice` is
+ * whole or names no project: the not-indexed text already speaks. The caller
+ * checks `factsEnabled` first.
+ */
+export function factsScopeSentence(choice: FactsProject, root: string): string | null {
+  if (choice.project === null) {
+    if (choice.reason !== "tie") return null;
+    const counts = choice.projects.map((entry) => `${entry.slug}: ${entry.repos.length} repo${entry.repos.length === 1 ? "" : "s"}`).join(", ");
+    return `Carrick fact lines are off in this folder. Its repos are in ${choice.projects.length} projects and no one project has the most (${counts}). To turn them on, add the repos of all projects but one to "exclude" in ${root}/carrick-workspace.json, then run \`carrick refresh --workspace ${root}\`.`;
+  }
+  if (choice.others.length === 0) return null;
+  const clauses = choice.others.map((other) => {
+    const names = other.repos.map((repo) => repo.split("/").pop() ?? repo);
+    return `${named(names)} ${names.length === 1 ? "is" : "are"} in project ${other.slug}, so edits there get no fact lines.`;
+  });
+  return `Carrick fact lines in this folder come from project ${choice.project}. ${clauses.join(" ")}`;
 }
 
 /**
@@ -804,7 +826,7 @@ export function generationSentence(gaps: readonly GenerationGap[], factBuiltAt: 
  * line's own date is this machine's scan, which an agent read as the age of
  * every answer.
  */
-export function hostedLine(sync: SyncRecord, now: number): string | null {
+export function hostedLine(sync: SyncRecord, now: number, factsOn = true): string | null {
   const older = sync.repos.filter((repo) => repo.copy_commit !== repo.hosted_commit);
   // A copy at the hosted commit is a fresh index: nothing to say.
   if (!older.length) return null;
@@ -814,7 +836,7 @@ export function hostedLine(sync: SyncRecord, now: number): string | null {
     .filter((repo) => repo.hosted_commit !== "")
     .map((repo) => indexAt(repo, repo.hosted_commit, repo.hosted_scanned_at, now));
   const copies = older.map((repo) => indexAt(repo, repo.copy_commit, repo.copy_scanned_at, now));
-  let line = generationStatement(named(hosted), named(copies));
+  let line = generationStatement(named(hosted), named(copies), factsOn);
   const checked = Date.parse(sync.at);
   if (Number.isFinite(checked) && now - checked > STALE_RECORD_MS) {
     line += ` Last checked ${ago(sync.at, now)}.`;
