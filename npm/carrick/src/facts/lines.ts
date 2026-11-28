@@ -20,7 +20,7 @@ import { performance } from "node:perf_hooks";
 import { createLogger } from "../log.ts";
 import { factsSaid } from "../hook/reuse.ts";
 import { linkedCheckoutTop, mainCheckoutOf } from "../hook/worktree.ts";
-import { gapsOfLines, rangesOf, rangesOfLines, touched } from "./match.ts";
+import { gapsOfLines, isCommentOrBlank, rangesOf, rangesOfLines, touched } from "./match.ts";
 import type { CallSpan, Range } from "./match.ts";
 import { factsEnabled } from "./enabled.ts";
 import { FACTS_STALE_MS, openFacts } from "./store.ts";
@@ -688,7 +688,9 @@ export async function factLines(
       // A removal beside an added line is a replacement: the added line
       // places it, and its gap (above an indented header) would name the encloser.
       const added = new Set(edit.lines ?? []);
-      const removed = (edit.removed ?? []).filter((line) => !added.has(line) && !added.has(line - 1));
+      // A removed line that was blank or a `//` or `/*` comment touched no code (`removedText` lines up with `removed` when present).
+      const dropped = edit.removed && edit.removedText?.length === edit.removed.length ? edit.removedText : null;
+      const removed = (edit.removed ?? []).filter((line, k) => !added.has(line) && !added.has(line - 1) && !(dropped && isCommentOrBlank(dropped[k]!)));
       const gaps = byLine ? gapsOfLines(text, removed) : [];
       if (ranges.length === 0 && gaps.length === 0) continue;
       // The pairs a model found, keyed at a changed line of this file (never on a Read): each prints the sentence the cloud wrote.

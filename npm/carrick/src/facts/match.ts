@@ -39,6 +39,8 @@ export type Scan = {
   calls: CallSpan[];
   /** The token reads the scan made (`SCAN_STEP_BUDGET`). */
   steps: number;
+  /** The tokens read; comments are not tokens, so a line no token reaches holds no code (`touched`). */
+  tokens: readonly Token[];
 };
 
 const OPEN: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
@@ -465,7 +467,7 @@ export const SCAN_STEP_BUDGET = 1_000_000;
 export function scanSource(text: string, jsx = false, budget = SCAN_STEP_BUDGET): Scan {
   const tokens = tokenize(text, jsx);
   const match = tokens ? matchBrackets(tokens) : null;
-  if (!tokens || !match) return { ok: false, spans: [], calls: [], steps: 0 };
+  if (!tokens || !match) return { ok: false, spans: [], calls: [], steps: 0, tokens: [] };
   // A name's line is 1 + the newlines before its token in the text (R40.1),
   // never the lexer's running count, which a line continuation or a JSX
   // closing tag can leave behind.
@@ -477,7 +479,7 @@ export function scanSource(text: string, jsx = false, budget = SCAN_STEP_BUDGET)
   try {
     return scanTokens(tokens, match, budget, lineAt);
   } catch (error) {
-    if (error instanceof OverBudget) return { ok: false, spans: [], calls: [], steps: budget };
+    if (error instanceof OverBudget) return { ok: false, spans: [], calls: [], steps: budget, tokens: [] };
     throw error;
   }
 }
@@ -1056,8 +1058,8 @@ function scanTokens(tokens: Token[], match: Map<number, number>, budget: number,
   }
 
   walk(0, tokens.length, { kind: "code" });
-  if (unplaced) return { ok: false, spans: [], calls: [], steps };
-  return { ok: true, spans, calls, steps };
+  if (unplaced) return { ok: false, spans: [], calls: [], steps, tokens: [] };
+  return { ok: true, spans, calls, steps, tokens };
 }
 
 /** A changed region of the file, as character offsets (end exclusive). */
@@ -1186,6 +1188,7 @@ export function touched(text: string, scan: Scan, ranges: readonly Range[], gaps
   }
   const topLines: Array<{ first: number; stop: number }> = [];
   const allLines: Array<{ first: number; stop: number }> = [];
+  const changed: Array<{ first: number; stop: number }> = [];
   for (const range of ranges) {
     // Each changed line, by its first non-blank character.
     let at = range.start;
@@ -1194,15 +1197,17 @@ export function touched(text: string, scan: Scan, ranges: readonly Range[], gaps
       const stop = lineEnd < 0 || lineEnd >= range.end ? range.end : lineEnd;
       let first = at;
       while (first < stop && /\s/.test(text[first]!)) first += 1;
-      if (first < stop) {
-        allLines.push({ first, stop });
-        const span = index.at(first, false);
-        if (span) names.add(span.name);
-        else topLines.push({ first, stop });
-      }
+      if (first < stop) changed.push({ first, stop });
       at = stop + 1;
     }
     for (const span of index.within(range)) names.add(span.name);
+  }
+  // A line no token reaches is a comment: it touches no named thing and no call.
+  for (const line of codeLines(changed, scan.tokens)) {
+    allLines.push(line);
+    const span = index.at(line.first, false);
+    if (span) names.add(span.name);
+    else topLines.push(line);
   }
   const reachedIn = (span: NamedSpan): CallSpan[] => {
     const inside = (offset: number) => offset > span.start && offset < span.end;
@@ -1218,6 +1223,24 @@ export function touched(text: string, scan: Scan, ranges: readonly Range[], gaps
     if (hits(call, topGaps, topLines)) calls.add(call);
   }
   return { names: [...names], calls: [...calls], reachedIn };
+}
+
+/** The `lines` (disjoint, by first non-blank character) that some token overlaps, in one pass over the tokens. */
+function codeLines<T extends { first: number; stop: number }>(lines: readonly T[], tokens: readonly Token[]): T[] {
+  const sorted = [...lines].sort((a, b) => a.first - b.first);
+  const hit = new Array<boolean>(sorted.length).fill(false);
+  for (const token of tokens) {
+    // The first line stopping after the token starts; every line from there that starts before the token ends holds it.
+    let k = lastBelow(sorted.length, (j) => sorted[j]!.stop, token.start, true) + 1;
+    for (; k < sorted.length && sorted[k]!.first < token.end; k += 1) hit[k] = true;
+  }
+  return sorted.filter((_, k) => hit[k]);
+}
+
+/** Whether a line removed by an edit (its text before the edit) is blank or only a `//` or `/*` comment. */
+export function isCommentOrBlank(removedLine: string): boolean {
+  const trimmed = removedLine.trim();
+  return trimmed === "" || trimmed.startsWith("//") || trimmed.startsWith("/*");
 }
 
 /** Whether a removal (sorted `gaps`) or a changed line (sorted `lines`) falls inside `call`, from its callee to its `)`. */

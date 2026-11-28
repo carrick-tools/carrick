@@ -515,7 +515,7 @@ test("an Edit's patch hunks place the change by line, deletions included", async
   const text = fs.readFileSync(file, "utf8").split("\n");
   // A deletion just above the line: the new text is empty, so only the hunk
   // places it. Its context lines are the file's lines around the gap.
-  const hunk = { oldStart: at - 1, oldLines: 3, newStart: at - 1, newLines: 2, lines: [` ${text[at - 2]}`, "-  // gone", ` ${text[at - 1]}`] };
+  const hunk = { oldStart: at - 1, oldLines: 3, newStart: at - 1, newLines: 2, lines: [` ${text[at - 2]}`, "-  const gone = 1;", ` ${text[at - 1]}`] };
   const removal = (session: string) =>
     runHook("post-edit.ts", {
       payload: {
@@ -523,7 +523,7 @@ test("an Edit's patch hunks place the change by line, deletions included", async
         tool_name: "Edit",
         session_id: session,
         cwd: ws.root,
-        tool_input: { file_path: file, old_string: "  // gone\n", new_string: "" },
+        tool_input: { file_path: file, old_string: "  const gone = 1;\n", new_string: "" },
         tool_response: { structuredPatch: [hunk] },
       },
       env: fakeEnv({ HOME: ws.home, CLAUDE_PROJECT_DIR: ws.root, CARRICK_FAKE_FIXTURE: fixturePath("check-silent.json") }),
