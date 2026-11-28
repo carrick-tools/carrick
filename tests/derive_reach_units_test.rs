@@ -393,7 +393,8 @@ fn files_a_routing_convention_maps_are_reached() {
 /// The shape of a vendored, minified library and a documentation template
 /// beside an app: neither is reached from the app's entry, so both are
 /// offered as units with the evidence a judge reads, and nothing the app
-/// reaches is in either.
+/// reaches is in either. The bundle is named without `.min`: a `.min.js`
+/// file is never read at all (carrick#5167), so it is never offered.
 #[test]
 fn a_vendored_bundle_and_a_docs_template_beside_an_app_are_offered() {
     let minified = format!(
@@ -410,7 +411,7 @@ fn a_vendored_bundle_and_a_docs_template_beside_an_app_are_offered() {
             "import { start } from \"./lib/start.js\";\nstart();\n",
         ),
         ("web/lib/start.js", "export function start() {}\n"),
-        ("web/vendor/editor.min.js", minified.as_str()),
+        ("web/vendor/editor.js", minified.as_str()),
         (
             "docs/template/package.json",
             r#"{"name":"docs-template","description":"Documentation site template","private":true}"#,
@@ -419,7 +420,7 @@ fn a_vendored_bundle_and_a_docs_template_beside_an_app_are_offered() {
             "docs/template/src/api.js",
             "export function user(login) {\n  return fetch(\"/users/\" + login);\n}\n",
         ),
-        ("docs/template/assets/editor.min.js", minified.as_str()),
+        ("docs/template/assets/editor.js", minified.as_str()),
     ]);
     let found = only(&dir);
     assert_eq!(found["reach"]["reached"], 2);
