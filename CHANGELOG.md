@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.189](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.188...carrick-v0.3.189) (2026-11-28)
+
+
+### Features
+
+* **facts:** a fn or op line names the callers proven on disk and counts the rest ([#5185](https://github.com/carrick-tools/carrick/issues/5185)) ([25222d1](https://github.com/carrick-tools/carrick/commit/25222d150aad97afd20bfd83e7f53dae3c929a8b))
+* **scanner:** skip minified files before the scan reads them ([#5178](https://github.com/carrick-tools/carrick/issues/5178)) ([c840050](https://github.com/carrick-tools/carrick/commit/c840050994af865e5841cb19c76a0b8a61ba80b2))
+
+
+### Bug Fixes
+
+* **facts:** a folder with repos in two projects keeps the fact lines of its main project ([#5182](https://github.com/carrick-tools/carrick/issues/5182)) ([1157db8](https://github.com/carrick-tools/carrick/commit/1157db8ebd8b981967d6e9fd9d981c31a76cd7a1))
+* **facts:** an edit that changes only comment or blank lines touches nothing ([#5177](https://github.com/carrick-tools/carrick/issues/5177)) ([689c176](https://github.com/carrick-tools/carrick/commit/689c176c80b8bec71690db7a6f1e619648c5ed1a)), closes [#5173](https://github.com/carrick-tools/carrick/issues/5173)
+* **hook:** one hook result never exceeds what the harness passes whole ([#5183](https://github.com/carrick-tools/carrick/issues/5183)) ([199fdee](https://github.com/carrick-tools/carrick/commit/199fdee02879b7cef87bc0cc628c5665cc352f3b))
+* **hook:** say fact lines again after a context compaction ([#5175](https://github.com/carrick-tools/carrick/issues/5175)) ([0800035](https://github.com/carrick-tools/carrick/commit/080003575392aa8d332d1b2d3970cb2d681862b3))
+* **hook:** say when a folder's fact lines are off or partial ([#5184](https://github.com/carrick-tools/carrick/issues/5184)) ([ccb4f6c](https://github.com/carrick-tools/carrick/commit/ccb4f6c5e0dc643e1523e5ecc46368390bc6cd94))
+* **init:** help text no longer says four task skills (five ship) ([#5169](https://github.com/carrick-tools/carrick/issues/5169)) ([dd0e957](https://github.com/carrick-tools/carrick/commit/dd0e95778c0734bb46a6843fb8cf5618f35cf2b0))
+* **repo:** untrack src/sidecar/node_modules and fail CI when one is tracked outside fixtures ([#5165](https://github.com/carrick-tools/carrick/issues/5165)) ([b587726](https://github.com/carrick-tools/carrick/commit/b587726b44289672a0ba684fa6edd91039fa87d3))
+
 ## [0.3.188](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.187...carrick-v0.3.188) (2026-11-25)
 
 
