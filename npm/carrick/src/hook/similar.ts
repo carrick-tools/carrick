@@ -42,9 +42,10 @@ function leftOutSentence(left: readonly SimilarBlock[]): string {
   const names = left.slice(0, LEFT_OUT_NAMES).map((block) => `\`${block.name}\``).join(", ");
   const more = left.length > LEFT_OUT_NAMES ? ` and ${left.length - LEFT_OUT_NAMES} more` : "";
   const commands = files.map((file) => `\`carrick check ${file} --recheck --no-rescan --json\``).join(", ");
+  const one = left.length === 1;
   return (
-    `Carrick: ${left.length} more new functions in ${files.join(", ")} may already exist: ${names}${more}. ` +
-    `Their lists were left out to keep this message under the hook size limit; ${commands} lists them under \`recheck.new_functions[].similar\`.`
+    `Carrick: ${left.length} more new ${one ? "function" : "functions"} in ${files.join(", ")} may already exist: ${names}${more}. ` +
+    `${one ? "Its list was" : "Their lists were"} left out to keep this message under the hook size limit; ${commands} lists ${one ? "it" : "them"} under \`recheck.new_functions[].similar\`.`
   );
 }
 
@@ -126,6 +127,7 @@ export function similarLines(
   isNew: (key: string) => boolean,
   log: (...parts: string[]) => void = () => {},
   added?: Added,
+  edited?: string,
 ): SimilarLines {
   const out: SimilarLines = { blocks: [] };
   if (result.error) return out;
@@ -138,7 +140,14 @@ export function similarLines(
     if (!isAdded(added, fileOf(ownRoot ?? "", result.file ?? relative), made.name, made.line)) continue;
     const key = similarKey(result, relative, made.name);
     if (out.blocks.some((block) => block.key === key) || !isNew(key)) continue;
-    const file = cwd === null || ownRoot === null ? relative : path.relative(cwd, path.join(ownRoot, result.file ?? relative));
+    // The edited file as the agent's `cwd` sees it. `result.repo` is the main checkout; in a linked
+    // worktree the file is under the worktree, so the absolute path of the edit wins when the caller has it.
+    const file =
+      cwd !== null && edited !== undefined
+        ? path.relative(cwd, edited)
+        : cwd === null || ownRoot === null
+          ? relative
+          : path.relative(cwd, path.join(ownRoot, result.file ?? relative));
     const text = (
       [
         `Carrick: \`${made.name}\` may already exist. Existing functions that could do this job:`,

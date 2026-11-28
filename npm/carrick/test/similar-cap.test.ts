@@ -14,7 +14,7 @@ import { editFlow } from "../src/hook/edit-flow.ts";
 import { deliverLate, printLateOnly } from "../src/hook/late.ts";
 import { enqueue, lockPath } from "../src/hook/rechecks.ts";
 import { sessionsDir } from "../src/hook/reuse.ts";
-import { fitHookText, HOOK_TEXT_CAP_BYTES, type SimilarBlock } from "../src/hook/similar.ts";
+import { fitHookText, HOOK_TEXT_CAP_BYTES, similarLines, type SimilarBlock } from "../src/hook/similar.ts";
 import type { FactOutcome } from "../src/facts/lines.ts";
 import type { FactStore } from "../src/facts/store.ts";
 import "./helpers.ts";
@@ -40,11 +40,11 @@ function similarRow(n: number): SimilarFunction {
 }
 
 /** The binary's answer for a file that adds `count` functions, each with 6 candidates (about 2.2 KB a block). */
-function answerFor(root: string, count: number): CheckResult {
+function answerFor(root: string, count: number, file = "a.ts"): CheckResult {
   return {
     schema: "carrick.check/0",
     repo: root,
-    file: "a.ts",
+    file,
     service: "app",
     stale: false,
     items: [],
@@ -156,8 +156,20 @@ test("fitHookText: strings alone over the cap drop every block, keep every strin
   const words = "w".repeat(HOOK_TEXT_CAP_BYTES + 10);
   const text = fitHookText([words, block("a", 10)], (...parts) => logged.push(parts.join(" ")));
   assert.ok(text.startsWith(words));
-  assert.match(text, /1 more new functions in a\.ts/);
+  assert.match(text, /^.*1 more new function in a\.ts may already exist: `a`\. Its list was left out .*; `carrick check a\.ts --recheck --no-rescan --json` lists it under /s);
   assert.deepEqual(logged, [`hook text over cap: ${bytes(text)}`]);
+});
+
+test("in a linked worktree the left-out sentence and its command name the file as the agent's folder sees it", () => {
+  // `result.repo` is the main checkout; the edit is under the linked worktree the agent runs in.
+  const main = "/w/main";
+  const worktree = `${main}/.claude/worktrees/feature`;
+  const edited = `${worktree}/npm/hook/new.ts`;
+  const found = similarLines(answerFor(main, FUNCTIONS, "npm/hook/new.ts"), "npm/hook/new.ts", worktree, () => true, undefined, { whole: true }, edited);
+  const text = fitHookText(found.blocks);
+  assert.match(text, /more new functions in npm\/hook\/new\.ts may already exist/);
+  assert.match(text, /`carrick check npm\/hook\/new\.ts --recheck --no-rescan --json`/);
+  assert.doesNotMatch(text, /\.\.\//);
 });
 
 test("a late answer carrying twenty blocks, printed alone, stays under the cap and names the rest", async (t) => {

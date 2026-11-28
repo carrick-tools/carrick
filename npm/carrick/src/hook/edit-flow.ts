@@ -200,7 +200,7 @@ export async function editFlow(
       // re-check states the edit's answer.
       const answer = answers.results[index] ?? null;
       if (answer) {
-        const found = similarLines(answer, relative, cwd, (key) => !session || !wasLed(session, key), log, input.added?.get(edited[index]!));
+        const found = similarLines(answer, relative, cwd, (key) => !session || !wasLed(session, key), log, input.added?.get(edited[index]!), edited[index]);
         if (found.blocks.length > 0) leads.set(index, found);
       }
       log("queued in place of the probe:", relative);
@@ -217,7 +217,7 @@ export async function editFlow(
       continue;
     }
     // The block rides on the probe answer, so a queued file gets it too.
-    const found = similarLines(result, relative, cwd, (key) => !session || !wasLed(session, key), log, input.added?.get(edited[index]!));
+    const found = similarLines(result, relative, cwd, (key) => !session || !wasLed(session, key), log, input.added?.get(edited[index]!), edited[index]);
     if (found.blocks.length > 0) leads.set(index, found);
     if (queueable && needsBackground(result)) {
       toQueue.push(index);
