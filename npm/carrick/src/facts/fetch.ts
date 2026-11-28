@@ -24,10 +24,11 @@ import { claimRefresh, cooldownMs, forwardInBackground, markerPath, scriptBeside
 import type { RefreshOptions } from "../hook/refresh.ts";
 import { status as readStatus } from "../cli.ts";
 import type { StatusResult } from "../contract.ts";
-import { snapshotProjectSlug } from "../hook/reuse.ts";
+import { factsProject, factsProjectNote } from "../hosted-snapshot.ts";
+import type { FactsProject } from "../hosted-snapshot.ts";
 import { chainLinesEnabled, contractLinesEnabled, factsEnabled } from "./enabled.ts";
 import { buildFacts, closeQuietly, FACTS_STALE_MS, factsPath, loadSqlite, SCHEMA, touchFetched } from "./store.ts";
-import { localRepos, matchRepos } from "./repo-match.ts";
+import { matchRepos, ownRepos } from "./repo-match.ts";
 
 const log = createLogger("carrick-facts");
 
@@ -73,7 +74,7 @@ function stagedUrlAllowed(url: string): boolean {
  * (`openFacts`), and a digest it shared with the right project's file could
  * keep it for good. What the cloud then sends is the only file left.
  */
-async function knownFile(root: string, env: NodeJS.ProcessEnv, project: string): Promise<{ digest: string; writer: number; contract: boolean } | null> {
+async function knownFile(root: string, env: NodeJS.ProcessEnv, choice: Extract<FactsProject, { project: string }>): Promise<{ digest: string; writer: number; contract: boolean } | null> {
   const file = factsPath(root);
   if (!fs.existsSync(file)) return null;
   const sqlite = await loadSqlite();
@@ -85,6 +86,7 @@ async function knownFile(root: string, env: NodeJS.ProcessEnv, project: string):
     db = open;
     const meta = new Map(open.prepare("SELECT key, value FROM meta WHERE key IN ('digest', 'writer', 'contract', 'commits', 'project')").all().map((raw) => [String(raw["key"]), String(raw["value"])]));
     const held = meta.get("project");
+    const project = choice.project;
     if (held !== undefined && held !== project) {
       otherProject = true;
       return null;
@@ -103,7 +105,7 @@ async function knownFile(root: string, env: NodeJS.ProcessEnv, project: string):
     // file is built again, whatever its digest.
     const stored = open.prepare("SELECT repo, path FROM repos").all().map((raw) => `${String(raw["repo"])}\0${String(raw["path"])}`);
     const names = Object.keys(JSON.parse(meta.get("commits") ?? "{}") as Record<string, unknown>);
-    if (matchRepos(names, localRepos(root)).some((entry) => !stored.includes(`${entry.repo}\0${entry.path}`))) return null;
+    if (matchRepos(names, ownRepos(root, choice)).some((entry) => !stored.includes(`${entry.repo}\0${entry.path}`))) return null;
     // Whether the file carries contract rows follows the file, not the switch.
     return { digest, writer, contract: meta.get("contract") === "1" };
   } catch {
@@ -111,7 +113,7 @@ async function knownFile(root: string, env: NodeJS.ProcessEnv, project: string):
   } finally {
     closeQuietly(db);
     if (otherProject) {
-      log(`fact file is for another project than ${project}; replaced`);
+      log(`fact file is for another project than ${choice.project}; replaced`);
       fs.rmSync(file, { force: true });
     }
   }
@@ -129,12 +131,13 @@ export async function refreshFacts(root: string, options: FactsRefreshOptions = 
       log("not signed in; no fact file");
       return "none";
     }
-    const project = snapshotProjectSlug(root);
-    if (!project) {
-      log("no single project for this workspace; no fact file");
+    const choice = factsProject(root);
+    if (choice.project === null) {
+      log(`${factsProjectNote(choice)}; no fact file`);
       return "none";
     }
-    const known = await knownFile(root, env, project);
+    const project = choice.project;
+    const known = await knownFile(root, env, choice);
     const response = await request(`${API_BASE}/mcp/facts`, {
       method: "POST",
       redirect: "error",
@@ -185,7 +188,7 @@ export async function refreshFacts(root: string, options: FactsRefreshOptions = 
     const header = JSON.parse(text.slice(0, text.indexOf("\n") >>> 0)) as { repos?: Array<{ repo?: unknown }> };
     // The header has one entry per service, so a repo of several services is named several times: each name once, in first-seen order.
     const names = [...new Set((header.repos ?? []).map((repo) => repo.repo).filter((repo): repo is string => typeof repo === "string"))];
-    const built = await buildFacts(text, factsPath(root), matchRepos(names, localRepos(root)), now, { contract: answer["contract"] === true });
+    const built = await buildFacts(text, factsPath(root), matchRepos(names, ownRepos(root, choice)), now, { contract: answer["contract"] === true });
     return built ? "written" : "none";
   } catch (error) {
     log("fact refresh failed", String(error));

@@ -20,7 +20,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createLogger } from "../log.ts";
 import { isRecord } from "../fs-util.ts";
-import { snapshotProjectSlug } from "../hook/reuse.ts";
+import { factsProject, factsProjectNote } from "../hosted-snapshot.ts";
 
 const log = createLogger("carrick-facts");
 
@@ -323,9 +323,9 @@ export async function openFacts(root: string): Promise<FactStore | null> {
       return null;
     }
     // A file for another project (a workspace re-pointed since it was built) is not this one's.
-    const project = snapshotProjectSlug(root);
-    if (!project || meta["project"] !== project) {
-      log(`fact file is for project ${meta["project"] ?? "none"}, this workspace is ${project || "unknown"}; not read`);
+    const choice = factsProject(root);
+    if (choice.project === null || meta["project"] !== choice.project) {
+      log(`fact file is for project ${meta["project"] ?? "none"}, ${factsProjectNote(choice)}; not read`);
       return null;
     }
     const repos = open.prepare("SELECT repo, path FROM repos").all().map((raw) => ({ repo: String(raw["repo"]), path: String(raw["path"]) }));
