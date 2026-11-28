@@ -1483,7 +1483,7 @@ const SIMILAR_LEAD = [
   "If one does the job, call it (export or move it if needed) and delete yours. If none does, keep yours.",
 ].join("\n");
 
-test("with a fact file, the edit's own result holds the similar-function block before the fact line, and the late answer does not print it again", async (t) => {
+test("with a fact file, the edit's own result holds the similar-function block after the fact line, and the late answer does not print it again", async (t) => {
   const ws = await factsWorkspace(t);
   const argvLog = path.join(ws.home, "argv.log");
   const file = ws.at("orders-api/src/routes/orders.ts");
@@ -1493,7 +1493,7 @@ test("with a fact file, the edit's own result holds the similar-function block b
     addedAt: 12,
     env: { CARRICK_FAKE_ARGV_LOG: argvLog },
   });
-  assert.equal(context(run.stdout), `${SIMILAR_LEAD}\n\n${GET_ORDER_LINE}`);
+  assert.equal(context(run.stdout), `${GET_ORDER_LINE}\n\n${SIMILAR_LEAD}`);
   assert.equal(probeCalls(argvLog), 1);
   assert.equal(newestPerFile("lead-now", ws.home).get(file)?.entry.instead_of_probe, true);
   await waitForAnswer(ws, "lead-now");
@@ -1590,7 +1590,7 @@ test("with a fact file, a deferred answer is named at Stop as before, once, and 
     addedAt: 12,
     env: slowCheck,
   });
-  assert.equal(context(run.stdout), `${SIMILAR_LEAD}\n\n${GET_ORDER_LINE}`);
+  assert.equal(context(run.stdout), `${GET_ORDER_LINE}\n\n${SIMILAR_LEAD}`);
   await waitForAnswer(ws, "lead");
   // A gap is neither a finding nor a clean result: Stop says nothing, and the
   // whole-change check is still queued.
@@ -1632,7 +1632,7 @@ test("with a fact file, a sub-agent's edit holds the similar-function block in i
     addedAt: 12,
     env: { CARRICK_FAKE_ARGV_LOG: argvLog },
   });
-  assert.equal(context(run.stdout), `${SIMILAR_LEAD}\n\n${GET_ORDER_LINE}`);
+  assert.equal(context(run.stdout), `${GET_ORDER_LINE}\n\n${SIMILAR_LEAD}`);
   assert.equal(probeCalls(argvLog), 1);
 });
 

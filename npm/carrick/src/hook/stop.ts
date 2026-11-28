@@ -28,6 +28,7 @@ import { initialisedRoot, throttledVersionMismatch } from "../init/outdated.ts";
 import { currentVersion } from "../update.ts";
 import { markInvoker } from "./invoker.ts";
 import { stopAnswers } from "./stop-wait.ts";
+import { fitHookText, type HookPart } from "./similar.ts";
 import { timed, type Timing } from "./timings.ts";
 import { startUsageSend } from "./usage.ts";
 
@@ -74,7 +75,7 @@ async function main(timing: Timing): Promise<void> {
   // What the background re-checks of this session's edits answered, and the
   // ones still running, named without waiting. An older entry's `--wait-s` is
   // ignored: Stop never holds up the agent.
-  const parts: string[] = [];
+  const parts: HookPart[] = [];
   const waitStarted = Date.now();
   const late = stopAnswers(session);
   timing.waitedMs = Date.now() - waitStarted;
@@ -91,7 +92,7 @@ async function main(timing: Timing): Promise<void> {
   if (mismatch) parts.push(mismatch);
 
   if (parts.length === 0) return;
-  process.stdout.write(emission(parts.join("\n\n")));
+  process.stdout.write(emission(fitHookText(parts, log)));
 }
 
 await timed("stop", main);

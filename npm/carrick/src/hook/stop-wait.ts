@@ -36,6 +36,7 @@ import {
   staleClause,
 } from "../render.ts";
 import { checkedSinceLastEdit } from "./checked.ts";
+import type { HookPart } from "./similar.ts";
 import { adoptedLine, changedLine, confirmAnswer, deliverEarlies, deliverOne, hasFindings, owedWholeChange, withoutStaleCopyBreaks } from "./late.ts";
 import { withEarlyBreaks, withoutUnsettled } from "./confirm.ts";
 import {
@@ -118,7 +119,7 @@ export type StopOptions = {
 
 export type StopResult = {
   /** Lines to print; empty when there is nothing to say. */
-  lines: string[];
+  lines: HookPart[];
 };
 
 /**
@@ -352,7 +353,7 @@ export function stopAnswers(session: string, options: StopOptions = {}): StopRes
     markStated(session, root, coverage.upTo, false, home);
   }
 
-  const lines: string[] = [...statedLines.values(), ...early];
+  const lines: HookPart[] = [...statedLines.values(), ...early];
   // A whole-change check speaks through the one reader the carriers use: a
   // problem; a clean run prints nothing.
   for (const answer of delivered) {

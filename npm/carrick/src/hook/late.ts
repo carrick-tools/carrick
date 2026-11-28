@@ -19,7 +19,8 @@ import type { Answer, EarlyAnswer } from "./rechecks.ts";
 import { confirmedResult, earlyRows, keepRows, readStaleCopy, standingEarly, standsAsRun, toldBreak, withoutTold } from "./confirm.ts";
 import { markLed, markTold, readSession, toldKey, wasLed, wasTold } from "./reuse.ts";
 import { notCheckedLines } from "./not-checked.ts";
-import { similarLines } from "./similar.ts";
+import { fitHookText, similarLines } from "./similar.ts";
+import type { HookPart } from "./similar.ts";
 import { needsBackground } from "./probe.ts";
 import { linkedCheckoutTop, mainCheckoutOf } from "./worktree.ts";
 import { firstLineGeneration, stampOf } from "./generation.ts";
@@ -72,12 +73,13 @@ export function confirmAnswer(raw: Answer, home?: string, now: number = Date.now
 
 /**
  * What a carrier prints for one finished answer it has claimed, oldest first:
- * its similar-function blocks, then its words (`lateContext`), then any
- * correction of its early answer, with the uses-count and lead keys marked as
- * told. Shared by `deliverLate` and by the Stop hook for an answer queued in
+ * its similar-function blocks, its words (`lateContext`) and any correction of
+ * its early answer, with the uses-count and lead keys marked as told. The
+ * join (`fitHookText`) prints the blocks after every word part and may leave
+ * some out. Shared by `deliverLate` and by the Stop hook for an answer queued in
  * place of the probe (R46.2), so both print it the same way.
  */
-export function deliverOne(session: string, raw: Answer, home?: string): string[] {
+export function deliverOne(session: string, raw: Answer, home?: string): HookPart[] {
   const confirmed = confirmAnswer(raw, home);
   if (confirmed.held > 0) owedWholeChange(raw.session, raw.root, raw.file, Date.now(), home);
   const corrections = confirmed.corrections;
@@ -86,7 +88,7 @@ export function deliverOne(session: string, raw: Answer, home?: string): string[
     ? withoutTold(confirmed.answer.result, confirmed.answer.relative, [...newestEarlies(session, home).values()].map((e) => e.result), (key) => wasTold(session, key, home))
     : null;
   const answer = fresh ? { ...confirmed.answer, result: fresh.result } : confirmed.answer;
-  const contexts: string[] = [];
+  const contexts: HookPart[] = [];
   const key = answer.result ? toldKey(answer.result, answer.relative) : null;
   // As the edit-time answer would have: no uses-count line where the fact
   // lines answered the file's callers.
@@ -95,11 +97,11 @@ export function deliverOne(session: string, raw: Answer, home?: string): string[
   // A lead the probe already delivered is in `led`; this one is for a file
   // whose probe had no answer (carrick#3249).
   const found = answer.result
-    ? similarLines(answer.result, answer.relative, answer.cwd ?? null, (similarKey) => !wasLed(session, similarKey, home), log, answer.added)
+    ? similarLines(answer.result, answer.relative, answer.cwd ?? null, (similarKey) => !wasLed(session, similarKey, home), log, answer.added, answer.file)
     : null;
-  if (found && found.lines.length > 0) {
-    contexts.push(...found.lines);
-    markLed(session, found.keys, home);
+  if (found && found.blocks.length > 0) {
+    contexts.push(...found.blocks);
+    markLed(session, found.blocks.map((block) => block.key), home);
   }
   if (context) {
     contexts.push(context);
@@ -275,7 +277,7 @@ export async function deliverLateFirst(
   now: number = Date.now(),
   seen: Set<string> = new Set(),
   home?: string,
-): Promise<string[]> {
+): Promise<HookPart[]> {
   const stamps: LateStamp[] = [];
   const contexts = deliverLate(session, now, seen, home, stamps);
   const first = stamps[0];
@@ -296,9 +298,9 @@ export function deliverLate(
   seen: Set<string> = new Set(),
   home?: string,
   stamps?: LateStamp[],
-): string[] {
+): HookPart[] {
   if (!session) return [];
-  const contexts: string[] = [];
+  const contexts: HookPart[] = [];
   try {
     // Early answers first, so a full answer delivered beside its entry's
     // early one is compared with it (`confirmAnswer`), never said twice.
@@ -329,11 +331,11 @@ export function deliverLate(
 }
 
 /** The one JSON object a PostToolUse hook prints (the host attaches it to the tool result), or nothing when there are no lines. */
-export function emitPostToolUse(contexts: readonly string[]): void {
+export function emitPostToolUse(contexts: readonly HookPart[]): void {
   if (contexts.length === 0) return;
   process.stdout.write(
     JSON.stringify({
-      hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: contexts.join("\n\n") },
+      hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: fitHookText(contexts, log) },
     }),
   );
 }
