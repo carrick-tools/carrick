@@ -60,6 +60,26 @@ pub fn has_source_extension(path: &Path) -> bool {
         .is_some_and(is_source_extension)
 }
 
+/// File-name endings of a minified bundle, lower case (carrick#5167).
+const MINIFIED_SUFFIXES: &[&str] = &[".min.js", ".min.mjs", ".min.cjs", "-min.js"];
+
+/// Whether `path` names a minified bundle: a file name ending in
+/// [`MINIFIED_SUFFIXES`], any case. A browser library committed beside the
+/// project's own code is not the project's source, and the scan would pay to
+/// describe every function in it. The name is the whole test: `admin.min.helpers.ts`
+/// and `minify.ts` are the project's own. Read by [`is_scanned_source`], so every
+/// walk, [`service_would_read`] and the excluded count agree.
+pub fn is_minified(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            MINIFIED_SUFFIXES
+                .iter()
+                .any(|suffix| lower.ends_with(suffix))
+        })
+}
+
 /// File-name infixes that mark a source file as a test or a story, matched
 /// before any [`SOURCE_EXTENSIONS`] entry: `x.test.mjs` is as much a test as
 /// `x.test.ts`.
@@ -176,7 +196,7 @@ fn is_test_path(path: &Path, root_dir: &Path) -> bool {
 /// user who had just finished onboarding that six files had moved under their
 /// brand-new index (carrick#1007 item 5).
 pub fn is_scanned_source(path: &Path, root_dir: &Path) -> bool {
-    has_source_extension(path) && !is_test_path(path, root_dir)
+    has_source_extension(path) && !is_test_path(path, root_dir) && !is_minified(path)
 }
 
 /// Whether `path` is a test source below `root_dir` (a source file under a
@@ -732,6 +752,9 @@ struct Stopped {
     /// Links whose real path is outside the checkout, in untrusted mode
     /// (carrick#2230).
     outside: Vec<PathBuf>,
+    /// Minified bundles the walk met and did not read ([`is_minified`],
+    /// carrick#5167): source files by extension, left out by name.
+    minified: Vec<PathBuf>,
 }
 
 /// What a service's carrick.json `exclude` leaves out (carrick#1990): paths
@@ -980,6 +1003,15 @@ fn find_files_leaving_out(
             continue;
         }
 
+        if !ignored
+            && has_source_extension(path)
+            && is_minified(path)
+            && !is_test_path(path, root_path)
+        {
+            stopped.borrow_mut().minified.push(path.to_path_buf());
+            continue;
+        }
+
         if is_scanned_source(path, root_path) {
             js_ts_files.push(Found {
                 path: path.to_path_buf(),
@@ -1110,6 +1142,9 @@ pub struct ServiceWalk {
     pub ignored_left_out: Vec<PathBuf>,
     /// What the service's `exclude` left out (carrick#1990).
     pub excluded: ExcludedFiles,
+    /// How many minified bundles the walk did not read (carrick#5167),
+    /// each once however many roots reach it.
+    pub minified: usize,
     /// In untrusted mode, the links the walk did not follow because their
     /// real path is outside the checkout (carrick#2230), sorted, each under
     /// `repo_path` as given.
@@ -1293,6 +1328,7 @@ pub fn walk_service_quietly(
         stopped.dot_folders.extend(included.stopped.dot_folders);
         stopped.ignored.extend(included.stopped.ignored);
         stopped.outside.extend(included.stopped.outside);
+        stopped.minified.extend(included.stopped.minified);
         // Only what the directory walk did not already count.
         let new: Vec<PathBuf> = included
             .stopped
@@ -1351,6 +1387,12 @@ pub fn walk_service_quietly(
     links_outside.sort();
     links_outside.dedup();
 
+    // Not under a path the service's `exclude` already counts.
+    let mut minified = stopped.minified;
+    minified.sort();
+    minified.dedup();
+    minified.retain(|path| !stopped.excluded.iter().any(|seen| path.starts_with(seen)));
+
     ServiceWalk {
         files,
         manifest,
@@ -1361,6 +1403,7 @@ pub fn walk_service_quietly(
             patterns: exclusion.patterns(),
             files: excluded_files,
         },
+        minified: minified.len(),
         links_outside,
     }
 }
@@ -2744,6 +2787,74 @@ mod tests {
                 files: 4
             }
         );
+    }
+
+    const MINIFIED: [&str; 3] = [
+        "public/js/chart.min.js",
+        "static/vendor-lib-min.js",
+        "src/legacy/widget.min.mjs",
+    ];
+    const OWN: [&str; 4] = [
+        "src/minify.ts",
+        "src/admin.min.helpers.ts",
+        "public/js/app.js",
+        "src/api/client.ts",
+    ];
+
+    /// carrick#5167. Minified bundles are not read by the walk, the path
+    /// question or the excluded count, and the walk says how many it left out.
+    #[test]
+    fn minified_bundles_are_left_out_and_counted() {
+        let tmp = tempdir().expect("temp dir");
+        let root = tmp.path();
+        for file in MINIFIED.iter().chain(&OWN) {
+            touch(root, file);
+        }
+        touch(root, "public/js/UPPER.MIN.JS");
+        touch(root, "lib/x.min.cjs");
+        let services = resolved(&[(".", "")]);
+        let service = &services[0];
+        let mut want: Vec<&str> = OWN.to_vec();
+        want.sort();
+        assert_eq!(read_by(root, service), want);
+        let walk = walk_service(root.to_str().unwrap(), service, ARTIFACT_IGNORES);
+        assert_eq!(walk.minified, 5);
+        assert_eq!(walk.excluded, ExcludedFiles::default());
+    }
+
+    /// One statement of what is read: the walk, `service_would_read` and the
+    /// count under an `exclude`d folder agree on every path.
+    #[test]
+    fn walk_would_read_and_excluded_count_agree_on_minified_names() {
+        let tmp = tempdir().expect("temp dir");
+        let root = tmp.path();
+        for file in MINIFIED.iter().chain(&OWN) {
+            touch(root, file);
+        }
+        touch(root, "skipme/a.ts");
+        touch(root, "skipme/b.min.js");
+        let mut services = resolved(&[(".", "")]);
+        services[0].exclude = vec!["skipme/".to_string()];
+        let service = &services[0];
+        let repo = root.to_str().unwrap();
+        let walked = read_by(root, service);
+        for file in MINIFIED.iter().chain(&OWN) {
+            assert_eq!(
+                service_would_read(repo, service, ARTIFACT_IGNORES, &root.join(file)),
+                walked.contains(&(*file).to_string()),
+                "{file}"
+            );
+        }
+        assert!(!service_would_read(
+            repo,
+            service,
+            ARTIFACT_IGNORES,
+            &root.join("skipme/b.min.js")
+        ));
+        // Only the folder's one real source file counts as excluded.
+        let walk = walk_service(repo, service, ARTIFACT_IGNORES);
+        assert_eq!(walk.excluded.files, 1);
+        assert_eq!(walk.minified, 3);
     }
 
     /// No pattern leaves nothing out and counts nothing, so a repository
