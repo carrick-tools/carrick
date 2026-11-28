@@ -858,3 +858,25 @@ test("doctor says nothing about an agent this developer does not use, and names 
 
   for (const dir of [claude, codex, team]) fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("checkFacts: a tie is one warn, a picked project beside another's repo one say, one project nothing", async () => {
+  const { checkFacts } = await import("../src/init/doctor.ts");
+  const make = (repos: Array<[string, string]>) => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-doctor-facts-")));
+    fs.mkdirSync(path.join(dir, ".carrick", "hosted"), { recursive: true });
+    const rows = repos.map(([full_name, project_slug]) => ({ full_name, connected: true, project_slug }));
+    fs.writeFileSync(path.join(dir, ".carrick", "hosted", "snapshot.json"), JSON.stringify({ resolution: { repos: rows } }));
+    return dir;
+  };
+  const tie = make([["o/a", "x"], ["o/b", "y"]]);
+  const partial = make([["o/a", "x"], ["o/c", "x"], ["o/b", "y"]]);
+  const whole = make([["o/a", "x"], ["o/c", "x"]]);
+  try {
+    assert.deepEqual(checkFacts(tie, {}).map((line) => line.level), ["warn"]);
+    assert.deepEqual(checkFacts(partial, {}).map((line) => line.level), ["say"]);
+    assert.deepEqual(checkFacts(whole, {}), []);
+    assert.deepEqual(checkFacts(tie, { CARRICK_FACT_LINES: "0" }), []);
+  } finally {
+    for (const dir of [tie, partial, whole]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

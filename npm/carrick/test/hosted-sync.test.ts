@@ -112,6 +112,9 @@ test("the session start opens with the hosted index, then says once a day that t
   const workspace = makeWorkspace();
   t.after(() => workspace.cleanup());
   const now = Date.now();
+  // A folder in one project: its fact lines are on, so the hosted line says so.
+  fs.mkdirSync(path.join(workspace.root, ".carrick", "hosted"), { recursive: true });
+  fs.writeFileSync(path.join(workspace.root, ".carrick", "hosted", "snapshot.json"), JSON.stringify({ resolution: { repos: [{ project_slug: "shop" }] } }));
   writeRecord(
     workspace.root,
     record(
@@ -189,4 +192,27 @@ test("with no record a healthy session start prints nothing", async (t) => {
     env: fakeEnv({ CARRICK_FAKE_FIXTURE: fixturePath("status-workspace.json") }),
   });
   assert.equal(run.stdout, "");
+});
+
+test("in a folder where fact lines are off the session start's hosted line names only the MCP tools", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const now = Date.now();
+  fs.mkdirSync(path.join(workspace.root, ".carrick", "hosted"), { recursive: true });
+  fs.writeFileSync(
+    path.join(workspace.root, ".carrick", "hosted", "snapshot.json"),
+    JSON.stringify({ resolution: { repos: [{ project_slug: "shop" }, { project_slug: "books" }] } }),
+  );
+  writeRecord(workspace.root, record([{ ...behind, hosted_scanned_at: new Date(now - 2 * HOUR).toISOString(), copy_scanned_at: new Date(now - 8 * DAY).toISOString() }], now - 60_000));
+  const run = await runHook("session-start.ts", { cwd: workspace.root, env: fakeEnv({ CARRICK_FAKE_FIXTURE: fixturePath("status-workspace.json") }) });
+  assert.match(run.stdout, /Carrick's MCP tools read the hosted index: api at bbbbbbb/);
+  assert.doesNotMatch(run.stdout, /and fact lines/);
+});
+
+test("with fact lines off the hosted line names only the MCP tools", () => {
+  assert.equal(
+    hostedLine(record([behind]), NOW, false),
+    "Carrick's MCP tools read the hosted index: api at bbbbbbb (scanned 2 h ago). " +
+      "The re-check, Read, uses and search lines read this machine's copy: api at aaaaaaa (scanned 8 days ago).",
+  );
 });
