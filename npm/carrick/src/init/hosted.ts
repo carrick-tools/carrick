@@ -34,7 +34,7 @@ import path from "node:path";
 import type { RunningScan, StatusRepo, StatusResult } from "../contract.ts";
 import { parseStatusResult } from "../contract.ts";
 import { alive } from "../hook/lock.ts";
-import { snapshotRepos } from "../hosted-snapshot.ts";
+import { snapshotProjects } from "../hosted-snapshot.ts";
 import { nativeEnv, resolveNativeBinary } from "../native.ts";
 import { elapsed, parseMarker } from "../scan.ts";
 import type { StepProgress, StepReport } from "./output.ts";
@@ -164,21 +164,11 @@ export function localIndexState(
   // sets up, and a local copy `status` lists as unable to move to the hosted
   // one (`kept_back`, the field and not its sentence).
   if (target?.project != null) {
-    const read = snapshotSlugs(target.workspace);
-    if (read.size > 0 && !read.has(target.project)) return { kind: "reread", reason: null };
+    const read = (snapshotProjects(target.workspace) ?? []).map((entry) => entry.slug);
+    if (read.length > 0 && !read.includes(target.project)) return { kind: "reread", reason: null };
   }
   if ((status.kept_back ?? []).length > 0) return { kind: "reread", reason: null };
   return { kind: "current" };
-}
-
-/** The project slugs the workspace's cached hosted snapshot names: what the local index was last read for. */
-function snapshotSlugs(workspace: string): Set<string> {
-  const slugs = new Set<string>();
-  for (const repo of snapshotRepos(workspace) ?? []) {
-    const slug = (repo as { project_slug?: unknown } | null)?.project_slug;
-    if (typeof slug === "string" && slug !== "") slugs.add(slug);
-  }
-  return slugs;
 }
 
 /**

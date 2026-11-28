@@ -164,6 +164,24 @@ test("no slug with no snapshot, bad JSON or several slugs", (t) => {
   for (const root of [none, bad, two]) assert.equal(snapshotProjectSlug(root), "");
 });
 
+test("the project whose fact file a folder reads is the one holding most of its connected repos", async (t) => {
+  const { factsProject } = await import("../src/hosted-snapshot.ts");
+  const repo = (slug: string, name: string, connected = true) => ({ full_name: `o/${name}`, project_slug: slug, connected });
+  const most = workspace([repo("a", "1"), repo("a", "2"), repo("b", "3")]);
+  const tie = workspace([repo("a", "1"), repo("b", "2")]);
+  const unconnected = workspace([repo("a", "1"), repo("b", "2", false), repo("b", "3", false)]);
+  const none = workspace(undefined);
+  t.after(() => {
+    for (const dir of [most, tie, unconnected, none]) fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const picked = factsProject(most);
+  assert.deepEqual(picked, { project: "a", others: [{ slug: "b", repos: ["o/3"] }] });
+  assert.equal(factsProject(tie).project, null);
+  assert.equal((factsProject(tie) as { reason: string }).reason, "tie");
+  assert.equal(factsProject(unconnected).project, "a");
+  assert.equal((factsProject(none) as { reason: string }).reason, "no_project");
+});
+
 // The files whose uses lines a session has been shown (carrick#2067).
 test("a told file is remembered, and an edit stamp keeps it", (t) => {
   const { dir, cleanup } = home();

@@ -23,6 +23,56 @@ export function snapshotRepos(root: string): unknown[] | null {
   }
 }
 
+/** One Carrick project of the snapshot and the connected repos of it (`full_name`) the workspace lists. */
+export type SnapshotProject = { slug: string; repos: string[] };
+
+/**
+ * The projects the snapshot's connected repos belong to, in first-seen order:
+ * the one reader of `project_slug`. Null where there is no readable snapshot.
+ * `resolution.repos[]` is what is on this machine; `project_repos` also holds
+ * repos that are not, so it is never counted.
+ */
+export function snapshotProjects(root: string): SnapshotProject[] | null {
+  const repos = snapshotRepos(root);
+  if (repos === null) return null;
+  const projects = new Map<string, string[]>();
+  for (const raw of repos) {
+    const repo = raw as { project_slug?: unknown; full_name?: unknown; connected?: unknown } | null;
+    if (typeof repo?.project_slug !== "string" || repo.project_slug === "" || repo.connected === false) continue;
+    const held = projects.get(repo.project_slug) ?? [];
+    held.push(typeof repo.full_name === "string" ? repo.full_name : "");
+    projects.set(repo.project_slug, held);
+  }
+  return [...projects].map(([slug, held]) => ({ slug, repos: held }));
+}
+
+/**
+ * Which project's fact file this folder reads: the project most of its repos
+ * are in, with the other projects named. None when there is no snapshot or
+ * slug (`no_project`), or two projects tie for most (`tie`). The read
+ * (`openFacts`) and the fetch (`refreshFacts`) both ask here, so they never
+ * pick different projects.
+ */
+export type FactsProject =
+  | { project: string; others: SnapshotProject[] }
+  | { project: null; reason: "no_project" | "tie"; projects: SnapshotProject[] };
+
+export function factsProject(root: string): FactsProject {
+  const projects = snapshotProjects(root) ?? [];
+  if (projects.length === 0) return { project: null, reason: "no_project", projects };
+  const most = Math.max(...projects.map((entry) => entry.repos.length));
+  const top = projects.filter((entry) => entry.repos.length === most);
+  if (top.length > 1) return { project: null, reason: "tie", projects };
+  return { project: top[0]!.slug, others: projects.filter((entry) => entry !== top[0]) };
+}
+
+/** Why a folder reads no fact file, for the log: `this workspace reads no project (tie: a 1, b 1)`. */
+export function factsProjectNote(choice: FactsProject): string {
+  if (choice.project !== null) return `this workspace reads project ${choice.project}`;
+  if (choice.reason === "no_project") return "this workspace reads no project (none named)";
+  return `this workspace reads no project (tie: ${choice.projects.map((entry) => `${entry.slug} ${entry.repos.length}`).join(", ")})`;
+}
+
 /**
  * One repo of the record below: the hosted index the cloud held for it at the
  * last check, the copy this machine compares against, and whether HEAD can

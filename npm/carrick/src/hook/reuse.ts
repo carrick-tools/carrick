@@ -12,7 +12,7 @@
 // nudge that read that list is gone (carrick#3436). A file an older install
 // wrote still loads; `readSession` keeps only the fields below.
 
-import { snapshotRepos } from "../hosted-snapshot.ts";
+import { snapshotProjects } from "../hosted-snapshot.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -520,12 +520,6 @@ export function markWritten(sessionId: string, mtimes: Record<string, number>, h
  * carries each connected repo's `project_slug`.
  */
 export function snapshotProjectSlug(root: string): string {
-  const repos = snapshotRepos(root);
-  if (repos === null) return "";
-  const slugs = new Set<string>();
-  for (const repo of repos) {
-    const slug = (repo as { project_slug?: unknown } | null)?.project_slug;
-    if (typeof slug === "string" && slug !== "") slugs.add(slug);
-  }
-  return slugs.size === 1 ? [...slugs][0]! : "";
+  const projects = snapshotProjects(root) ?? [];
+  return projects.length === 1 ? projects[0]!.slug : "";
 }

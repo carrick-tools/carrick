@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { splitRemote } from "../git-remote.ts";
+import type { FactsProject } from "../hosted-snapshot.ts";
 import type { LocalRepo } from "./store.ts";
 
 export type LocalEntry = { name: string; path: string; remote: string | null };
@@ -29,6 +30,17 @@ export function localRepos(root: string): LocalEntry[] {
   } catch {
     return [];
   }
+}
+
+/**
+ * The checkouts here that can be the fact file's repos: `localRepos` less each
+ * one whose origin the snapshot lists under another project. The origin
+ * fallback of `matchRepos` reads a bare repo name without its owner, so a
+ * fork in another project would otherwise be taken for the file's repo.
+ */
+export function ownRepos(root: string, choice: Extract<FactsProject, { project: string }>): LocalEntry[] {
+  const foreign = new Set(choice.others.flatMap((entry) => entry.repos).map((repo) => repo.toLowerCase()));
+  return localRepos(root).filter((entry) => entry.remote === null || !foreign.has(ownerName(entry.remote).toLowerCase()));
 }
 
 /** The `owner/name` an origin names, in either spelling git accepts, or the text itself. */

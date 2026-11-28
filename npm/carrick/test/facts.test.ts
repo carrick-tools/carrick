@@ -928,6 +928,60 @@ test("a repo listed under several services is mapped by the refresh, as one with
   assert.deepEqual(mapped, ["alpha", "beta"]);
 });
 
+test("a folder whose snapshot also lists a repo of another project reads the fact file of the project most of its repos are in", async (t) => {
+  const { openFacts } = await import("../src/facts/store.ts");
+  const ws = await factsWorkspace(t);
+  const snapshot = (repos: Array<[string, string]>) =>
+    fs.writeFileSync(
+      path.join(ws.root, ".carrick", "hosted", "snapshot.json"),
+      JSON.stringify({ resolution: { repos: repos.map(([full_name, project_slug]) => ({ full_name, connected: true, project_slug })) } }),
+    );
+  const edited = { file: ws.at("orders-api/src/routes/orders.ts"), snippets: ["res.status(201).json(created);"] };
+  const asked: string[] = [];
+  const request = (async (_url: string, init?: { body?: string }) => {
+    asked.push((JSON.parse(String(init?.body ?? "{}")) as { project: string }).project);
+    return new Response(JSON.stringify({ unchanged: true }));
+  }) as unknown as typeof fetch;
+  const env = { ...process.env, CARRICK_TOKEN: "t" };
+  // (a) and (b): two repos of demo-shop and one of another project.
+  snapshot([["example/orders-api", "demo-shop"], ["example/web-app", "demo-shop"], ["example/other", "other-project"]]);
+  assert.equal((await factLines(ws.root, [edited], undefined)).lines.length, 1);
+  assert.equal(await refreshFacts(ws.root, { request, env }), "unchanged");
+  assert.deepEqual(asked, ["demo-shop"]);
+  // (d) a tie reads nothing and asks nothing.
+  snapshot([["example/orders-api", "demo-shop"], ["example/other", "other-project"]]);
+  assert.equal((await factLines(ws.root, [edited], undefined)).lines.length, 0);
+  assert.equal(await refreshFacts(ws.root, { request, env }), "none");
+  assert.deepEqual(asked, ["demo-shop"]);
+  // (c) a checkout whose origin another project lists is not the file's repo of that name.
+  snapshot([["example/orders-api", "demo-shop"], ["example/web-app", "demo-shop"], ["other-owner/billing", "other-project"]]);
+  fs.writeFileSync(
+    path.join(ws.root, ".carrick", "index.json"),
+    JSON.stringify({
+      repos: ["orders-api", "web-app", "billing-fork"].map((name) => ({
+        name,
+        path: path.join(ws.root, name),
+        services: [{ enrichment: { remote: name === "billing-fork" ? "other-owner/billing" : `example/${name}` } }],
+      })),
+    }),
+  );
+  fs.rmSync(factsPath(ws.root));
+  const header = JSON.stringify({
+    schema: 1, writer: 1, project_id: "p", project_slug: "demo-shop", digest: "d1", built_at: "2026-01-01T00:00:00Z",
+    repos: [{ repo: "orders-api", service: "a", commit: "1" }, { repo: "billing", service: "b", commit: "1" }],
+    counts: { rows: 0, producers: 0, consumers: 0 },
+  });
+  const staged = (async (url: string) =>
+    String(url).includes("amazonaws.com")
+      ? new Response(`${header}\n`)
+      : new Response(JSON.stringify({ staged_url: "https://bucket.s3.amazonaws.com/f.ndjson" }))) as typeof fetch;
+  assert.equal(await refreshFacts(ws.root, { request: staged, env }), "written");
+  const store = (await openFacts(ws.root))!;
+  const mapped = store.repos.map((entry) => entry.repo);
+  store.close();
+  assert.ok(!mapped.includes("billing"), `billing mapped to the other project's checkout: ${mapped.join(",")}`);
+});
+
 test("a fact file for another project is not read", async (t) => {
   const ws = await factsWorkspace(t);
   const edited = { file: ws.at("orders-api/src/routes/orders.ts"), snippets: ["res.status(201).json(created);"] };
