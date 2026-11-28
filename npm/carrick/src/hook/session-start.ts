@@ -42,7 +42,7 @@ import { ensureHeld } from "../held/client.ts";
 import { sessionGenerationSentence } from "./generation.ts";
 import { sessionKey } from "./session-key.ts";
 import { worktreeRulesLine } from "./worktree-rules.ts";
-import { markTold } from "./reuse.ts";
+import { clearFacts, markTold } from "./reuse.ts";
 import { markNoticed, startUsageSend, USAGE_NOTICE, usageGate } from "./usage.ts";
 
 const log = createLogger("carrick-session");
@@ -128,6 +128,17 @@ async function main(): Promise<void> {
     }
   } catch {
     // An unreadable payload carries no session: nothing is said.
+  }
+  // After a context compaction the agent no longer holds the fact lines it was
+  // given, and the session id is unchanged: let each be said once more (#5174).
+  // Only `compact`: on `startup` and `resume` the context still holds them.
+  try {
+    const payload = JSON.parse(stdin || "{}") as { session_id?: string; agent_id?: string; source?: string };
+    const main = payload.agent_id === undefined || payload.agent_id === "";
+    const session = sessionKey(payload);
+    if (payload.source === "compact" && main && session) clearFacts(session);
+  } catch {
+    // An unreadable payload carries no session: nothing is cleared.
   }
   if (choice.markerFound) lines.push(...slowHookLines(choice.root));
 

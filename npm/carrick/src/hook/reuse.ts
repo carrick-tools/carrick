@@ -378,6 +378,20 @@ export function markFacts(sessionId: string, claims: Record<string, { at: number
   write(sessionId, current, home);
 }
 
+/**
+ * Forget every fact line this session has been given, so each may be said once
+ * more. For a context compaction (carrick#5174): the session id survives it, the
+ * summary keeps none of a line's file:line, and the record would otherwise
+ * keep the line from ever being said again. Nothing else in the record moves.
+ */
+export function clearFacts(sessionId: string, home?: string): void {
+  const current = readSession(sessionId, home);
+  if (Object.keys(current.facts).length === 0) return;
+  current.facts = {};
+  current.updated = new Date().toISOString();
+  write(sessionId, current, home);
+}
+
 /** The most files one session is owed Read lines for; the newest are kept. */
 export const MAX_OWED = 20;
 
