@@ -19,7 +19,7 @@ import { buildFacts, factsPath, loadSqlite, openFacts, LOCAL_LAYOUT } from "../s
 import { chainLinesEnabled } from "../src/facts/enabled.ts";
 import { refreshFacts } from "../src/facts/fetch.ts";
 import { factLines, MAX_FACT_LINES } from "../src/facts/lines.ts";
-import { markFacts } from "../src/hook/reuse.ts";
+import { markFacts, markTold, readSession } from "../src/hook/reuse.ts";
 
 const SLUG = "chain-line-demo";
 const FULL_COMMIT = "abcdef0123456789abcdef0123456789abcdef01";
@@ -262,6 +262,53 @@ test("a function's chain line prints once per session", async (t) => {
   markFacts("s1", first.claims, ws.home);
   assert.deepEqual((await run(ws, linesEdit(ws))).lines, []);
   assert.deepEqual((await run(ws, linesEdit(ws), { session: "s2" })).lines, [BUILD_GET]);
+});
+
+/** Session start for `session`, with the given start source, on this workspace's HOME. */
+const startSession = (ws: Ws, source: string, session = "s1") =>
+  runHook("session-start.ts", {
+    cwd: ws.root,
+    payload: { hook_event_name: "SessionStart", session_id: session, source },
+    env: fakeEnv({ HOME: ws.home, CARRICK_FAKE_FIXTURE: fixturePath("status-workspace.json") }),
+  });
+
+test("a chain line said before a compaction prints again after it, once (#5174)", async (t) => {
+  const ws = await workspace(t, baseRows());
+  const first = await run(ws, linesEdit(ws));
+  assert.deepEqual(first.lines, [BUILD_GET]);
+  markFacts("s1", first.claims, ws.home);
+  assert.deepEqual((await run(ws, linesEdit(ws))).lines, []);
+  await startSession(ws, "compact");
+  const again = await run(ws, linesEdit(ws));
+  assert.deepEqual(again.lines, [BUILD_GET]);
+  markFacts("s1", again.claims, ws.home);
+  assert.deepEqual((await run(ws, linesEdit(ws))).lines, []);
+});
+
+test("a startup or resume session start keeps the said-once record (#5174)", async (t) => {
+  const ws = await workspace(t, baseRows());
+  const first = await run(ws, linesEdit(ws));
+  markFacts("s1", first.claims, ws.home);
+  for (const source of ["startup", "resume"]) {
+    await startSession(ws, source);
+    assert.deepEqual(Object.keys(readSession("s1", ws.home).facts).sort(), Object.keys(first.claims).sort(), source);
+    assert.deepEqual((await run(ws, linesEdit(ws))).lines, [], source);
+  }
+});
+
+test("a compact session start clears only the main session's facts, nothing else in its record (#5174)", async (t) => {
+  const ws = await workspace(t, baseRows());
+  const first = await run(ws, linesEdit(ws));
+  markFacts("s1", first.claims, ws.home);
+  markFacts("s1.agent-a", first.claims, ws.home);
+  markTold("s1", ["told-key"], ws.home);
+  const before = { ...readSession("s1", ws.home), facts: {}, updated: "" };
+  const sub = readSession("s1.agent-a", ws.home);
+  await startSession(ws, "compact");
+  const after = readSession("s1", ws.home);
+  assert.deepEqual(after.facts, {});
+  assert.deepEqual({ ...after, updated: "" }, before);
+  assert.deepEqual(readSession("s1.agent-a", ws.home), sub);
 });
 
 test("after a chain line, an edit in the route's file in the same session prints no contract line for that route", async (t) => {
