@@ -26,8 +26,14 @@ import {
 import type { Answer, QueueEntry } from "../src/hook/rechecks.ts";
 import { checkedSinceLastEdit, checkMarkerPath } from "../src/hook/checked.ts";
 import { readSession, recordEdit, sessionRecords, sessionsDir, writeAtomic } from "../src/hook/reuse.ts";
-import { stopAnswers } from "../src/hook/stop-wait.ts";
-import { adoptedLine, deliverLate, hasFindings } from "../src/hook/late.ts";
+import { stopAnswers as stopParts } from "../src/hook/stop-wait.ts";
+import { adoptedLine, deliverLate as lateParts, hasFindings } from "../src/hook/late.ts";
+import type { HookPart } from "../src/hook/similar.ts";
+
+/** These tests read words; the size fit is `similar-cap.test.ts`'s. */
+const words = (parts: readonly HookPart[]): string[] => parts.map((part) => (typeof part === "string" ? part : part.text));
+const stopAnswers = (...args: Parameters<typeof stopParts>): { lines: string[] } => ({ lines: words(stopParts(...args).lines) });
+const deliverLate = (...args: Parameters<typeof lateParts>): string[] => words(lateParts(...args));
 import type { HeldLine } from "../src/held/daemon.ts";
 import { changedLines } from "../src/render.ts";
 import { carrickHooks } from "../src/init/settings.ts";

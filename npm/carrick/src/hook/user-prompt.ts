@@ -27,6 +27,8 @@ import { sessionKey } from "./session-key.ts";
 import { createLogger } from "../log.ts";
 import { resolveChannel } from "../channel.ts";
 import { deliverLateFirst } from "./late.ts";
+import { fitHookText } from "./similar.ts";
+import type { HookPart } from "./similar.ts";
 import { initialisedRoot, throttledVersionMismatch } from "../init/outdated.ts";
 import { currentVersion } from "../update.ts";
 import { timed } from "./timings.ts";
@@ -76,7 +78,7 @@ async function main(): Promise<void> {
   }
 
   // Finished background re-checks no hook has delivered yet.
-  const parts: string[] = [...(await deliverLateFirst(session))];
+  const parts: HookPart[] = [...(await deliverLateFirst(session))];
   const root = initialisedRoot(process.env["CLAUDE_PROJECT_DIR"] ?? process.cwd());
   // The daily usage counts: one marker read, and a detached child when an hour has passed. Never waited on.
   if (root !== null) startUsageSend(root);
@@ -87,7 +89,7 @@ async function main(): Promise<void> {
   if (mismatch) parts.push(mismatch);
 
   if (parts.length === 0) return;
-  process.stdout.write(emission(parts.join("\n\n")));
+  process.stdout.write(emission(fitHookText(parts, log)));
 }
 
 await timed("prompt-submit", main);

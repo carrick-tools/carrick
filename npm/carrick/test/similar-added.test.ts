@@ -25,7 +25,7 @@ function answerFor(root: string, functions: Array<[string, number]>): CheckResul
 
 function blocks(root: string, functions: Array<[string, number]>, payload: Parameters<typeof addedFromPayload>[0], changes: Parameters<typeof addedFromPayload>[2]) {
   return addedFromPayload(payload, [path.join(root, "a.ts")], changes).then((added) =>
-    similarLines(answerFor(root, functions), "a.ts", root, () => true, () => {}, added.get(path.join(root, "a.ts"))).lines,
+    similarLines(answerFor(root, functions), "a.ts", root, () => true, () => {}, added.get(path.join(root, "a.ts"))).blocks.map((block) => block.text),
   );
 }
 

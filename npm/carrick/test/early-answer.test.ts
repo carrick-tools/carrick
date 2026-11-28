@@ -26,6 +26,13 @@ import { HeldDaemon } from "../src/held/daemon.ts";
 import { heldBuildId } from "../src/held/build.ts";
 import type { HeldLine, HeldRequest, ServiceEngine, ServiceInit } from "../src/held/daemon.ts";
 import type { CheckItem, CheckResult, MovedRow } from "../src/contract.ts";
+import type { HookPart } from "../src/hook/similar.ts";
+
+/** A late-answer reader that returns each part's text (these tests read words, never the size fit). */
+const wordsOf =
+  (read: (...args: any[]) => HookPart[]) =>
+  (...args: any[]): string[] =>
+    read(...args).map((part) => (typeof part === "string" ? part : part.text));
 
 const SLUG = "early-answer-demo";
 const COMMIT = "abcdef0123456789abcdef0123456789abcdef01";
@@ -713,7 +720,7 @@ test("T1: what an answer spoke is committed only when its early answer is filed;
 test("two carriers at once print an early answer once (the claim is shared)", async (t) => {
   const ws = await workspace(t);
   const { enqueue, answerEarly } = await import("../src/hook/rechecks.ts");
-  const { deliverLate } = await import("../src/hook/late.ts");
+  const deliverLate = wordsOf((await import("../src/hook/late.ts")).deliverLate);
   const [entry] = enqueue(ws.root, "s2", [ws.at("api/src/tasks.ts")], Date.now(), { home: ws.home });
   assert.ok(answerEarly("s2", entry!.seq, { state: "ready", lines: [broken(ws)], ms: 3 }, Date.now(), ws.home));
   const [one, two] = [deliverLate("s2", Date.now(), new Set(), ws.home), deliverLate("s2", Date.now(), new Set(), ws.home)];
@@ -725,7 +732,7 @@ test("two carriers at once print an early answer once (the claim is shared)", as
 test("an early answer with no break is filed, never printed, and never reads as answered", async (t) => {
   const ws = await workspace(t);
   const { enqueue, answerEarly, pendingFor, newestPerFile } = await import("../src/hook/rechecks.ts");
-  const { deliverLate } = await import("../src/hook/late.ts");
+  const deliverLate = wordsOf((await import("../src/hook/late.ts")).deliverLate);
   const [entry] = enqueue(ws.root, "s3", [ws.at("api/src/tasks.ts")], Date.now(), { home: ws.home });
   assert.ok(answerEarly("s3", entry!.seq, { state: "ready", lines: [], ms: 3 }, Date.now(), ws.home));
   assert.equal(answerEarly("s3", entry!.seq, { state: "cold", lines: [], ms: 3 }, Date.now(), ws.home), false, "only a ready answer is filed");
@@ -844,7 +851,7 @@ const run1 = (ws: Ws, over: Partial<HeldLine> = {}): HeldLine => broken(ws, { ru
 
 test("T1: a break told at its edit is kept, standing, in a later edit's early answer and not printed again", async (t) => {
   const ws = await workspace(t);
-  const { deliverLate } = await import("../src/hook/late.ts");
+  const deliverLate = wordsOf((await import("../src/hook/late.ts")).deliverLate);
   await filed(ws, "t1a", "api/src/tasks.ts", [run1(ws)]);
   const first = deliverLate("t1a", Date.now(), new Set(), ws.home);
   assert.equal(statesBreak(first), 1, first.join("\n"));
@@ -871,7 +878,7 @@ test("T1: an earlier edit's unprinted break is said as that edit's, before the a
 
 test("T1: a standing break the session was never told prints once (an edit of the same file before any carrier)", async (t) => {
   const ws = await workspace(t);
-  const { deliverLate } = await import("../src/hook/late.ts");
+  const deliverLate = wordsOf((await import("../src/hook/late.ts")).deliverLate);
   await filed(ws, "t1b", "api/src/tasks.ts", [run1(ws)]);
   await filed(ws, "t1b", "api/src/tasks.ts", [run1(ws, { standing: true })]);
   const texts = [...deliverLate("t1b", Date.now(), new Set(), ws.home), ...deliverLate("t1b", Date.now(), new Set(), ws.home)];
@@ -881,7 +888,7 @@ test("T1: a standing break the session was never told prints once (an edit of th
 
 test("T1: a part-2 moved row already told is not printed at a later entry", async (t) => {
   const ws = await workspace(t);
-  const { deliverLate } = await import("../src/hook/late.ts");
+  const deliverLate = wordsOf((await import("../src/hook/late.ts")).deliverLate);
   // The early answer of an edit of tasks.ts states the break in hand.
   await filed(ws, "t1c", "api/src/tasks.ts", [run1(ws)]);
   assert.equal(statesBreak(deliverLate("t1c", Date.now(), new Set(), ws.home)), 1);
@@ -897,7 +904,7 @@ test("T1: a part-2 moved row already told is not printed at a later entry", asyn
 
 test("T1: with no early answer (the switch off), part 2's moved row prints at each entry, as before", async (t) => {
   const ws = await workspace(t);
-  const { deliverLate } = await import("../src/hook/late.ts");
+  const deliverLate = wordsOf((await import("../src/hook/late.ts")).deliverLate);
   const { enqueue } = await import("../src/hook/rechecks.ts");
   fs.writeFileSync(ws.at(OTHER), "export {};\n");
   fs.writeFileSync(ws.at(C_FILE), "export {};\n");
@@ -913,7 +920,7 @@ test("T1: with no early answer (the switch off), part 2's moved row prints at ea
 
 test("T1: a break told, fixed in another file, broken again and edited again before a carrier prints again", async (t) => {
   const ws = await workspace(t);
-  const { deliverLate } = await import("../src/hook/late.ts");
+  const deliverLate = wordsOf((await import("../src/hook/late.ts")).deliverLate);
   await filed(ws, "t1e", "api/src/tasks.ts", [run1(ws)]);
   assert.equal(statesBreak(deliverLate("t1e", Date.now(), new Set(), ws.home)), 1);
   await filed(ws, "t1e", C_FILE, []);
@@ -926,7 +933,7 @@ test("T1: a break told, fixed in another file, broken again and edited again bef
 
 test("T1: an early break fixed in another file before any carrier is not printed", async (t) => {
   const ws = await workspace(t);
-  const { deliverLate } = await import("../src/hook/late.ts");
+  const deliverLate = wordsOf((await import("../src/hook/late.ts")).deliverLate);
   await filed(ws, "t1f", "api/src/tasks.ts", [run1(ws)]);
   await filed(ws, "t1f", C_FILE, []);
   const texts = deliverLate("t1f", Date.now(), new Set(), ws.home);
@@ -959,7 +966,7 @@ const emitBreaks = (texts: string[]): number => texts.join("\n").split("\n").fil
 
 test("T1: two emits of one event in one file: the second, broken at a later edit, prints and counts beside the first", async (t) => {
   const ws = await workspace(t);
-  const { deliverLate } = await import("../src/hook/late.ts");
+  const deliverLate = wordsOf((await import("../src/hook/late.ts")).deliverLate);
   const { withEarlyBreaks } = await import("../src/hook/confirm.ts");
   const { readEarly } = await import("../src/hook/rechecks.ts");
   await filed(ws, "t1h", "api/src/tasks.ts", [emitAt(ws, 2, { run: "e1.1" })]);
@@ -975,7 +982,7 @@ test("T1: two emits of one event in one file: the second, broken at a later edit
 
 test("T1/T4 P4.5: a restarted engine's answer is no evidence either way: the break neither prints nor counts", async (t) => {
   const ws = await workspace(t);
-  const { deliverLate } = await import("../src/hook/late.ts");
+  const deliverLate = wordsOf((await import("../src/hook/late.ts")).deliverLate);
   const { withEarlyBreaks } = await import("../src/hook/confirm.ts");
   const { readEarly } = await import("../src/hook/rechecks.ts");
   const seq = await filed(ws, "t1i", "api/src/tasks.ts", [run1(ws)]);

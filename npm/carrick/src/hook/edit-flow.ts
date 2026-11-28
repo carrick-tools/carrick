@@ -14,7 +14,7 @@ import { throttledVersionMismatch } from "../init/outdated.ts";
 import { currentVersion } from "../update.ts";
 import { markFacts, markLed, markTold, recordEdit, toldKey, wasLed, wasTold } from "./reuse.ts";
 import { similarLines } from "./similar.ts";
-import type { SimilarLines } from "./similar.ts";
+import type { HookPart, SimilarLines } from "./similar.ts";
 import type { Added } from "./added.ts";
 import { deliverEarly, deliverLateFirst, emitPostToolUse, owedWholeChange, withoutStaleCopyBreaks } from "./late.ts";
 import { needsBackground, probeEdits, probeTimeoutMs } from "./probe.ts";
@@ -108,7 +108,7 @@ export async function editFlow(
   const editedAt = Date.now();
   if (session && edited.length > 0) recordEdit(session, choice.root, editedAt);
 
-  const contexts: string[] = [];
+  const contexts: HookPart[] = [];
   // Files whose uses lines this message carries, remembered only once it is
   // delivered: who uses a file is shown once per file per session (carrick#2067).
   const told: string[] = [];
@@ -201,7 +201,7 @@ export async function editFlow(
       const answer = answers.results[index] ?? null;
       if (answer) {
         const found = similarLines(answer, relative, cwd, (key) => !session || !wasLed(session, key), log, input.added?.get(edited[index]!));
-        if (found.lines.length > 0) leads.set(index, found);
+        if (found.blocks.length > 0) leads.set(index, found);
       }
       log("queued in place of the probe:", relative);
       continue;
@@ -218,7 +218,7 @@ export async function editFlow(
     }
     // The block rides on the probe answer, so a queued file gets it too.
     const found = similarLines(result, relative, cwd, (key) => !session || !wasLed(session, key), log, input.added?.get(edited[index]!));
-    if (found.lines.length > 0) leads.set(index, found);
+    if (found.blocks.length > 0) leads.set(index, found);
     if (queueable && needsBackground(result)) {
       toQueue.push(index);
       continue;
@@ -323,10 +323,10 @@ export async function editFlow(
     const found = leads.get(index);
     if (found) {
       // A late answer delivered just above may have claimed the same function.
-      for (const [at, key] of found.keys.entries()) {
-        if (session && wasLed(session, key)) continue;
-        contexts.push(found.lines[at]!);
-        led.push(key);
+      for (const block of found.blocks) {
+        if (session && wasLed(session, block.key)) continue;
+        contexts.push(block);
+        led.push(block.key);
       }
     }
   }
