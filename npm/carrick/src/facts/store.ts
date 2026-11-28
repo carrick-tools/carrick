@@ -42,8 +42,11 @@ export type FactRow = {
   name: string | null;
   /** The operation string as written at the site, when the index holds it. */
   site: string | null;
-  others: Array<{ service: string; repo: string; file: string; line: number }>;
+  others: Array<{ service: string; repo: string; file: string; line: number; loc?: string }>;
   text: string;
+  /** Writer 15: every word of `text` before its first place, and how many places it shows. */
+  lead: string | null;
+  shown: number | null;
 };
 
 /** A function's callers in other files (`k: "fn"`), as the wire states it. */
@@ -52,9 +55,11 @@ export type FnRow = {
   file: string;
   line: number;
   name: string;
-  others: Array<{ repo: string; file: string; line: number; name: string }>;
+  others: Array<{ repo: string; file: string; line: number; name: string; loc?: string }>;
   total: number;
   text: string;
+  lead: string | null;
+  shown: number | null;
 };
 
 /** One declaration of a function name (`k: "name"`), as the wire states it. */
@@ -195,7 +200,7 @@ export function cleanMatchedText(text: string): string {
 }
 
 /** This package's table layout; bumped with every table a new row kind adds. */
-export const LOCAL_LAYOUT = 5;
+export const LOCAL_LAYOUT = 6;
 
 export function factsPath(root: string, schema: number = SCHEMA): string {
   return path.join(root, ".carrick", "facts", `edit-facts.s${schema}.l${LOCAL_LAYOUT}.sqlite`);
@@ -298,6 +303,8 @@ function toRow(raw: Record<string, unknown>): FactRow {
     site: raw["site"] === null || raw["site"] === undefined ? null : String(raw["site"]),
     others: JSON.parse(String(raw["others"])) as FactRow["others"],
     text: String(raw["text"]),
+    lead: typeof raw["lead"] === "string" ? raw["lead"] : null,
+    shown: typeof raw["shown"] === "number" ? raw["shown"] : null,
   };
 }
 
@@ -360,6 +367,8 @@ export async function openFacts(root: string): Promise<FactStore | null> {
           others: JSON.parse(String(raw["others"])) as FnRow["others"],
           total: Number(raw["total"]),
           text: String(raw["text"]),
+          lead: typeof raw["lead"] === "string" ? raw["lead"] : null,
+          shown: typeof raw["shown"] === "number" ? raw["shown"] : null,
         })),
       hasCallers: () => anyFn.get() !== undefined,
       declaredOnlyElsewhere: (names, repo, rel) =>
@@ -538,6 +547,9 @@ export async function buildFacts(text: string, dest: string, local: LocalRepo[],
 /** The row kinds this package reads. */
 const KNOWN_KINDS = new Set(["op", "fn", "name", "pkg", "contract", "chain", "gqltypes", "matched"]);
 
+/** The parts of a line a writer-15 row carries; absent or mistyped is null, and the row prints whole or not at all. */
+const leadOf = (raw: Record<string, unknown>): string | null => (isText(raw["lead"]) ? raw["lead"] : null);
+const shownOf = (raw: Record<string, unknown>): number | null => (Number.isInteger(raw["shown"]) && (raw["shown"] as number) > 0 ? (raw["shown"] as number) : null);
 const isText =(value: unknown): value is string => typeof value === "string" && value.length > 0;
 const isLine = (value: unknown): boolean => value === null || (typeof value === "number" && Number.isInteger(value));
 const isNameOrNull = (value: unknown): boolean => value === null || typeof value === "string";
@@ -694,10 +706,10 @@ function writeFactsDatabase(sqlite: Sqlite, temp: string, header: FactHeader, li
       CREATE TABLE repos (repo TEXT NOT NULL, path TEXT NOT NULL);
       CREATE TABLE rows (
         id INTEGER PRIMARY KEY, side TEXT, protocol TEXT, label TEXT, service TEXT, repo TEXT,
-        file TEXT, line INTEGER, name TEXT, site TEXT, others TEXT, text TEXT
+        file TEXT, line INTEGER, name TEXT, site TEXT, others TEXT, text TEXT, lead TEXT, shown INTEGER
       );
       CREATE TABLE fns (
-        id INTEGER PRIMARY KEY, repo TEXT, file TEXT, line INTEGER, name TEXT, others TEXT, total INTEGER, text TEXT
+        id INTEGER PRIMARY KEY, repo TEXT, file TEXT, line INTEGER, name TEXT, others TEXT, total INTEGER, text TEXT, lead TEXT, shown INTEGER
       );
       CREATE TABLE names (id INTEGER PRIMARY KEY, name TEXT, repo TEXT, file TEXT, line INTEGER, text TEXT);
       CREATE TABLE pkgs (id INTEGER PRIMARY KEY, package TEXT, services TEXT, text TEXT);
@@ -734,9 +746,9 @@ function writeFactsDatabase(sqlite: Sqlite, temp: string, header: FactHeader, li
     const repo = db.prepare("INSERT INTO repos (repo, path) VALUES (?, ?)");
     for (const entry of local) repo.run(entry.repo, entry.path);
     const row = db.prepare(
-      "INSERT INTO rows (side, protocol, label, service, repo, file, line, name, site, others, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO rows (side, protocol, label, service, repo, file, line, name, site, others, text, lead, shown) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     );
-    const fn = db.prepare("INSERT INTO fns (repo, file, line, name, others, total, text) VALUES (?, ?, ?, ?, ?, ?, ?)");
+    const fn = db.prepare("INSERT INTO fns (repo, file, line, name, others, total, text, lead, shown) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
     const declared = db.prepare("INSERT INTO names (name, repo, file, line, text) VALUES (?, ?, ?, ?, ?)");
     const pkg = db.prepare("INSERT INTO pkgs (package, services, text) VALUES (?, ?, ?)");
     const contractRow = db.prepare(
@@ -793,6 +805,8 @@ function writeFactsDatabase(sqlite: Sqlite, temp: string, header: FactHeader, li
           JSON.stringify(raw["others"]),
           Number(raw["total"]),
           String(raw["text"]),
+          leadOf(raw),
+          shownOf(raw),
         );
         continue;
       }
@@ -816,6 +830,8 @@ function writeFactsDatabase(sqlite: Sqlite, temp: string, header: FactHeader, li
         typeof raw["site"] === "string" ? raw["site"] : null,
         JSON.stringify(raw["others"]),
         String(raw["text"]),
+        leadOf(raw),
+        shownOf(raw),
       );
     }
     db.exec("COMMIT");

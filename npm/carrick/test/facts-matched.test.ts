@@ -105,12 +105,12 @@ test("a matched row is stored only when whole", async (t) => {
   store.close();
 });
 
-test("the local layout is 5, and a file built at layout 4 is not opened", async (t) => {
-  assert.equal(LOCAL_LAYOUT, 5);
+test("the local layout is 6, and a file built at layout 5 is not opened", async (t) => {
+  assert.equal(LOCAL_LAYOUT, 6);
   const ws = await workspace(t, FILES, pair);
   const current = factsPath(ws.root);
-  assert.match(path.basename(current), /\.l5\.sqlite$/);
-  fs.renameSync(current, current.replace(".l5.", ".l4."));
+  assert.match(path.basename(current), /\.l6\.sqlite$/);
+  fs.renameSync(current, current.replace(".l6.", ".l5."));
   assert.equal(await openFacts(ws.root), null);
 });
 

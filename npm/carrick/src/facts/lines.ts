@@ -26,7 +26,7 @@ import { factsEnabled } from "./enabled.ts";
 import { FACTS_STALE_MS, openFacts } from "./store.ts";
 import type { ChainRow, ContractGroup, ContractRow, FactRow, FactStore, LocalRepo } from "./store.ts";
 import { fileMemo, isJsx, SCANNED } from "./files.ts";
-import { commitsOf, indexedCommit, localCheckouts, peersUnchanged } from "./peers.ts";
+import { commitsOf, indexedCommit, localCheckouts, peersProven } from "./peers.ts";
 import type { PeerContext, PeerStop } from "./peers.ts";
 import { sameNameLines } from "./rules/same-name.ts";
 import { isManifest, packageLines } from "./rules/packages.ts";
@@ -125,11 +125,14 @@ export type FactOutcome = {
  * paths it points at. `holds`, when set, is a costlier check run only for a
  * line about to print within the cap; null holds, a stop word drops the line.
  */
+/** A fn or op line some of whose callers are not proven here: the words of the rest (carrick#5176). */
+export type PartialLine = { text: string; named: string[]; left: number };
+
 export type Candidate = {
   key: string;
   text: string;
   named: string[];
-  holds?: () => StopWord | null;
+  holds?: () => StopWord | PartialLine | null;
   /** An fn line's edited file (as given), for `callersRead`. */
   file?: string;
   /** Keys claimed with this line when it prints, so another kind does not say the same thing again. */
@@ -332,7 +335,7 @@ function bodyCalls(row: ContractRow, fileRows: readonly ContractRow[], names: re
 }
 
 /** A candidate's check, isolated like the lookups (R36.6): one that throws is a failed check, the line silent. */
-function held(kind: Kind, candidate: Candidate): StopWord | null {
+function held(kind: Kind, candidate: Candidate): StopWord | PartialLine | null {
   try {
     return candidate.holds ? candidate.holds() : null;
   } catch (error) {
@@ -377,7 +380,11 @@ export function pickLines(
       const repeat = (key: string) => said.has(key) || key in claims || options.exclude?.has(key) === true;
       if (repeat(candidate.key) || candidate.skipIf?.some(repeat)) continue;
       const stop = held(kind, candidate);
-      if (stop !== null) {
+      const partial = stop !== null && typeof stop === "object" ? stop : null;
+      if (partial !== null) {
+        // A print, not a failure: the callers left out are counted apart from the lines dropped whole.
+        if (options.stops) options.stops["peer_changed_callers"] = (options.stops["peer_changed_callers"] ?? 0) + partial.left;
+      } else if (typeof stop === "string") {
         if (options.stops && !counted.has(`${kind}::${candidate.key}`)) {
           counted.add(`${kind}::${candidate.key}`);
           options.stops[stop] = (options.stops[stop] ?? 0) + 1;
@@ -386,9 +393,9 @@ export function pickLines(
         if (proved) proofFailures += 1;
         continue;
       }
-      lines.push(candidate.text);
+      lines.push(partial?.text ?? candidate.text);
       used.push(candidate.key);
-      claims[candidate.key] = { at: now, named: candidate.named };
+      claims[candidate.key] = { at: now, named: partial?.named ?? candidate.named };
       // A contract line says what the operation's op line says: that one is claimed with it.
       for (const also of candidate.alsoClaims ?? []) claims[also] ??= { at: now, named: candidate.named };
     }
@@ -468,12 +475,35 @@ export async function factLines(
     const git = { failed: false };
     // Where each repo is checked out here, for every kind (R40.2).
     const checkouts = localCheckouts(where);
-    const peersHold = (at: { repo: string; top: string }, others: ReadonlyArray<{ repo: string; file: string }>) => (): StopWord | null => {
+    const proveEach = (at: { repo: string; top: string }, others: ReadonlyArray<{ repo: string; file: string }>) => {
       const ctx: PeerContext = { at, checkouts, commits, memo, env: options.env, proofs, missing, gitFailed: git.failed };
-      const answer = peersUnchanged(others, ctx);
+      const answer = peersProven(others, ctx);
       git.failed = ctx.gitFailed;
       return answer;
     };
+    // All-or-nothing: every peer file reads as it did at the index commit.
+    const peersHold = (at: { repo: string; top: string }, others: ReadonlyArray<{ repo: string; file: string }>) => (): StopWord | null => {
+      const answer = proveEach(at, others);
+      if (typeof answer === "string") return answer;
+      return answer.proven.every(Boolean) ? null : "peer_changed";
+    };
+    // A fn or op row that ships its parts: each caller is proven on its own, and the line names the proven ones.
+    const callersHold =
+      (at: { repo: string; top: string }, row: { lead: string | null; shown: number | null; text: string; others: ReadonlyArray<{ repo: string; file: string; loc?: string }> }) =>
+      (): StopWord | PartialLine | null => {
+        const { lead, shown } = row;
+        if (lead === null || shown === null || !row.others.every((other) => typeof other.loc === "string" && other.loc !== "")) return peersHold(at, row.others)();
+        const answer = proveEach(at, row.others);
+        if (typeof answer === "string") return answer;
+        const kept = row.others.filter((_, index) => answer.proven[index]);
+        if (kept.length === row.others.length) return null;
+        if (kept.length === 0) return "peer_changed";
+        const left = row.others.length - kept.length;
+        const more = Math.max(0, kept.length - shown);
+        const shownOnes = kept.slice(0, shown);
+        const clause = more === 0 ? ` (+${left} more in files that changed since the index)` : ` (+${more} more, and ${left} in files that changed since the index)`;
+        return { text: `${lead} ${shownOnes.map((other) => other.loc).join(", ")}${clause}`, named: pathsOf(shownOnes), left };
+      };
     const pathsOf = (others: ReadonlyArray<{ repo: string; file: string }>): string[] =>
       others.flatMap((other) => {
         const base = where.get(other.repo);
@@ -743,7 +773,7 @@ export async function factLines(
           if (unnamed.length > 0) rows.push(...unnamedRows(unnamed, reach.calls, scan.calls));
         }
         reachedOps.push(...rows);
-        return rows.map((row) => ({ key: rowKey(row), text: row.text, named: pathsOf(row.others), holds: peersHold(at, row.others) }));
+        return rows.map((row) => ({ key: rowKey(row), text: row.text, named: pathsOf(row.others), holds: callersHold(at, row) }));
       });
       if (contractRows.length > 0 || requestRows.length > 0) {
         try {
@@ -776,7 +806,7 @@ export async function factLines(
               key: `fn::${fn.repo}::${fn.file}::${fn.name}`,
               text: fn.text,
               named: pathsOf(fn.others),
-              holds: peersHold(at, fn.others),
+              holds: callersHold(at, fn),
               // A Read's fn lines never stand in for the uses-count line of an edit.
               ...(edit.read ? {} : { file: edit.file }),
             })),

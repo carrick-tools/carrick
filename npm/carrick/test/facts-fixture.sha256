@@ -1,2 +1,2 @@
-af228ea013fd24732ac0e88e34f85b4c3752094bc3045aa96a178941c2fd2099  edit-facts.s1.ndjson
-# carrick-cloud at 2e1ce8b7c (#3622), lambdas/mcp-server/src/facts/__fixtures__/edit-facts.s1.ndjson, writer 12 (the gqltypes table in the engine's leaf shape)
+f357bbc9fc0774071de286998143434ffe31557a6e118edb88ddd6866b696df9  edit-facts.s1.ndjson
+# carrick-cloud#4122 at 26188ccde, lambdas/mcp-server/src/facts/__fixtures__/edit-facts.s1.ndjson, writer 15 (lead, shown and others[].loc on fn and op rows)
