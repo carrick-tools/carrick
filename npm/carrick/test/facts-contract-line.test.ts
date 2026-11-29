@@ -120,7 +120,7 @@ const opRow = (name: string, label: string, side: "producer" | "consumer" = "pro
 });
 
 /** A workspace of repos `api` and `web` (committed) and a fact file naming `ext`'s commit as `extCommit` (null: not named). */
-async function workspace(t: { after: (fn: () => void) => void }, rows: Array<Record<string, unknown>>, extCommit: string | null = FULL_COMMIT): Promise<Ws> {
+async function workspace(t: { after: (fn: () => void) => void }, rows: Array<Record<string, unknown>>, extCommit: string | null = FULL_COMMIT, files: Record<string, string> = {}): Promise<Ws> {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-cline-")));
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-cline-home-")));
   t.after(async () => {
@@ -128,7 +128,7 @@ async function workspace(t: { after: (fn: () => void) => void }, rows: Array<Rec
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(home, { recursive: true, force: true });
   });
-  for (const [rel, text] of Object.entries({ "api/src/tasks.ts": TASKS, "web/src/client.ts": CLIENT })) {
+  for (const [rel, text] of Object.entries({ "api/src/tasks.ts": TASKS, "web/src/client.ts": CLIENT, ...files })) {
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
     fs.writeFileSync(path.join(root, rel), text);
   }
@@ -422,4 +422,158 @@ test("with CARRICK_CONTRACT_LINES=0, the hook's stdout, exit code and files writ
     const on = await observe(rows, env);
     assert.notEqual(context(on.stdout), "op line for listTasks", JSON.stringify(env));
   }
+});
+
+// A Read of a consumer file says the request rows it holds whose producer is off
+// disk (carrick#5205): a row the cloud marked `read` first, then the rest by line.
+
+const BODY = '{ status: "open" | "closed"; }';
+const SAID = ". The stored type check found that the body this call sends is typed to allow values that type does not accept.";
+const CALLS = `${[0, 1, 2, 3].map((n) => `export function call${n}(body) {\n  return fetch(\`\${BASE}/t${n}\`, { method: "POST", body });\n}`).join("\n")}\n`;
+/** The line of `call<n>`'s fetch in CALLS. */
+const callLine = (n: number) => 3 * n + 2;
+const labelOf = (n: number) => `POST /t${n}`;
+const MARK = (n: number) => ({ lead: `Carrick: ${labelOf(n)}, called at web/src/client.ts:${callLine(n)} (call${n}), is served by `, said: SAID, why: "incompatible" });
+const ASKED_LEAD = (n: number) => `Carrick: ${labelOf(n)} is served by `;
+const TAIL = `, which expects a request body: ${BODY}`;
+const OFF_DISK = [place("ext", "src/routes.ts", 9)];
+
+/** Call `n`'s consumer request row: its `read` mark when `mark` is given, its producer place `places`. */
+function requestRow(n: number, mark?: unknown, places = OFF_DISK) {
+  const label = labelOf(n);
+  return contractRow({
+    side: "consumer",
+    repo: "web",
+    service: "web",
+    file: "src/client.ts",
+    line: callLine(n),
+    name: `call${n}`,
+    locator: "call",
+    direction: "request",
+    label,
+    groups: [{ ...group(label, BODY, places, "consumer"), lead: ASKED_LEAD(n), tail: TAIL }],
+    ...(mark === undefined ? {} : { read: mark }),
+  });
+}
+
+const marked = (n: number) => `${MARK(n).lead}ext/src/routes.ts:9${NOTE}${TAIL}${SAID}`;
+const asked = (n: number) => `${ASKED_LEAD(n)}ext/src/routes.ts:9${NOTE}${TAIL}`;
+const readClient = (ws: Ws, session = "read-req", extra: Record<string, unknown> = {}) =>
+  factLines(ws.root, [{ file: ws.at("web/src/client.ts"), read: true }], session, { home: ws.home, contract: true, chain: true, ...extra });
+const CALLS_FILES = { "web/src/client.ts": CALLS };
+
+test("L1 1: a Read prints a marked request row: its lead, the places with the note, the tail and its closing sentence", async (t) => {
+  const ws = await workspace(t, [requestRow(0, MARK(0))], FULL_COMMIT, CALLS_FILES);
+  assert.deepEqual((await readClient(ws)).lines, [marked(0)]);
+});
+
+test("L1 2: the shell hook prints it for `cat`", async (t) => {
+  const ws = await workspace(t, [requestRow(0, MARK(0))], FULL_COMMIT, CALLS_FILES);
+  const out = await runHook("post-bash.ts", {
+    payload: { hook_event_name: "PostToolUse", tool_name: "Bash", session_id: "shell-req", cwd: ws.root, tool_input: { command: "cat web/src/client.ts" }, tool_response: { stdout: CALLS } },
+    env: fakeEnv({ HOME: ws.home, CLAUDE_PROJECT_DIR: ws.root, CARRICK_FAKE_FIXTURE: fixturePath("check-silent.json") }),
+  });
+  assert.equal(out.code, 0);
+  assert.ok(context(out.stdout).includes(marked(0)), out.stdout);
+});
+
+test("L1 3: a producer on disk, no line (marked or not)", async (t) => {
+  const onDisk = [place("api", "src/tasks.ts", 5)];
+  const ws = await workspace(t, [requestRow(0, MARK(0), onDisk), requestRow(1, undefined, onDisk)], FULL_COMMIT, CALLS_FILES);
+  assert.deepEqual((await readClient(ws)).lines, []);
+});
+
+test("L1 4: the read file changed after the index commit, no line and the stop is peer_changed", async (t) => {
+  const ws = await workspace(t, [requestRow(0, MARK(0)), requestRow(1)], FULL_COMMIT, CALLS_FILES);
+  fs.appendFileSync(ws.at("web/src/client.ts"), "// changed after the index\n");
+  const out = await readClient(ws);
+  assert.deepEqual(out.lines, []);
+  assert.ok((out.stops["peer_changed"] ?? 0) >= 1, JSON.stringify(out.stops));
+});
+
+test("L1 5: a consumer response row says nothing at a Read", async (t) => {
+  const row = contractRow({ side: "consumer", repo: "web", service: "web", file: "src/client.ts", line: 2, name: "call0", locator: "call", label: labelOf(0), groups: [group(labelOf(0), BODY, OFF_DISK, "consumer")] });
+  const ws = await workspace(t, [row], FULL_COMMIT, CALLS_FILES);
+  assert.deepEqual((await readClient(ws)).lines, []);
+});
+
+test("L1 6: a request line said at the Read is not said again at an edit inside the sender", async (t) => {
+  const ws = await workspace(t, [requestRow(0, MARK(0)), opRow("call0", labelOf(0), "consumer", "web", "src/client.ts", 1)], FULL_COMMIT, CALLS_FILES);
+  const first = await readClient(ws, "once");
+  assert.deepEqual(first.lines, [marked(0)]);
+  markFacts("once", first.claims, ws.home);
+  const edit = await factLines(ws.root, [{ file: ws.at("web/src/client.ts"), snippets: ["method: \"POST\", body"] }], "once", { home: ws.home, contract: true });
+  assert.ok(!edit.lines.some((line) => line.includes("which expects a request body")), edit.lines.join(" | "));
+});
+
+test("L1 7: four marked rows in one file print three, by line", async (t) => {
+  const ws = await workspace(t, [0, 1, 2, 3].map((n) => requestRow(n, MARK(n))), FULL_COMMIT, CALLS_FILES);
+  assert.deepEqual((await readClient(ws)).lines, [marked(0), marked(1), marked(2)]);
+});
+
+test("L1 8: CARRICK_CONTRACT_LINES=0 prints nothing, CARRICK_CHAIN_LINES=0 with the contract kind on still prints", async (t) => {
+  const ws = await workspace(t, [requestRow(0, MARK(0))], FULL_COMMIT, CALLS_FILES);
+  const read = (session: string, env: Record<string, string>) =>
+    runHook("post-read.ts", {
+      payload: {
+        hook_event_name: "PostToolUse",
+        tool_name: "Read",
+        session_id: session,
+        cwd: ws.root,
+        tool_input: { file_path: ws.at("web/src/client.ts") },
+        tool_response: { file: { filePath: ws.at("web/src/client.ts"), content: CALLS } },
+      },
+      env: fakeEnv({ HOME: ws.home, CLAUDE_PROJECT_DIR: ws.root, CARRICK_FAKE_FIXTURE: fixturePath("check-silent.json"), ...env }),
+    });
+  const off = await read("read-off", { CARRICK_CONTRACT_LINES: "0" });
+  assert.ok(!off.stdout.includes("which expects a request body"), off.stdout);
+  assert.deepEqual((await readClient(ws, "off-direct", { contract: false })).lines, []);
+  const chainOff = await read("read-chain-off", { CARRICK_CHAIN_LINES: "0" });
+  assert.ok(context(chainOff.stdout).includes(marked(0)), chainOff.stdout);
+});
+
+test("L1 9: a malformed `read` is used as no mark, and the file's edit lines are unchanged", async (t) => {
+  const bad = { lead: 5, said: SAID, why: "incompatible" };
+  const ws = await workspace(t, [requestRow(0, bad)], FULL_COMMIT, CALLS_FILES);
+  // Unmarked: the row says its own request line, never the malformed mark's words.
+  assert.deepEqual((await readClient(ws)).lines, [asked(0)]);
+  const plain = await workspace(t, [requestRow(0)], FULL_COMMIT, CALLS_FILES);
+  const edit = (w: Ws) => factLines(w.root, [{ file: w.at("web/src/client.ts"), whole: true }], "edit", { home: w.home, contract: true });
+  assert.deepEqual((await edit(ws)).lines, (await edit(plain)).lines);
+});
+
+test("L1 10: two unmarked request rows, producer off disk: a Read prints both request lines, as an edit prints them", async (t) => {
+  const ws = await workspace(t, [requestRow(1), requestRow(0)], FULL_COMMIT, CALLS_FILES);
+  assert.deepEqual((await readClient(ws)).lines, [asked(0), asked(1)]);
+  // The same key as an edit's: said at the Read, the edit does not repeat it.
+  const read = await readClient(ws, "same-key");
+  assert.ok(`contract::web::src/client.ts::consumer::${labelOf(0)}::request::0` in read.claims, JSON.stringify(read.claims));
+});
+
+test("L1 11: a marked row and three unmarked rows: the marked line first, then two unmarked by line", async (t) => {
+  const ws = await workspace(t, [requestRow(0), requestRow(1), requestRow(2), requestRow(3, MARK(3))], FULL_COMMIT, CALLS_FILES);
+  assert.deepEqual((await readClient(ws)).lines, [marked(3), asked(0), asked(1)]);
+});
+
+test("L1 12: a chain line and three unmarked rows: the chain line prints and two unmarked rows follow", async (t) => {
+  const route = { file: "src/tasks.ts", line: 5, name: "listTasks", call: 4 };
+  const chain = {
+    k: "chain",
+    repo: "web",
+    file: "src/client.ts",
+    line: 1,
+    name: "call3",
+    routes: [{ protocol: "http", side: "producer", label: "GET /tasks", service: "api", repo: "api", file: "src/tasks.ts", line: 5, depth: 1, path: [route], lead: `Carrick: call3 (src/client.ts:10) is called from src/tasks.ts:4 in the handler of GET /tasks. GET /tasks is called from ` }],
+    total: 1,
+  };
+  const ws = await workspace(t, [...only(taskRows(), "listTasks"), chain, requestRow(0), requestRow(1), requestRow(2)], FULL_COMMIT, CALLS_FILES);
+  const out = await readClient(ws);
+  assert.equal(out.lines.length, MAX_FACT_LINES, out.lines.join(" | "));
+  assert.ok(out.lines[0]!.includes("runs in the handler of GET /tasks"), out.lines.join(" | "));
+  assert.deepEqual(out.lines.slice(1), [asked(0), asked(1)]);
+});
+
+test("L1 13: an unmarked row whose producer is on disk prints nothing", async (t) => {
+  const ws = await workspace(t, [requestRow(0, undefined, [place("api", "src/tasks.ts", 5)])], FULL_COMMIT, CALLS_FILES);
+  assert.deepEqual((await readClient(ws)).lines, []);
 });
