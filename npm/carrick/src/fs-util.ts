@@ -27,3 +27,32 @@ export function realPath(target: string): string {
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+
+/**
+ * Write `body` to `file` complete or not at all, creating the directory.
+ * Returns whether it landed; never throws.
+ */
+export function writeAtomic(file: string, body: string): boolean {
+  // Written beside the record and renamed over it: Claude Code runs Reads in
+  // parallel, so several hook processes read, change and write one file at
+  // once, and a writer that empties the file first lets a reader parse an
+  // empty record and write that back over `found` and `told` (carrick#2069).
+  // Two complete writes can still overwrite each other, which costs one
+  // repeated print or one repeated check.
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(temp, body, { mode: 0o600 });
+    fs.renameSync(temp, file);
+    return true;
+  } catch {
+    // Nothing to do and nothing to say: this record is a nicety and the edit
+    // it rides behind is not.
+    try {
+      fs.unlinkSync(temp);
+    } catch {
+      // No temp file was left.
+    }
+    return false;
+  }
+}
