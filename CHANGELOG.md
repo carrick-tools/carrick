@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.190](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.189...carrick-v0.3.190) (2026-11-29)
+
+
+### Features
+
+* **facts:** name a changed file's caller at its moved line ([#5195](https://github.com/carrick-tools/carrick/issues/5195)) ([2e0d903](https://github.com/carrick-tools/carrick/commit/2e0d90301733d612288fe7432af31f553db3c7aa))
+* **facts:** name the caller files when no caller can be proven ([#5199](https://github.com/carrick-tools/carrick/issues/5199)) ([f2a8089](https://github.com/carrick-tools/carrick/commit/f2a80890e89f11775ea0928149fb7362f8da224e))
+
+
+### Performance
+
+* **npm:** keep the snapshot's repos array in a small file (carrick[#5196](https://github.com/carrick-tools/carrick/issues/5196)) ([#5198](https://github.com/carrick-tools/carrick/issues/5198)) ([9edffef](https://github.com/carrick-tools/carrick/commit/9edffefad676df5a498554713057277300c5818d))
+
+
+### Documentation
+
+* **readme:** GitHub App first, five skills, get_findings, no Action workflow ([#5188](https://github.com/carrick-tools/carrick/issues/5188)) ([83e4ce3](https://github.com/carrick-tools/carrick/commit/83e4ce3bf4f8ff90d919910090e5e8a46a15877c))
+
 ## [0.3.189](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.188...carrick-v0.3.189) (2026-11-28)
 
 
