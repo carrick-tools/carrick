@@ -318,6 +318,20 @@ function callsName(member: string | null, names: readonly string[]): boolean {
 }
 
 /**
+ * The names of the once-declared functions of this file that the calls in `calls`
+ * call by their exact callee text (`api.create(` calls `api.create`, never
+ * `cache.create`): whitespace removed, `?.` read as `.`.
+ */
+function calledByText(text: string, calls: readonly CallSpan[], declared: ReadonlyMap<string, number>): Set<string> {
+  const called = new Set<string>();
+  for (const call of calls) {
+    const callee = text.slice(call.from, call.start).replace(/\s+/g, "").replace(/\?\./g, ".");
+    if (declared.get(callee) === 1) called.add(callee);
+  }
+  return called;
+}
+
+/**
  * Whether the code that writes `row` calls one of `names`: its named span when
  * that name is declared once in the file and holds one row of its kind, else
  * the one call that writes its `site` (`callFits`). A value reference is not a call.
@@ -856,14 +870,19 @@ export async function factLines(
       if (contractRows.length > 0 || requestRows.length > 0) {
         try {
           const reached = new Set(reachedOps.map(contractId));
+          // New code that calls a sender of this file by its exact name reaches the sender's rows (carrick#5204): contract kind only.
+          const calls = [...reach.calls, ...names.flatMap((name) => reach.reachedIn(scan.spans.find((span) => span.name === name)!))];
+          const called = calls.length > 0 ? calledByText(text, calls, declared) : new Set<string>();
+          const callsSender = (row: ContractRow, rows: readonly ContractRow[]) =>
+            row.name !== null && called.has(row.name) && !holdsSeveral(rows.filter((other) => other.name === row.name));
           // Request rows: the same two tiers. Each reached operation's request line follows its own response line.
           const askedOne = requestRows.filter((row) => reached.has(contractId(row)));
           for (const row of askedOne) taken.add(row);
-          const askedTwo = requestRows.filter((row) => !taken.has(row) && bodyCalls(row, requestRows, names, scan));
+          const askedTwo = requestRows.filter((row) => !taken.has(row) && (bodyCalls(row, requestRows, names, scan) || callsSender(row, requestRows)));
           for (const row of askedTwo) taken.add(row);
           const one = contractRows.filter((row) => reached.has(contractId(row)));
           for (const row of one) taken.add(row);
-          const two = contractRows.filter((row) => !taken.has(row) && bodyCalls(row, contractRows, names, scan));
+          const two = contractRows.filter((row) => !taken.has(row) && (bodyCalls(row, contractRows, names, scan) || callsSender(row, contractRows)));
           for (const row of two) taken.add(row);
           for (const row of [...one, ...two]) takenIds.add(takenId(row));
           // The sort is stable: a response row stays ahead of the request row at its own place.
