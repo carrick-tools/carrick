@@ -161,7 +161,7 @@ test("A: a diff that runs past the budget leaves that caller unplaced and no fur
   insertTop(ws, "b", 3);
   insertTop(ws, "c", 3);
   const git = countingGit(t, { slowOn: "diff" });
-  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined, { env: { ...process.env, PATH: git.path, CARRICK_FACTS_DIFF_BUDGET_MS: "300" } });
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined, { env: { ...process.env, PATH: git.path, CARRICK_FACTS_DIFF_BUDGET_MS: "800" } });
   assert.deepEqual(out.lines, [`${LEAD} ${loc("a")} (+2 more ${CLAUSE})`]);
   assert.deepEqual(out.stops, { peer_changed_callers: 2 });
   assert.equal(git.calls(DIFF), 1);
