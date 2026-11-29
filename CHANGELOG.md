@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.191](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.190...carrick-v0.3.191) (2026-11-29)
+
+
+### Features
+
+* **facts:** say what a route in another repo accepts when its client file is read ([#5210](https://github.com/carrick-tools/carrick/issues/5210)) ([568730d](https://github.com/carrick-tools/carrick/commit/568730d0ff58a0e65f9152e17a31162a6897a9fd))
+* **facts:** the request line follows its own response line, and new code that calls the sender reaches it ([#5212](https://github.com/carrick-tools/carrick/issues/5212)) ([ae70b82](https://github.com/carrick-tools/carrick/commit/ae70b821742e388231fcebabe808979319d31ed8))
+
 ## [0.3.190](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.189...carrick-v0.3.190) (2026-11-29)
 
 
