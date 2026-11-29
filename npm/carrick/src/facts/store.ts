@@ -131,6 +131,12 @@ export type ContractRow = {
   groups: ContractGroup[];
   untyped: Array<{ service: string; repo: string; file: string; line: number | null; reason: string }>;
   total: number;
+  /**
+   * A consumer HTTP request row the cloud chose to say at a Read (writer 16): the words
+   * before and after the group's places. Absent on an older file; a row whose `lead` or
+   * `said` is not a string is used as if it had none. `why` is the cloud's reason, never printed.
+   */
+  read?: { lead: string; said: string; why: string };
 };
 
 /**

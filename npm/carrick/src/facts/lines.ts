@@ -285,6 +285,12 @@ function printable(row: ContractRow): boolean {
   return typeof row.groups[0]?.lead === "string";
 }
 
+/** The words a Read says for a consumer request row the cloud marked `read`, or null when it carries none or a malformed one. */
+function readMark(row: ContractRow): { lead: string; said: string } | null {
+  const mark = row.read;
+  return mark !== undefined && mark !== null && typeof mark.lead === "string" && typeof mark.said === "string" ? { lead: mark.lead, said: mark.said } : null;
+}
+
 /** A contract row's place in the file, for matching it to the op rows an edit reached. */
 function contractId(row: Pick<ContractRow, "side" | "label" | "file" | "line">): string {
   return `${row.side}\0${row.label}\0${row.file}\0${row.line}`;
@@ -722,8 +728,8 @@ export async function factLines(
       if (!SCANNED.test(edit.file)) continue;
       // The file's contract rows. Only the file's first contract line of the
       // session may add the rest of its operations (tier 3), which needs no
-      // changed lines and no clean scan. A Read never says a contract line,
-      // whatever the caller asked.
+      // changed lines and no clean scan. A Read says no contract line but a
+      // consumer request row (below).
       let contractRows: ContractRow[] = [];
       let requestRows: ContractRow[] = [];
       if (options.contract === true && !edit.read) {
@@ -739,6 +745,32 @@ export async function factLines(
         const earlier = (key: string) => key.startsWith(prefix) && !key.includes("::request::");
         const first = ![...said].some(earlier) && !(options.exclude && [...options.exclude].some(earlier));
         if (contractRows.length > 0 && first) rest.push({ at, rows: contractRows });
+      }
+      // A Read says the consumer request rows of its file whose producer is off
+      // disk (carrick#5205): a row the cloud marked `read` first (tier 0), then
+      // the others as an edit would say them, after every chain line (the last
+      // tier). Each is said only while the read file reads as at the index commit.
+      if (options.contract === true && edit.read) {
+        try {
+          const hold = peersHold(at, [{ repo: at.repo, file: at.rel }]);
+          const asks = facts.contracts(at.repo, at.rel).filter((row) => row.side === "consumer" && row.direction === "request" && row.protocol === "http" && printable(row));
+          for (const row of byLineThenLabel(asks)) {
+            const words = groupWords(at, row.groups[0]!);
+            // A place on disk is the edit's to say; a place off disk with no full commit is not said.
+            if (words === null || words.onDisk.length > 0) continue;
+            const mark = readMark(row);
+            tiers[mark === null ? 4 : 0]!.push({
+              key: contractKey(row, 0),
+              text: mark === null ? `${row.groups[0]!.lead}${words.words}` : `${mark.lead}${words.words}${mark.said}`,
+              named: [],
+              holds: hold,
+              alsoClaims: [rowKey(row)],
+            });
+          }
+        } catch (error) {
+          log("read request lines failed", String(error));
+          stopped("rule_failed");
+        }
       }
       const byLine = edit.lines || edit.removed;
       // Changed lines not known (a Write over a file, a shell write, a patch
