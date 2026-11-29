@@ -263,7 +263,7 @@ function rowKey(row: Pick<FactRow, "repo" | "name" | "file" | "side" | "label">)
 /** The most groups of one contract row that print: its first two (plan: at most 2 lines per operation). */
 const CONTRACT_GROUPS_PRINTED = 2;
 
-/** A request row prints one group: its line follows every response line, so it stays short. */
+/** A request row prints one group: its line follows its own operation's response line, so it stays short. */
 const CONTRACT_REQUEST_GROUPS_PRINTED = 1;
 
 /**
@@ -315,6 +315,20 @@ function byLineThenLabel(rows: ContractRow[]): ContractRow[] {
 /** Whether a call named `member` is a call to one of `names` (`Class.method` is called by its last part). */
 function callsName(member: string | null, names: readonly string[]): boolean {
   return member !== null && names.some((name) => name === member || name.endsWith(`.${member}`));
+}
+
+/**
+ * The names of the once-declared functions of this file that the calls in `calls`
+ * call by their exact callee text (`api.create(` calls `api.create`, never
+ * `cache.create`): whitespace removed, `?.` read as `.`.
+ */
+function calledByText(text: string, calls: readonly CallSpan[], declared: ReadonlyMap<string, number>): Set<string> {
+  const called = new Set<string>();
+  for (const call of calls) {
+    const callee = text.slice(call.from, call.start).replace(/\s+/g, "").replace(/\?\./g, ".");
+    if (declared.get(callee) === 1) called.add(callee);
+  }
+  return called;
 }
 
 /**
@@ -450,7 +464,7 @@ export async function factLines(
   let store: FactStore | null = null;
   const found: Record<Exclude<Kind, "contract">, Candidate[]> = { op: [], matched: [], fn: [], name: [], pkg: [] };
   // The contract kind, by tier, joined after the loop: every tier-1 line
-  // before any tier 2, then the chain lines, then tier 3.
+  // before any tier 2, then the chain lines, then tier 3, then (a Read only) the unmarked request rows of its file.
   const tiers: Candidate[][] = [[], [], [], [], []];
   const taken = new Set<ContractRow>();
   // The same rows by repo and place, for the chain lines, which read their contract rows afresh.
@@ -856,19 +870,24 @@ export async function factLines(
       if (contractRows.length > 0 || requestRows.length > 0) {
         try {
           const reached = new Set(reachedOps.map(contractId));
-          // Request rows: the same two tiers, their lines after every response line (tier 5).
+          // New code that calls a sender of this file by its exact name reaches the sender's rows (carrick#5204): contract kind only.
+          const calls = [...reach.calls, ...names.flatMap((name) => reach.reachedIn(scan.spans.find((span) => span.name === name)!))];
+          const called = calls.length > 0 ? calledByText(text, calls, declared) : new Set<string>();
+          const callsSender = (row: ContractRow, rows: readonly ContractRow[]) =>
+            row.name !== null && called.has(row.name) && !holdsSeveral(rows.filter((other) => other.name === row.name));
+          // Request rows: the same two tiers. Each reached operation's request line follows its own response line.
           const askedOne = requestRows.filter((row) => reached.has(contractId(row)));
           for (const row of askedOne) taken.add(row);
-          const askedTwo = requestRows.filter((row) => !taken.has(row) && bodyCalls(row, requestRows, names, scan));
+          const askedTwo = requestRows.filter((row) => !taken.has(row) && (bodyCalls(row, requestRows, names, scan) || callsSender(row, requestRows)));
           for (const row of askedTwo) taken.add(row);
-          tiers[4]!.push(...byLineThenLabel([...askedOne, ...askedTwo]).flatMap((row) => contractCandidates(at, row)));
           const one = contractRows.filter((row) => reached.has(contractId(row)));
           for (const row of one) taken.add(row);
-          const two = contractRows.filter((row) => !taken.has(row) && bodyCalls(row, contractRows, names, scan));
+          const two = contractRows.filter((row) => !taken.has(row) && (bodyCalls(row, contractRows, names, scan) || callsSender(row, contractRows)));
           for (const row of two) taken.add(row);
           for (const row of [...one, ...two]) takenIds.add(takenId(row));
-          tiers[0]!.push(...byLineThenLabel(one).flatMap((row) => contractCandidates(at, row)));
-          tiers[1]!.push(...byLineThenLabel(two).flatMap((row) => contractCandidates(at, row)));
+          // The sort is stable: a response row stays ahead of the request row at its own place.
+          tiers[0]!.push(...byLineThenLabel([...one, ...askedOne]).flatMap((row) => contractCandidates(at, row)));
+          tiers[1]!.push(...byLineThenLabel([...two, ...askedTwo]).flatMap((row) => contractCandidates(at, row)));
         } catch (error) {
           log("contract fact lines failed", String(error));
           stopped("rule_failed");
