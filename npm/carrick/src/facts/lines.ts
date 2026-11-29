@@ -522,7 +522,7 @@ export async function factLines(
         git.failed = ctx.gitFailed;
         const left = row.others.length - kept.length;
         if (left === 0 && kept.every((one, index) => one.loc === row.others[index]!.loc)) return null;
-        if (kept.length === 0) return filesOnly(row, shown, lead) ?? "peer_changed";
+        if (kept.length === 0) return filesOnly(at, row, shown, lead) ?? "peer_changed";
         const more = Math.max(0, kept.length - shown);
         const shownOnes = kept.slice(0, shown);
         for (const one of shownOnes) if (one.loc !== one.other.loc) moved += 1;
@@ -530,13 +530,13 @@ export async function factLines(
         return { text: `${lead} ${shownOnes.map((one) => one.loc).join(", ")}${clause}`, named: pathsOf(shownOnes.map((one) => one.other)), left, moved };
       };
     // No caller proven or placed: the caller files that still hold the name, without lines, in the binary's words (`LineNote::Changed`, src/local_mode/contract.rs) (carrick#5192).
-    const filesOnly = (row: { name?: string | null; others: ReadonlyArray<{ repo: string; file: string; line?: number; loc?: string }> }, shown: number, lead: string): PartialLine | null => {
+    const filesOnly = (at: { repo: string; top: string }, row: { name?: string | null; others: ReadonlyArray<{ repo: string; file: string; line?: number; loc?: string }> }, shown: number, lead: string): PartialLine | null => {
       if (!row.name) return null;
       const seen = new Set<string>();
       const holding: Array<{ repo: string; file: string; place: string }> = [];
       for (const other of row.others) {
         const { line, loc } = other;
-        const base = where.get(other.repo);
+        const base = checkouts.place(other.repo, at)?.top;
         const id = `${other.repo}\0${other.file}`;
         if (!base || typeof loc !== "string" || line === undefined || !loc.endsWith(`:${line}`) || seen.has(id)) continue;
         seen.add(id);

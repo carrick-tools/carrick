@@ -6,8 +6,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import { countingGit, fnRow, lineOf, workspace } from "./facts-helpers.ts";
 import type { Ws } from "./facts-helpers.ts";
+import { gitIn } from "./facts-repos.ts";
 import { factLines } from "../src/facts/lines.ts";
 
 const ORDERS = ["export function loadOrder(id: string) {", "  const key = `order:${id}`;", "  return cache.get(key);", "}", ""].join("\n");
@@ -275,5 +277,22 @@ test("B: an op row names its files too", async (t) => {
   change(ws, "b");
   const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
   assert.deepEqual(out.lines, [`GET /orders is called at ${file("a")} ${NOTE}, ${file("b")} ${NOTE}`]);
+  assert.deepEqual(out.stops, { peer_changed_files_only: 1 });
+});
+
+test("B: the edit's own repo in a linked worktree: caller files are read there, not in the store's checkout", async (t) => {
+  const own = (n: string) => ({ repo: "api", file: `src/${n}.ts`, line: 2, name: `use${n}`, loc: `api/src/${n}.ts:2` });
+  const text = `${LEAD} ${own("c1").loc}, ${own("c2").loc}`;
+  const row = { ...fnRow("loadOrder", text), others: [own("c1"), own("c2")], total: 2, lead: LEAD, shown: 3 };
+  const ws = await workspace(t, { "api/src/orders.ts": ORDERS, "api/src/c1.ts": caller("usec1"), "api/src/c2.ts": caller("usec2") }, [row]);
+  const tree = path.join(ws.root, "api-wt");
+  gitIn(ws.at("api"), "worktree", "add", "-q", tree);
+  t.after(() => fs.rmSync(tree, { recursive: true, force: true }));
+  // In the worktree both call lines are edited and c2 no longer holds the name; the store's checkout still holds it in both.
+  fs.writeFileSync(path.join(tree, "src/c1.ts"), caller("usec1").replace('loadOrder("1")', 'loadOrder("2")'));
+  fs.writeFileSync(path.join(tree, "src/c2.ts"), "export function other() {\n  return 1;\n}\n");
+  const edit = { file: path.join(tree, "src/orders.ts"), lines: [lineOf(ws.at("api/src/orders.ts"), "const key")], removed: [], removedText: [] };
+  const out = await factLines(ws.root, [edit], undefined);
+  assert.deepEqual(out.lines, [`${LEAD} api/src/c1.ts ${NOTE} (+1 more)`]);
   assert.deepEqual(out.stops, { peer_changed_files_only: 1 });
 });
