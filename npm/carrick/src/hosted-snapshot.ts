@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { realPath } from "./fs-util.ts";
-import { writeAtomic } from "./hook/reuse.ts";
+import { realPath, writeAtomic } from "./fs-util.ts";
 import { createLogger } from "./log.ts";
 import type { Logger } from "./log.ts";
 
