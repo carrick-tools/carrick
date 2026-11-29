@@ -50,7 +50,7 @@ const op = (name: string, label: string, line: number) => ({
   others: [{ service: "web", repo: "web", file: "src/client.ts", line: 2 }], total: 0, source: "call", text: `op line for ${name}`,
 });
 
-async function workspace(t: { after: (fn: () => void) => void }, rows: Array<Record<string, unknown>>): Promise<Ws> {
+async function workspace(t: { after: (fn: () => void) => void }, rows: Array<Record<string, unknown>>, source: string = TASKS): Promise<Ws> {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-reqline-")));
   const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-reqline-home-")));
   t.after(async () => {
@@ -58,7 +58,7 @@ async function workspace(t: { after: (fn: () => void) => void }, rows: Array<Rec
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(home, { recursive: true, force: true });
   });
-  for (const [rel, text] of Object.entries({ "api/src/tasks.ts": TASKS, "web/src/client.ts": "export const x = 1;\n" })) {
+  for (const [rel, text] of Object.entries({ "api/src/tasks.ts": source, "web/src/client.ts": "export const x = 1;\n" })) {
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
     fs.writeFileSync(path.join(root, rel), text);
   }
@@ -100,7 +100,7 @@ test("a request row with two groups prints one line", async (t) => {
   assert.deepEqual(out.used, [`${KEY}::0`, `${KEY}::request::0`]);
 });
 
-test("request lines come after the response lines of every reached operation", async (t) => {
+test("each reached operation's request line follows its own response line", async (t) => {
   const rows = [
     request("GET /tasks", "listTasks", LINE_LIST), response("GET /tasks", "listTasks", LINE_LIST),
     request("GET /tasks/:id", "getTask", LINE_GET), response("GET /tasks/:id", "getTask", LINE_GET),
@@ -108,7 +108,29 @@ test("request lines come after the response lines of every reached operation", a
   const ws = await workspace(t, rows);
   markTierThreeClosed(ws);
   const out = await run(ws, IN_FORMAT);
-  assert.deepEqual(out.used, [`${KEY}::0`, `${KEY}::0`.replace("GET /tasks", "GET /tasks/:id"), `${KEY}::request::0`]);
+  const other = KEY.replace("GET /tasks", "GET /tasks/:id");
+  assert.deepEqual(out.used, [`${KEY}::0`, `${KEY}::request::0`, `${other}::0`]);
+});
+
+const THREE = `// tasks
+export function listTasks(req, res) {
+  res.json(req.rows);
+}
+export function createTask(req, res) {
+  res.json(req.body);
+}
+export function removeTask(req, res) {
+  res.json(req.row);
+}
+`;
+
+test("an edit inside the sender prints its response line, then its request line, then one line of another operation", async (t) => {
+  const ops = [["GET /tasks", "listTasks", 2], ["POST /tasks", "createTask", 5], ["DELETE /tasks/:id", "removeTask", 8]] as const;
+  const rows = ops.flatMap(([label, name, line]) => [request(label, name, line), response(label, name, line)]);
+  const ws = await workspace(t, rows, THREE);
+  const out = await run(ws, "res.json(req.body);");
+  const key = (label: string) => `contract::api::src/tasks.ts::producer::${label}`;
+  assert.deepEqual(out.used, [`${key("POST /tasks")}::0`, `${key("POST /tasks")}::request::0`, `${key("GET /tasks")}::0`]);
 });
 
 test("a request row alone prints under tier 1, and never under tier 3", async (t) => {
