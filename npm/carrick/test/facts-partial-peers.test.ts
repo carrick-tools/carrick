@@ -52,9 +52,9 @@ test("all unchanged: the text prints verbatim", async (t) => {
   assert.deepEqual(out.stops, {});
 });
 
-test("all three changed: silent, one peer_changed", async (t) => {
+test("all three changed and none holds the name: silent, one peer_changed", async (t) => {
   const ws = await workspace(t, files(["a", "b", "c"]), [fnWith(["a", "b", "c"])]);
-  for (const n of ["a", "b", "c"]) change(ws, n);
+  for (const n of ["a", "b", "c"]) fs.writeFileSync(ws.at(`web/src/${n}.ts`), "export {};\n");
   const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
   assert.deepEqual(out.lines, []);
   assert.deepEqual(out.stops, { peer_changed: 1 });
@@ -179,14 +179,15 @@ test("A: past the shown callers a changed file is not diffed: one diff for five 
   assert.equal(git.calls(DIFF), 1);
 });
 
-test("A: four callers with the call line edited in each: three diffs, then silent", async (t) => {
+test("A: four callers with the call line edited in each: three diffs, then the files only", async (t) => {
   const names = ["a", "b", "c", "d"];
   const ws = await workspace(t, files(names), [fnWith(names)]);
   for (const n of names) change(ws, n);
   const git = countingGit(t);
   const out = await factLines(ws.root, [inLoadOrder(ws)], undefined, { env: { ...process.env, PATH: git.path } });
-  assert.deepEqual(out.lines, []);
-  assert.deepEqual(out.stops, { peer_changed: 1 });
+  // Three diffs found no place; the files that still hold the name are named without lines.
+  assert.deepEqual(out.lines, [`${LEAD} web/src/a.ts (changed since the index), web/src/b.ts (changed since the index), web/src/c.ts (changed since the index) (+1 more)`]);
+  assert.deepEqual(out.stops, { peer_changed_files_only: 1 });
   assert.equal(git.calls(DIFF), 3);
 });
 
@@ -202,4 +203,77 @@ test("A: an op row with two peers, one moved: the op lead and both places", asyn
   const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
   assert.deepEqual(out.lines, [`GET /orders is called at ${at("a", 5)}, ${loc("b")}`]);
   assert.deepEqual(out.stops, { peer_moved_callers: 1 });
+});
+
+const NOTE = "(changed since the index)";
+const file = (n: string) => `web/src/${n}.ts`;
+const stripName = (ws: Ws, n: string) => fs.writeFileSync(ws.at(file(n)), "export function other() {\n  return 1;\n}\n");
+
+test("B: no caller proven or placed: the files are named without lines", async (t) => {
+  const ws = await workspace(t, files(["a", "b", "c"]), [fnWith(["a", "b", "c"])]);
+  for (const n of ["a", "b", "c"]) change(ws, n);
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
+  assert.deepEqual(out.lines, [`${LEAD} ${file("a")} ${NOTE}, ${file("b")} ${NOTE}, ${file("c")} ${NOTE}`]);
+  assert.deepEqual(out.stops, { peer_changed_files_only: 1 });
+  assert.deepEqual(out.callersRead, [inLoadOrder(ws).file]);
+});
+
+test("B: a file that no longer holds the name is left out and counted", async (t) => {
+  const ws = await workspace(t, files(["a", "b", "c"]), [fnWith(["a", "b", "c"])]);
+  change(ws, "a");
+  stripName(ws, "b");
+  change(ws, "c");
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
+  assert.deepEqual(out.lines, [`${LEAD} ${file("a")} ${NOTE}, ${file("c")} ${NOTE} (+1 more)`]);
+  assert.deepEqual(out.stops, { peer_changed_files_only: 1 });
+});
+
+test("B: no file holds the name: silent, peer_changed", async (t) => {
+  const ws = await workspace(t, files(["a", "b", "c"]), [fnWith(["a", "b", "c"])]);
+  for (const n of ["a", "b", "c"]) stripName(ws, n);
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
+  assert.deepEqual(out.lines, []);
+  assert.deepEqual(out.stops, { peer_changed: 1 });
+});
+
+test("B: more files than shown: the rest count in +N more", async (t) => {
+  const names = ["a", "b", "c", "d"];
+  const ws = await workspace(t, files(names), [fnWith(names)]);
+  for (const n of names) change(ws, n);
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
+  assert.deepEqual(out.lines, [`${LEAD} ${file("a")} ${NOTE}, ${file("b")} ${NOTE}, ${file("c")} ${NOTE} (+1 more)`]);
+});
+
+test("B: a row without lead stays silent", async (t) => {
+  const ws = await workspace(t, files(["a", "b", "c"]), [fnWith(["a", "b", "c"], false)]);
+  for (const n of ["a", "b", "c"]) change(ws, n);
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
+  assert.deepEqual(out.lines, []);
+  assert.deepEqual(out.stops, { peer_changed: 1 });
+});
+
+test("B: a caller in a repo with no checkout here is silent, peer_not_checked_out", async (t) => {
+  const row = fnWith(["a", "b"]);
+  (row.others as unknown[]).push({ repo: "billing", file: "src/x.ts", line: 2, name: "x", loc: "billing/src/x.ts:2" });
+  const ws = await workspace(t, files(["a", "b"]), [row]);
+  change(ws, "a");
+  change(ws, "b");
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
+  assert.deepEqual(out.lines, []);
+  assert.deepEqual(out.stops, { peer_not_checked_out: 1 });
+});
+
+test("B: an op row names its files too", async (t) => {
+  const others = ["a", "b"].map((n) => ({ service: "web", repo: "web", file: `src/${n}.ts`, line: 2, loc: loc(n) }));
+  const row = {
+    k: "op", side: "consumer", protocol: "http", label: "GET /orders", service: "api", repo: "api", file: "src/orders.ts", line: 2,
+    name: "loadOrder", site: null, others, total: 0, source: "call", text: `GET /orders is called at ${loc("a")}, ${loc("b")}`,
+    lead: "GET /orders is called at", shown: 3,
+  };
+  const ws = await workspace(t, files(["a", "b"]), [row]);
+  change(ws, "a");
+  change(ws, "b");
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
+  assert.deepEqual(out.lines, [`GET /orders is called at ${file("a")} ${NOTE}, ${file("b")} ${NOTE}`]);
+  assert.deepEqual(out.stops, { peer_changed_files_only: 1 });
 });
