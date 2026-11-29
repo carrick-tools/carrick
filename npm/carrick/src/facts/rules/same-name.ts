@@ -57,7 +57,7 @@ export function textBefore(text: string, added: readonly number[], removed: read
  * Whether `word` appears in `text` as a whole identifier: not inside a longer
  * one (Unicode identifier characters, `$`, and the joiners count as part of one).
  */
-function holdsWord(text: string, word: string): boolean {
+export function holdsWord(text: string, word: string): boolean {
   const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?<![\\p{ID_Continue}$\\u200c\\u200d])${escaped}(?![\\p{ID_Continue}$\\u200c\\u200d])`, "u").test(text);
 }

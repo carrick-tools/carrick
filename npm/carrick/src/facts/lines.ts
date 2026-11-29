@@ -28,7 +28,7 @@ import type { ChainRow, ContractGroup, ContractRow, FactRow, FactStore, LocalRep
 import { fileMemo, isJsx, SCANNED } from "./files.ts";
 import { commitsOf, indexedCommit, localCheckouts, MAX_PLACE_DIFFS, peersProven, placedAt } from "./peers.ts";
 import type { PeerContext, PeerStop } from "./peers.ts";
-import { sameNameLines } from "./rules/same-name.ts";
+import { holdsWord, sameNameLines } from "./rules/same-name.ts";
 import { isManifest, packageLines } from "./rules/packages.ts";
 
 const log = createLogger("carrick-facts");
@@ -126,7 +126,7 @@ export type FactOutcome = {
  * line about to print within the cap; null holds, a stop word drops the line.
  */
 /** A fn or op line some of whose callers are not proven here: the words of the rest (carrick#5176). */
-export type PartialLine = { text: string; named: string[]; left: number; moved: number };
+export type PartialLine = { text: string; named: string[]; left: number; moved: number; filesOnly?: boolean };
 
 export type Candidate = {
   key: string;
@@ -383,6 +383,7 @@ export function pickLines(
       const partial = stop !== null && typeof stop === "object" ? stop : null;
       if (partial !== null) {
         // A print, not a failure: the callers left out are counted apart from the lines dropped whole.
+        if (options.stops && partial.filesOnly) options.stops["peer_changed_files_only"] = (options.stops["peer_changed_files_only"] ?? 0) + 1;
         if (options.stops && partial.left > 0) options.stops["peer_changed_callers"] = (options.stops["peer_changed_callers"] ?? 0) + partial.left;
         if (options.stops && partial.moved > 0) options.stops["peer_moved_callers"] = (options.stops["peer_moved_callers"] ?? 0) + partial.moved;
       } else if (typeof stop === "string") {
@@ -494,7 +495,7 @@ export async function factLines(
     // A caller whose file changed is tried at its moved line (carrick#5191): only while fewer than `shown`
     // callers stand and for at most `MAX_PLACE_DIFFS` files; the rest are counted as left out.
     const callersHold =
-      (at: { repo: string; top: string }, row: { lead: string | null; shown: number | null; text: string; others: ReadonlyArray<{ repo: string; file: string; line?: number; loc?: string }> }) =>
+      (at: { repo: string; top: string }, row: { lead: string | null; shown: number | null; name?: string | null; text: string; others: ReadonlyArray<{ repo: string; file: string; line?: number; loc?: string }> }) =>
       (): StopWord | PartialLine | null => {
         const { lead, shown } = row;
         if (lead === null || shown === null || !row.others.every((other) => typeof other.loc === "string" && other.loc !== "")) return peersHold(at, row.others)();
@@ -521,13 +522,34 @@ export async function factLines(
         git.failed = ctx.gitFailed;
         const left = row.others.length - kept.length;
         if (left === 0 && kept.every((one, index) => one.loc === row.others[index]!.loc)) return null;
-        if (kept.length === 0) return "peer_changed";
+        if (kept.length === 0) return filesOnly(at, row, shown, lead) ?? "peer_changed";
         const more = Math.max(0, kept.length - shown);
         const shownOnes = kept.slice(0, shown);
         for (const one of shownOnes) if (one.loc !== one.other.loc) moved += 1;
         const clause = left === 0 ? (more === 0 ? "" : ` (+${more} more)`) : more === 0 ? ` (+${left} more in files that changed since the index)` : ` (+${more} more, and ${left} in files that changed since the index)`;
         return { text: `${lead} ${shownOnes.map((one) => one.loc).join(", ")}${clause}`, named: pathsOf(shownOnes.map((one) => one.other)), left, moved };
       };
+    // No caller proven or placed: the caller files that still hold the name, without lines, in the binary's words (`LineNote::Changed`, src/local_mode/contract.rs) (carrick#5192).
+    const filesOnly = (at: { repo: string; top: string }, row: { name?: string | null; others: ReadonlyArray<{ repo: string; file: string; line?: number; loc?: string }> }, shown: number, lead: string): PartialLine | null => {
+      if (!row.name) return null;
+      const seen = new Set<string>();
+      const holding: Array<{ repo: string; file: string; place: string }> = [];
+      for (const other of row.others) {
+        const { line, loc } = other;
+        const base = checkouts.place(other.repo, at)?.top;
+        const id = `${other.repo}\0${other.file}`;
+        if (!base || typeof loc !== "string" || line === undefined || !loc.endsWith(`:${line}`) || seen.has(id)) continue;
+        seen.add(id);
+        const text = memo.text(path.join(base, other.file));
+        if (text !== null && holdsWord(text, row.name)) holding.push({ repo: other.repo, file: other.file, place: loc.slice(0, loc.length - String(line).length - 1) });
+      }
+      if (holding.length === 0) return null;
+      const shownOnes = holding.slice(0, shown);
+      // Every file not named: past `shown`, or no longer holding the name.
+      const rest = new Set(row.others.map((other) => `${other.repo}\0${other.file}`)).size - shownOnes.length;
+      const more = rest > 0 ? ` (+${rest} more)` : "";
+      return { text: `${lead} ${shownOnes.map((one) => `${one.place} (changed since the index)`).join(", ")}${more}`, named: pathsOf(shownOnes), left: 0, moved: 0, filesOnly: true };
+    };
     const pathsOf = (others: ReadonlyArray<{ repo: string; file: string }>): string[] =>
       others.flatMap((other) => {
         const base = where.get(other.repo);
