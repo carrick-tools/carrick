@@ -14,10 +14,12 @@ Delivered via MCP for AI agents and LSP for IDEs, Carrick ensures models see exi
 
 ## Get started
 
-```bash
-npm install -g carrick
-carrick init
-```
+1. Sign in at [app.carrick.tools](https://app.carrick.tools) with GitHub, install the Carrick GitHub App and pick your repos. Carrick builds the index in the cloud.
+2. Run this in the folder that holds your repos:
+
+   ```bash
+   npm install -g carrick && carrick init
+   ```
 
 `carrick init` signs you in, connects your agent and downloads your index. The [quick start](https://docs.carrick.tools/quickstart) has the details (Node 24 or newer).
 
@@ -43,7 +45,7 @@ Bring the exact same index into CI to catch contract risks, duplicate work, and 
 
 ## Skills
 
-Carrick ships with four skills for the most common agent failures — breaking a caller in another service, rebuilding existing code, trusting a stale copy of another service's type, and missing places in a codebase-wide change. Each skill gets its answer from the Carrick index. `carrick init` installs them into `.claude/skills/` and `.agents/skills/`.
+Carrick ships with five skills. Four cover the most common agent failures — breaking a caller in another service, rebuilding existing code, trusting a stale copy of another service's type, and missing places in a codebase-wide change. The fifth audits the whole project. Each skill gets its answer from the Carrick index. `carrick init` installs them into `.claude/skills/` and `.agents/skills/`.
 
 | Skill | Use it | What it returns |
 | :--- | :--- | :--- |
@@ -51,6 +53,7 @@ Carrick ships with four skills for the most common agent failures — breaking a
 | [`carrick-reuse`](https://docs.carrick.tools/carrick-reuse) | At the end of a task that added or changed functions, or to ask "does this already exist?" | The new functions compared against the whole function index, and the places the project has built the same thing twice |
 | [`carrick-drift`](https://docs.carrick.tools/carrick-drift) | Before changing a request or response type, or when a compatibility verdict names a problem you cannot place | The producer's type, each consumer call site's expected type and the stored verdict, side by side, one operation at a time |
 | [`carrick-census`](https://docs.carrick.tools/carrick-census) | For "find every place that does X" questions | Every match for two wordings of one concept, paged to the end and joined into one list with a receipt |
+| [`carrick-audit`](https://docs.carrick.tools/carrick-audit) | To ask what is wrong in this codebase, what to clean up, or where the project has built the same thing twice | A whole-project audit from the index covering calls that reach no route, type mismatches, and functions and routes written twice, each proven in source, with a fix list at the end |
 
 ## Ask your agent
 
@@ -81,33 +84,11 @@ The MCP endpoint exposes the index as structured tools your agent can call direc
 | `get_service_dependencies` | Read npm dependencies and version conflicts, for one service or across the project |
 | `list_external_calls` | List outbound calls to external targets, such as SDK calls, external domains and env-var URLs |
 | `get_contract_pair` | Compare consumer and producer types, operation by operation |
-| `scaffold` | Generate Carrick setup files (the workflow, a Carrick skill, `carrick.json` and Claude Code hooks) |
+| `get_findings` | List findings built from the default branch, either type mismatches between endpoints and their callers or groups of functions that look like copies of each other |
 
 ## Keep the index current
 
-The GitHub Action refreshes each repository's part of the index on every push to main. It runs read-only in CI, with no API key to store.
-
-```yaml
-name: Carrick
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-permissions:
-  id-token: write
-  contents: read
-jobs:
-  carrick:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: carrick-tools/carrick@v1
-```
-
-[Building the index](https://docs.carrick.tools/building-the-index) has the full workflow, with on-demand rescans, dependency installs and monorepo setup.
+The GitHub App rebuilds a repository's index when its default branch moves and checks pull requests against the index. There is no workflow file to add. [Building the index](https://docs.carrick.tools/building-the-index) covers the first index, on-demand rescans and how the copy on your machine stays current.
 
 ## Docs
 

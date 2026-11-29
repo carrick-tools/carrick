@@ -12,10 +12,12 @@ Delivered via MCP for AI agents and LSP for IDEs, Carrick ensures models see exi
 
 ## Get started
 
-```bash
-npm install -g carrick
-carrick init
-```
+1. Sign in at [app.carrick.tools](https://app.carrick.tools) with GitHub, install the Carrick GitHub App and pick your repos. Carrick builds the index in the cloud.
+2. Run this in the folder that holds your repos:
+
+   ```bash
+   npm install -g carrick && carrick init
+   ```
 
 `carrick init` signs you in, connects your agent and downloads your index. The [quick start](https://docs.carrick.tools/quickstart) has the details (Node 24 or newer).
 
@@ -41,7 +43,7 @@ Bring the exact same index into CI to catch contract risks, duplicate work, and 
 
 ## Skills
 
-Carrick ships with four skills for the most common agent failures — breaking a caller in another service, rebuilding existing code, trusting a stale copy of another service's type, and missing places in a codebase-wide change. Each skill gets its answer from the Carrick index. `carrick init` installs them into `.claude/skills/` and `.agents/skills/`.
+Carrick ships with five skills. Four cover the most common agent failures — breaking a caller in another service, rebuilding existing code, trusting a stale copy of another service's type, and missing places in a codebase-wide change. The fifth audits the whole project. Each skill gets its answer from the Carrick index. `carrick init` installs them into `.claude/skills/` and `.agents/skills/`.
 
 | Skill | Use it | What it returns |
 | :--- | :--- | :--- |
@@ -49,6 +51,7 @@ Carrick ships with four skills for the most common agent failures — breaking a
 | [`carrick-reuse`](https://docs.carrick.tools/carrick-reuse) | At the end of a task that added or changed functions, or to ask "does this already exist?" | The new functions compared against the whole function index, and the places the project has built the same thing twice |
 | [`carrick-drift`](https://docs.carrick.tools/carrick-drift) | Before changing a request or response type, or when a compatibility verdict names a problem you cannot place | The producer's type, each consumer call site's expected type and the stored verdict, side by side, one operation at a time |
 | [`carrick-census`](https://docs.carrick.tools/carrick-census) | For "find every place that does X" questions | Every match for two wordings of one concept, paged to the end and joined into one list with a receipt |
+| [`carrick-audit`](https://docs.carrick.tools/carrick-audit) | To ask what is wrong in this codebase, what to clean up, or where the project has built the same thing twice | A whole-project audit from the index covering calls that reach no route, type mismatches, and functions and routes written twice, each proven in source, with a fix list at the end |
 
 ## Ask your agent
 
