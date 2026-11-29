@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { realPath } from "./fs-util.ts";
+import { writeAtomic } from "./hook/reuse.ts";
 import { createLogger } from "./log.ts";
 import type { Logger } from "./log.ts";
 
@@ -12,12 +13,24 @@ const defaultLog = createLogger("carrick-generation");
  * where the file is missing, unreadable, or holds no such array.
  */
 export function snapshotRepos(root: string): unknown[] | null {
+  const file = path.join(root, ".carrick", "hosted", "snapshot.json");
+  const held = path.join(root, ".carrick", "hosted", "snapshot-repos.json");
   try {
-    const parsed: unknown = JSON.parse(
-      fs.readFileSync(path.join(root, ".carrick", "hosted", "snapshot.json"), "utf8"),
-    );
+    // Every hook is its own process and the snapshot is tens of MB, so the one
+    // array read from it is kept in a small file keyed by the snapshot's size
+    // and modified time (carrick#5196). Any doubt reads the snapshot itself.
+    const { size, mtimeMs } = fs.statSync(file);
+    try {
+      const kept = JSON.parse(fs.readFileSync(held, "utf8")) as { size?: unknown; mtimeMs?: unknown; repos?: unknown } | null;
+      if (kept?.size === size && kept.mtimeMs === mtimeMs && Array.isArray(kept.repos)) return kept.repos;
+    } catch {
+      // Missing or unreadable: rebuilt below.
+    }
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
     const repos = (parsed as { resolution?: { repos?: unknown } } | null)?.resolution?.repos;
-    return Array.isArray(repos) ? repos : null;
+    if (!Array.isArray(repos)) return null;
+    writeAtomic(held, JSON.stringify({ size, mtimeMs, repos }));
+    return repos;
   } catch {
     return null;
   }
