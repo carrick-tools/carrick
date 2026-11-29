@@ -136,12 +136,12 @@ export const nameRow = (name: string, repo: string, file: string) => ({
 });
 
 /** A git on PATH that logs every call to `log`, then runs the real one. */
-export function countingGit(t: { after: (fn: () => void) => void }): { path: string; calls: (pattern: RegExp) => number } {
+export function countingGit(t: { after: (fn: () => void) => void }, options: { slowOn?: string } = {}): { path: string; calls: (pattern: RegExp) => number } {
   const shim = fs.mkdtempSync(path.join(os.tmpdir(), "carrick-git-log-"));
   t.after(() => fs.rmSync(shim, { recursive: true, force: true }));
   const log = path.join(shim, "calls.log");
   const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
-  fs.writeFileSync(path.join(shim, "git"), `#!/bin/sh\necho "$*" >> ${log}\nexec ${real} "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(shim, "git"), `#!/bin/sh\necho "$*" >> ${log}\n${options.slowOn ? `case "$*" in *${options.slowOn}*) sleep 1;; esac\n` : ""}exec ${real} "$@"\n`, { mode: 0o755 });
   return {
     path: `${shim}${path.delimiter}${process.env["PATH"] ?? ""}`,
     calls: (pattern) => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter((line) => pattern.test(line)).length : 0),
