@@ -26,7 +26,7 @@ import { factsEnabled } from "./enabled.ts";
 import { FACTS_STALE_MS, openFacts } from "./store.ts";
 import type { ChainRow, ContractGroup, ContractRow, FactRow, FactStore, LocalRepo } from "./store.ts";
 import { fileMemo, isJsx, SCANNED } from "./files.ts";
-import { commitsOf, indexedCommit, localCheckouts, peersProven } from "./peers.ts";
+import { commitsOf, indexedCommit, localCheckouts, MAX_PLACE_DIFFS, peersProven, placedAt } from "./peers.ts";
 import type { PeerContext, PeerStop } from "./peers.ts";
 import { sameNameLines } from "./rules/same-name.ts";
 import { isManifest, packageLines } from "./rules/packages.ts";
@@ -126,7 +126,7 @@ export type FactOutcome = {
  * line about to print within the cap; null holds, a stop word drops the line.
  */
 /** A fn or op line some of whose callers are not proven here: the words of the rest (carrick#5176). */
-export type PartialLine = { text: string; named: string[]; left: number };
+export type PartialLine = { text: string; named: string[]; left: number; moved: number };
 
 export type Candidate = {
   key: string;
@@ -383,7 +383,8 @@ export function pickLines(
       const partial = stop !== null && typeof stop === "object" ? stop : null;
       if (partial !== null) {
         // A print, not a failure: the callers left out are counted apart from the lines dropped whole.
-        if (options.stops) options.stops["peer_changed_callers"] = (options.stops["peer_changed_callers"] ?? 0) + partial.left;
+        if (options.stops && partial.left > 0) options.stops["peer_changed_callers"] = (options.stops["peer_changed_callers"] ?? 0) + partial.left;
+        if (options.stops && partial.moved > 0) options.stops["peer_moved_callers"] = (options.stops["peer_moved_callers"] ?? 0) + partial.moved;
       } else if (typeof stop === "string") {
         if (options.stops && !counted.has(`${kind}::${candidate.key}`)) {
           counted.add(`${kind}::${candidate.key}`);
@@ -471,12 +472,14 @@ export async function factLines(
     const commits = commitsOf(store.meta);
     const proofs: PeerContext["proofs"] = new Map();
     const missing: PeerContext["missing"] = new Set();
+    const hunks: PeerContext["hunks"] = new Map();
     // A peer-proof git call that ran out of time, shared across the call's edited files.
     const git = { failed: false };
     // Where each repo is checked out here, for every kind (R40.2).
     const checkouts = localCheckouts(where);
+    const peerCtx = (at: { repo: string; top: string }): PeerContext => ({ at, checkouts, commits, memo, env: options.env, proofs, missing, hunks, gitFailed: git.failed });
     const proveEach = (at: { repo: string; top: string }, others: ReadonlyArray<{ repo: string; file: string }>) => {
-      const ctx: PeerContext = { at, checkouts, commits, memo, env: options.env, proofs, missing, gitFailed: git.failed };
+      const ctx = peerCtx(at);
       const answer = peersProven(others, ctx);
       git.failed = ctx.gitFailed;
       return answer;
@@ -488,21 +491,42 @@ export async function factLines(
       return answer.proven.every(Boolean) ? null : "peer_changed";
     };
     // A fn or op row that ships its parts: each caller is proven on its own, and the line names the proven ones.
+    // A caller whose file changed is tried at its moved line (carrick#5191): only while fewer than `shown`
+    // callers stand and for at most `MAX_PLACE_DIFFS` files; the rest are counted as left out.
     const callersHold =
-      (at: { repo: string; top: string }, row: { lead: string | null; shown: number | null; text: string; others: ReadonlyArray<{ repo: string; file: string; loc?: string }> }) =>
+      (at: { repo: string; top: string }, row: { lead: string | null; shown: number | null; text: string; others: ReadonlyArray<{ repo: string; file: string; line?: number; loc?: string }> }) =>
       (): StopWord | PartialLine | null => {
         const { lead, shown } = row;
         if (lead === null || shown === null || !row.others.every((other) => typeof other.loc === "string" && other.loc !== "")) return peersHold(at, row.others)();
         const answer = proveEach(at, row.others);
         if (typeof answer === "string") return answer;
-        const kept = row.others.filter((_, index) => answer.proven[index]);
-        if (kept.length === row.others.length) return null;
-        if (kept.length === 0) return "peer_changed";
+        const ctx = peerCtx(at);
+        let diffs = 0;
+        let standing = 0;
+        let moved = 0;
+        const kept: Array<{ other: (typeof row.others)[number]; loc: string }> = [];
+        row.others.forEach((other, index) => {
+          if (answer.proven[index]) {
+            kept.push({ other, loc: other.loc! });
+            standing += 1;
+            return;
+          }
+          if (standing >= shown || diffs >= MAX_PLACE_DIFFS) return;
+          diffs += 1;
+          const loc = placedAt(other, ctx);
+          if (loc === null) return;
+          kept.push({ other, loc });
+          standing += 1;
+        });
+        git.failed = ctx.gitFailed;
         const left = row.others.length - kept.length;
+        if (left === 0 && kept.every((one, index) => one.loc === row.others[index]!.loc)) return null;
+        if (kept.length === 0) return "peer_changed";
         const more = Math.max(0, kept.length - shown);
         const shownOnes = kept.slice(0, shown);
-        const clause = more === 0 ? ` (+${left} more in files that changed since the index)` : ` (+${more} more, and ${left} in files that changed since the index)`;
-        return { text: `${lead} ${shownOnes.map((other) => other.loc).join(", ")}${clause}`, named: pathsOf(shownOnes), left };
+        for (const one of shownOnes) if (one.loc !== one.other.loc) moved += 1;
+        const clause = left === 0 ? (more === 0 ? "" : ` (+${more} more)`) : more === 0 ? ` (+${left} more in files that changed since the index)` : ` (+${more} more, and ${left} in files that changed since the index)`;
+        return { text: `${lead} ${shownOnes.map((one) => one.loc).join(", ")}${clause}`, named: pathsOf(shownOnes.map((one) => one.other)), left, moved };
       };
     const pathsOf = (others: ReadonlyArray<{ repo: string; file: string }>): string[] =>
       others.flatMap((other) => {

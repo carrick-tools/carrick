@@ -6,7 +6,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { fnRow, lineOf, workspace } from "./facts-helpers.ts";
+import { countingGit, fnRow, lineOf, workspace } from "./facts-helpers.ts";
 import type { Ws } from "./facts-helpers.ts";
 import { factLines } from "../src/facts/lines.ts";
 
@@ -26,7 +26,14 @@ const inLoadOrder = (ws: Ws) => {
   const file = ws.at("api/src/orders.ts");
   return { file, lines: [lineOf(file, "const key")], removed: [], removedText: [] };
 };
-const change = (ws: Ws, n: string) => fs.writeFileSync(ws.at(`web/src/${n}.ts`), `// moved\n${caller(`use${n}`)}`);
+// The call line itself edited: the caller cannot be placed.
+const change = (ws: Ws, n: string) => fs.writeFileSync(ws.at(`web/src/${n}.ts`), caller(`use${n}`).replace('loadOrder("1")', 'loadOrder("2")'));
+// Lines added above the call: it moves down, its text unchanged.
+const insertTop = (ws: Ws, n: string, count: number) => fs.writeFileSync(ws.at(`web/src/${n}.ts`), `${"// added\n".repeat(count)}${caller(`use${n}`)}`);
+const insertBelow = (ws: Ws, n: string) => fs.appendFileSync(ws.at(`web/src/${n}.ts`), "// added\n");
+const at = (n: string, line: number) => `web/src/${n}.ts:${line}`;
+const CLAUSE = "in files that changed since the index";
+const DIFF = /diff --no-ext-diff/;
 
 test("one of three callers changed: the line names the two proven and counts the one", async (t) => {
   const ws = await workspace(t, files(["a", "b", "c"]), [fnWith(["a", "b", "c"])]);
@@ -94,4 +101,105 @@ test("a caller in a repo with no checkout here silences the whole line", async (
   const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
   assert.deepEqual(out.lines, []);
   assert.deepEqual(out.stops, { peer_not_checked_out: 1 });
+});
+
+test("A: a caller whose file gained lines above the call is named at its moved line", async (t) => {
+  const ws = await workspace(t, files(["a", "b", "c"]), [fnWith(["a", "b", "c"])]);
+  insertTop(ws, "b", 3);
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
+  assert.deepEqual(out.lines, [`${LEAD} ${loc("a")}, ${at("b", 5)}, ${loc("c")}`]);
+  assert.deepEqual(out.stops, { peer_moved_callers: 1 });
+  assert.deepEqual(out.callersRead, [inLoadOrder(ws).file]);
+});
+
+test("A: lines added below the call leave its line number", async (t) => {
+  const ws = await workspace(t, files(["a", "b", "c"]), [fnWith(["a", "b", "c"])]);
+  insertBelow(ws, "b");
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
+  assert.deepEqual(out.lines, [`${LEAD} ${loc("a")}, ${loc("b")}, ${loc("c")}`]);
+  assert.deepEqual(out.stops, {});
+});
+
+test("A: the call line edited: unplaced, counted in the clause and in peer_changed_callers", async (t) => {
+  const ws = await workspace(t, files(["a", "b", "c"]), [fnWith(["a", "b", "c"])]);
+  change(ws, "b");
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
+  assert.deepEqual(out.lines, [`${LEAD} ${loc("a")}, ${loc("c")} (+1 more ${CLAUSE})`]);
+  assert.deepEqual(out.stops, { peer_changed_callers: 1 });
+});
+
+test("A: every caller file byte-identical: the text verbatim and no diff run", async (t) => {
+  const row = fnWith(["a", "b", "c"]);
+  const ws = await workspace(t, files(["a", "b", "c"]), [row]);
+  const git = countingGit(t);
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined, { env: { ...process.env, PATH: git.path } });
+  assert.deepEqual(out.lines, [row.text]);
+  assert.equal(git.calls(DIFF), 0);
+});
+
+test("A: a loc that does not end in the line leaves that caller unplaced", async (t) => {
+  const row = fnWith(["a", "b", "c"]);
+  (row.others as unknown as Array<{ loc: string }>)[1]!.loc = "web/src/b.ts";
+  const ws = await workspace(t, files(["a", "b", "c"]), [row]);
+  insertTop(ws, "b", 3);
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
+  assert.deepEqual(out.lines, [`${LEAD} ${loc("a")}, ${loc("c")} (+1 more ${CLAUSE})`]);
+  assert.deepEqual(out.stops, { peer_changed_callers: 1 });
+});
+
+test("A: a diff over the line limit leaves that caller unplaced, the others still print", async (t) => {
+  const ws = await workspace(t, files(["a", "b", "c"]), [fnWith(["a", "b", "c"])]);
+  insertTop(ws, "b", 2001);
+  insertTop(ws, "c", 3);
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
+  assert.deepEqual(out.lines, [`${LEAD} ${loc("a")}, ${at("c", 5)} (+1 more ${CLAUSE})`]);
+  assert.deepEqual(out.stops, { peer_moved_callers: 1, peer_changed_callers: 1 });
+});
+
+test("A: a diff that runs past the budget leaves that caller unplaced and no further diff runs", async (t) => {
+  const ws = await workspace(t, files(["a", "b", "c"]), [fnWith(["a", "b", "c"])]);
+  insertTop(ws, "b", 3);
+  insertTop(ws, "c", 3);
+  const git = countingGit(t, { slowOn: "diff" });
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined, { env: { ...process.env, PATH: git.path, CARRICK_FACTS_DIFF_BUDGET_MS: "800" } });
+  assert.deepEqual(out.lines, [`${LEAD} ${loc("a")} (+2 more ${CLAUSE})`]);
+  assert.deepEqual(out.stops, { peer_changed_callers: 2 });
+  assert.equal(git.calls(DIFF), 1);
+});
+
+test("A: past the shown callers a changed file is not diffed: one diff for five callers", async (t) => {
+  const names = ["c1", "c2", "c3", "c4", "c5"];
+  const ws = await workspace(t, files(names), [fnWith(names)]);
+  insertTop(ws, "c2", 3);
+  insertTop(ws, "c4", 3);
+  const git = countingGit(t);
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined, { env: { ...process.env, PATH: git.path } });
+  assert.deepEqual(out.lines, [`${LEAD} ${loc("c1")}, ${at("c2", 5)}, ${loc("c3")} (+1 more, and 1 ${CLAUSE})`]);
+  assert.deepEqual(out.stops, { peer_moved_callers: 1, peer_changed_callers: 1 });
+  assert.equal(git.calls(DIFF), 1);
+});
+
+test("A: four callers with the call line edited in each: three diffs, then silent", async (t) => {
+  const names = ["a", "b", "c", "d"];
+  const ws = await workspace(t, files(names), [fnWith(names)]);
+  for (const n of names) change(ws, n);
+  const git = countingGit(t);
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined, { env: { ...process.env, PATH: git.path } });
+  assert.deepEqual(out.lines, []);
+  assert.deepEqual(out.stops, { peer_changed: 1 });
+  assert.equal(git.calls(DIFF), 3);
+});
+
+test("A: an op row with two peers, one moved: the op lead and both places", async (t) => {
+  const others = ["a", "b"].map((n) => ({ service: "web", repo: "web", file: `src/${n}.ts`, line: 2, loc: loc(n) }));
+  const row = {
+    k: "op", side: "consumer", protocol: "http", label: "GET /orders", service: "api", repo: "api", file: "src/orders.ts", line: 2,
+    name: "loadOrder", site: null, others, total: 0, source: "call", text: `GET /orders is called at ${loc("a")}, ${loc("b")}`,
+    lead: "GET /orders is called at", shown: 3,
+  };
+  const ws = await workspace(t, files(["a", "b"]), [row]);
+  insertTop(ws, "a", 3);
+  const out = await factLines(ws.root, [inLoadOrder(ws)], undefined);
+  assert.deepEqual(out.lines, [`GET /orders is called at ${at("a", 5)}, ${loc("b")}`]);
+  assert.deepEqual(out.stops, { peer_moved_callers: 1 });
 });

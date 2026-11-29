@@ -18,7 +18,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { factsGitBudgetMs, gitFacts } from "./diff.ts";
+import { diffAgainst, factsGitBudgetMs, gitFacts, hunksOf, MAX_DIFF_LINES } from "./diff.ts";
+import type { Hunk } from "./diff.ts";
 import type { FileMemo } from "./files.ts";
 import { checkoutOf } from "../hook/worktree.ts";
 
@@ -73,6 +74,8 @@ export type PeerContext = {
   proofs: Map<string, ReadonlyMap<string, boolean> | PeerStop>;
   /** Commits a clone answered it lacks in this call, by repo top and commit: not asked again (R36.3). */
   missing: Set<string>;
+  /** Hunks already read in this call, by repo top, commit and file: null when the diff could not be read or is too large to place by. Each file is diffed at most once. */
+  hunks: Map<string, Hunk[] | null>;
   /** A git call ran out of time in this call: no further git call, every proof false. */
   gitFailed: boolean;
 };
@@ -176,6 +179,61 @@ export function commitsOf(meta: Readonly<Record<string, string>>): Record<string
     const out: Record<string, string> = {};
     for (const [repo, commit] of Object.entries(value)) if (typeof commit === "string") out[repo] = commit;
     return out;
+  } catch {
+    return null;
+  }
+}
+
+/** At most this many changed caller files are diffed for one fn or op candidate (carrick#5191). */
+export const MAX_PLACE_DIFFS = 3;
+
+/**
+ * `line` of the index commit's file as it reads after `hunks`: shifted by the
+ * hunks wholly before it, or null when a hunk covers it. A hunk with no old
+ * line is an insertion after `oldStart`.
+ */
+export function movedLine(hunks: readonly Hunk[], line: number): number | null {
+  let shift = 0;
+  for (const { oldStart, oldCount, newCount } of hunks) {
+    if (oldCount > 0 && oldStart <= line && line < oldStart + oldCount) return null;
+    if (oldCount === 0 ? oldStart < line : oldStart + oldCount - 1 < line) shift += newCount - oldCount;
+  }
+  return line + shift;
+}
+
+/**
+ * Where `other`'s call, at `other.line` of the index commit's file, sits in the
+ * file now: `other.loc` with its trailing `:<line>` swapped, or null when a
+ * diff hunk meets the line, `loc` does not end in it, or the diff cannot be
+ * read (git, the budget, over `MAX_DIFF_LINES`). Call it only for a file
+ * `peersProven` found to differ; a diff that says nothing then places nothing.
+ */
+export function placedAt(other: { repo: string; file: string; line?: number; loc?: string }, ctx: PeerContext): string | null {
+  try {
+    const { line, loc } = other;
+    const file = inRepo(other.file);
+    const top = ctx.checkouts.place(other.repo, ctx.at)?.top;
+    const commit = indexedCommit(ctx.commits, other.repo);
+    if (file === null || top === undefined || commit === null || typeof loc !== "string" || line === undefined || !loc.endsWith(`:${line}`)) return null;
+    const key = `${top}\0${commit}\0${file}`;
+    if (!ctx.hunks.has(key)) {
+      let hunks: Hunk[] | null = null;
+      if (!ctx.gitFailed) {
+        const started = performance.now();
+        const out = diffAgainst(path.join(top, file), commit, ctx.env);
+        if (out === null) {
+          if (performance.now() - started >= factsGitBudgetMs(ctx.env)) ctx.gitFailed = true;
+        } else {
+          const read = hunksOf(out);
+          const size = read.reduce((sum, hunk) => sum + hunk.oldCount + hunk.newCount, 0);
+          if (read.length > 0 && size <= MAX_DIFF_LINES) hunks = read;
+        }
+      }
+      ctx.hunks.set(key, hunks);
+    }
+    const hunks = ctx.hunks.get(key);
+    const moved = hunks === null || hunks === undefined ? null : movedLine(hunks, line);
+    return moved === null ? null : `${loc.slice(0, loc.length - String(line).length)}${moved}`;
   } catch {
     return null;
   }
