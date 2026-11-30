@@ -39,14 +39,49 @@ import {
 let client: LanguageClient | undefined;
 let status: vscode.StatusBarItem | undefined;
 
-/** What the server was last told about, so a boundary can be re-rendered. */
-type BoundaryNotice = {
+/** One service's boundary: what `carrick/boundary` carries after a check. */
+type BoundaryEntry = {
   service: string | null;
   indexCommit: string | null;
   lines: string[];
 };
 
-let lastBoundary: BoundaryNotice | undefined;
+/** The workspace's services at start-up (`carrick/workspace`): no lines yet. */
+type WorkspaceNotice = { services: Array<{ service: string | null; indexCommit: string | null }> };
+
+/** Most services named in the tooltip; the rest are counted. */
+const TOOLTIP_SERVICES = 20;
+
+/** The workspace's services by name, and the one a check last spoke about. */
+const known = new Map<string, BoundaryEntry>();
+let lastChecked: string | undefined;
+
+function nameOf(entry: BoundaryEntry): string {
+  return entry.service ?? "this workspace";
+}
+
+function short(commit: string | null): string {
+  return commit ? commit.slice(0, 7) : "";
+}
+
+/** A check spoke about one service: its entry is replaced, and it is the last checked. */
+function takeCheck(entry: BoundaryEntry): void {
+  const name = nameOf(entry);
+  known.set(name, { ...entry, lines: entry.lines ?? [] });
+  lastChecked = name;
+}
+
+/**
+ * The start-up list. It can land after a first check's notification, so a
+ * service already held keeps its lines. An older server never sends it, and
+ * the map then fills one check at a time.
+ */
+function takeWorkspace(notice: WorkspaceNotice): void {
+  for (const one of notice.services ?? []) {
+    const name = nameOf({ ...one, lines: [] });
+    known.set(name, { ...one, lines: known.get(name)?.lines ?? [] });
+  }
+}
 
 /**
  * The switches, read from settings, in the shape the server reads.
@@ -108,22 +143,44 @@ async function showCounterparts(list: CounterpartList): Promise<void> {
   });
 }
 
+function boundaryWanted(): boolean {
+  return vscode.workspace.getConfiguration("carrick").get<boolean>("boundary") ?? true;
+}
+
 function renderStatus(): void {
   if (!status) return;
-  const wanted = vscode.workspace.getConfiguration("carrick").get<boolean>("boundary") ?? true;
-  if (!wanted || !lastBoundary) {
+  if (!boundaryWanted() || known.size === 0) {
     status.hide();
     return;
   }
-  const service = lastBoundary.service ?? "this workspace";
-  const commit = lastBoundary.indexCommit ? ` ${lastBoundary.indexCommit.slice(0, 7)}` : "";
-  status.text = `$(link) ${service}${commit}`;
-  // The CLI's own sentences, as they arrived. Nothing is reworded here.
-  status.tooltip = lastBoundary.lines.join("\n");
+  const entries = [...known.values()];
+  if (entries.length === 1) {
+    const only = entries[0]!;
+    const commit = short(only.indexCommit);
+    status.text = `$(link) ${nameOf(only)}${commit ? ` ${commit}` : ""}`;
+    // The CLI's own sentences, as they arrived. Nothing is reworded here.
+    status.tooltip = only.lines.join("\n");
+  } else {
+    const commits = new Set(entries.map((entry) => entry.indexCommit));
+    const shared = commits.size === 1 ? short(entries[0]!.indexCommit) : "";
+    status.text = `$(link) ${entries.length} services${shared ? ` ${shared}` : ""}`;
+    const own = lastChecked ? (known.get(lastChecked)?.lines ?? []) : [];
+    const rows = entries.slice(0, TOOLTIP_SERVICES).map((entry) => {
+      const commit = short(entry.indexCommit);
+      return commit ? `${nameOf(entry)} ${commit}` : nameOf(entry);
+    });
+    if (entries.length > TOOLTIP_SERVICES) rows.push(`and ${entries.length - TOOLTIP_SERVICES} more`);
+    status.tooltip = [...own, ...(own.length ? [""] : []), ...rows].join("\n");
+  }
   status.show();
 }
 
-export function activate(context: vscode.ExtensionContext): void {
+/** What the extension shows, for a test to read: null while the item is hidden. */
+export type ExtensionApi = {
+  status(): { text: string; tooltip: string } | null;
+};
+
+export function activate(context: vscode.ExtensionContext): ExtensionApi {
   const output = vscode.window.createOutputChannel("Carrick");
   context.subscriptions.push(output);
 
@@ -159,11 +216,16 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push({ dispose: () => void client?.stop() });
 
   void client.start().then(() => {
-    const listener = client?.onNotification("carrick/boundary", (notice: BoundaryNotice) => {
-      lastBoundary = notice;
+    const listener = client?.onNotification("carrick/boundary", (entry: BoundaryEntry) => {
+      takeCheck(entry);
       renderStatus();
     });
     if (listener) context.subscriptions.push(listener);
+    const workspace = client?.onNotification("carrick/workspace", (notice: WorkspaceNotice) => {
+      takeWorkspace(notice);
+      renderStatus();
+    });
+    if (workspace) context.subscriptions.push(workspace);
   });
 
   // A setting changed is forwarded straight through, so a surface turned off
@@ -177,6 +239,13 @@ export function activate(context: vscode.ExtensionContext): void {
       });
     }),
   );
+
+  return {
+    status: () =>
+      status && known.size > 0 && boundaryWanted()
+        ? { text: status.text, tooltip: String(status.tooltip ?? "") }
+        : null,
+  };
 }
 
 export function deactivate(): Thenable<void> | undefined {

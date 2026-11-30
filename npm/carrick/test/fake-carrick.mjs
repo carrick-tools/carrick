@@ -37,6 +37,9 @@
 //                         ("" when unset), to read what a hook marked itself as
 //   CARRICK_FAKE_ENV_LOG  file to append {budget, timeout} (CARRICK_RECHECK_BUDGET_MS
 //                         and CARRICK_TIMEOUT_MS) of every call to
+//   CARRICK_FAKE_STATUS_FIXTURE
+//                         path to the JSON that answers `status --json`; unset,
+//                         `status` is answered like any other call
 //   CARRICK_FAKE_REBASE   "1" rewrites the fixtures' `/workspace` prefix to the
 //                         working directory, so the absolute `repo` paths a
 //                         payload carries point at the throwaway workspace an
@@ -97,6 +100,14 @@ if (argv.includes("--changed")) {
   );
   process.stdout.write(fs.readFileSync(fixture, "utf8"));
   process.exit(code);
+}
+
+// `status --json`: the workspace, not a file.
+if (argv[0] === "status" && process.env.CARRICK_FAKE_STATUS_FIXTURE) {
+  let body = fs.readFileSync(path.resolve(process.env.CARRICK_FAKE_STATUS_FIXTURE), "utf8");
+  if (process.env.CARRICK_FAKE_REBASE === "1") body = body.split('"/workspace').join(`"${process.cwd()}`);
+  process.stdout.write(body);
+  process.exit(0);
 }
 
 const probe = argv.includes("--no-rescan");
