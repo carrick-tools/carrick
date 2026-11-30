@@ -51,6 +51,11 @@
           "type": "boolean",
           "default": true,
           "description": "Show a lens above a route or call the index holds a counterpart or a mismatch for. Rows it knows nothing about get no lens."
+        },
+        "carrick.breakOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "On save, checks whether a route's reply still matches what other services read and shows any mismatch as an error on the route. Off means the editor never starts or asks the compiler engine."
         }
       }
     }

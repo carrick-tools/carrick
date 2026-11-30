@@ -44,6 +44,12 @@ type BoundaryEntry = {
   service: string | null;
   indexCommit: string | null;
   lines: string[];
+  /**
+   * What the compiler engine checked at the last save of a file of this
+   * service (carrick#878): the server's own sentence. Absent from an older
+   * server and from a check's notification, which keeps the last one.
+   */
+  breakOnSave?: { file: string; state: string; line: string };
 };
 
 /** The workspace's services at start-up (`carrick/workspace`): no lines yet. */
@@ -68,8 +74,16 @@ function short(commit: string | null): string {
 function takeCheck(entry: BoundaryEntry): void {
   const name = nameOf(entry);
   known.set(name, { ...entry, lines: entry.lines ?? [] });
+  if (entry.breakOnSave) lastSave = entry.breakOnSave.line;
   lastChecked = name;
 }
+
+/**
+ * The compiler engine's line for the last save the server asked it about
+ * (carrick#878), from a service's boundary notice or, for a file the check
+ * names no service for, from `carrick/breakOnSave`: never a service entry.
+ */
+let lastSave: string | undefined;
 
 /**
  * The start-up list. It can land after a first check's notification, so a
@@ -96,6 +110,7 @@ function surfaces(): Record<string, boolean> {
     definition: settings.get<boolean>("definition") ?? true,
     boundary: settings.get<boolean>("boundary") ?? true,
     codeLens: settings.get<boolean>("codeLens") ?? true,
+    breakOnSave: settings.get<boolean>("breakOnSave") ?? true,
     boundarySurface: true,
   };
 }
@@ -149,22 +164,27 @@ function boundaryWanted(): boolean {
 
 function renderStatus(): void {
   if (!status) return;
-  if (!boundaryWanted() || known.size === 0) {
+  // The last save's break check, one line, as the server worded it (carrick#878).
+  const saved = lastSave;
+  if (!boundaryWanted() || (known.size === 0 && !saved)) {
     status.hide();
     return;
   }
   const entries = [...known.values()];
-  if (entries.length === 1) {
+  if (entries.length === 0) {
+    status.text = "$(link) Carrick";
+    status.tooltip = saved ?? "";
+  } else if (entries.length === 1) {
     const only = entries[0]!;
     const commit = short(only.indexCommit);
     status.text = `$(link) ${nameOf(only)}${commit ? ` ${commit}` : ""}`;
     // The CLI's own sentences, as they arrived. Nothing is reworded here.
-    status.tooltip = only.lines.join("\n");
+    status.tooltip = [...only.lines, ...(saved ? [saved] : [])].join("\n");
   } else {
     const commits = new Set(entries.map((entry) => entry.indexCommit));
     const shared = commits.size === 1 ? short(entries[0]!.indexCommit) : "";
     status.text = `$(link) ${entries.length} services${shared ? ` ${shared}` : ""}`;
-    const own = lastChecked ? (known.get(lastChecked)?.lines ?? []) : [];
+    const own = [...(lastChecked ? (known.get(lastChecked)?.lines ?? []) : []), ...(saved ? [saved] : [])];
     const rows = entries.slice(0, TOOLTIP_SERVICES).map((entry) => {
       const commit = short(entry.indexCommit);
       return commit ? `${nameOf(entry)} ${commit}` : nameOf(entry);
@@ -226,6 +246,12 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi {
       renderStatus();
     });
     if (workspace) context.subscriptions.push(workspace);
+    // A notice with no line clears it: the server sends one when `carrick.breakOnSave` is turned off.
+    const saved = client?.onNotification("carrick/breakOnSave", (notice: { line: string | null }) => {
+      lastSave = notice.line ?? undefined;
+      renderStatus();
+    });
+    if (saved) context.subscriptions.push(saved);
   });
 
   // A setting changed is forwarded straight through, so a surface turned off
@@ -242,7 +268,7 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi {
 
   return {
     status: () =>
-      status && known.size > 0 && boundaryWanted()
+      status && (known.size > 0 || lastSave !== undefined) && boundaryWanted()
         ? { text: status.text, tooltip: String(status.tooltip ?? "") }
         : null,
   };

@@ -39,6 +39,12 @@ export type Surfaces = {
    * client that says nothing, which keeps the fallback.
    */
   boundarySurface: boolean;
+  /**
+   * Ask the held compiler engine about a file when it is saved, and show a
+   * break it states as an Error on the route (carrick#878). Off means the
+   * server never starts the engine and never asks it.
+   */
+  breakOnSave: boolean;
 };
 
 export const DEFAULT_SURFACES: Surfaces = {
@@ -47,6 +53,7 @@ export const DEFAULT_SURFACES: Surfaces = {
   boundary: true,
   codeLens: true,
   boundarySurface: false,
+  breakOnSave: true,
 };
 
 /**
@@ -86,5 +93,6 @@ export function readSurfaces(params: unknown, current: Surfaces = DEFAULT_SURFAC
     boundary: read("boundary"),
     codeLens: read("codeLens"),
     boundarySurface: read("boundarySurface"),
+    breakOnSave: read("breakOnSave"),
   };
 }

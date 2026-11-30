@@ -133,6 +133,7 @@ turned off loses its rows on the next publish, not at the next restart.
 | `carrick.definition` | on | Cross-repo go to definition: a call site jumps to the handler that serves it, a route lists the call sites that reach it. Off means an empty answer, so every jump falls through to the other providers |
 | `carrick.boundary` | on | The boundary: the status bar item in VS Code, the file-level row in a client without one |
 | `carrick.codeLens` | on | The lens above a route or call the index holds a counterpart or a mismatch for |
+| `carrick.breakOnSave` | on | At each save, shows an error on a route whose reply no longer matches what another service reads. Off means the editor never starts or asks the compiler engine |
 | `carrick.binary` | the `carrick` on PATH | Not a surface: which CLI to run |
 
 `CARRICK_CHANNEL=off` stays the blunt instrument and silences delivery

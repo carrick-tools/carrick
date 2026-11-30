@@ -64,6 +64,8 @@ function makeWorkspace(run: Run): { root: string; file: string } {
       `CARRICK_FAKE_FIXTURE="${path.join(fixtures, run.fixture)}" \\`,
       ...Object.entries(run.env ?? {}).map(([name, value]) => `${name}="${value}" \\`),
       "CARRICK_NO_UPDATE_CHECK=1 \\",
+      // The compiler engine is a daemon in the user's home, not the fake CLI: no run starts one.
+      "CARRICK_COMPILER_LINES=0 \\",
       `exec node "${path.join(cli, "bin", "carrick.mjs")}" "$@"`,
       "",
     ].join("\n"),

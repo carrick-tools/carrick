@@ -241,6 +241,27 @@ test("cap: an idle main slot younger than the idle age is not closed for a workt
   }
 });
 
+// carrick#878 G11b: an editor's (guest) asks keep a worktree engine open past the worktree idle time.
+test("guest: a worktree engine a guest keeps asking stays open past the worktree idle time, and closes once it stops", async () => {
+  const w = world({}, 100);
+  try {
+    await w.up(null);
+    assert.equal((await w.ask(w.tops[0]!, { guest: true })).state, "cold", "room on this machine: the guest may start it");
+    await pause();
+    for (let i = 0; i < 4; i += 1) {
+      w.clock.now += 40_000;
+      assert.equal((await w.ask(w.tops[0]!, { guest: true })).state, "ready", `still open after ${(i + 1) * 40} s`);
+      await w.daemon.tick();
+    }
+    assert.ok(!w.closed.includes(w.tops[0]!), "160 s, past the 60 s worktree idle time, and open");
+    w.clock.now += 61_000;
+    await w.daemon.tick();
+    assert.ok(w.closed.includes(w.tops[0]!), "closed once nobody asked for the idle time");
+  } finally {
+    w.done();
+  }
+});
+
 test("admission: a worktree slot is counted at its own settled size, else main's, else 2,048 MB", async () => {
   // Main settles at 900 MB; the budget is 2,100 MB. At 2,048 MB a worktree would never fit beside main.
   const w = world({ CARRICK_HELD_MEMORY_MB: "2100" }, 900);

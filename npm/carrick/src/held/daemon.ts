@@ -61,6 +61,12 @@ export type HeldRequest = {
    * file superseded this ask, which is then not run.
    */
   seq?: string;
+  /**
+   * An ask from an editor, not an agent (carrick#878, G11). It never costs an agent its engine: it is served
+   * when the service's engine is live, starts one only when it fits the budget with no eviction, and is
+   * answered `capped` otherwise. It never refreshes what idle eviction and the idle exit read.
+   */
+  guest?: true;
 };
 
 /** One break the compiler found in an armed route's reply. */
@@ -115,6 +121,8 @@ export type HeldAnswer = {
   ms: number;
   /** The services whose engine did not check the edit, with why (T7): the hook says each once. */
   not_checked?: NotChecked[];
+  /** The services whose engines answered (`ready`): what the lines are the whole list of (carrick#878, G15). */
+  answered?: string[];
 };
 
 /** What serving a request found, and where its time went. */
@@ -238,6 +246,13 @@ type Slot = {
   cloned?: true;
   /** The files of the edit ask that began a worktree slot: its first gate reads them at the worktree's HEAD (T2 F1). */
   edited?: string[];
+  /** Started by a guest ask and not yet used by any other (G11): the first an agent's start may evict. */
+  guest?: true;
+  /**
+   * The last guest (editor) ask this slot served (G11b). It keeps the engine open (the idle close reads the
+   * later of this and `lastUsed`) but never keeps room from an agent: eviction reads `lastUsed` alone.
+   */
+  guestUsed?: number;
   settle: () => void;
 };
 
@@ -287,6 +302,8 @@ export class HeldDaemon {
   private readonly chains = new Map<string, Promise<unknown>>();
   private programs: Promise<Array<{ init: ServiceInit; dir: string }>> | null = null;
   private lastRequest: number;
+  /** The last guest ask: the idle exit reads the later of this and `lastRequest` (G11b). */
+  private lastGuest = 0;
   private emptySince: number | null = null;
   private closed = false;
   /** Worktree admissions run one at a time, so the cap and the budget are counted before each start, never beside it (T3). */
@@ -320,7 +337,9 @@ export class HeldDaemon {
 
   async handle(request: HeldRequest): Promise<HeldAnswer> {
     const started = performance.now();
-    this.lastRequest = this.now();
+    // A guest ask (an editor's) is use for staying open, recorded apart from an agent's (G11b).
+    if (request.guest === true) this.lastGuest = this.now();
+    else this.lastRequest = this.now();
     let state: HeldState = "none";
     let lines: HeldLine[] = [];
     let steps: Steps = {};
@@ -328,8 +347,9 @@ export class HeldDaemon {
     let service: string | undefined;
     let engine: string | undefined;
     let commits: Array<() => void> = [];
+    let answered: string[] = [];
     try {
-      ({ state, lines, steps, notes, service, engine, commits = [] } = await this.route(request));
+      ({ state, lines, steps, notes, service, engine, commits = [], answered = [] } = await this.route(request));
     } catch (error) {
       log("request failed", String(error));
       state = "error";
@@ -337,10 +357,10 @@ export class HeldDaemon {
     const ms = Math.round(performance.now() - started);
     this.record(request, state, lines.length, ms, steps);
     if (this.file(request, state, lines, ms, { service, engine })) for (const commit of commits) commit();
-    return { state, lines, ms, ...(notes.length > 0 ? { not_checked: notes } : {}) };
+    return { state, lines, ms, ...(notes.length > 0 ? { not_checked: notes } : {}), ...(answered.length > 0 ? { answered } : {}) };
   }
 
-  private async route(request: HeldRequest): Promise<Served & { notes: NotChecked[] }> {
+  private async route(request: HeldRequest): Promise<Served & { notes: NotChecked[]; answered: string[] }> {
     const started = performance.now();
     const programs = await this.loadPrograms();
     const files = request.files.map(realPath);
@@ -348,13 +368,17 @@ export class HeldDaemon {
     const states: HeldState[] = [];
     const notes: NotChecked[] = [];
     const ready: string[] = [];
+    const answered: string[] = [];
     const engines: string[] = [];
     const commits: Array<() => void> = [];
     const steps: Steps = { programs: tenth(performance.now() - started) };
     const served = new Set<string>();
     const take = (init: ServiceInit, answer: Served): void => {
       states.push(answer.state);
-      if (answer.state === "ready") ready.push(`${init.repo}/${init.service}`);
+      if (answer.state === "ready") {
+        ready.push(`${init.repo}/${init.service}`);
+        answered.push(init.service);
+      }
       lines.push(...answer.lines);
       if (answer.note !== undefined) notes.push(answer.note);
       commits.push(...(answer.commits ?? []));
@@ -400,7 +424,7 @@ export class HeldDaemon {
     const order: HeldState[] = ["ready", "cold", "capped", "no_compiler", "error", "worktree"];
     const state = order.find((s) => states.includes(s)) ?? "none";
     // The services whose engines answered, and those engines: what an early answer's rows are the whole list of (T1 P1.4).
-    return { state, lines, steps, notes, commits, ...(ready.length > 0 ? { service: ready.join(", ") } : {}), ...(engines.length > 0 ? { engine: engines.join(", ") } : {}) };
+    return { state, lines, steps, notes, commits, answered, ...(ready.length > 0 ? { service: ready.join(", ") } : {}), ...(engines.length > 0 ? { engine: engines.join(", ") } : {}) };
   }
 
   private async serveService(init: ServiceInit, files: string[], request: HeldRequest): Promise<Served> {
@@ -414,6 +438,7 @@ export class HeldDaemon {
     }
     if (slot === undefined) {
       if ((await this.deps.runtime.rowCount?.(init)) === 0) return { state: "none", lines: [], steps: {} };
+      if (request.guest === true) return this.guestStart(init, files, request);
       if (init.checkout !== undefined) {
         if (await this.admitWorktree(init, request.wait_ms ?? 0, request.kind === "edit" ? files : undefined)) return this.serveService(init, files, request);
         this.park(init, files, request);
@@ -425,7 +450,13 @@ export class HeldDaemon {
       this.remember(this.slots.get(key(init)), files, request);
       return this.notChecked(init, "cold");
     }
-    slot.lastUsed = now;
+    // A guest's use keeps the engine open but never keeps room from an agent (G11b): it is recorded apart, and
+    // eviction reads only `lastUsed`. An agent's ask makes a guest's engine its own.
+    if (request.guest === true) slot.guestUsed = now;
+    else {
+      slot.lastUsed = now;
+      delete slot.guest;
+    }
     if (slot.status === "starting") {
       this.remember(slot, files, request);
       return this.notChecked(init, "cold");
@@ -435,6 +466,32 @@ export class HeldDaemon {
     if (slot.status === "failed" || slot.engine === null) return this.notChecked(init, "error", slot.reason);
     const asked = await this.ask(slot, slot.engine, files, request);
     return asked === null ? this.notChecked(init, "error", "the engine could not answer") : { state: "ready", ...asked };
+  }
+
+  /**
+   * A guest ask for a service with no engine (G11): an engine starts only when the daemon's own budget
+   * admits it, with no eviction and no capping (a worktree slot also needs a free worktree slot, and room
+   * for the main checkout's engine its clone starts first when that one is not live). Otherwise `capped`,
+   * with the note, and nothing is recorded: the doctor's state and the slot log are an agent's.
+   */
+  private guestStart(init: ServiceInit, files: string[], request: HeldRequest): Served {
+    const budget = this.budget();
+    const entries = liveEntries(this.deps.home);
+    let need = this.admissionMb(init);
+    let fits = true;
+    if (init.checkout !== undefined) {
+      fits = entries.filter(isWorktreeEntry).length < worktreeSlotsMax(this.env());
+      const mainLive = [...this.slots.values()].some((s) => s.init.checkout === undefined && serviceKey(s.init) === serviceKey(init) && (s.status === "ready" || s.status === "starting"));
+      if (!mainLive) need += readState(this.root, init.service, this.deps.home)?.settled_mb ?? ADMISSION_MB;
+    }
+    if (!fits || !admits(entries, budget, need)) {
+      return { state: "capped", lines: [], steps: {}, note: { service: init.service, state: "capped", budget_mb: budget, holders: entries.length } };
+    }
+    // An edit that starts the engine is gated on the text before it, in a main checkout as in a worktree (carrick#5052).
+    this.begin(init, this.now(), request.kind === "edit" ? files : undefined);
+    const made = this.slots.get(key(init));
+    if (made !== undefined) made.guest = true;
+    return this.notChecked(init, "cold");
   }
 
   /**
@@ -607,10 +664,12 @@ export class HeldDaemon {
       if (!overCap && admits(entries, budget, need)) return true;
       const ready = [...this.slots.values()].filter((s) => s.status === "ready");
       const byUse = (a: Slot, b: Slot): number => a.lastUsed - b.lastUsed;
-      let victim: Slot | undefined;
-      if (!worktree) {
+      // An engine a guest (an editor) started and no agent has used goes first, whatever its idle time (G11).
+      // Over the worktree cap only a worktree engine frees a slot, so a guest's main-checkout engine is no help then.
+      let victim: Slot | undefined = ready.filter((s) => s.guest === true && s.busy === 0 && (!overCap || s.init.checkout !== undefined)).sort(byUse)[0];
+      if (victim === undefined && !worktree) {
         victim = ready.filter((s) => now - s.lastUsed >= EVICT_IDLE_MS).sort(byUse)[0];
-      } else {
+      } else if (victim === undefined) {
         victim = ready.filter((s) => s.init.checkout !== undefined && s.busy === 0).sort(byUse)[0];
         if (victim === undefined && !overCap) victim = ready.filter((s) => s.init.checkout === undefined && s.busy === 0 && now - s.lastUsed >= EVICT_IDLE_MS).sort(byUse)[0];
       }
@@ -895,7 +954,8 @@ export class HeldDaemon {
       const oversized = rss !== null && rss > ceiling;
       if (oversized) log(`closing ${slot.init.service} for size: ${Math.round(rss)} MB is above ${ceiling} MB (1.5 x ${slot.settledMb ?? "the floor"})`);
       const idleMs = slot.init.checkout === undefined ? ENGINE_IDLE_MS : WORKTREE_IDLE_MS;
-      if (now - slot.lastUsed >= idleMs || oversized) {
+      // Open while anyone uses it: an agent's or a guest's last ask, whichever is later (G11b).
+      if (now - Math.max(slot.lastUsed, slot.guestUsed ?? 0) >= idleMs || oversized) {
         await this.closeSlot(slot, oversized ? "size" : "idle");
       } else if (holdsEntry && rss !== null) {
         this.entry(slot, rss);
@@ -905,7 +965,7 @@ export class HeldDaemon {
 
   wantsExit(): boolean {
     const now = this.now();
-    if (now - this.lastRequest >= DAEMON_IDLE_MS) return true;
+    if (now - Math.max(this.lastRequest, this.lastGuest) >= DAEMON_IDLE_MS) return true;
     return this.holding() === 0 && this.emptySince !== null && now - this.emptySince >= EMPTY_EXIT_MS;
   }
 

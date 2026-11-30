@@ -6,14 +6,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { readJson } from "../hook/lock.ts";
-import { serviceFilesDir } from "./paths.ts";
+import { placedPath, serviceFilesDir } from "./paths.ts";
 import type { ServiceState } from "./state.ts";
 
 type Fit = { strictNullChecks?: boolean; strictFunctionTypes?: boolean; exactOptionalPropertyTypes?: boolean };
 type Placed = {
   service?: string;
-  armed?: unknown[];
-  unarmed?: Array<{ reason?: string }>;
+  armed?: Array<{ file?: string }>;
+  unarmed?: Array<{ reason?: string; file?: string }>;
   /** Written with `options_differ`: both sides' values and the tsconfig the service's came from. */
   options?: { service?: Fit; judge?: Fit };
   tsconfig?: string;
@@ -77,6 +77,27 @@ function engineText(state: ServiceState): string {
     case "failed":
       return `The compiler engine could not start${state.reason === undefined ? "" : `: ${state.reason.replace(/[.\s]+$/, "")}`}.`;
   }
+}
+
+/**
+ * One file's rows in one service's placed file, for the editor's break line (carrick#878, T-G): how many
+ * are checked after an edit, how many there are, and the first reason for the rest in the doctor's words
+ * (`reasonText`). `isFile` says whether a placed entry's `file` (relative to the service) is the file asked
+ * about. Null when the daemon has no placed file for the service yet. The placed file is rewritten after
+ * each answer's after-pass, so it can trail the answer it is read beside by one save.
+ */
+export function fileCoverage(
+  root: string,
+  service: string,
+  isFile: (file: string) => boolean,
+  home?: string,
+): { checked: number; total: number; firstReason: string | null } | null {
+  const placed = readJson<Placed>(placedPath(root, service, home));
+  if (placed === null) return null;
+  const checked = (placed.armed ?? []).filter((row) => typeof row.file === "string" && isFile(row.file)).length;
+  const rest = (placed.unarmed ?? []).filter((row) => typeof row.file === "string" && isFile(row.file));
+  const first = rest[0]?.reason;
+  return { checked, total: checked + rest.length, firstReason: first === undefined ? null : reasonText(first, placed) };
 }
 
 /** More services than this with no typed route are one line with a count. */
