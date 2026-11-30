@@ -238,7 +238,8 @@ jobs:
         run: |
           set -x
           mkdir -p "$RUNNER_TEMP/pk" "$RUNNER_TEMP/bin" "$RUNNER_TEMP/ws/sub"
-          (cd "$RUNNER_TEMP/pk" && npm pack @carrick-tools/cli-win32-x64@0.3.191 && tar xzf *.tgz -C "$RUNNER_TEMP/bin")
+          (cd "$RUNNER_TEMP/pk" && npm pack @carrick-tools/cli-win32-x64@0.3.191 >/dev/null)
+          (cd "$RUNNER_TEMP/bin" && tar xzf ../pk/*.tgz)
           echo 'export function f() {}' > "$RUNNER_TEMP/ws/sub/x.ts"
           cd "$RUNNER_TEMP/ws"
           "$RUNNER_TEMP/bin/package/bin/carrick.exe" check 'sub/x.ts' --json --workspace . || true
