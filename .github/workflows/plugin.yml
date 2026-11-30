@@ -233,7 +233,7 @@ jobs:
       # post-read and post-edit hooks pass the path as `path.relative` built it).
       # Prints; asserts nothing.
       - name: What check answers for a backslash path
-        if: matrix.name == 'Windows'
+        if: always() && matrix.name == 'Windows'
         continue-on-error: true
         run: |
           set -x
