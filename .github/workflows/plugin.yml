@@ -192,6 +192,58 @@ jobs:
   # would otherwise surface after the version is already public.
   #
   # Keep the `vsce package` command the same as the one in release.yml.
+  # The hooks' fact lines for a file in a subfolder, on Linux and on Windows
+  # (carrick#5218). Rows hold forward-slash paths and a checkout-relative path
+  # takes the host's separator, so only a Windows run can show a mismatch. Small
+  # on purpose: one test file, no build, no sidecar; the full suite stays on the
+  # Linux `plugin` job.
+  hook-paths:
+    name: Hook paths (${{ matrix.name }})
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            runner: ubuntu-latest
+          - name: Windows
+            runner: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Install
+        working-directory: npm/carrick
+        run: npm install --ignore-scripts --no-audit --no-fund
+
+      - name: Fact lines for a file in a subfolder
+        working-directory: npm/carrick
+        run: node --test --import=./test/no-update-check.mjs test/facts-subfolder.test.ts
+
+      # Measures what the binary's `check` answers for a backslash path (the
+      # post-read and post-edit hooks pass the path as `path.relative` built it).
+      # Prints; asserts nothing.
+      - name: What check answers for a backslash path
+        if: matrix.name == 'Windows'
+        continue-on-error: true
+        run: |
+          set -x
+          mkdir -p "$RUNNER_TEMP/pk" "$RUNNER_TEMP/bin" "$RUNNER_TEMP/ws/sub"
+          (cd "$RUNNER_TEMP/pk" && npm pack @carrick-tools/cli-win32-x64@0.3.191 && tar xzf *.tgz -C "$RUNNER_TEMP/bin")
+          echo 'export function f() {}' > "$RUNNER_TEMP/ws/sub/x.ts"
+          cd "$RUNNER_TEMP/ws"
+          "$RUNNER_TEMP/bin/package/bin/carrick.exe" check 'sub/x.ts' --json --workspace . || true
+          "$RUNNER_TEMP/bin/package/bin/carrick.exe" check 'sub\x.ts' --json --workspace . || true
+
   vsix:
     name: Extension package
     needs: changes
