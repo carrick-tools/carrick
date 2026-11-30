@@ -996,13 +996,13 @@ for (const stale of ["stale_build", "stale_main_inputs"]) {
   });
 }
 
-test("T2 F1: a worktree slot begun by an edit starts with that edit's files; one begun by a read, and a main start, get none", async () => {
+test("T2 F1: a worktree slot begun by an edit starts with that edit's files; one begun by a read gets none; a main start begun by an edit gets that edit's files too (#5052)", async () => {
   const w = slotWorld("");
   try {
     await w.daemon.handle(w.req(w.twin));
     await w.daemon.handle(w.req(w.main));
     await settle();
-    assert.deepEqual(w.options, [{ edited: [w.twin] }, undefined]);
+    assert.deepEqual(w.options, [{ edited: [w.twin] }, { edited: [w.main] }]);
     w.clock.now += WORKTREE_IDLE_MS;
     await w.daemon.tick();
     await w.daemon.handle({ ...w.req(w.twin), kind: "read" });
