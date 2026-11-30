@@ -1,5 +1,5 @@
 // Runs inside the extension host (see run.ts), on a workspace whose status
-// answer names two services: the status bar item names the workspace, and
+// answer names three services: the status bar item names the workspace, and
 // opening a file does not turn it into that file's service. carrick#911.
 
 import * as assert from "node:assert";
@@ -37,7 +37,7 @@ export async function run(): Promise<void> {
   const shown = await until("the status bar item", () => api.status() ?? undefined);
   const named = await until("the workspace's services", () => {
     const now = api.status();
-    return now && /^\$\(link\) 2 services 6a1b2c3$/.test(now.text) ? now : undefined;
+    return now && /^\$\(link\) 3 services$/.test(now.text) ? now : undefined;
   });
   assert.ok(shown.text.length > 0);
 
@@ -49,7 +49,7 @@ export async function run(): Promise<void> {
   });
   assert.equal(withBoundary.text, named.text, "a check changed the text");
   assert.match(withBoundary.tooltip, /user-service 6a1b2c3/);
-  assert.match(withBoundary.tooltip, /order-service 6a1b2c3/);
+  assert.match(withBoundary.tooltip, /order-service 9988776/);
 
   // 3. Opening a file in the other service leaves the text as it was.
   const other = await vscode.workspace.openTextDocument(

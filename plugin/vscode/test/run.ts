@@ -35,7 +35,7 @@ const runs: Run[] = [
   {
     suite: "suite-status.js",
     fixture: "check-mismatch.json",
-    env: { CARRICK_FAKE_REBASE: "1", CARRICK_FAKE_STATUS_FIXTURE: path.join(fixtures, "status-two-services.json") },
+    env: { CARRICK_FAKE_REBASE: "1", CARRICK_FAKE_STATUS_FIXTURE: path.join(fixtures, "status-workspace.json") },
   },
 ];
 

@@ -246,7 +246,7 @@ type BoundaryNotice = {
 test("the workspace's services are sent once at initialize, and a check sends only its own (carrick#911)", async (t) => {
   const workspace = makeWorkspace();
   const client = new LspClient({
-    env: fakeEnv({ CARRICK_FAKE_STATUS_FIXTURE: fixturePath("status-two-services.json") }),
+    env: fakeEnv({ CARRICK_FAKE_STATUS_FIXTURE: fixturePath("status-workspace.json") }),
   });
   t.after(() => {
     client.stop();
@@ -259,7 +259,7 @@ test("the workspace's services are sent once at initialize, and a check sends on
   const first = boundaries()[0]?.params as BoundaryNotice;
   assert.deepEqual(
     first.services.map((one) => one.service),
-    ["user-service", "order-service"],
+    ["user-service", "user-admin", "order-service"],
   );
   assert.equal(first.services[0]?.indexCommit, "6a1b2c3d4e5f60718293a4b5c6d7e8f900112233");
 
