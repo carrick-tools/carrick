@@ -39,14 +39,15 @@ import {
 let client: LanguageClient | undefined;
 let status: vscode.StatusBarItem | undefined;
 
-/** One service as the server reports it: the same shape at start-up and after a check. */
+/** One service's boundary: what `carrick/boundary` carries after a check. */
 type BoundaryEntry = {
   service: string | null;
   indexCommit: string | null;
   lines: string[];
 };
 
-type BoundaryNotice = { services: BoundaryEntry[] };
+/** The workspace's services at start-up (`carrick/workspace`): no lines yet. */
+type WorkspaceNotice = { services: Array<{ service: string | null; indexCommit: string | null }> };
 
 /** Most services named in the tooltip; the rest are counted. */
 const TOOLTIP_SERVICES = 20;
@@ -63,17 +64,22 @@ function short(commit: string | null): string {
   return commit ? commit.slice(0, 7) : "";
 }
 
+/** A check spoke about one service: its entry is replaced, and it is the last checked. */
+function takeCheck(entry: BoundaryEntry): void {
+  const name = nameOf(entry);
+  known.set(name, { ...entry, lines: entry.lines ?? [] });
+  lastChecked = name;
+}
+
 /**
- * A notice replaces the entries it names. Lines mean a check: that service is
- * the last checked. An entry with no lines is the start-up list, which can land
- * after a first check's, so it keeps the lines already held for that service.
+ * The start-up list. It can land after a first check's notification, so a
+ * service already held keeps its lines. An older server never sends it, and
+ * the map then fills one check at a time.
  */
-function takeNotice(notice: BoundaryNotice): void {
-  for (const entry of notice.services) {
-    const name = nameOf(entry);
-    const held = known.get(name);
-    known.set(name, entry.lines.length || !held ? entry : { ...entry, lines: held.lines });
-    if (entry.lines.length) lastChecked = name;
+function takeWorkspace(notice: WorkspaceNotice): void {
+  for (const one of notice.services ?? []) {
+    const name = nameOf({ ...one, lines: [] });
+    known.set(name, { ...one, lines: known.get(name)?.lines ?? [] });
   }
 }
 
@@ -210,11 +216,16 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi {
   context.subscriptions.push({ dispose: () => void client?.stop() });
 
   void client.start().then(() => {
-    const listener = client?.onNotification("carrick/boundary", (notice: BoundaryNotice) => {
-      takeNotice(notice);
+    const listener = client?.onNotification("carrick/boundary", (entry: BoundaryEntry) => {
+      takeCheck(entry);
       renderStatus();
     });
     if (listener) context.subscriptions.push(listener);
+    const workspace = client?.onNotification("carrick/workspace", (notice: WorkspaceNotice) => {
+      takeWorkspace(notice);
+      renderStatus();
+    });
+    if (workspace) context.subscriptions.push(workspace);
   });
 
   // A setting changed is forwarded straight through, so a surface turned off

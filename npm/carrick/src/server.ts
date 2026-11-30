@@ -270,11 +270,11 @@ async function checkAndPublish(absFile: string): Promise<void> {
  * The boundary, for a client that has somewhere workspace-shaped to put it.
  *
  * carrick#879 moved it off the per-file Problems list for those clients, and
- * this is where it moved TO: a `carrick/boundary` notification carrying a list
- * of services, which the VS Code extension keeps by service and renders as one
- * status bar item. After a check the list holds just the service that check was
- * about, with the lines the diagnostic used to carry, and the client replaces
- * that one entry (carrick#911). A client that declared no such surface gets the
+ * this is where it moved TO: one notification per check carrying the same lines
+ * the diagnostic used to, which the VS Code extension keeps by service and
+ * renders as one status bar item (carrick#911). Its shape does not change: the
+ * extension and this package are installed separately, so an older extension
+ * must keep reading it. A client that declared no such surface gets the
  * Information diagnostic instead and this notification as well, which costs it
  * nothing: an unknown notification is ignored by definition.
  */
@@ -285,13 +285,9 @@ function publishBoundary(result: CheckResult): void {
   send({
     method: "carrick/boundary",
     params: {
-      services: [
-        {
-          service: result.service ?? null,
-          indexCommit: result.index_commit ?? null,
-          lines,
-        },
-      ],
+      service: result.service ?? null,
+      indexCommit: result.index_commit ?? null,
+      lines,
     },
   });
 }
@@ -301,8 +297,10 @@ function publishBoundary(result: CheckResult): void {
  * owns a boundary surface: the status bar names the workspace from the first
  * moment and not the last file's service (carrick#911). Asked of
  * `carrick status --json`, the command that answers for a workspace, and sent
- * once in the same notification a check uses, with no lines: a service's
- * boundary sentences arrive with its first check. A status call that fails or
+ * once as `carrick/workspace`: a notification of its own, so an extension that
+ * predates it ignores it and keeps reading the per-check one unchanged. It
+ * carries no lines: a service's boundary sentences arrive with its first
+ * check. A status call that fails or
  * is refused sends nothing, and the per-check notifications are then all there
  * is, as before.
  */
@@ -317,12 +315,11 @@ async function publishWorkspaceBoundary(): Promise<void> {
   }
   log(`workspace status ${result.services.length} service(s) in ${Date.now() - started}ms`);
   send({
-    method: "carrick/boundary",
+    method: "carrick/workspace",
     params: {
       services: result.services.map((one) => ({
         service: one.service,
         indexCommit: one.index_commit,
-        lines: [],
       })),
     },
   });

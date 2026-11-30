@@ -234,14 +234,12 @@ test("a client with its own boundary surface gets no per-file row, and the notif
 
   // Moved, not dropped: the same lines, on the workspace surface.
   const moved = client.notifications.find((one) => one.method === "carrick/boundary");
-  const params = (moved?.params as { services: Array<{ service: string; lines: string[] }> }).services[0];
-  assert.equal(params?.service, "user-service");
-  assert.match(params?.lines[0] ?? "", /A local index holds what the deterministic passes state/);
+  const params = moved?.params as { service: string; lines: string[] };
+  assert.equal(params.service, "user-service");
+  assert.match(params.lines[0] ?? "", /A local index holds what the deterministic passes state/);
 });
 
-type BoundaryNotice = {
-  services: Array<{ service: string | null; indexCommit: string | null; lines: string[] }>;
-};
+type WorkspaceNotice = { services: Array<{ service: string | null; indexCommit: string | null }> };
 
 test("the workspace's services are sent once at initialize, and a check sends only its own (carrick#911)", async (t) => {
   const workspace = makeWorkspace();
@@ -255,21 +253,23 @@ test("the workspace's services are sent once at initialize, and a check sends on
 
   await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
   const boundaries = () => client.notifications.filter((one) => one.method === "carrick/boundary");
-  await client.waitFor(() => boundaries().length >= 1, "the workspace notification");
-  const first = boundaries()[0]?.params as BoundaryNotice;
+  const workspaces = () => client.notifications.filter((one) => one.method === "carrick/workspace");
+  await client.waitFor(() => workspaces().length >= 1, "the workspace notification");
+  const first = workspaces()[0]?.params as WorkspaceNotice;
   assert.deepEqual(
     first.services.map((one) => one.service),
     ["user-service", "user-admin", "order-service"],
   );
   assert.equal(first.services[0]?.indexCommit, "6a1b2c3d4e5f60718293a4b5c6d7e8f900112233");
 
-  // A check after it names one service: the same shape, one entry.
+  // A check after it names its one service in the shape an older extension
+  // already reads: the two are installed separately.
   client.open(workspace.file);
-  await client.waitFor(() => boundaries().length >= 2, "the per-check notification");
-  const second = boundaries()[1]?.params as BoundaryNotice;
-  assert.equal(second.services.length, 1);
-  assert.equal(second.services[0]?.service, "user-service");
-  assert.match(second.services[0]?.lines[0] ?? "", /A local index holds what the deterministic passes state/);
+  await client.waitFor(() => boundaries().length >= 1, "the per-check notification");
+  const second = boundaries()[0]?.params as { service: string; indexCommit: string | null; lines: string[] };
+  assert.equal(second.service, "user-service");
+  assert.match(second.lines[0] ?? "", /A local index holds what the deterministic passes state/);
+  assert.equal(workspaces().length, 1, "the workspace list is sent once");
 });
 
 test("a failing status sends no workspace notification and the server keeps answering (carrick#911)", async (t) => {
@@ -284,7 +284,7 @@ test("a failing status sends no workspace notification and the server keeps answ
 
   await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
   await client.waitFor(() => client.stderr.includes("no workspace status"), "the status call to fail");
-  assert.equal(client.notifications.some((one) => one.method === "carrick/boundary"), false);
+  assert.equal(client.notifications.some((one) => one.method === "carrick/workspace"), false);
   client.open(workspace.file);
   await client.waitFor(
     () => client.notifications.some((one) => one.method === "carrick/boundary"),
