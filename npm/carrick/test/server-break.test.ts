@@ -116,6 +116,8 @@ test("a save the engine answers with a break shows it as an Error on the route, 
     ["edit", undefined, true],
   ]);
 
+  // The notice is sent just after the rows: wait for it rather than read a race.
+  await client.waitFor(() => client.notifications.some((n) => n.method === "carrick/boundary" && (n.params as { breakOnSave?: unknown }).breakOnSave), "the save's notice");
   const notices = client.notifications.filter((n) => n.method === "carrick/boundary").map((n) => n.params as { service: string; breakOnSave?: { line: string } });
   const notice = notices.find((n) => n.breakOnSave !== undefined);
   assert.equal(notice?.service, "user-service", "the existing fields, as a check sends them");
