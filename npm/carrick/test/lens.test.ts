@@ -8,6 +8,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { SHOW_COUNTERPARTS, toCodeLenses } from "../src/lens.ts";
+import { MAX_PER_FILE } from "../src/diagnostics.ts";
 import { DEFAULT_SURFACES } from "../src/surfaces.ts";
 import type { CheckItem, CheckResult } from "../src/contract.ts";
 import { fixture } from "./helpers.ts";
@@ -193,4 +194,52 @@ test("carrick.callersLens off removes these lenses and leaves the row lenses", (
   assert.equal(toCodeLenses(withRow, { exists }).length, 4);
   const off = toCodeLenses(withRow, { exists, surfaces: { ...DEFAULT_SURFACES, callersLens: false } });
   assert.deepEqual(off.map((lens) => lens.command?.title), ["1 consumer"]);
+});
+
+// carrick#878 noise budget: at most MAX_PER_FILE lenses from `uses` in a file.
+function manyFunctions(count: number): CheckResult {
+  const base = crossService();
+  const functions = Array.from({ length: count }, (_, index) => {
+    // The later the line, the more other-service callers, so line order and
+    // weight order disagree and the cap has to pick by weight.
+    const others = 1 + Math.floor(index / 2);
+    return {
+      name: `fn${index}`,
+      line: 100 + index,
+      callers_total: others,
+      callers: Array.from({ length: others }, (_, n) => ({
+        service: `svc-${n}`,
+        file: "x/y.ts",
+        line: n + 1,
+        function: "f",
+      })),
+    };
+  });
+  return { ...base, uses: { functions, types: [] } };
+}
+
+test("the callers lens keeps the ten with the most other-service callers, ties by line", () => {
+  const lenses = toCodeLenses(manyFunctions(30), { exists });
+  assert.equal(lenses.length, MAX_PER_FILE);
+  const lines = lenses.map((lens) => lens.range.start.line + 1);
+  // fn29..fn20 weigh 15,15,14,14,...,11,11 (index/2 + 1): ten of them, heaviest first, ties by line.
+  assert.deepEqual(lines, [128, 129, 126, 127, 124, 125, 122, 123, 120, 121]);
+});
+
+test("under the cap every callers lens is kept", () => {
+  assert.equal(toCodeLenses(manyFunctions(10), { exists }).length, 10);
+});
+
+test("callers lens range spans the line like the row lenses", () => {
+  const result = manyFunctions(1);
+  const lenses = toCodeLenses(result, {
+    exists: () => true,
+    root: "/private/workspace",
+    file: "/private/workspace/x.ts",
+    lineText: () => "  export function fn0() {}  ",
+  });
+  assert.deepEqual(lenses[0]?.range, {
+    start: { line: 99, character: 2 },
+    end: { line: 99, character: 26 },
+  });
 });

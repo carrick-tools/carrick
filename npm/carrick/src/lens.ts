@@ -33,7 +33,13 @@ import {
   type UseCaller,
 } from "./contract.ts";
 import { boundaryFor } from "./render.ts";
-import { isMismatch, lineSpan, rangeAt, resolveCounterpart, type LineText } from "./diagnostics.ts";
+import {
+  isMismatch,
+  lineSpan,
+  MAX_PER_FILE,
+  resolveCounterpart,
+  type LineText,
+} from "./diagnostics.ts";
 import { DEFAULT_SURFACES, type Surfaces } from "./surfaces.ts";
 
 /** The command a client invokes when a lens is clicked. */
@@ -46,7 +52,7 @@ export type LensCommand = {
 };
 
 export type CodeLens = {
-  range: ReturnType<typeof rangeAt>;
+  range: ReturnType<typeof lineSpan>;
   command?: LensCommand;
 };
 
@@ -110,19 +116,26 @@ function otherServices(services: string[]): string {
  * service depends on. It is the answer the hook renders from, so nothing is
  * re-derived here. Same-service callers are left to the editor's own
  * references, and a lens that would say zero is never built.
+ *
+ * At most `MAX_PER_FILE` of them (the diagnostics budget, carrick#878): a file
+ * that more than that depend on keeps the ones with the most other-service
+ * callers, ties by line, so the lens a person would act on first survives.
  */
 function usesLenses(
   result: CheckResult,
   boundary: string[],
-  exists: LensOptions["exists"],
+  options: LensOptions,
 ): CodeLens[] {
   const uses = result.uses;
   if (!uses) return [];
-  const lenses: CodeLens[] = [];
+  const { exists, root } = options;
+  const span = (line: number) =>
+    lineSpan(options.file ?? "", line, undefined, options.file ? options.lineText : undefined);
+  const lenses: Array<{ weight: number; line: number; lens: CodeLens }> = [];
   const site = (role: string, service: string, file: string, line: number) => ({
     role,
     service,
-    path: resolveCounterpart({ role, file, repo: result.repo }, exists),
+    path: resolveCounterpart({ role, file, repo: result.repo }, exists, root),
     line: line || null,
   });
   for (const fn of uses.functions ?? []) {
@@ -141,8 +154,9 @@ function usesLenses(
       boundary,
     };
     lenses.push({
-      range: rangeAt(fn.line, 1),
-      command: { title, command: SHOW_COUNTERPARTS, arguments: [list] },
+      weight: others.length,
+      line: fn.line,
+      lens: { range: span(fn.line), command: { title, command: SHOW_COUNTERPARTS, arguments: [list] } },
     });
   }
   for (const type of uses.types ?? []) {
@@ -155,15 +169,22 @@ function usesLenses(
       boundary,
     };
     lenses.push({
-      range: rangeAt(type.line, 1),
-      command: {
-        title: `${count(others.length, "operation")} in ${otherServices(others.map((o) => o.service))}`,
-        command: SHOW_COUNTERPARTS,
-        arguments: [list],
+      weight: others.length,
+      line: type.line,
+      lens: {
+        range: span(type.line),
+        command: {
+          title: `${count(others.length, "operation")} in ${otherServices(others.map((o) => o.service))}`,
+          command: SHOW_COUNTERPARTS,
+          arguments: [list],
+        },
       },
     });
   }
-  return lenses;
+  return lenses
+    .sort((a, b) => b.weight - a.weight || a.line - b.line)
+    .slice(0, MAX_PER_FILE)
+    .map((one) => one.lens);
 }
 
 /**
@@ -220,6 +241,6 @@ export function toCodeLenses(
       },
     });
   }
-  if (surfaces.callersLens) lenses.push(...usesLenses(result, boundary, exists));
+  if (surfaces.callersLens) lenses.push(...usesLenses(result, boundary, options));
   return lenses;
 }
