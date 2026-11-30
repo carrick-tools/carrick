@@ -5,8 +5,19 @@
 // missing one or an unreadable one is null, and the rule asking says nothing.
 
 import fs from "node:fs";
+import path from "node:path";
 import { scanSource } from "./match.ts";
 import type { Scan } from "./match.ts";
+
+/**
+ * `from` to `to` as the fact file's rows write a file: relative to the checkout,
+ * with forward slashes. `path.relative` uses the host's separator (`tools\x.cjs`
+ * on Windows) and rows are matched by exact string, so every lookup of a row by
+ * file takes its path from here (carrick#5218).
+ */
+export function rowPath(from: string, to: string): string {
+  return path.relative(from, to).split(path.sep).join("/");
+}
 
 /** A file larger than this gets no fact lines (and is not read). */
 export const MAX_FACT_FILE_BYTES = 512 * 1024;

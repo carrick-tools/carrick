@@ -25,7 +25,7 @@ import type { CallSpan, Range } from "./match.ts";
 import { factsEnabled } from "./enabled.ts";
 import { FACTS_STALE_MS, openFacts } from "./store.ts";
 import type { ChainRow, ContractGroup, ContractRow, FactRow, FactStore, LocalRepo } from "./store.ts";
-import { fileMemo, isJsx, SCANNED } from "./files.ts";
+import { fileMemo, isJsx, rowPath, SCANNED } from "./files.ts";
 import { commitsOf, indexedCommit, localCheckouts, MAX_PLACE_DIFFS, peersProven, placedAt } from "./peers.ts";
 import type { PeerContext, PeerStop } from "./peers.ts";
 import { holdsWord, sameNameLines } from "./rules/same-name.ts";
@@ -172,7 +172,7 @@ export function locate(file: string, repos: readonly LocalRepo[]): { repo: strin
   if (top !== null) {
     const main = mainCheckoutOf(top);
     const found = main === null ? [] : repos.filter((entry) => real(entry.path) === real(main));
-    return found.length === 1 ? { repo: found[0]!.repo, rel: path.relative(top, real(file)), top } : null;
+    return found.length === 1 ? { repo: found[0]!.repo, rel: rowPath(top, real(file)), top } : null;
   }
   let best: LocalRepo | null = null;
   // Two repos on one checkout (a fact file built before `matchRepos` refused them): neither.
@@ -185,7 +185,7 @@ export function locate(file: string, repos: readonly LocalRepo[]): { repo: strin
     if (base.length > length) [best, tied] = [entry, false];
     else if (base.length === length) tied = true;
   }
-  return best && !tied ? { repo: best.repo, rel: path.relative(real(best.path), abs), top: real(best.path) } : null;
+  return best && !tied ? { repo: best.repo, rel: rowPath(real(best.path), abs), top: real(best.path) } : null;
 }
 
 /** An HTTP row's method, lower case (`POST /orders` -> `post`); null for other protocols. */

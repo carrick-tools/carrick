@@ -186,6 +186,43 @@ jobs:
           node npm/carrick/scripts/verdict-probe.mjs \
             --sidecar "$RUNNER_TEMP/probe/node_modules/carrick/sidecar"
 
+  # The hooks' fact lines for a file in a subfolder, on Linux and on Windows
+  # (carrick#5218). Rows hold forward-slash paths and a checkout-relative path
+  # takes the host's separator, so only a Windows run can show a mismatch. Small
+  # on purpose: one test file, no build, no sidecar; the full suite stays on the
+  # Linux `plugin` job.
+  hook-paths:
+    name: Hook paths (${{ matrix.name }})
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            runner: ubuntu-latest
+          - name: Windows
+            runner: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Install
+        working-directory: npm/carrick
+        run: npm install --ignore-scripts --no-audit --no-fund
+
+      - name: Fact lines for a file in a subfolder
+        working-directory: npm/carrick
+        run: node --test --import=./test/no-update-check.mjs test/facts-subfolder.test.ts
+
   # What `release.yml` attaches to the release and publishes to Open VSX, built
   # on the pull request. Nothing else runs `vsce package` before a tag is cut,
   # and the version there comes from release-please, so a packaging failure
