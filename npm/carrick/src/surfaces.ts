@@ -34,6 +34,11 @@ export type Surfaces = {
   /** Render code lenses on the rows the index knows something about. */
   codeLens: boolean;
   /**
+   * A lens naming a function's or type's users in OTHER services, read from the
+   * `uses` the check answer carries. On top of `codeLens`: that off is off here.
+   */
+  callersLens: boolean;
+  /**
    * The client shows the boundary somewhere that is not the Problems list, so
    * the per-file Information diagnostic is not published to it. False for a
    * client that says nothing, which keeps the fallback.
@@ -46,6 +51,7 @@ export const DEFAULT_SURFACES: Surfaces = {
   definition: true,
   boundary: true,
   codeLens: true,
+  callersLens: true,
   boundarySurface: false,
 };
 
@@ -85,6 +91,7 @@ export function readSurfaces(params: unknown, current: Surfaces = DEFAULT_SURFAC
     definition: read("definition"),
     boundary: read("boundary"),
     codeLens: read("codeLens"),
+    callersLens: read("callersLens"),
     boundarySurface: read("boundarySurface"),
   };
 }

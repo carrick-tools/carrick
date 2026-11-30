@@ -61,6 +61,7 @@ function surfaces(): Record<string, boolean> {
     definition: settings.get<boolean>("definition") ?? true,
     boundary: settings.get<boolean>("boundary") ?? true,
     codeLens: settings.get<boolean>("codeLens") ?? true,
+    callersLens: settings.get<boolean>("callersLens") ?? true,
     boundarySurface: true,
   };
 }

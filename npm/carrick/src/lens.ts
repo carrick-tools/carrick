@@ -30,6 +30,7 @@ import {
   type CheckItem,
   type CheckResult,
   type Counterpart,
+  type UseCaller,
 } from "./contract.ts";
 import { boundaryFor } from "./render.ts";
 import { isMismatch, lineSpan, rangeAt, resolveCounterpart, type LineText } from "./diagnostics.ts";
@@ -96,6 +97,75 @@ function operationOf(item: CheckItem): string {
   return [item.method, item.path].filter(Boolean).join(" ") || item.kind;
 }
 
+function count(total: number, noun: string): string {
+  return `${total} ${noun}${total === 1 ? "" : "s"}`;
+}
+
+function otherServices(services: string[]): string {
+  return count(new Set(services).size, "other service");
+}
+
+/**
+ * The lenses the `uses` block earns: a function or a type that code in ANOTHER
+ * service depends on. It is the answer the hook renders from, so nothing is
+ * re-derived here. Same-service callers are left to the editor's own
+ * references, and a lens that would say zero is never built.
+ */
+function usesLenses(
+  result: CheckResult,
+  boundary: string[],
+  exists: LensOptions["exists"],
+): CodeLens[] {
+  const uses = result.uses;
+  if (!uses) return [];
+  const lenses: CodeLens[] = [];
+  const site = (role: string, service: string, file: string, line: number) => ({
+    role,
+    service,
+    path: resolveCounterpart({ role, file, repo: result.repo }, exists),
+    line: line || null,
+  });
+  for (const fn of uses.functions ?? []) {
+    if (!fn.line) continue;
+    const others: UseCaller[] = (fn.callers ?? []).filter((caller) => caller.service !== result.service);
+    if (others.length === 0) continue;
+    // `callers` lists at most 20, so a longer total may hide more other-service
+    // callers: the count is then a floor.
+    const clipped = (fn.callers ?? []).length < fn.callers_total;
+    const title = clipped
+      ? `at least ${count(others.length, "caller")} in other services`
+      : `${count(others.length, "caller")} in ${otherServices(others.map((c) => c.service))}`;
+    const list: CounterpartList = {
+      operation: fn.name,
+      sites: others.map((c) => site("caller", c.service, c.file, c.line)),
+      boundary,
+    };
+    lenses.push({
+      range: rangeAt(fn.line, 1),
+      command: { title, command: SHOW_COUNTERPARTS, arguments: [list] },
+    });
+  }
+  for (const type of uses.types ?? []) {
+    if (!type.line) continue;
+    const others = (type.operations ?? []).filter((operation) => operation.service !== result.service);
+    if (others.length === 0) continue;
+    const list: CounterpartList = {
+      operation: type.symbol,
+      sites: others.map((o) => site(o.kind, o.service, o.file, o.line)),
+      boundary,
+    };
+    lenses.push({
+      range: rangeAt(type.line, 1),
+      command: {
+        title: `${count(others.length, "operation")} in ${otherServices(others.map((o) => o.service))}`,
+        command: SHOW_COUNTERPARTS,
+        arguments: [list],
+      },
+    });
+  }
+  return lenses;
+}
+
 /**
  * One lens per row that the index knows something actionable about.
  *
@@ -150,5 +220,6 @@ export function toCodeLenses(
       },
     });
   }
+  if (surfaces.callersLens) lenses.push(...usesLenses(result, boundary, exists));
   return lenses;
 }

@@ -1,0 +1,87 @@
+{
+  "schema": "carrick.check/0",
+  "file": "lib/catalog.ts",
+  "repo": "/workspace",
+  "service": "catalog-svc",
+  "index_commit": "abc1234def5678901234567890abcdef12345678",
+  "indexed_at": "2026-10-09T09:00:00Z",
+  "scanner_version": "0.3.191",
+  "changed_since_index": 0,
+  "stale": false,
+  "deleted": false,
+  "items": [],
+  "uses": {
+    "functions": [
+      {
+        "name": "readWidget",
+        "line": 12,
+        "callers_total": 3,
+        "callers": [
+          { "service": "catalog-svc", "file": "lib/local.ts", "line": 4, "function": "same" },
+          { "service": "billing-svc", "file": "billing/src/pay.ts", "line": 20, "function": "charge" },
+          { "service": "web-svc", "file": "web/src/page.ts", "line": 9, "function": "<module>" }
+        ]
+      },
+      {
+        "name": "sameOnly",
+        "line": 30,
+        "callers_total": 1,
+        "callers": [
+          { "service": "catalog-svc", "file": "lib/local.ts", "line": 8, "function": "same" }
+        ]
+      },
+      {
+        "name": "clipped",
+        "line": 40,
+        "callers_total": 25,
+        "callers": [
+          { "service": "billing-svc", "file": "billing/src/pay.ts", "line": 31, "function": "charge" }
+        ]
+      }
+    ],
+    "types": [
+      {
+        "symbol": "Widget",
+        "line": 3,
+        "operations": [
+          {
+            "kind": "call",
+            "direction": "response",
+            "service": "web-svc",
+            "method": "GET",
+            "path": "/api/widgets/:id",
+            "file": "web/src/page.ts",
+            "line": 9,
+            "counterparts": []
+          },
+          {
+            "kind": "route",
+            "direction": "response",
+            "service": "catalog-svc",
+            "method": "GET",
+            "path": "/api/widgets/:id",
+            "file": "lib/routes.ts",
+            "line": 5,
+            "counterparts": []
+          }
+        ]
+      },
+      {
+        "symbol": "Local",
+        "line": 50,
+        "operations": [
+          {
+            "kind": "route",
+            "direction": "request",
+            "service": "catalog-svc",
+            "method": "POST",
+            "path": "/api/local",
+            "file": "lib/routes.ts",
+            "line": 7,
+            "counterparts": []
+          }
+        ]
+      }
+    ]
+  }
+}

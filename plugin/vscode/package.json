@@ -51,6 +51,11 @@
           "type": "boolean",
           "default": true,
           "description": "Show a lens above a route or call the index holds a counterpart or a mismatch for. Rows it knows nothing about get no lens."
+        },
+        "carrick.callersLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a lens above a function or type that code in another service uses, naming how many callers or operations there are. Functions used only inside their own service get no lens. Needs carrick.codeLens on."
         }
       }
     }

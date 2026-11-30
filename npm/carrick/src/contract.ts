@@ -235,6 +235,62 @@ export type CheckResult = {
    * other files (carrick#2067). Printed as it stands. Absent from an older CLI.
    */
   uses_lines?: string[];
+  /**
+   * The structured form of `uses_lines`: what other files use from this one
+   * (`Uses` in `src/local_mode/contract.rs`). Absent from an older CLI.
+   */
+  uses?: Uses;
+};
+
+/** What other files use from the queried one (`Uses` in contract.rs). */
+export type Uses = {
+  functions: FunctionUse[];
+  types: TypeUse[];
+};
+
+/** A function the file declares and its callers in other files (`FunctionUse`). */
+export type FunctionUse = {
+  /** `Class.member` where a call site qualifies it, the bare name otherwise. */
+  name: string;
+  /** Where it starts; zero when the scan recorded no line. */
+  line: number;
+  /** Every distinct caller; `callers` lists at most 20 of them. */
+  callers_total: number;
+  callers: UseCaller[];
+};
+
+/** One call site, relative to the same repo as the queried file (`Caller`). */
+export type UseCaller = {
+  service: string;
+  file: string;
+  line: number;
+  /** The calling function, or `<module>` for a call at the top of a file. */
+  function: string;
+  line_note?: string;
+};
+
+/** A type the file declares and the operations that read it (`TypeUse`). */
+export type TypeUse = {
+  symbol: string;
+  line: number;
+  /** What the declaration is where it is not a type; absent for a type. */
+  kind?: string;
+  operations: TypeOperation[];
+};
+
+/** One route or call whose request or response type is the type (`TypeOperation`). */
+export type TypeOperation = {
+  /** `route` or `call`. */
+  kind: string;
+  /** `request` or `response`. */
+  direction: string;
+  service: string;
+  method: string;
+  path: string;
+  file: string;
+  line: number;
+  line_note?: string;
+  counterparts: Counterpart[];
 };
 
 /** What the type check did: `type_check` on a check answer and on a status answer. */
@@ -693,6 +749,10 @@ function checkResultOf(parsed: unknown): CheckResult | null {
       (line): line is string => typeof line === "string",
     );
     if (lines.length) result.uses_lines = lines;
+  }
+  const uses = parsed["uses"];
+  if (isRecord(uses) && Array.isArray(uses["functions"]) && Array.isArray(uses["types"])) {
+    result.uses = uses as unknown as Uses;
   }
   const recheck = parsed["recheck"];
   if (isRecord(recheck) && typeof recheck["ran"] === "string") {
