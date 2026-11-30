@@ -32,7 +32,7 @@ import {
   type Counterpart,
 } from "./contract.ts";
 import { boundaryFor } from "./render.ts";
-import { isMismatch, rangeAt, resolveCounterpart } from "./diagnostics.ts";
+import { isMismatch, lineSpan, resolveCounterpart, type LineText } from "./diagnostics.ts";
 import { DEFAULT_SURFACES, type Surfaces } from "./surfaces.ts";
 
 /** The command a client invokes when a lens is clicked. */
@@ -69,6 +69,11 @@ export type LensOptions = {
   /** Injectable for tests. */
   exists?: (target: string) => boolean;
   surfaces?: Surfaces;
+  /** The client's workspace root; counterpart paths come back in its spelling (carrick#925). */
+  root?: string;
+  /** The checked file (absolute) and a reader of its text: the lens spans the row's line (carrick#922). */
+  file?: string;
+  lineText?: LineText;
 };
 
 /**
@@ -131,13 +136,13 @@ export function toCodeLenses(
       sites: counterparts.map((counterpart) => ({
         role: counterpart.role,
         service: counterpart.service ?? null,
-        path: resolveCounterpart(counterpart, exists),
+        path: resolveCounterpart(counterpart, exists, options.root),
         line: counterpart.line ?? null,
       })),
       boundary,
     };
     lenses.push({
-      range: rangeAt(item.line, item.col),
+      range: lineSpan(options.file ?? "", item.line, item.col, options.file ? options.lineText : undefined),
       command: {
         title: clauses.join(", "),
         command: SHOW_COUNTERPARTS,

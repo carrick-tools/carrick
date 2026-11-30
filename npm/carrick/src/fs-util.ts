@@ -23,6 +23,20 @@ export function realPath(target: string): string {
   }
 }
 
+/**
+ * `target` in the spelling of `root` when both name the same place on disk
+ * (carrick#925). A client opens a workspace through whatever path it was given
+ * (macOS `/var` for `/private/var`, a symlinked checkout) and matches
+ * published diagnostics by that exact string, so a path the index states
+ * through the resolved spelling would land on no open document. A path that is
+ * not under `root` once both are resolved is returned as given.
+ */
+export function inSpellingOf(target: string, root: string): string {
+  const within = path.relative(realPath(root), realPath(target));
+  if (within.startsWith("..") || path.isAbsolute(within)) return target;
+  return within === "" ? path.resolve(root) : path.join(path.resolve(root), within);
+}
+
 /** A plain object: not null, not an array. */
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

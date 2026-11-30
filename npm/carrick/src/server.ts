@@ -472,7 +472,7 @@ function handle(message: Message): void {
         // The same cached answer every other surface reads (carrick#910): a
         // lens and a jump on one unchanged file cost one CLI call between them.
         const result = await resultFor(file);
-        send({ id, result: result ? toCodeLenses(result, { surfaces }) : [] });
+        send({ id, result: result ? toCodeLenses(result, { surfaces, root, file, lineText: lineTextReader() }) : [] });
       });
       return;
     }
@@ -494,7 +494,7 @@ function handle(message: Message): void {
       }
       void enqueue(async () => {
         const result = await resultFor(file);
-        send({ id, result: result ? definitionsAt(result, position) : [] });
+        send({ id, result: result ? definitionsAt(result, position, { root, lineText: lineTextReader() }) : [] });
       });
       return;
     }
