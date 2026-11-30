@@ -248,6 +248,11 @@ type Slot = {
   edited?: string[];
   /** Started by a guest ask and not yet used by any other (G11): the first an agent's start may evict. */
   guest?: true;
+  /**
+   * The last guest (editor) ask this slot served (G11b). It keeps the engine open (the idle close reads the
+   * later of this and `lastUsed`) but never keeps room from an agent: eviction reads `lastUsed` alone.
+   */
+  guestUsed?: number;
   settle: () => void;
 };
 
@@ -297,6 +302,8 @@ export class HeldDaemon {
   private readonly chains = new Map<string, Promise<unknown>>();
   private programs: Promise<Array<{ init: ServiceInit; dir: string }>> | null = null;
   private lastRequest: number;
+  /** The last guest ask: the idle exit reads the later of this and `lastRequest` (G11b). */
+  private lastGuest = 0;
   private emptySince: number | null = null;
   private closed = false;
   /** Worktree admissions run one at a time, so the cap and the budget are counted before each start, never beside it (T3). */
@@ -330,8 +337,9 @@ export class HeldDaemon {
 
   async handle(request: HeldRequest): Promise<HeldAnswer> {
     const started = performance.now();
-    // A guest ask (an editor's) never keeps the daemon alive: only an agent's asks do (G11).
-    if (request.guest !== true) this.lastRequest = this.now();
+    // A guest ask (an editor's) is use for staying open, recorded apart from an agent's (G11b).
+    if (request.guest === true) this.lastGuest = this.now();
+    else this.lastRequest = this.now();
     let state: HeldState = "none";
     let lines: HeldLine[] = [];
     let steps: Steps = {};
@@ -442,9 +450,10 @@ export class HeldDaemon {
       this.remember(this.slots.get(key(init)), files, request);
       return this.notChecked(init, "cold");
     }
-    // A guest ask is served by a live engine but never makes it look used: idle eviction and idle close read
-    // `lastUsed` (G11). An agent's ask makes a guest's engine its own.
-    if (request.guest !== true) {
+    // A guest's use keeps the engine open but never keeps room from an agent (G11b): it is recorded apart, and
+    // eviction reads only `lastUsed`. An agent's ask makes a guest's engine its own.
+    if (request.guest === true) slot.guestUsed = now;
+    else {
       slot.lastUsed = now;
       delete slot.guest;
     }
@@ -944,7 +953,8 @@ export class HeldDaemon {
       const oversized = rss !== null && rss > ceiling;
       if (oversized) log(`closing ${slot.init.service} for size: ${Math.round(rss)} MB is above ${ceiling} MB (1.5 x ${slot.settledMb ?? "the floor"})`);
       const idleMs = slot.init.checkout === undefined ? ENGINE_IDLE_MS : WORKTREE_IDLE_MS;
-      if (now - slot.lastUsed >= idleMs || oversized) {
+      // Open while anyone uses it: an agent's or a guest's last ask, whichever is later (G11b).
+      if (now - Math.max(slot.lastUsed, slot.guestUsed ?? 0) >= idleMs || oversized) {
         await this.closeSlot(slot, oversized ? "size" : "idle");
       } else if (holdsEntry && rss !== null) {
         this.entry(slot, rss);
@@ -954,7 +964,7 @@ export class HeldDaemon {
 
   wantsExit(): boolean {
     const now = this.now();
-    if (now - this.lastRequest >= DAEMON_IDLE_MS) return true;
+    if (now - Math.max(this.lastRequest, this.lastGuest) >= DAEMON_IDLE_MS) return true;
     return this.holding() === 0 && this.emptySince !== null && now - this.emptySince >= EMPTY_EXIT_MS;
   }
 

@@ -293,8 +293,44 @@ async function services(t: { after: (fn: () => void | Promise<void>) => void }, 
   };
   // The agent's engine for api is live.
   await ready(ask, "api");
-  return { root, home, clock, file, ask, guest, ready };
+  return { root, home, clock, file, ask, guest, ready, daemon };
 }
+
+const MIN = 60_000;
+
+// G11b: a guest's use is use for staying open, never use for keeping room from an agent.
+test("an engine only a guest uses stays open while the guest keeps asking, and closes once it stops", async (t) => {
+  const w = await services(t, 5000);
+  assert.equal((await w.guest("billing")).state, "cold");
+  await w.ready(w.guest, "billing");
+  // 20 minutes of saves every 4 minutes: past the 15-minute idle close, which an agent's time alone would hit.
+  for (let i = 0; i < 5; i += 1) {
+    w.clock.now += 4 * MIN;
+    assert.equal((await w.guest("billing")).state, "ready", `still open after ${(i + 1) * 4} minutes`);
+    await w.daemon.tick();
+  }
+  w.clock.now += 16 * MIN;
+  await w.daemon.tick();
+  assert.equal((await w.guest("billing")).state, "cold", "closed once nobody asked for the idle time");
+});
+
+test("the daemon does not exit while a guest keeps asking", async (t) => {
+  const w = await services(t, 5000);
+  w.clock.now += 25 * MIN;
+  await w.guest("api");
+  w.clock.now += 10 * MIN;
+  assert.equal(w.daemon.wantsExit(), false, "35 minutes since the agent's last ask, 10 since the guest's");
+  w.clock.now += 21 * MIN;
+  assert.equal(w.daemon.wantsExit(), true, "30 minutes since anyone asked");
+});
+
+test("a guest's recent asks on a guest-started engine do not keep it from an agent's start", async (t) => {
+  const w = await services(t, 5000);
+  assert.equal((await w.guest("billing")).state, "cold");
+  await w.ready(w.guest, "billing");
+  assert.equal((await w.guest("billing")).state, "ready", "asked just now by the guest");
+  assert.equal((await w.ask("cart")).state, "cold", "evicted at once for the agent");
+});
 
 test("a guest ask is served by a live engine", async (t) => {
   const w = await services(t, 3000);
@@ -318,7 +354,7 @@ test("an agent's ask in the same place does evict the idle engine (the guest rul
   assert.equal((await w.ask("api")).state, "capped");
 });
 
-test("a guest ask does not make an engine look used: idle eviction still reads the agent's last use", async (t) => {
+test("a guest's ask keeps no room from an agent: eviction reads the agent's last use after the eviction idle time", async (t) => {
   const w = await services(t, 3000);
   w.clock.now += 3 * 60_000;
   assert.equal((await w.guest("api")).state, "ready");
