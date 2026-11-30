@@ -27,7 +27,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { check } from "./cli.ts";
+import { check, status } from "./cli.ts";
 import { resolveChannel, type ChannelChoice } from "./channel.ts";
 import type { CheckResult } from "./contract.ts";
 import { definitionsAt, positionOf } from "./definition.ts";
@@ -270,9 +270,11 @@ async function checkAndPublish(absFile: string): Promise<void> {
  * The boundary, for a client that has somewhere workspace-shaped to put it.
  *
  * carrick#879 moved it off the per-file Problems list for those clients, and
- * this is where it moved TO: one notification per check carrying the same lines
- * the diagnostic used to, which the VS Code extension renders as a status bar
- * item and its tooltip. A client that declared no such surface gets the
+ * this is where it moved TO: a `carrick/boundary` notification carrying a list
+ * of services, which the VS Code extension keeps by service and renders as one
+ * status bar item. After a check the list holds just the service that check was
+ * about, with the lines the diagnostic used to carry, and the client replaces
+ * that one entry (carrick#911). A client that declared no such surface gets the
  * Information diagnostic instead and this notification as well, which costs it
  * nothing: an unknown notification is ignored by definition.
  */
@@ -283,9 +285,45 @@ function publishBoundary(result: CheckResult): void {
   send({
     method: "carrick/boundary",
     params: {
-      service: result.service ?? null,
-      indexCommit: result.index_commit ?? null,
-      lines,
+      services: [
+        {
+          service: result.service ?? null,
+          indexCommit: result.index_commit ?? null,
+          lines,
+        },
+      ],
+    },
+  });
+}
+
+/**
+ * Every service the workspace index holds, at `initialized`, for a client that
+ * owns a boundary surface: the status bar names the workspace from the first
+ * moment and not the last file's service (carrick#911). Asked of
+ * `carrick status --json`, the command that answers for a workspace, and sent
+ * once in the same notification a check uses, with no lines: a service's
+ * boundary sentences arrive with its first check. A status call that fails or
+ * is refused sends nothing, and the per-check notifications are then all there
+ * is, as before.
+ */
+async function publishWorkspaceBoundary(): Promise<void> {
+  if (channel.channel !== "lsp" || !surfaces.boundary || !surfaces.boundarySurface) return;
+  const started = Date.now();
+  const outcome = await status({ cwd: root, workspace: root });
+  const result = outcome.result;
+  if (!result || result.error || !result.services.length) {
+    log("no workspace status for the boundary", outcome.failure ?? result?.error ?? "no services");
+    return;
+  }
+  log(`workspace status ${result.services.length} service(s) in ${Date.now() - started}ms`);
+  send({
+    method: "carrick/boundary",
+    params: {
+      services: result.services.map((one) => ({
+        service: one.service,
+        indexCommit: one.index_commit,
+        lines: [],
+      })),
     },
   });
 }
@@ -415,6 +453,7 @@ function handle(message: Message): void {
       onInitialize(id, params ?? {});
       return;
     case "initialized":
+      void publishWorkspaceBoundary().catch((error) => log("workspace status error", String(error)));
       return;
     case "shutdown":
       send({ id, result: null });

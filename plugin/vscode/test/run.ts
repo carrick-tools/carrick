@@ -25,8 +25,22 @@ function lines(count: number): string {
   return `${body.join("\n")}\n`;
 }
 
+const fixtures = path.join(repo, "npm", "carrick", "test", "fixtures");
+
+/** One launch of VS Code: a suite in `out/test/`, the check answer the fake CLI gives, and any more fake env. */
+type Run = { suite: string; fixture: string; env?: Record<string, string> };
+
+const runs: Run[] = [
+  { suite: "suite.js", fixture: "check-mismatch.json", env: { CARRICK_FAKE_REBASE: "1" } },
+  {
+    suite: "suite-status.js",
+    fixture: "check-mismatch.json",
+    env: { CARRICK_FAKE_REBASE: "1", CARRICK_FAKE_STATUS_FIXTURE: path.join(fixtures, "status-two-services.json") },
+  },
+];
+
 /** The layout `makeWorkspace` (npm/carrick/test/helpers.ts) writes, plus the settings. */
-function makeWorkspace(): { root: string; file: string } {
+function makeWorkspace(run: Run): { root: string; file: string } {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-editor-")));
   fs.mkdirSync(path.join(root, ".carrick"), { recursive: true });
   fs.writeFileSync(path.join(root, ".carrick", "index.json"), "{}");
@@ -47,8 +61,9 @@ function makeWorkspace(): { root: string; file: string } {
     [
       "#!/bin/sh",
       `CARRICK_BIN="${path.join(cli, "test", "fake-carrick.mjs")}" \\`,
-      `CARRICK_FAKE_FIXTURE="${path.join(cli, "test", "fixtures", "check-mismatch.json")}" \\`,
-      "CARRICK_FAKE_REBASE=1 CARRICK_NO_UPDATE_CHECK=1 \\",
+      `CARRICK_FAKE_FIXTURE="${path.join(fixtures, run.fixture)}" \\`,
+      ...Object.entries(run.env ?? {}).map(([name, value]) => `${name}="${value}" \\`),
+      "CARRICK_NO_UPDATE_CHECK=1 \\",
       `exec node "${path.join(cli, "bin", "carrick.mjs")}" "$@"`,
       "",
     ].join("\n"),
@@ -62,14 +77,14 @@ function makeWorkspace(): { root: string; file: string } {
   return { root, file };
 }
 
-async function main(): Promise<void> {
-  const { root, file } = makeWorkspace();
+async function launch(run: Run): Promise<void> {
+  const { root, file } = makeWorkspace(run);
   const userData = `${root}-ud`;
   try {
     await runTests({
       version: VSCODE_VERSION,
       extensionDevelopmentPath: extensionPath,
-      extensionTestsPath: path.join(__dirname, "suite.js"),
+      extensionTestsPath: path.join(__dirname, run.suite),
       // A short user-data dir: the IPC socket path inside a deep checkout is too long.
       launchArgs: [root, "--disable-extensions", `--user-data-dir=${userData}`],
       extensionTestsEnv: { CARRICK_EDITOR_TEST_FILE: file },
@@ -78,6 +93,10 @@ async function main(): Promise<void> {
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(userData, { recursive: true, force: true });
   }
+}
+
+async function main(): Promise<void> {
+  for (const run of runs) await launch(run);
 }
 
 main().catch((error) => {
