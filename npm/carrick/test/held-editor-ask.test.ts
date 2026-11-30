@@ -276,8 +276,10 @@ async function services(t: { after: (fn: () => void | Promise<void>) => void }, 
     return { repo: "shop", service: name, repo_path: root, sidecar_root: path.join(root, name), tsconfig: null, scan_root: root };
   });
   const clock = { now: 1_000_000 };
+  const starts: Array<{ service: string; edited: string[] | undefined }> = [];
   const runtime: ServiceRuntime = {
-    async start() {
+    async start(init, options) {
+      starts.push({ service: init.service, edited: options?.edited });
       const engine: ServiceEngine = { answer: async () => ({ lines: [] }), rss: () => 2000, close: async () => undefined };
       return { engine };
     },
@@ -293,7 +295,7 @@ async function services(t: { after: (fn: () => void | Promise<void>) => void }, 
   };
   // The agent's engine for api is live.
   await ready(ask, "api");
-  return { root, home, clock, file, ask, guest, ready, daemon };
+  return { root, home, clock, file, ask, guest, ready, daemon, starts };
 }
 
 const MIN = 60_000;
@@ -330,6 +332,13 @@ test("a guest's recent asks on a guest-started engine do not keep it from an age
   await w.ready(w.guest, "billing");
   assert.equal((await w.guest("billing")).state, "ready", "asked just now by the guest");
   assert.equal((await w.ask("cart")).state, "cold", "evicted at once for the agent");
+});
+
+test("a guest's edit that starts a main-checkout engine names its files, so the first gate reads them as indexed (carrick#5052)", async (t) => {
+  const w = await services(t, 6000);
+  await w.ready(w.guest, "billing");
+  const begun = w.starts.find((one) => one.service === "billing");
+  assert.deepEqual(begun?.edited, [fs.realpathSync(w.file("billing"))]);
 });
 
 test("a guest ask is served by a live engine", async (t) => {

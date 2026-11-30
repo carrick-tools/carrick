@@ -487,7 +487,8 @@ export class HeldDaemon {
     if (!fits || !admits(entries, budget, need)) {
       return { state: "capped", lines: [], steps: {}, note: { service: init.service, state: "capped", budget_mb: budget, holders: entries.length } };
     }
-    this.begin(init, this.now(), init.checkout !== undefined && request.kind === "edit" ? files : undefined);
+    // An edit that starts the engine is gated on the text before it, in a main checkout as in a worktree (carrick#5052).
+    this.begin(init, this.now(), request.kind === "edit" ? files : undefined);
     const made = this.slots.get(key(init));
     if (made !== undefined) made.guest = true;
     return this.notChecked(init, "cold");
