@@ -236,7 +236,7 @@ function goneText(row: Pick<FactRow, "label" | "others" | "shown">): string {
   const places = row.others.map((other) => other.loc ?? `${other.file}:${other.line}`);
   const shown = Math.min(places.length, row.shown !== null && row.shown > 0 ? row.shown : GONE_PLACES_PRINTED);
   const more = places.length > shown ? ` (+${places.length - shown} more)` : "";
-  return `${row.label} is no longer written at the site where the index stored it. The index holds these other ends: ${places.slice(0, shown).join(", ")}${more}`;
+  return `${row.label} is no longer written where the index recorded it. The code on the other side of it, held by the index at ${places.slice(0, shown).join(", ")}${more}, is worth a look.`;
 }
 
 /**

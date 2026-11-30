@@ -29,7 +29,7 @@ const op = (fields: Record<string, unknown>) => ({
 
 const PRODUCER = op({ side: "producer", label: "POST /orders", site: "/orders" });
 const CONSUMER = op({ side: "consumer", label: "GET /orders", site: "/orders", source: "call" });
-const GONE = (label: string) => `${label} is no longer written at the site where the index stored it. The index holds these other ends: ${PLACE}`;
+const GONE = (label: string) => `${label} is no longer written where the index recorded it. The code on the other side of it, held by the index at ${PLACE}, is worth a look.`;
 
 const ORIGINAL = [
   'router.post("/orders", async (req, res) => {',
