@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.192](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.191...carrick-v0.3.192) (2026-11-30)
+
+
+### Bug Fixes
+
+* **hooks:** fact lines for a file in a subfolder on Windows ([#5219](https://github.com/carrick-tools/carrick/issues/5219)) ([6438d0b](https://github.com/carrick-tools/carrick/commit/6438d0bb0db2a66f18836391bfb99f6c46fe03f4))
+
 ## [0.3.191](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.190...carrick-v0.3.191) (2026-11-29)
 
 
