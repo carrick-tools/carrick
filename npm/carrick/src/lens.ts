@@ -32,7 +32,7 @@ import {
   type Counterpart,
 } from "./contract.ts";
 import { boundaryFor } from "./render.ts";
-import { isMismatch, lineSpan, resolveCounterpart, type LineText } from "./diagnostics.ts";
+import { isMismatch, lineSpan, rangeAt, resolveCounterpart, type LineText } from "./diagnostics.ts";
 import { DEFAULT_SURFACES, type Surfaces } from "./surfaces.ts";
 
 /** The command a client invokes when a lens is clicked. */
