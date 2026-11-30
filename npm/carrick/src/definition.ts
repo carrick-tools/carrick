@@ -20,7 +20,8 @@
 // **Never a guessed path.** A counterpart is `repo` plus `file`, stated
 // absolutely by the payload, and it is offered only when that path exists on
 // this machine. Nothing here searches for a repo by service name or tries the
-// workspace root: a counterpart this machine cannot point at yields no
+// workspace root to find it (the root only respells a path that already
+// resolved, carrick#925): a counterpart this machine cannot point at yields no
 // location, not a best-effort one. `resolveCounterpart` in diagnostics.ts is
 // the one place that rule lives.
 //
@@ -39,7 +40,7 @@
 // rows on local files unchanged since the hosted commit.
 
 import { isCandidate, type CheckItem, type CheckResult } from "./contract.ts";
-import { resolveCounterpart, type Range } from "./diagnostics.ts";
+import { lineSpan, resolveCounterpart, type LineText, type Range } from "./diagnostics.ts";
 import { pathToFileURL } from "node:url";
 
 /** An LSP `Location`. `Location[]` is the answer shape; `[]` is "no answer". */
@@ -48,6 +49,10 @@ export type Location = { uri: string; range: Range };
 export type DefinitionOptions = {
   /** Injectable for tests; the real one hits the disk. */
   exists?: (target: string) => boolean;
+  /** The client's workspace root; locations come back in its spelling (carrick#925). */
+  root?: string;
+  /** Reads a line of a file, so a target spans the line it names (carrick#922). */
+  lineText?: LineText;
 };
 
 /** LSP positions are 0-based; the payload's line and column are 1-based. */
@@ -65,18 +70,17 @@ export function coversPosition(item: CheckItem, position: Position): boolean {
   return position.character >= startCharacter;
 }
 
-function locationsFor(item: CheckItem, exists?: (target: string) => boolean): Location[] {
+function locationsFor(item: CheckItem, options: DefinitionOptions): Location[] {
   const locations: Location[] = [];
   for (const counterpart of item.counterparts ?? []) {
-    const resolved = resolveCounterpart(counterpart, exists);
+    const resolved = resolveCounterpart(counterpart, options.exists, options.root);
     if (!resolved) continue;
-    const line = Math.max(0, (counterpart.line ?? 1) - 1);
     locations.push({
       uri: pathToFileURL(resolved).toString(),
-      // A counterpart states a line and no column, so the range is the start of
-      // that line: an editor reveals the line, and a guessed column would only
-      // put the cursor in the wrong place.
-      range: { start: { line, character: 0 }, end: { line, character: 0 } },
+      // A counterpart states a line and no column, so the range is that line's
+      // text, as diagnostics do: a guessed column would only put the cursor in
+      // the wrong place.
+      range: lineSpan(resolved, counterpart.line, 1, options.lineText),
     });
   }
   return locations;
@@ -102,7 +106,7 @@ export function definitionsAt(
   const seen = new Set<string>();
   const locations: Location[] = [];
   for (const item of [...facts, ...candidates]) {
-    for (const location of locationsFor(item, options.exists)) {
+    for (const location of locationsFor(item, options)) {
       const key = `${location.uri}:${location.range.start.line}`;
       if (seen.has(key)) continue;
       seen.add(key);

@@ -44,7 +44,7 @@
 // there is no path to give, the site stays in the message text with no URI, and
 // no diagnostic is mirrored onto a file this machine cannot point at.
 
-import { defaultExists } from "./fs-util.ts";
+import { defaultExists, inSpellingOf } from "./fs-util.ts";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -258,19 +258,26 @@ function messageTail(item: CheckItem): string[] {
  *
  * `repo` + `file`, and nothing else: the payload states the repo absolutely, so
  * a reader that also tried the workspace root or a directory named after the
- * service would be guessing at paths the producer already knows.
+ * service would be guessing at paths the producer already knows. `root`, when
+ * given, only respells a path that already resolved, in the spelling the client
+ * opened the workspace with (carrick#925); it never finds a file.
  */
 export function resolveCounterpart(
   counterpart: Counterpart,
   exists: ((target: string) => boolean) | undefined = defaultExists,
+  root?: string,
 ): string | null {
   if (!exists) exists = defaultExists;
   if (counterpart.remote) return null;
   if (!counterpart.file) return null;
-  if (path.isAbsolute(counterpart.file)) return exists(counterpart.file) ? counterpart.file : null;
-  if (!counterpart.repo) return null;
-  const target = path.resolve(counterpart.repo, counterpart.file);
-  return exists(target) ? target : null;
+  const target = path.isAbsolute(counterpart.file)
+    ? counterpart.file
+    : counterpart.repo
+      ? path.resolve(counterpart.repo, counterpart.file)
+      : null;
+  if (!target || !exists(target)) return null;
+  // The client's spelling when the file is under its workspace root (carrick#925).
+  return root ? inSpellingOf(target, root) : target;
 }
 
 export type DiagnosticOptions = {
@@ -303,11 +310,12 @@ type CounterpartGroup = {
 function groupCounterparts(
   counterparts: Counterpart[],
   exists: (target: string) => boolean,
+  root: string,
 ): CounterpartGroup[] {
   const groups: CounterpartGroup[] = [];
   const byTarget = new Map<string, CounterpartGroup>();
   for (const counterpart of counterparts) {
-    const target = resolveCounterpart(counterpart, exists);
+    const target = resolveCounterpart(counterpart, exists, root);
     if (!target) continue;
     const existing = byTarget.get(target);
     if (existing) {
@@ -472,7 +480,7 @@ export function toDiagnostics(
 
   if (surfaces.diagnostics) {
     for (const item of (result.items ?? []).filter(isMismatch)) {
-      const groups = groupCounterparts(item.counterparts ?? [], exists);
+      const groups = groupCounterparts(item.counterparts ?? [], exists, root);
       // A routing finding whose other side is not on this disk cannot be gone
       // and looked at, so it is stated as a warning rather than asserted.
       const severity = severityOf(item, groups.length > 0);
