@@ -27,9 +27,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { breakDiagnostics, breakNotice, editorAsk, editorMayAsk, otherBuildHolds, type BreakNotice } from "./break-on-save.ts";
+import { breakDiagnostics, breakNotice, editorAsk, type BreakNotice } from "./break-on-save.ts";
 import { check, status } from "./cli.ts";
-import { askHeld, ensureHeld } from "./held/client.ts";
+import { askHeld, ensureHeld, type AskAnswer } from "./held/client.ts";
 import { resolveChannel, type ChannelChoice } from "./channel.ts";
 import type { CheckResult } from "./contract.ts";
 import { definitionsAt, positionOf } from "./definition.ts";
@@ -105,6 +105,8 @@ let queue: Promise<void> = Promise.resolve();
  * of one file: the engine answers for its whole service.
  */
 const engineRows = new Map<string, Map<string, Diagnostic[]>>();
+/** Per saved file, the engine-rows key (the services the daemon answered for) its last answer filled. */
+const engineOfFile = new Map<string, string>();
 /** Engine asks, one at a time, apart from the check queue: a save's ask may wait seconds and a lens must not. */
 let engineQueue: Promise<void> = Promise.resolve();
 
@@ -167,24 +169,26 @@ function mergedFor(uriPath: string): Diagnostic[] {
 
 /**
  * The engine's breaks for a file, first, and the stored rows after them
- * (carrick#878, G6). A break is the file as it is now, so a stored finding on
- * the same line (the same route) gives way to it; the boundary, a refusal and
- * an overflow row are not findings about a route and stay.
+ * (carrick#878, G6, G16). The engine judges a route's reply, so a stored
+ * response type-mismatch on the same line gives way to its break; a stored
+ * request-side or routing finding there is another fact and stays, as do the
+ * boundary, a refusal and an overflow row. Two different breaks on one line
+ * both show. With `carrick.diagnostics` off no engine row is shown (G14).
  */
 function withEngineRows(uriPath: string, stored: Diagnostic[]): Diagnostic[] {
+  if (!surfaces.diagnostics) return stored;
   const rows: Diagnostic[] = [];
   const seen = new Set<string>();
   for (const byFile of engineRows.values()) {
     for (const row of byFile.get(uriPath) ?? []) {
-      const key = rowKey(row);
+      const key = `${rowKey(row)}|${row.message}`;
       if (seen.has(key)) continue;
       seen.add(key);
       rows.push(row);
     }
   }
   const lines = new Set(rows.map((row) => row.range.start.line));
-  const replaced = (row: Diagnostic): boolean =>
-    lines.has(row.range.start.line) && row.severity <= SEVERITY.warning && row.code !== "capped" && row.code !== "producer_removed";
+  const replaced = (row: Diagnostic): boolean => lines.has(row.range.start.line) && row.code === "type_mismatch" && row.data?.direction === "response";
   return [...rows, ...stored.filter((row) => !replaced(row))];
 }
 
@@ -369,25 +373,20 @@ function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RE
       const started = Date.now();
       // The file's check, queued first, has its answer cached by then: one CLI call between them.
       await queue;
+      if (!engineWanted()) return;
       const result = await resultFor(absFile);
+      if (!engineWanted()) return;
       const service = result?.service ?? null;
-      // Never ask what would cost an agent its engine: a new engine is started only where it fits without
-      // evicting or capping one (ruling of 30 Nov), and a daemon of another build is never replaced.
-      const room = editorMayAsk(root, absFile, service, process.env);
-      const held = otherBuildHolds(root);
-      const answer = held || !room.ask ? null : await askHeld(root, [absFile], editorAsk(kind, started, process.env));
+      // A guest ask: the daemon never lets it cost an agent its engine (G11), and a daemon of another build is
+      // kept, never replaced (G12). The switch is read again after every wait (G13).
+      const answer = await askHeld(root, [absFile], editorAsk(kind, started, process.env));
+      if (!engineWanted()) return;
       // An open only starts the engine; what was checked is said per save.
       if (kind === "read") return;
-      const state: BreakNotice["state"] = held ? "other_build" : room.ask ? (answer?.state ?? "unavailable") : "capped";
-      const notes = room.ask ? answer?.not_checked : [room.note];
-      log(`engine ${relative(absFile)} (${kind}) -> ${state}, ${answer?.lines.length ?? 0} line(s) in ${Date.now() - started}ms`);
-      let mismatches = 0;
-      if (answer !== null && (answer.state === "ready" || answer.state === "none")) {
-        const rows = breakDiagnostics(answer.lines, { root, lineText: lineTextReader() });
-        for (const list of rows.values()) mismatches += list.length;
-        republishEngine(service ?? path.resolve(absFile), rows);
-      }
-      const told = { state, ...(notes ? { not_checked: notes } : {}) };
+      const state: BreakNotice["state"] = answer.other_build ? "other_build" : answer.state;
+      log(`engine ${relative(absFile)} (${kind}) -> ${state}, ${answer.lines.length} line(s) in ${Date.now() - started}ms`);
+      const mismatches = takeEngineAnswer(path.resolve(absFile), answer);
+      const told = { state, ...(answer.not_checked ? { not_checked: answer.not_checked } : {}) };
       const first = breakNotice(root, absFile, service, told, undefined, mismatches);
       publishBreakNotice(result, first);
       // The count is read from the daemon's placed file, which it rewrites after the answer is sent: read it once
@@ -399,9 +398,39 @@ function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RE
           if (again.line !== first.line) publishBreakNotice(result, again);
         }, RECOUNT_MS);
       }
-      if (answer?.state === "cold" && retries > 0) setTimeout(() => askHeldEngine(absFile, "edit", retries - 1), COLD_RETRY_MS);
+      if (answer.state === "cold" && retries > 0) setTimeout(() => askHeldEngine(absFile, "edit", retries - 1), COLD_RETRY_MS);
     })
     .catch((error) => log("engine ask error", String(error)));
+}
+
+/**
+ * A save's answer, into the engine rows (G15). Rows are kept per service the
+ * daemon answered for. A `ready` or `none` answer replaces them; any other
+ * answer (starting, timed out, capped, failed, no daemon) clears the rows of the
+ * services it names and of the service this file's last answer came from, so
+ * no row outlives an engine that is gone, and the notice says why. Returns how
+ * many breaks this answer shows.
+ */
+function takeEngineAnswer(absFile: string, answer: AskAnswer): number {
+  const before = engineOfFile.get(absFile);
+  if (answer.state === "ready" || answer.state === "none") {
+    const key = [...(answer.answered ?? [])].sort().join(", ");
+    if (before !== undefined && before !== key) republishEngine(before, new Map());
+    if (key === "") {
+      engineOfFile.delete(absFile);
+      return 0;
+    }
+    const rows = surfaces.diagnostics ? breakDiagnostics(answer.lines, { root, lineText: lineTextReader() }) : new Map<string, Diagnostic[]>();
+    engineOfFile.set(absFile, key);
+    republishEngine(key, rows);
+    return [...rows.values()].reduce((n, list) => n + list.length, 0);
+  }
+  const named = new Set((answer.not_checked ?? []).map((note) => note.service));
+  for (const key of [...engineRows.keys()]) {
+    if (key === before || key.split(", ").some((one) => named.has(one))) republishEngine(key, new Map());
+  }
+  engineOfFile.delete(absFile);
+  return 0;
 }
 
 /**
@@ -430,9 +459,10 @@ function publishBreakNotice(result: CheckResult | null, notice: BreakNotice): vo
   });
 }
 
-/** The switch turned off: the engine's rows go at once, and nothing is asked again. */
+/** A switch turned off: the engine's rows go at once (G14). */
 function dropEngineRows(): void {
   for (const service of [...engineRows.keys()]) republishEngine(service, new Map());
+  engineOfFile.clear();
 }
 
 /**
@@ -596,7 +626,7 @@ function handle(message: Message): void {
       void publishWorkspaceBoundary().catch((error) => log("workspace status error", String(error)));
       // One daemon per checkout, the one the hooks start for the same root:
       // `ensureHeld` starts none while a live one holds the lock.
-      if (engineWanted() && !otherBuildHolds(root)) {
+      if (engineWanted()) {
         try {
           ensureHeld(root);
         } catch (error) {
@@ -644,7 +674,9 @@ function handle(message: Message): void {
       // next restart, so every file this server has flagged is re-checked here.
       surfaces = readSurfaces(params, surfaces);
       log(`surfaces: ${JSON.stringify(surfaces)}`);
-      if (!surfaces.breakOnSave) dropEngineRows();
+      if (!surfaces.breakOnSave || !surfaces.diagnostics) dropEngineRows();
+      // The switch off also takes the status bar's last-save line away (G14).
+      if (!surfaces.breakOnSave) send({ method: "carrick/breakOnSave", params: { line: null } });
       for (const checked of contributions.keys()) scheduleCheck(checked, 0);
       // A lens is pulled, not pushed, so `carrick.codeLens` off only clears the
       // screen once the client asks again. It is asked to.

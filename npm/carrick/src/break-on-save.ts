@@ -30,17 +30,11 @@ import {
   type LineText,
 } from "./diagnostics.ts";
 import { realPath } from "./fs-util.ts";
-import { heldBuildId } from "./held/build.ts";
 import type { AskAnswer, AskOptions } from "./held/client.ts";
 import { fileCoverage } from "./held/coverage.ts";
 import type { HeldLine } from "./held/daemon.ts";
 import { earlyResult } from "./held/early.ts";
-import { helloPath, lockPath, LOCK_CAP_MS } from "./held/paths.ts";
-import { ADMISSION_MB, admits, isWorktreeEntry, liveEntries, memoryBudgetMb, worktreeSlotsMax } from "./held/registry.ts";
-import { readState, type NotChecked } from "./held/state.ts";
-import { lockHeld, readJson, type Lock } from "./hook/lock.ts";
 import { why } from "./hook/not-checked.ts";
-import { linkedCheckoutTop } from "./hook/worktree.ts";
 
 /** The code every engine diagnostic carries. */
 export const BREAK_CODE = "break";
@@ -54,7 +48,9 @@ export const editorSession = (pid: number = process.pid): string => `editor-${pi
 
 /**
  * The ask for an opened (`read`) or saved (`edit`) file. No `seq`, ever: an ask
- * with no queue entry is never filed, so it is never committed (G3).
+ * with no queue entry is never filed, so it is never committed (G3). A guest:
+ * the daemon never lets it cost an agent its engine (G11). And it never
+ * replaces a daemon of another build, which may be an agent's (G12).
  */
 export function editorAsk(kind: "read" | "edit", editedAt: number, env: NodeJS.ProcessEnv, home?: string): AskOptions {
   return {
@@ -64,57 +60,10 @@ export function editorAsk(kind: "read" | "edit", editedAt: number, env: NodeJS.P
     kind,
     waitMs: kind === "edit" ? EDIT_WAIT_MS : READ_WAIT_MS,
     ...(kind === "edit" ? { editedAt } : {}),
+    guest: true,
+    keepOtherBuild: true,
   };
 }
-
-let ownBuild: string | null = null;
-
-/**
- * A live daemon of another Carrick build holds this checkout. `askHeld` would
- * end it and start one of this build, and the agent's next edit would then be
- * answered "starting": the editor never does that to the agent's engine.
- */
-export function otherBuildHolds(root: string, home?: string, buildId?: string): boolean {
-  const held = readJson<Lock>(lockPath(root, home));
-  if (held === null || !lockHeld(held, Date.now(), LOCK_CAP_MS)) return false;
-  const hello = readJson<{ pid?: number; build_id?: string }>(helloPath(root, home));
-  if (hello === null || hello.pid !== held.pid || typeof hello.build_id !== "string") return false;
-  return hello.build_id !== (buildId ?? (ownBuild ??= heldBuildId()));
-}
-
-/**
- * Whether the editor may ask the engine about `absFile` (ruling of 30 Nov on carrick#878: an editor ask
- * never costs an agent its engine). Yes when the service's engine is already live, or when the daemon
- * can admit the engines the ask would start without evicting or capping anything: the same registry,
- * budget and admission size the daemon counts (`held/daemon.ts` `makeRoom`, `admissionMb`). Otherwise
- * no, with the note the hook would print for a capped engine. A file the check names no service for is
- * asked only when one more engine fits.
- */
-export function editorMayAsk(
-  root: string,
-  absFile: string,
-  service: string | null,
-  env: NodeJS.ProcessEnv,
-  home?: string,
-  totalBytes?: number,
-): { ask: true } | { ask: false; note: NotChecked } {
-  const main = realPath(root);
-  const top = linkedCheckoutTop(absFile);
-  const own = top !== null && !within(main, realPath(top)) ? realPath(top) : main;
-  const entries = liveEntries(home);
-  const live = (at: string): boolean => service !== null && entries.some((entry) => entry.root === at && entry.service === service);
-  if (live(own)) return { ask: true };
-  const settled = (at: string): number | undefined => (service === null ? undefined : readState(at, service, home)?.settled_mb);
-  // A worktree engine is counted at its own last size, else main's (`admissionMb`); it is cloned from main's, which starts first when it is not live.
-  let need = settled(own) ?? (own === main ? undefined : settled(main)) ?? ADMISSION_MB;
-  if (own !== main && !live(main)) need += settled(main) ?? ADMISSION_MB;
-  const budget = memoryBudgetMb(env, totalBytes);
-  const slotsFull = own !== main && entries.filter(isWorktreeEntry).length >= worktreeSlotsMax(env);
-  if (!slotsFull && admits(entries, budget, need)) return { ask: true };
-  return { ask: false, note: { service: service ?? path.relative(root, absFile), state: "capped", budget_mb: budget, holders: entries.length } };
-}
-
-const within = (dir: string, top: string): boolean => dir === top || dir.startsWith(top + path.sep);
 
 export type BreakOptions = {
   root: string;
@@ -122,10 +71,15 @@ export type BreakOptions = {
   exists?: (target: string) => boolean;
 };
 
-/** A place's file, absolute, from the line's `named_files`; null when none names it. */
-function placeTarget(line: HeldLine, file: string): string | null {
+/**
+ * A place's file, absolute, from the line's `named_files`: the one file whose path ends in the place's
+ * repo-relative path. Two candidates (two repos holding the same relative path) give none: a related
+ * location is never a guess at the wrong service's file (G17).
+ */
+export function placeTarget(line: Pick<HeldLine, "named_files">, file: string): string | null {
   const suffix = path.sep + file.split("/").join(path.sep);
-  return line.named_files.find((named) => named.endsWith(suffix)) ?? null;
+  const found = [...new Set(line.named_files.filter((named) => named.endsWith(suffix)))];
+  return found.length === 1 ? found[0]! : null;
 }
 
 /**
@@ -214,6 +168,8 @@ export function breakNotice(
       return notice("not checked because the compiler engine is from a different Carrick version.");
     case "late":
       return notice("not checked because the compiler engine timed out.");
+    case "off":
+      return notice("not checked because the compiler engine is switched off.");
     case "error":
       // No note: the daemon could not read the workspace's services, so no engine was started.
       return notice(`not checked because ${why({ service: "", state: "error" })}.`);

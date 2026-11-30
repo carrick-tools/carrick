@@ -8,11 +8,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { BREAK_CODE, breakDiagnostics, breakNotice, otherBuildHolds } from "../src/break-on-save.ts";
+import { BREAK_CODE, breakDiagnostics, breakNotice, placeTarget } from "../src/break-on-save.ts";
 import { MAX_PER_FILE, SEVERITY } from "../src/diagnostics.ts";
 import type { HeldLine } from "../src/held/daemon.ts";
-import { helloPath, lockPath, placedPath } from "../src/held/paths.ts";
-import { takeLock } from "../src/hook/lock.ts";
+import { placedPath } from "../src/held/paths.ts";
 
 function tree(t: { after: (fn: () => void) => void }): { root: string; home: string } {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "break-save-")));
@@ -140,15 +139,16 @@ test("an answer that checked nothing says why, from the hook's own reasons", (t)
   assert.equal(breakNotice(root, file, "orders", { state: "late" }, home).line, "Break check at the last save of orders/src/routes.ts: not checked because the compiler engine timed out.");
   assert.equal(breakNotice(root, file, "orders", { state: "other_build" }, home).line, "Break check at the last save of orders/src/routes.ts: not checked because the compiler engine is from a different Carrick version.");
   assert.equal(breakNotice(root, file, "orders", { state: "unavailable" }, home).line, "Break check at the last save of orders/src/routes.ts: not checked because the compiler engine is not running.");
+  // G18: the compiler check switched off by the environment has its own sentence.
+  assert.equal(breakNotice(root, file, "orders", { state: "off" }, home).line, "Break check at the last save of orders/src/routes.ts: not checked because the compiler engine is switched off.");
 });
 
-test("a live daemon of another build is never the editor's to replace", (t) => {
-  const { root, home } = tree(t);
-  assert.equal(otherBuildHolds(root, home, "mine"), false, "no daemon");
-  fs.mkdirSync(path.dirname(lockPath(root, home)), { recursive: true });
-  assert.ok(takeLock(lockPath(root, home), process.pid, Date.now(), 30_000));
-  fs.writeFileSync(helloPath(root, home), JSON.stringify({ pid: process.pid, build_id: "mine" }));
-  assert.equal(otherBuildHolds(root, home, "mine"), false, "this build");
-  fs.writeFileSync(helloPath(root, home), JSON.stringify({ pid: process.pid, build_id: "theirs" }));
-  assert.equal(otherBuildHolds(root, home, "mine"), true, "another build");
+// G17: a place whose relative path ends two named files (two repos with the same path) gets no location, never a guess.
+test("a related location is given only when exactly one named file is the place's", (t) => {
+  const { root } = tree(t);
+  const two = { named_files: [path.join(root, "web/src/api.ts"), path.join(root, "admin/src/api.ts")] };
+  assert.equal(placeTarget(two, "src/api.ts"), null);
+  assert.equal(placeTarget({ named_files: [path.join(root, "web/src/api.ts")] }, "src/api.ts"), path.join(root, "web/src/api.ts"));
+  const [row] = breakDiagnostics([line(root, { named_files: two.named_files })], { root }).get(path.join(root, "orders/src/routes.ts")) ?? [];
+  assert.equal(row?.relatedInformation, undefined, "no location rather than the wrong service's file");
 });

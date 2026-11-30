@@ -246,8 +246,9 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi {
       renderStatus();
     });
     if (workspace) context.subscriptions.push(workspace);
-    const saved = client?.onNotification("carrick/breakOnSave", (notice: { line: string }) => {
-      lastSave = notice.line;
+    // A notice with no line clears it: the server sends one when `carrick.breakOnSave` is turned off.
+    const saved = client?.onNotification("carrick/breakOnSave", (notice: { line: string | null }) => {
+      lastSave = notice.line ?? undefined;
       renderStatus();
     });
     if (saved) context.subscriptions.push(saved);

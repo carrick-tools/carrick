@@ -10,7 +10,7 @@ import net from "node:net";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { LspClient } from "./lsp-client.ts";
-import { fakeEnv, makeWorkspace } from "./helpers.ts";
+import { fakeEnv, fixturePath, makeWorkspace } from "./helpers.ts";
 import { buildInputs, heldBuildId } from "../src/held/build.ts";
 import type { HeldAnswer, HeldLine, HeldRequest } from "../src/held/daemon.ts";
 import { heldDir, helloPath, lockPath, placedPath, socketPath } from "../src/held/paths.ts";
@@ -23,7 +23,7 @@ async function standIn(
   t: { after: (fn: () => void | Promise<void>) => void },
   root: string,
   env: NodeJS.ProcessEnv,
-  edits: HeldAnswer[],
+  edits: Array<HeldAnswer & { delayMs?: number }>,
 ): Promise<{ home: string; requests: HeldRequest[] }> {
   // A short home: a Unix socket path is capped near 104 bytes on macOS.
   const home = fs.mkdtempSync("/tmp/cbs-");
@@ -47,8 +47,10 @@ async function standIn(
         }
         const request = frame.ask!;
         requests.push(request);
-        const answer: HeldAnswer = request.kind === "read" ? { state: "ready", lines: [], ms: 1 } : (edits.shift() ?? { state: "ready", lines: [], ms: 1 });
-        conn.end(`${JSON.stringify(answer)}\n`);
+        // As the daemon does, a ready answer names the services that answered.
+        const { delayMs = 0, ...next } = request.kind === "read" ? { state: "ready" as const, lines: [], ms: 1 } : (edits.shift() ?? { state: "ready" as const, lines: [], ms: 1 });
+        const answer: HeldAnswer = next.state === "ready" && next.answered === undefined ? { ...next, answered: ["user-service"] } : next;
+        setTimeout(() => conn.writable && conn.end(`${JSON.stringify(answer)}\n`), delayMs);
       }
     });
   });
@@ -85,10 +87,20 @@ function lastRows(client: LspClient, file: string): Row[] {
 
 const save = (client: LspClient, file: string): void => client.notify("textDocument/didSave", { textDocument: { uri: pathToFileURL(file).toString() } });
 
+/** The mismatch fixture with its route row's verdict stated for the response half (and, optionally, more rows). */
+function fixtureWith(root: string, extra: (items: Array<Record<string, unknown>>) => void = () => undefined): string {
+  const fixture = JSON.parse(fs.readFileSync(fixturePath("check-mismatch.json"), "utf8")) as { items: Array<Record<string, unknown>> };
+  fixture.items[0]!["direction"] = "response";
+  extra(fixture.items);
+  const file = path.join(root, "check-response.json");
+  fs.writeFileSync(file, JSON.stringify(fixture));
+  return file;
+}
+
 test("a save the engine answers with a break shows it as an Error on the route, in place of the stored verdict there, and clears when it no longer holds", async (t) => {
   const workspace = makeWorkspace();
   t.after(() => workspace.cleanup());
-  const env = fakeEnv(ON);
+  const env = fakeEnv({ ...ON, CARRICK_FAKE_FIXTURE: fixtureWith(workspace.root) });
   const daemon = await standIn(t, workspace.root, env, [
     { state: "ready", lines: [routeLine(workspace.file, workspace.root)], ms: 90 },
     { state: "ready", lines: [], ms: 80 },
@@ -111,9 +123,10 @@ test("a save the engine answers with a break shows it as an Error on the route, 
   assert.deepEqual(shown!.relatedInformation?.map((r) => r.message), ["consumer in order-service"]);
   assert.equal(rows.filter((r) => r.range.start.line === 41).length, 1, "the engine's row replaces the stored one on the same route");
   assert.equal(rows.length, stored.length, "every other stored row stays");
-  assert.deepEqual(daemon.requests.map((r) => [r.kind, r.seq, r.session.startsWith("editor-")]), [
-    ["read", undefined, true],
-    ["edit", undefined, true],
+  // A guest ask, decided inside the daemon (G11): never a seq, never the agent's session.
+  assert.deepEqual(daemon.requests.map((r) => [r.kind, r.seq, r.session.startsWith("editor-"), r.guest]), [
+    ["read", undefined, true, true],
+    ["edit", undefined, true, true],
   ]);
 
   // The notice is sent just after the rows: wait for it rather than read a race.
@@ -208,23 +221,89 @@ test("an engine that could not start is said at every save; silence never reads 
   assert.deepEqual(notice.breakOnSave, { file: "user-service/src/routes/users.ts", state: "error", line: "Break check at the last save of user-service/src/routes/users.ts: not checked because it could not start." });
 });
 
-test("with no room for the file's engine the server does not ask, and says why", async (t) => {
+test("with the compiler check switched off by the environment, the save says so", async (t) => {
   const workspace = makeWorkspace();
   t.after(() => workspace.cleanup());
-  const env = fakeEnv({ ...ON, CARRICK_HELD_MEMORY_MB: "1000" });
+  const env = fakeEnv({ ...ON, CARRICK_COMPILER_LINES: "0" });
   const daemon = await standIn(t, workspace.root, env, []);
   const client = new LspClient({ env: { ...env, HOME: daemon.home } });
   t.after(() => client.stop());
   await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
   client.open(workspace.file);
   save(client, workspace.file);
-  await client.waitFor(() => client.notifications.filter((n) => (n.params as { breakOnSave?: unknown }).breakOnSave).length >= 1, "the save's notice");
+  await client.waitFor(() => client.notifications.some((n) => (n.params as { breakOnSave?: unknown }).breakOnSave), "the save's notice");
   assert.deepEqual(daemon.requests, [], "no ask");
-  const last = client.notifications.filter((n) => (n.params as { breakOnSave?: unknown }).breakOnSave).pop()!.params as { breakOnSave: { state: string; line: string } };
-  assert.equal(last.breakOnSave.line, "Break check at the last save of user-service/src/routes/users.ts: not checked because the memory budget of 1000 MB is held by 0 other engines.");
+  const last = client.notifications.find((n) => (n.params as { breakOnSave?: unknown }).breakOnSave)!.params as { breakOnSave: { state: string; line: string } };
+  assert.deepEqual(last.breakOnSave, { file: "user-service/src/routes/users.ts", state: "off", line: "Break check at the last save of user-service/src/routes/users.ts: not checked because the compiler engine is switched off." });
 });
 
-test("an answer that checked nothing leaves the rows and says why in the status bar's notice", async (t) => {
+// G16: the engine judges a route's reply; a stored request-side finding on the same line is another fact and stays,
+// and two different breaks on one line both show.
+test("a break replaces only the response mismatch on its line; a request-side finding there stays; two breaks on a line both show", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const fixture = fixtureWith(workspace.root, (items) => {
+    items.push({ ...items[0]!, direction: "request", verdict: { state: "resolved", result: "type_mismatch", detail: "the request body no longer carries `id`" } });
+  });
+  const env = fakeEnv({ ...ON, CARRICK_FAKE_FIXTURE: fixture });
+  // A second route declared on the same line (two registrations in one statement), with its own break.
+  const second = { ...routeLine(workspace.file, workspace.root), label: "POST /api/users", row_key: "k2", message: "Property 'name' is missing in type '{ id: string; }' but required in type 'O1_1'.", places: [{ service: "billing-service", file: "src/lookup.ts", line: 7 }], named_files: [] };
+  const daemon = await standIn(t, workspace.root, env, [{ state: "ready", lines: [routeLine(workspace.file, workspace.root), second], ms: 90 }]);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  save(client, workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).some((r) => r.code === "break"), "the engine's breaks");
+  const online = lastRows(client, workspace.file).filter((r) => r.range.start.line === 41);
+  assert.deepEqual(online.map((r) => r.code), ["break", "break", "type_mismatch"], "both breaks, then the request-side finding; the response one is replaced");
+  assert.match(online[2]!.message, /request body/);
+});
+
+test("a save that changes the switches mid-ask publishes nothing from that ask", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv(ON);
+  const daemon = await standIn(t, workspace.root, env, [{ state: "ready", lines: [routeLine(workspace.file, workspace.root)], ms: 90, delayMs: 600 }]);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  save(client, workspace.file);
+  await client.waitFor(() => daemon.requests.some((r) => r.kind === "edit"), "the ask in flight");
+  client.configure({ breakOnSave: false });
+  await client.settle(1500);
+  assert.equal(client.publishes.some((p) => p.diagnostics.some((d) => (d as Row).code === "break")), false, "no break row");
+  const lines = client.notifications.map((n) => n.params as { line?: string | null; breakOnSave?: unknown });
+  assert.equal(lines.some((p) => p.breakOnSave !== undefined), false, "no notice from the ask");
+  assert.ok(client.notifications.some((n) => n.method === "carrick/breakOnSave" && (n.params as { line: unknown }).line === null), "the last-save line is cleared");
+});
+
+test("carrick.diagnostics off drops the engine's rows and shows none from later saves; the notice still comes", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv(ON);
+  const line = routeLine(workspace.file, workspace.root);
+  const daemon = await standIn(t, workspace.root, env, [
+    { state: "ready", lines: [line], ms: 90 },
+    { state: "ready", lines: [line], ms: 90 },
+  ]);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  save(client, workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).some((r) => r.code === "break"), "the engine's break");
+  client.configure({ diagnostics: false });
+  await client.waitFor(() => !lastRows(client, workspace.file).some((r) => r.code === "break"), "the break dropped");
+  const before = client.notifications.length;
+  save(client, workspace.file);
+  await client.waitFor(() => client.notifications.slice(before).some((n) => (n.params as { breakOnSave?: unknown }).breakOnSave), "the save's notice");
+  await client.settle(300);
+  assert.equal(lastRows(client, workspace.file).some((r) => r.code === "break"), false);
+});
+
+test("an answer that checked nothing clears the engine's rows and says why in the status bar's notice", async (t) => {
   const workspace = makeWorkspace();
   t.after(() => workspace.cleanup());
   const env = fakeEnv(ON);
@@ -243,7 +322,8 @@ test("an answer that checked nothing leaves the rows and says why in the status 
   const last = client.notifications.filter((n) => (n.params as { breakOnSave?: unknown }).breakOnSave).pop()!.params as { breakOnSave: { line: string; state: string } };
   assert.equal(last.breakOnSave.state, "capped");
   assert.equal(last.breakOnSave.line, "Break check at the last save of user-service/src/routes/users.ts: not checked because the memory budget of 4096 MB is held by 3 other engines.");
-  assert.ok(lastRows(client, workspace.file).some((r) => r.code === "break"), "the last checked state stands");
+  // G15: a row does not outlive the answer that held it; the notice says why nothing is shown.
+  await client.waitFor(() => !lastRows(client, workspace.file).some((r) => r.code === "break"), "the rows cleared");
 });
 
 test("carrick.breakOnSave off asks the engine nothing, and turning it off mid-session takes its rows away", async (t) => {

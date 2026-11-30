@@ -83,6 +83,13 @@ export type AskOptions = {
   buildId?: string;
   /** Injected in tests, as `EnsureOptions.start`. */
   start?: EnsureOptions["start"];
+  /** An editor's ask (`HeldRequest.guest`): never costs an agent its engine (carrick#878). */
+  guest?: true;
+  /**
+   * Never replace or end the daemon found, whatever its build, one with no hello included: the ask is then
+   * answered `unavailable` with `other_build`. The editor sets it; the hooks keep replacing (carrick#878, G12).
+   */
+  keepOtherBuild?: true;
 };
 
 /**
@@ -90,7 +97,11 @@ export type AskOptions = {
  * switch, `unavailable` is no daemon (or one that failed), `late` is an answer
  * that did not come within the wait.
  */
-export type AskAnswer = Omit<HeldAnswer, "state"> & { state: HeldAnswer["state"] | "off" | "unavailable" | "late" };
+export type AskAnswer = Omit<HeldAnswer, "state"> & {
+  state: HeldAnswer["state"] | "off" | "unavailable" | "late";
+  /** `unavailable` because the daemon found is another build (or said no hello), and `keepOtherBuild` kept it. */
+  other_build?: true;
+};
 
 const none = (state: AskAnswer["state"], started: number): AskAnswer => ({ state, lines: [], ms: Date.now() - started });
 
@@ -110,6 +121,7 @@ export function askHeld(root: string, files: string[], options: AskOptions): Pro
     wait_ms: waitMs,
     ...(options.editedAt === undefined ? {} : { edited_at: options.editedAt }),
     ...(options.seq === undefined ? {} : { seq: options.seq }),
+    ...(options.guest === true ? { guest: true as const } : {}),
   };
   const buildId = clientBuildId(options.buildId);
   return new Promise((resolve) => {
@@ -147,6 +159,12 @@ export function askHeld(root: string, files: string[], options: AskOptions): Pro
       if (replacing) return;
       replacing = true;
       clearTimeout(helloTimer);
+      if (options.keepOtherBuild === true) {
+        // Not this asker's daemon to end: it may be an agent's of another build (G12).
+        log(`kept the held-compiler daemon of another build: ${reason}`);
+        finish({ ...none("unavailable", started), other_build: true });
+        return;
+      }
       log(`replacing the held-compiler daemon (pid ${readJson<Lock>(lockPath(root, options.home))?.pid ?? "unknown"}): ${reason}`);
       const startNew = (): void => {
         ensureHeld(root, { env, buildId, ...(options.home === undefined ? {} : { home: options.home }), ...(options.start === undefined ? {} : { start: options.start }) });

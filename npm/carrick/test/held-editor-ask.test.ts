@@ -14,8 +14,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import ts from "typescript";
-import { editorAsk, editorMayAsk } from "../src/break-on-save.ts";
+import net from "node:net";
+import { editorAsk } from "../src/break-on-save.ts";
+import { heldBuildId } from "../src/held/build.ts";
+import { askHeld } from "../src/held/client.ts";
 import { HeldDaemon } from "../src/held/daemon.ts";
+import { heldDir, socketPath, statePath } from "../src/held/paths.ts";
 import type { HeldLine, HeldRequest, ServiceEngine, ServiceInit, ServiceRuntime } from "../src/held/daemon.ts";
 import type { Diag, Engine } from "../src/held/engine.ts";
 import { createRuntime } from "../src/held/runtime.ts";
@@ -102,6 +106,36 @@ const route = (label: string, file: string, text: string): Wire => ({
   locator: "registration", untyped: [], groups: [group([place(`web/${label.slice(5)}.ts`, 4)])], total: 1, values: [{ file, span: spanOf(text, "{ ok: true }") }],
 });
 
+let build: string | null = null;
+
+/** The daemon behind the checkout's socket, answering as `serve` does for a client of its own build; every request it got. */
+async function listen(t: { after: (fn: () => void | Promise<void>) => void }, daemon: HeldDaemon, root: string, home: string): Promise<HeldRequest[]> {
+  build ??= heldBuildId();
+  const id = build;
+  fs.mkdirSync(heldDir(home), { recursive: true });
+  const requests: HeldRequest[] = [];
+  const server = net.createServer((conn) => {
+    let buffer = "";
+    conn.on("error", () => undefined);
+    conn.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+        const frame = JSON.parse(buffer.slice(0, end)) as { hello?: boolean; ask?: HeldRequest };
+        buffer = buffer.slice(end + 1);
+        if (frame.hello) {
+          conn.write(`${JSON.stringify({ hello: { build_id: id, pid: process.pid, root } })}\n`);
+          continue;
+        }
+        requests.push(frame.ask!);
+        void daemon.handle(frame.ask!).then((answer) => conn.writable && conn.end(`${JSON.stringify(answer)}\n`));
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath(root, home), resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  return requests;
+}
+
 type Rig = {
   root: string;
   commit: string;
@@ -117,7 +151,9 @@ async function rig(t: { after: (fn: () => void | Promise<void>) => void }): Prom
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "held-editor-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const root = path.join(dir, "ws");
-  const home = path.join(dir, "home");
+  // A short home: a Unix socket path is capped near 104 bytes on macOS.
+  const home = fs.mkdtempSync("/tmp/hea-");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, "src"), { recursive: true });
   fs.writeFileSync(path.join(root, A), A_TEXT);
   fs.writeFileSync(path.join(root, B), B_TEXT);
@@ -159,13 +195,15 @@ async function rig(t: { after: (fn: () => void | Promise<void>) => void }): Prom
     assert.equal(answer.state, "ready");
     return answer.lines;
   };
+  // The editor asks through the real client over the checkout's socket, as the language server does.
+  const asked = await listen(t, daemon, root, home);
   const editor = async (rel: string, text: string): Promise<HeldLine[]> => {
     const file = write(rel, text);
-    const ask = editorAsk("edit", Date.now(), env, home);
-    // The request exactly as `askHeld` builds it from these options (held/client.ts).
-    const request: HeldRequest = { session: ask.session, files: [file], kind: ask.kind, wait_ms: ask.waitMs!, ...(ask.editedAt === undefined ? {} : { edited_at: ask.editedAt }), ...(ask.seq === undefined ? {} : { seq: ask.seq }) };
-    const answer = await daemon.handle(request);
+    const answer = await askHeld(root, [file], editorAsk("edit", Date.now(), env, home));
     assert.equal(answer.state, "ready");
+    const request = asked.at(-1)!;
+    assert.equal(request.seq, undefined, "never a seq");
+    assert.equal(request.guest, true, "a guest");
     return answer.lines;
   };
   return { root, commit, hook: (rel, text) => filed("agent", rel, text), editor, filedOther: (rel, text) => filed("other", rel, text) };
@@ -221,15 +259,14 @@ test("a filed ask between the two would change the agent's answer", async (t) =>
   assert.deepEqual(marks(await mixed.hook(A, BROKEN_A)), [["GET /a", true]]);
 });
 
-// The ruling of 30 Nov: an editor ask never costs an agent its engine. With room for one engine only, the agent's
-// engine for service A live and idle past the eviction time, the editor does not ask about a file of service B, and A's
-// next answer is as it was. The counterfactual (asking anyway) evicts A, so the test can fail.
-async function twoServices(t: { after: (fn: () => void | Promise<void>) => void }) {
+// G11, in the daemon: an editor's (guest) ask never costs an agent its engine. Stand-in engines of 2,000 MB each;
+// the budget decides how many fit.
+async function services(t: { after: (fn: () => void | Promise<void>) => void }, budgetMb: number) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "held-room-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const root = path.join(dir, "ws");
   const home = path.join(dir, "home");
-  const inits: ServiceInit[] = ["api", "billing"].map((name) => {
+  const inits: ServiceInit[] = ["api", "billing", "cart"].map((name) => {
     fs.mkdirSync(path.join(root, name, "src"), { recursive: true });
     fs.writeFileSync(path.join(root, name, "src", "a.ts"), "export const a = 1;\n");
     return { repo: "shop", service: name, repo_path: root, sidecar_root: path.join(root, name), tsconfig: null, scan_root: root };
@@ -241,29 +278,55 @@ async function twoServices(t: { after: (fn: () => void | Promise<void>) => void 
       return { engine };
     },
   };
-  // Room for one engine of the plateau size.
-  const env = { ...process.env, ...ON, CARRICK_HELD_MEMORY_MB: "3000" };
+  const env = { ...process.env, ...ON, CARRICK_HELD_MEMORY_MB: String(budgetMb) };
   const daemon = new HeldDaemon({ root, home, env, clock: () => clock.now, totalmem: () => 16 * 1024 ** 3, programs: async () => inits, runtime });
   t.after(() => daemon.close());
   const file = (service: string): string => path.join(root, service, "src", "a.ts");
   const ask = (service: string) => daemon.handle({ session: "agent", files: [file(service)], kind: "edit", edited_at: clock.now });
-  for (let i = 0; i < 100 && (await ask("api")).state !== "ready"; i += 1) await new Promise((r) => setTimeout(r, 10));
-  clock.now += 3 * 60_000;
-  return { root, home, env, file, ask };
+  const guest = (service: string) => daemon.handle({ session: "editor-1", files: [file(service)], kind: "edit", edited_at: clock.now, guest: true });
+  const ready = async (asker: (service: string) => Promise<{ state: string }>, service: string): Promise<void> => {
+    for (let i = 0; i < 100 && (await asker(service)).state !== "ready"; i += 1) await new Promise((r) => setTimeout(r, 10));
+  };
+  // The agent's engine for api is live.
+  await ready(ask, "api");
+  return { root, home, clock, file, ask, guest, ready };
 }
 
-test("with no room, the editor does not ask about another service, and the agent's engine is kept", async (t) => {
-  const w = await twoServices(t);
-  const decided = editorMayAsk(w.root, w.file("billing"), "billing", w.env, w.home);
-  assert.equal(decided.ask, false);
-  assert.deepEqual(decided.ask ? null : { state: decided.note.state, budget_mb: decided.note.budget_mb, holders: decided.note.holders }, { state: "capped", budget_mb: 3000, holders: 1 });
-  assert.equal(editorMayAsk(w.root, w.file("api"), "api", w.env, w.home).ask, true, "the agent's live engine may be asked");
+test("a guest ask is served by a live engine", async (t) => {
+  const w = await services(t, 3000);
+  assert.equal((await w.guest("api")).state, "ready");
+});
+
+test("a guest ask that would need an eviction is answered capped, and the agent's engine is kept", async (t) => {
+  const w = await services(t, 3000);
+  w.clock.now += 3 * 60_000;
+  const answer = await w.guest("billing");
+  assert.deepEqual({ state: answer.state, note: answer.not_checked?.[0] }, { state: "capped", note: { service: "billing", state: "capped", budget_mb: 3000, holders: 1 } });
+  assert.equal(fs.existsSync(statePath(w.root, "billing", w.home)), false, "nothing recorded for the doctor: the refusal is the editor's");
   assert.equal((await w.ask("api")).state, "ready", "not cold, not capped");
 });
 
-test("asking anyway would have evicted the agent's engine", async (t) => {
-  const w = await twoServices(t);
+test("an agent's ask in the same place does evict the idle engine (the guest rule is what keeps it)", async (t) => {
+  const w = await services(t, 3000);
+  w.clock.now += 3 * 60_000;
   await w.ask("billing");
-  // api was evicted to start billing, and billing now holds the room: the agent's next edit is not checked.
+  // api was evicted to start billing, and billing now holds the room: the agent's next edit of api is not checked.
   assert.equal((await w.ask("api")).state, "capped");
+});
+
+test("a guest ask does not make an engine look used: idle eviction still reads the agent's last use", async (t) => {
+  const w = await services(t, 3000);
+  w.clock.now += 3 * 60_000;
+  assert.equal((await w.guest("api")).state, "ready");
+  // api has been idle 3 minutes for the agent, whatever the editor asked: the agent's billing may take its room.
+  assert.equal((await w.ask("billing")).state, "cold");
+});
+
+test("an engine a guest started is the first an agent's start evicts, whatever its idle time", async (t) => {
+  const w = await services(t, 5000);
+  assert.equal((await w.guest("billing")).state, "cold", "room for a second engine: the guest may start it");
+  await w.ready(w.guest, "billing");
+  // Nothing has been idle 2 minutes; without the guest rule cart would be capped.
+  assert.equal((await w.ask("cart")).state, "cold");
+  assert.equal((await w.ask("api")).state, "ready", "the agent's own engine was not the one evicted");
 });

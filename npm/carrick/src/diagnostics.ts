@@ -103,6 +103,11 @@ export type Diagnostic = {
     location: { uri: string; range: Range };
     message: string;
   }>;
+  /**
+   * Which half of the operation a verdict row judged (`request` or `response`), when the payload says.
+   * The server reads it to let the compiler engine's break replace only a response finding (carrick#878).
+   */
+  data?: { direction: string };
 };
 
 /** A one-character range at a 1-based line and column, or at 1:1 without them. */
@@ -501,6 +506,7 @@ export function toDiagnostics(
       };
       if (item.verdict?.result) diagnostic.code = item.verdict.result;
       if (related.length) diagnostic.relatedInformation = related;
+      if (item.direction) diagnostic.data = { direction: item.direction };
       put(checkedAbs, diagnostic);
 
       // 0b: a finding is mirrored onto each counterpart FILE, once, and never
@@ -521,6 +527,7 @@ export function toDiagnostics(
           message: `${counterpartPhrase(first)} of ${result.file ?? checkedFile}.${also} ${messageOf(item)}`,
         };
         if (item.verdict?.result) mirrored.code = item.verdict.result;
+        if (item.direction) mirrored.data = { direction: item.direction };
         put(group.target, mirrored);
       }
     }
