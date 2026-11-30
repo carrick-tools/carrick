@@ -273,6 +273,40 @@ jobs:
             }
           done
 
+  # The extension in a real VS Code (carrick#5220): the checkout's extension, the
+  # real CLI entry and language server, the fake native binary. Four checks
+  # through the `vscode` API (plugin/vscode/test/suite.ts). Its own job so the
+  # packaging job above does not wait on a VS Code download.
+  editor:
+    name: Extension in VS Code
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: |
+            npm/carrick/package-lock.json
+            plugin/vscode/package-lock.json
+
+      # bin/carrick.mjs imports dist/, so the server has to be built first.
+      - name: Build the CLI and server
+        working-directory: npm/carrick
+        run: npm install --ignore-scripts && npm run build
+
+      - name: Install the extension
+        working-directory: plugin/vscode
+        run: npm ci
+
+      - name: Run the editor test
+        working-directory: plugin/vscode
+        run: xvfb-run -a npm run test:editor
+
   # ---------------------------------------------------------------------------
   # The install matrix (carrick#853).
   #
