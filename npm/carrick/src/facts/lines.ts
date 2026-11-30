@@ -21,11 +21,13 @@ import { createLogger } from "../log.ts";
 import { factsSaid } from "../hook/reuse.ts";
 import { linkedCheckoutTop, mainCheckoutOf } from "../hook/worktree.ts";
 import { gapsOfLines, isCommentOrBlank, rangesOf, rangesOfLines, touched } from "./match.ts";
+import { scanSource } from "./match.ts";
 import type { CallSpan, Range } from "./match.ts";
 import { factsEnabled } from "./enabled.ts";
 import { FACTS_STALE_MS, openFacts } from "./store.ts";
 import type { ChainRow, ContractGroup, ContractRow, FactRow, FactStore, LocalRepo } from "./store.ts";
 import { fileMemo, isJsx, rowPath, SCANNED } from "./files.ts";
+import { textAtCommit } from "./diff.ts";
 import { commitsOf, indexedCommit, localCheckouts, MAX_PLACE_DIFFS, peersProven, placedAt } from "./peers.ts";
 import type { PeerContext, PeerStop } from "./peers.ts";
 import { holdsWord, sameNameLines } from "./rules/same-name.ts";
@@ -204,6 +206,37 @@ function callFits(call: CallSpan, row: Pick<FactRow, "site" | "side">, method: s
   if (!call.literals.includes(row.site!)) return false;
   if (method !== null) return call.member?.toLowerCase() === method;
   return row.side === "producer" && call.takesFunction;
+}
+
+/** The most other ends a "no longer written" line names; the rest are counted. */
+const GONE_PLACES_PRINTED = 3;
+
+/**
+ * The rows of `rows` (this file's op rows that store a site) whose site no
+ * call of `now` writes (`callFits`), though exactly one call of the file at
+ * the index commit did (`before`, read only when some row passes the first
+ * test). A (site, method) pair stored by two rows is skipped, as in
+ * `unnamedRows`.
+ */
+function goneRows(rows: readonly FactRow[], now: readonly CallSpan[], before: () => readonly CallSpan[] | null): FactRow[] {
+  const open = rows.filter((row) => {
+    if (row.site === null || row.others.length === 0) return false;
+    const method = methodOf(row);
+    if (rows.filter((other) => other.site === row.site && methodOf(other) === method).length !== 1) return false;
+    return !now.some((call) => callFits(call, row, method));
+  });
+  if (open.length === 0) return [];
+  const old = before();
+  if (old === null) return [];
+  return open.filter((row) => old.filter((call) => callFits(call, row, methodOf(row))).length === 1);
+}
+
+/** The line for a row `goneRows` found: the text fact and the index's other ends, never a verdict on them. */
+function goneText(row: Pick<FactRow, "label" | "others" | "shown">): string {
+  const places = row.others.map((other) => other.loc ?? `${other.file}:${other.line}`);
+  const shown = Math.min(places.length, row.shown !== null && row.shown > 0 ? row.shown : GONE_PLACES_PRINTED);
+  const more = places.length > shown ? ` (+${places.length - shown} more)` : "";
+  return `${row.label} is no longer written where the index recorded it. The code on the other side of it, held by the index at ${places.slice(0, shown).join(", ")}${more}, is worth a look.`;
 }
 
 /**
@@ -848,6 +881,21 @@ export async function factLines(
       if (edit.read && options.chainOnly === true) continue;
       // The op rows this edit reaches: tier 1 of the contract kind.
       const reachedOps: FactRow[] = [];
+      const goneKeys = new Set<string>();
+      // The op rows of this file whose stored site the edit left unwritten (T-I5). The text before is the index commit's.
+      if (!edit.read) {
+        isolated("op", () => {
+          const commit = indexedCommit(commits, at.repo);
+          if (commit === null || git.failed) return [];
+          const gone = goneRows(facts.sited(at.repo, at.rel), scan.calls, () => {
+            const old = textAtCommit(edit.file, commit, options.env);
+            const oldScan = old === null ? null : scanSource(old, isJsx(edit.file));
+            return oldScan?.ok ? oldScan.calls : null;
+          });
+          for (const row of gone) goneKeys.add(rowKey(row));
+          return gone.map((row) => ({ key: `gone::${rowKey(row)}`, text: goneText(row), named: pathsOf(row.others) }));
+        });
+      }
       const opRan = isolated("op", () => {
         const rows: FactRow[] = [];
         for (const name of names) {
@@ -864,8 +912,10 @@ export async function factLines(
           const unnamed = facts.unnamed(at.repo, at.rel);
           if (unnamed.length > 0) rows.push(...unnamedRows(unnamed, reach.calls, scan.calls));
         }
-        reachedOps.push(...rows);
-        return rows.map((row) => ({ key: rowKey(row), text: row.text, named: pathsOf(row.others), holds: callersHold(at, row) }));
+        // A row whose site is no longer written is said by its own line, never by the row's "called from" text.
+        const standing = rows.filter((row) => !goneKeys.has(rowKey(row)));
+        reachedOps.push(...standing);
+        return standing.map((row) => ({ key: rowKey(row), text: row.text, named: pathsOf(row.others), holds: callersHold(at, row) }));
       });
       if (contractRows.length > 0 || requestRows.length > 0) {
         try {
