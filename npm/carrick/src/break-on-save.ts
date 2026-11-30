@@ -76,8 +76,7 @@ export function otherBuildHolds(root: string, home?: string, buildId?: string): 
   if (held === null || !lockHeld(held, Date.now(), LOCK_CAP_MS)) return false;
   const hello = readJson<{ pid?: number; build_id?: string }>(helloPath(root, home));
   if (hello === null || hello.pid !== held.pid || typeof hello.build_id !== "string") return false;
-  ownBuild ??= buildId ?? heldBuildId();
-  return hello.build_id !== (buildId ?? ownBuild);
+  return hello.build_id !== (buildId ?? (ownBuild ??= heldBuildId()));
 }
 
 export type BreakOptions = {

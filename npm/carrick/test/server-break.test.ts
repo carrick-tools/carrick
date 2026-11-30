@@ -1,0 +1,188 @@
+// The language server asks the held compiler engine on open and on save, and
+// shows its break as an Error on the route (carrick#878, T-G G5 to G8). The
+// engine is a stand-in daemon behind the checkout's socket in a temporary home,
+// answering as the real daemon does; the check is the fake CLI.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { LspClient } from "./lsp-client.ts";
+import { fakeEnv, makeWorkspace } from "./helpers.ts";
+import { buildInputs, heldBuildId } from "../src/held/build.ts";
+import type { HeldAnswer, HeldLine, HeldRequest } from "../src/held/daemon.ts";
+import { heldDir, helloPath, lockPath, socketPath } from "../src/held/paths.ts";
+import { takeLock } from "../src/hook/lock.ts";
+
+type Row = { code?: string; severity: number; message: string; range: { start: { line: number } }; relatedInformation?: Array<{ message: string }> };
+
+/** A daemon of the server's own build: every edit ask is answered with the next answer in `edits`. */
+async function standIn(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  root: string,
+  env: NodeJS.ProcessEnv,
+  edits: HeldAnswer[],
+): Promise<{ home: string; requests: HeldRequest[] }> {
+  // A short home: a Unix socket path is capped near 104 bytes on macOS.
+  const home = fs.mkdtempSync("/tmp/cbs-");
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.mkdirSync(heldDir(home), { recursive: true });
+  const build = heldBuildId(buildInputs({ ...env, HOME: home }));
+  assert.ok(takeLock(lockPath(root, home), process.pid, Date.now(), 30_000));
+  fs.writeFileSync(helloPath(root, home), JSON.stringify({ pid: process.pid, build_id: build }));
+  const requests: HeldRequest[] = [];
+  const server = net.createServer((conn) => {
+    let buffer = "";
+    conn.on("error", () => undefined);
+    conn.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+        const frame = JSON.parse(buffer.slice(0, end)) as { hello?: boolean; ask?: HeldRequest };
+        buffer = buffer.slice(end + 1);
+        if (frame.hello) {
+          conn.write(`${JSON.stringify({ hello: { build_id: build, pid: process.pid, root } })}\n`);
+          continue;
+        }
+        const request = frame.ask!;
+        requests.push(request);
+        const answer: HeldAnswer = request.kind === "read" ? { state: "ready", lines: [], ms: 1 } : (edits.shift() ?? { state: "ready", lines: [], ms: 1 });
+        conn.end(`${JSON.stringify(answer)}\n`);
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath(root, home), resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  return { home, requests };
+}
+
+const ON = { CARRICK_COMPILER_LINES: "1", CARRICK_CONTRACT_LINES: "1" };
+
+/** The engine's line for the fixture's route, `GET /api/users/:id` at line 42 of the opened file. */
+const routeLine = (file: string, root: string): HeldLine => ({
+  row_key: "k",
+  group: 0,
+  label: "GET /api/users/:id",
+  consumer: "order-service",
+  file: "src/routes/users.ts",
+  line: 43,
+  message: "Property 'email' is missing in type '{ id: string; }' but required in type 'O1_0'.",
+  row_file: "src/routes/users.ts",
+  row_line: 42,
+  row_path: file,
+  places: [{ service: "order-service", file: "src/clients/users.ts", line: 18 }],
+  expected: "{ id: string; email: string }",
+  main_commit: null,
+  named_files: [path.join(root, "order-service/src/clients/users.ts")],
+});
+
+function lastRows(client: LspClient, file: string): Row[] {
+  const uri = pathToFileURL(file).toString();
+  const mine = client.publishes.filter((p) => p.uri === uri);
+  return (mine[mine.length - 1]?.diagnostics ?? []) as Row[];
+}
+
+const save = (client: LspClient, file: string): void => client.notify("textDocument/didSave", { textDocument: { uri: pathToFileURL(file).toString() } });
+
+test("a save the engine answers with a break shows it as an Error on the route, in place of the stored verdict there, and clears when it no longer holds", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv(ON);
+  const daemon = await standIn(t, workspace.root, env, [
+    { state: "ready", lines: [routeLine(workspace.file, workspace.root)], ms: 90 },
+    { state: "ready", lines: [], ms: 80 },
+  ]);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).length > 0, "the check's rows");
+  const stored = lastRows(client, workspace.file);
+  assert.ok(stored.some((r) => r.code === "type_mismatch" && r.range.start.line === 41), "the stored verdict on the route");
+
+  save(client, workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).some((r) => r.code === "break"), "the engine's break");
+  const rows = lastRows(client, workspace.file);
+  const [shown] = rows.filter((r) => r.code === "break");
+  assert.equal(shown!.severity, 1, "Error");
+  assert.equal(shown!.range.start.line, 41);
+  assert.match(shown!.message, /consumer in order-service/);
+  assert.deepEqual(shown!.relatedInformation?.map((r) => r.message), ["consumer in order-service"]);
+  assert.equal(rows.filter((r) => r.range.start.line === 41).length, 1, "the engine's row replaces the stored one on the same route");
+  assert.equal(rows.length, stored.length, "every other stored row stays");
+  assert.deepEqual(daemon.requests.map((r) => [r.kind, r.seq, r.session.startsWith("editor-")]), [
+    ["read", undefined, true],
+    ["edit", undefined, true],
+  ]);
+
+  const notices = client.notifications.filter((n) => n.method === "carrick/boundary").map((n) => n.params as { service: string; breakOnSave?: { line: string } });
+  const notice = notices.find((n) => n.breakOnSave !== undefined);
+  assert.equal(notice?.service, "user-service", "the existing fields, as a check sends them");
+  assert.match(notice!.breakOnSave!.line, /^Break check at the last save of user-service\/src\/routes\/users\.ts: /);
+
+  save(client, workspace.file);
+  await client.waitFor(() => !lastRows(client, workspace.file).some((r) => r.code === "break"), "the break cleared");
+  assert.deepEqual(lastRows(client, workspace.file), stored, "back to the stored rows");
+});
+
+test("an answer that checked nothing leaves the rows and says why in the status bar's notice", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv(ON);
+  const daemon = await standIn(t, workspace.root, env, [
+    { state: "ready", lines: [routeLine(workspace.file, workspace.root)], ms: 90 },
+    { state: "capped", lines: [], ms: 2, not_checked: [{ service: "user-service", state: "capped", budget_mb: 4096, holders: 3 }] },
+  ]);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  save(client, workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).some((r) => r.code === "break"), "the engine's break");
+  save(client, workspace.file);
+  await client.waitFor(() => client.notifications.filter((n) => (n.params as { breakOnSave?: unknown }).breakOnSave).length >= 2, "the second notice");
+  const last = client.notifications.filter((n) => (n.params as { breakOnSave?: unknown }).breakOnSave).pop()!.params as { breakOnSave: { line: string; state: string } };
+  assert.equal(last.breakOnSave.state, "capped");
+  assert.equal(last.breakOnSave.line, "Break check at the last save of user-service/src/routes/users.ts: not checked: the memory budget of 4096 MB is held by 3 other engines.");
+  assert.ok(lastRows(client, workspace.file).some((r) => r.code === "break"), "the last checked state stands");
+});
+
+test("carrick.breakOnSave off asks the engine nothing, and turning it off mid-session takes its rows away", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv(ON);
+  const off = await standIn(t, workspace.root, env, []);
+  const quiet = new LspClient({ env: { ...env, HOME: off.home } });
+  t.after(() => quiet.stop());
+  await quiet.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true, breakOnSave: false });
+  quiet.open(workspace.file);
+  save(quiet, workspace.file);
+  await quiet.waitFor(() => lastRows(quiet, workspace.file).length > 0, "the check's rows");
+  await quiet.settle(500);
+  assert.deepEqual(off.requests, [], "no ask");
+
+  const on = await standIn(t, workspace.root, env, [{ state: "ready", lines: [routeLine(workspace.file, workspace.root)], ms: 90 }]);
+  const client = new LspClient({ env: { ...env, HOME: on.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  save(client, workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).some((r) => r.code === "break"), "the engine's break");
+  client.configure({ breakOnSave: false });
+  await client.waitFor(() => !lastRows(client, workspace.file).some((r) => r.code === "break"), "the break gone");
+});
+
+test("with the hooks installed the server asks the engine nothing: the hook speaks", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv(ON);
+  const daemon = await standIn(t, workspace.root, env, []);
+  const client = new LspClient({ args: ["--hooks-installed"], env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root);
+  client.open(workspace.file);
+  save(client, workspace.file);
+  await client.settle(700);
+  assert.deepEqual(daemon.requests, []);
+});
