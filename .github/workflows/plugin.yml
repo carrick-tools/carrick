@@ -186,12 +186,6 @@ jobs:
           node npm/carrick/scripts/verdict-probe.mjs \
             --sidecar "$RUNNER_TEMP/probe/node_modules/carrick/sidecar"
 
-  # What `release.yml` attaches to the release and publishes to Open VSX, built
-  # on the pull request. Nothing else runs `vsce package` before a tag is cut,
-  # and the version there comes from release-please, so a packaging failure
-  # would otherwise surface after the version is already public.
-  #
-  # Keep the `vsce package` command the same as the one in release.yml.
   # The hooks' fact lines for a file in a subfolder, on Linux and on Windows
   # (carrick#5218). Rows hold forward-slash paths and a checkout-relative path
   # takes the host's separator, so only a Windows run can show a mismatch. Small
@@ -229,22 +223,12 @@ jobs:
         working-directory: npm/carrick
         run: node --test --import=./test/no-update-check.mjs test/facts-subfolder.test.ts
 
-      # Measures what the binary's `check` answers for a backslash path (the
-      # post-read and post-edit hooks pass the path as `path.relative` built it).
-      # Prints; asserts nothing.
-      - name: What check answers for a backslash path
-        if: always() && matrix.name == 'Windows'
-        continue-on-error: true
-        run: |
-          set -x
-          mkdir -p "$RUNNER_TEMP/pk" "$RUNNER_TEMP/bin" "$RUNNER_TEMP/ws/sub"
-          (cd "$RUNNER_TEMP/pk" && npm pack @carrick-tools/cli-win32-x64@0.3.191 >/dev/null)
-          (cd "$RUNNER_TEMP/bin" && tar xzf ../pk/*.tgz)
-          echo 'export function f() {}' > "$RUNNER_TEMP/ws/sub/x.ts"
-          cd "$RUNNER_TEMP/ws"
-          "$RUNNER_TEMP/bin/package/bin/carrick.exe" check 'sub/x.ts' --json --workspace . || true
-          "$RUNNER_TEMP/bin/package/bin/carrick.exe" check 'sub\x.ts' --json --workspace . || true
-
+  # What `release.yml` attaches to the release and publishes to Open VSX, built
+  # on the pull request. Nothing else runs `vsce package` before a tag is cut,
+  # and the version there comes from release-please, so a packaging failure
+  # would otherwise surface after the version is already public.
+  #
+  # Keep the `vsce package` command the same as the one in release.yml.
   vsix:
     name: Extension package
     needs: changes

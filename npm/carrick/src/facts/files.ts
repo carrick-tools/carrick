@@ -11,10 +11,9 @@ import type { Scan } from "./match.ts";
 
 /**
  * `from` to `to` as the fact file's rows write a file: relative to the checkout,
- * with forward slashes. `path.relative` uses the host's separator (`tools\\x.cjs`
+ * with forward slashes. `path.relative` uses the host's separator (`tools\x.cjs`
  * on Windows) and rows are matched by exact string, so every lookup of a row by
- * file takes its path from here (carrick#5218). The same shape in
- * `held/shadow.ts` (`posix`, line 167) is left as it is.
+ * file takes its path from here (carrick#5218).
  */
 export function rowPath(from: string, to: string): string {
   return path.relative(from, to).split(path.sep).join("/");
