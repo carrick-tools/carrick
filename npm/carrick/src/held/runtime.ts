@@ -1012,14 +1012,17 @@ export function createRuntime(options: RuntimeDeps): ServiceRuntime {
       // N2: the value files as they are now, before the shadow is written and the engine starts; an edit made during the start is not in them.
       const snapshot = new Map<string, string | null>();
       for (const row of mine) for (const v of row.values ?? []) if (!snapshot.has(v.file)) snapshot.set(v.file, readText(path.join(init.scan_root, v.file)));
-      // A worktree engine started by an edit: its first gate judges the edited files as the worktree's HEAD has them, so the
-      // edit that started it is then judged as an edit (T2 F1). A file HEAD lacks has no such text and is gated as it is.
-      if (init.checkout !== undefined) {
-        for (const file of startOptions.edited ?? []) {
+      // An engine started by an edit: its first gate judges each edited file as it was before the session's edits, so the edit
+      // that started it is then judged as an edit and a break in it is stated (T2 F1; carrick#5052). A linked worktree's text
+      // is its HEAD's; the main checkout's is the index commit's, the text the values were stored against (HEAD may be ahead
+      // of it). A file that commit lacks has no such text and is gated as it is.
+      if (startOptions.edited !== undefined && startOptions.edited.length > 0) {
+        const indexed = init.checkout === undefined ? indexedCommit(await deps.commits(), init.repo) : "HEAD";
+        for (const file of startOptions.edited) {
           const rel = path.relative(init.scan_root, realPath(file));
-          if (!snapshot.has(rel)) continue;
-          const head = textAtCommit(path.join(init.scan_root, rel), "HEAD", deps.env, GIT_BUDGET_MS);
-          if (head !== null) snapshot.set(rel, head);
+          if (!snapshot.has(rel) || indexed === null) continue;
+          const before = textAtCommit(path.join(init.scan_root, rel), indexed, deps.env, GIT_BUDGET_MS);
+          if (before !== null) snapshot.set(rel, before);
         }
       }
       // GraphQL rows (P5, P15): the engine is told the service's table and roots once, here. With no table, or one the
@@ -1091,7 +1094,7 @@ export function createRuntime(options: RuntimeDeps): ServiceRuntime {
   return {
     rowCount: runtime.rowCount,
     async start(init: ServiceInit, startOptions?: StartOptions): Promise<StartResult> {
-      if (init.checkout === undefined) return runtime.start(init);
+      if (init.checkout === undefined) return runtime.start(init, startOptions);
       // A worktree's clone lives only as long as its engine: removed when the start gives no engine, and when the engine closes.
       const out = shadowDir(heldRootOf(init, options.root), init.service, options.home);
       const drop = (): void => fs.rmSync(out, { recursive: true, force: true });

@@ -421,7 +421,7 @@ export class HeldDaemon {
         return this.notChecked(init, "capped", SLOTS_BUSY);
       }
       if (!(await this.makeRoom(init))) return this.notChecked(init, "capped");
-      this.begin(init, now);
+      this.begin(init, now, request.kind === "edit" ? files : undefined);
       this.remember(this.slots.get(key(init)), files, request);
       return this.notChecked(init, "cold");
     }
@@ -445,7 +445,7 @@ export class HeldDaemon {
    */
   private remember(slot: Slot | undefined, files: string[], request: HeldRequest): void {
     if (slot === undefined || request.kind !== "edit") return;
-    if (slot.init.checkout !== undefined && slot.status === "starting") slot.edited = [...new Set([...(slot.edited ?? []), ...files])];
+    if (slot.status === "starting") slot.edited = [...new Set([...(slot.edited ?? []), ...files])];
     if (request.seq === undefined) return;
     slot.cold.set(`${request.session}\0${files.join("\0")}`, { request, files });
   }
@@ -747,7 +747,7 @@ export class HeldDaemon {
         for (const other of [...this.slots.values()]) {
           if (other.init.checkout !== undefined && serviceKey(other.init) === serviceKey(init) && (other.status === "ready" || other.cloned)) await this.closeSlot(other, "main_start", true, MAIN_START_WAIT_MS);
         }
-        return this.deps.runtime.start(init);
+        return this.deps.runtime.start(init, slot.edited === undefined ? {} : { edited: slot.edited });
       });
     }
     const clone = (): Promise<StartResult> =>

@@ -164,19 +164,23 @@ function graphqlRow(): Wire {
 const BROKEN = ORDERS_TEXT.replace('status: "paid"', 'status: "BROKEN"');
 
 /** Start the runtime. `during`: the text a file gets while the start runs (inside the engine's shadow write); `before`: the text it has before the start. */
-async function begin(t: { after: (fn: () => void | Promise<void>) => void }, opts: { before?: string; during?: string }) {
+async function begin(
+  t: { after: (fn: () => void | Promise<void>) => void },
+  /** `edited`: an edit ask began this start (it names the file). `committed`: the text the index commit holds; `late`: the file is not in the index commit at all. */
+  opts: { before?: string; during?: string; edited?: boolean; committed?: string; late?: boolean },
+) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "held-start-runtime-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const root = path.join(dir, "ws");
   const home = path.join(dir, "home");
   fs.mkdirSync(path.join(root, "src"), { recursive: true });
-  fs.writeFileSync(path.join(root, ORDERS), ORDERS_TEXT);
+  if (opts.late !== true) fs.writeFileSync(path.join(root, ORDERS), opts.committed ?? ORDERS_TEXT);
   fs.writeFileSync(path.join(root, HTTP), HTTP_TEXT);
   git(root, "init", "-q");
   git(root, "add", "-A");
   git(root, "commit", "-q", "-m", "index");
   const commit = git(root, "rev-parse", "HEAD");
-  if (opts.before !== undefined) fs.writeFileSync(path.join(root, ORDERS), opts.before);
+  if (opts.before !== undefined || opts.late === true) fs.writeFileSync(path.join(root, ORDERS), opts.before ?? ORDERS_TEXT);
   fs.mkdirSync(path.join(root, ".carrick", "hosted"), { recursive: true });
   fs.writeFileSync(path.join(root, ".carrick", "hosted", "snapshot.json"), JSON.stringify({ resolution: { repos: [{ project_slug: "shop" }] } }));
   const header = { schema: 1, writer: 12, project_id: "p", project_slug: "shop", digest: "d", built_at: "2026-01-01T00:00:00Z", repos: [{ repo: REPO, service: SERVICE, commit }] };
@@ -186,7 +190,7 @@ async function begin(t: { after: (fn: () => void | Promise<void>) => void }, opt
   const extra = opts.during === undefined ? {} : { FAKE_EDIT_FILE: path.join(root, ORDERS), FAKE_EDIT_TEXT: opts.during };
   const init: ServiceInit = { repo: REPO, service: SERVICE, repo_path: root, sidecar_root: root, tsconfig: null, scan_root: root };
   const runtime = createRuntime({ root, home, entry, env: { ...process.env, ...extra }, makeEngine: () => new FakeCompiler() });
-  const started = await runtime.start(init);
+  const started = await runtime.start(init, opts.edited === true ? { edited: [path.join(root, ORDERS)] } : undefined);
   assert.ok("engine" in started, JSON.stringify(started));
   const service: ServiceEngine = started.engine;
   t.after(() => service.close());
@@ -292,4 +296,35 @@ test("T2 F1: a row already broken at the worktree's HEAD stays unarmed and says 
   const r = await beginWorktree(t, { head: BROKEN, edit: `${BROKEN}// another edit\n`, edited: true });
   assert.match(String(r.placed().unarmed[0]?.["reason"]), /^clean_check_fails/);
   assert.deepEqual(await r.ask(), []);
+});
+
+// A main-checkout engine started BY an edit (carrick#5052): its first gate judges the edited files at the index commit,
+// the text the values were stored against, so the edit that started it is judged as an edit and a break in it is stated.
+
+test("#5052: a break that is the main checkout's first edit, and starts its engine, is stated at the first answer", async (t) => {
+  const r = await begin(t, { before: BROKEN, edited: true });
+  assert.equal(r.placed().armed.length, 2, JSON.stringify(r.placed()));
+  assert.deepEqual(r.placed().unarmed, []);
+  const lines = await r.ask();
+  assert.equal(lines.length, 1, JSON.stringify(lines));
+  assert.equal(lines[0]!["label"], EVENT);
+});
+
+test("#5052: a safe first edit that starts the main checkout's engine arms the rows and says nothing", async (t) => {
+  const r = await begin(t, { before: `${ORDERS_TEXT}// a comment\n`, edited: true });
+  assert.equal(r.placed().armed.length, 2, JSON.stringify(r.placed()));
+  assert.deepEqual(await r.ask(), []);
+});
+
+test("#5052: a row already broken in the index commit's text stays unarmed and silent after an edit starts the engine", async (t) => {
+  const r = await begin(t, { committed: BROKEN, before: `${BROKEN}// another edit\n`, edited: true });
+  assert.match(String(r.placed().unarmed[0]?.["reason"]), /^clean_check_fails/);
+  assert.deepEqual(await r.ask(), []);
+});
+
+test("#5052: a file the index commit lacks is gated as it is on disk, edit or not", async (t) => {
+  const asked = await begin(t, { late: true, before: BROKEN, edited: true });
+  const plain = await begin(t, { late: true, before: BROKEN });
+  assert.deepEqual({ ...asked.placed(), at: null }, { ...plain.placed(), at: null });
+  assert.match(String(asked.placed().unarmed[0]?.["reason"]), /^index_text_unavailable/);
 });
