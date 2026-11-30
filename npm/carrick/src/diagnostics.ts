@@ -195,7 +195,7 @@ export function severityOf(item: CheckItem, resolvable = true): number {
 }
 
 /** `consumer in admin-ui`, and for a peer the role word is left out. */
-function counterpartPhrase(counterpart: Counterpart): string {
+export function counterpartPhrase(counterpart: Counterpart): string {
   const service = counterpart.service ?? "an unnamed service";
   return counterpart.role === "peer" ? `the same contract in ${service}` : `${counterpart.role} in ${service}`;
 }

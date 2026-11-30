@@ -11,7 +11,8 @@ const HEAD = "Carrick: the compiler engine did not check this edit of";
 const TAIL = "`carrick doctor` lists what is not checked.";
 // A worktree is not a state the doctor lists, so its line has no doctor tail (T2, #5038).
 
-function why(note: NotChecked): string {
+/** Why the engine did not check, as the clause after "because"; the editor's break line reads it too (carrick#878). */
+export function why(note: NotChecked): string {
   switch (note.state) {
     case "cold":
       return note.took_s === undefined ? "it is starting" : `it is starting, which took about ${note.took_s} s last time`;

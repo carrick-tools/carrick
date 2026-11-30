@@ -27,11 +27,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { breakDiagnostics, breakNotice, editorAsk, otherBuildHolds, type BreakNotice } from "./break-on-save.ts";
 import { check, status } from "./cli.ts";
+import { askHeld, ensureHeld } from "./held/client.ts";
 import { resolveChannel, type ChannelChoice } from "./channel.ts";
 import type { CheckResult } from "./contract.ts";
 import { definitionsAt, positionOf } from "./definition.ts";
-import { toDiagnostics, type Diagnostic, type LineText } from "./diagnostics.ts";
+import { SEVERITY, toDiagnostics, type Diagnostic, type LineText } from "./diagnostics.ts";
 import { toCodeLenses } from "./lens.ts";
 import { createLogger } from "./log.ts";
 import { Framer, frame, type LspMessage } from "./lsp-frame.ts";
@@ -97,6 +99,14 @@ let nextServerId = 1;
 const lastCheck = new Map<string, CheckResult>();
 /** One check at a time: a burst of edits must not interleave two runs. */
 let queue: Promise<void> = Promise.resolve();
+/**
+ * The held compiler engine's breaks (carrick#878), per service, per file they
+ * land in. Kept apart from `contributions` because they are not a check pass
+ * of one file: the engine answers for its whole service.
+ */
+const engineRows = new Map<string, Map<string, Diagnostic[]>>();
+/** Engine asks, one at a time, apart from the check queue: a save's ask may wait seconds and a lens must not. */
+let engineQueue: Promise<void> = Promise.resolve();
 
 function enqueue(work: () => Promise<void>): Promise<void> {
   queue = queue.then(work).catch((error) => log("queue error", String(error)));
@@ -152,7 +162,30 @@ function mergedFor(uriPath: string): Diagnostic[] {
       rows.push(row);
     }
   }
-  return rows;
+  return withEngineRows(uriPath, rows);
+}
+
+/**
+ * The engine's breaks for a file, first, and the stored rows after them
+ * (carrick#878, G6). A break is the file as it is now, so a stored finding on
+ * the same line (the same route) gives way to it; the boundary, a refusal and
+ * an overflow row are not findings about a route and stay.
+ */
+function withEngineRows(uriPath: string, stored: Diagnostic[]): Diagnostic[] {
+  const rows: Diagnostic[] = [];
+  const seen = new Set<string>();
+  for (const byFile of engineRows.values()) {
+    for (const row of byFile.get(uriPath) ?? []) {
+      const key = rowKey(row);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push(row);
+    }
+  }
+  const lines = new Set(rows.map((row) => row.range.start.line));
+  const replaced = (row: Diagnostic): boolean =>
+    lines.has(row.range.start.line) && row.severity <= SEVERITY.warning && row.code !== "capped" && row.code !== "producer_removed";
+  return [...rows, ...stored.filter((row) => !replaced(row))];
 }
 
 /**
@@ -170,6 +203,23 @@ function republish(checkedAbs: string, byFile: Map<string, Diagnostic[]>): void 
     ...byFile.keys(),
   ]);
   contributions.set(checkedAbs, byFile);
+  sendMerged(touched);
+}
+
+/**
+ * Replace the engine's rows for one service and re-publish every file they
+ * reach, as `republish` does for a check pass. The engine answers for the whole
+ * service (every file whose routes it holds), so its rows are kept per
+ * service: a break fixed by saving another file of the service clears here.
+ */
+function republishEngine(service: string, byFile: Map<string, Diagnostic[]>): void {
+  const touched = new Set<string>([...(engineRows.get(service)?.keys() ?? []), ...byFile.keys()]);
+  if (byFile.size === 0) engineRows.delete(service);
+  else engineRows.set(service, byFile);
+  sendMerged(touched);
+}
+
+function sendMerged(touched: Iterable<string>): void {
   for (const file of touched) {
     const rows = mergedFor(file);
     const body = JSON.stringify(rows);
@@ -290,6 +340,68 @@ function publishBoundary(result: CheckResult): void {
       lines,
     },
   });
+}
+
+/** Whether this server asks the held compiler engine at all: an editor's channel, with the switch on. */
+function engineWanted(): boolean {
+  return channel.channel === "lsp" && surfaces.breakOnSave;
+}
+
+/** How often, and how far apart, a save answered "starting" is asked again, so the status bar does not stay at "starting". */
+const COLD_RETRIES = 6;
+const COLD_RETRY_MS = 5_000;
+
+/**
+ * Ask the held compiler engine about an opened (`read`) or saved (`edit`) file
+ * (carrick#878). A read only starts the engine for the file's service, so a
+ * later save is judged as an edit against the text the engine started on; a
+ * break already on disk when the engine starts is never armed. A save's answer
+ * replaces the service's engine rows and the status bar's line.
+ */
+function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RETRIES): void {
+  if (!engineWanted()) return;
+  engineQueue = engineQueue
+    .then(async () => {
+      if (!engineWanted()) return;
+      const started = Date.now();
+      const held = otherBuildHolds(root);
+      const answer = held ? null : await askHeld(root, [absFile], editorAsk(kind, started, process.env));
+      if (kind === "read") return;
+      const result = await resultFor(absFile);
+      const service = result?.service ?? null;
+      const state = answer?.state ?? "other_build";
+      log(`engine ${relative(absFile)} -> ${state}, ${answer?.lines.length ?? 0} line(s) in ${Date.now() - started}ms`);
+      if (answer !== null && (answer.state === "ready" || answer.state === "none")) {
+        republishEngine(service ?? path.resolve(absFile), breakDiagnostics(answer.lines, { root, lineText: lineTextReader() }));
+      }
+      publishBreakNotice(result, breakNotice(root, absFile, service, { state, ...(answer?.not_checked ? { not_checked: answer.not_checked } : {}) }));
+      if (answer?.state === "cold" && retries > 0) setTimeout(() => askHeldEngine(absFile, "edit", retries - 1), COLD_RETRY_MS);
+    })
+    .catch((error) => log("engine ask error", String(error)));
+}
+
+/**
+ * The status bar's line for the last save, in the per-check `carrick/boundary`
+ * notification as an added field (carrick#878, G7): the extension and this
+ * package are installed separately, so the existing fields are sent as a
+ * check would send them and an older extension ignores the new one.
+ */
+function publishBreakNotice(result: CheckResult | null, notice: BreakNotice): void {
+  if (!surfaces.boundary) return;
+  send({
+    method: "carrick/boundary",
+    params: {
+      service: result?.service ?? null,
+      indexCommit: result?.index_commit ?? null,
+      lines: result && !result.error ? boundaryFor(result) : [],
+      breakOnSave: notice,
+    },
+  });
+}
+
+/** The switch turned off: the engine's rows go at once, and nothing is asked again. */
+function dropEngineRows(): void {
+  for (const service of [...engineRows.keys()]) republishEngine(service, new Map());
 }
 
 /**
@@ -451,6 +563,15 @@ function handle(message: Message): void {
       return;
     case "initialized":
       void publishWorkspaceBoundary().catch((error) => log("workspace status error", String(error)));
+      // One daemon per checkout, the one the hooks start for the same root:
+      // `ensureHeld` starts none while a live one holds the lock.
+      if (engineWanted() && !otherBuildHolds(root)) {
+        try {
+          ensureHeld(root);
+        } catch (error) {
+          log("held-compiler daemon not ensured", String(error));
+        }
+      }
       return;
     case "shutdown":
       send({ id, result: null });
@@ -474,6 +595,9 @@ function handle(message: Message): void {
       lastCheck.delete(path.resolve(file));
       if (channel.channel !== "lsp") return;
       scheduleCheck(file, method === "textDocument/didChange" ? DEBOUNCE_MS : 0);
+      // The engine reads the disk, so it is asked on open and on save only.
+      if (method === "textDocument/didOpen") askHeldEngine(file, "read");
+      if (method === "textDocument/didSave") askHeldEngine(file, "edit");
       return;
     }
     case "textDocument/didClose": {
@@ -489,6 +613,7 @@ function handle(message: Message): void {
       // next restart, so every file this server has flagged is re-checked here.
       surfaces = readSurfaces(params, surfaces);
       log(`surfaces: ${JSON.stringify(surfaces)}`);
+      if (!surfaces.breakOnSave) dropEngineRows();
       for (const checked of contributions.keys()) scheduleCheck(checked, 0);
       // A lens is pulled, not pushed, so `carrick.codeLens` off only clears the
       // screen once the client asks again. It is asked to.
@@ -546,12 +671,15 @@ function handle(message: Message): void {
         // This file's own pass and no other: a request answers what a check of
         // this file says, and a pull must not rewrite what the push path has
         // published to other files.
-        const items = result
-          ? (toDiagnostics(result, root, relative(file), {
-              surfaces,
-              lineText: lineTextReader(),
-            }).get(path.resolve(file)) ?? [])
-          : [];
+        const items = withEngineRows(
+          path.resolve(file),
+          result
+            ? (toDiagnostics(result, root, relative(file), {
+                surfaces,
+                lineText: lineTextReader(),
+              }).get(path.resolve(file)) ?? [])
+            : [],
+        );
         send({ id, result: { kind: "full", items } });
       });
       return;

@@ -44,6 +44,12 @@ type BoundaryEntry = {
   service: string | null;
   indexCommit: string | null;
   lines: string[];
+  /**
+   * What the compiler engine checked at the last save of a file of this
+   * service (carrick#878): the server's own sentence. Absent from an older
+   * server and from a check's notification, which keeps the last one.
+   */
+  breakOnSave?: { file: string; state: string; line: string };
 };
 
 /** The workspace's services at start-up (`carrick/workspace`): no lines yet. */
@@ -67,7 +73,8 @@ function short(commit: string | null): string {
 /** A check spoke about one service: its entry is replaced, and it is the last checked. */
 function takeCheck(entry: BoundaryEntry): void {
   const name = nameOf(entry);
-  known.set(name, { ...entry, lines: entry.lines ?? [] });
+  const saved = entry.breakOnSave ?? known.get(name)?.breakOnSave;
+  known.set(name, { ...entry, lines: entry.lines ?? [], ...(saved ? { breakOnSave: saved } : {}) });
   lastChecked = name;
 }
 
@@ -96,6 +103,7 @@ function surfaces(): Record<string, boolean> {
     definition: settings.get<boolean>("definition") ?? true,
     boundary: settings.get<boolean>("boundary") ?? true,
     codeLens: settings.get<boolean>("codeLens") ?? true,
+    breakOnSave: settings.get<boolean>("breakOnSave") ?? true,
     boundarySurface: true,
   };
 }
@@ -154,17 +162,19 @@ function renderStatus(): void {
     return;
   }
   const entries = [...known.values()];
+  // The last save's break check, one line, as the server worded it (carrick#878).
+  const saved = lastChecked ? known.get(lastChecked)?.breakOnSave?.line : undefined;
   if (entries.length === 1) {
     const only = entries[0]!;
     const commit = short(only.indexCommit);
     status.text = `$(link) ${nameOf(only)}${commit ? ` ${commit}` : ""}`;
     // The CLI's own sentences, as they arrived. Nothing is reworded here.
-    status.tooltip = only.lines.join("\n");
+    status.tooltip = [...only.lines, ...(saved ? [saved] : [])].join("\n");
   } else {
     const commits = new Set(entries.map((entry) => entry.indexCommit));
     const shared = commits.size === 1 ? short(entries[0]!.indexCommit) : "";
     status.text = `$(link) ${entries.length} services${shared ? ` ${shared}` : ""}`;
-    const own = lastChecked ? (known.get(lastChecked)?.lines ?? []) : [];
+    const own = [...(lastChecked ? (known.get(lastChecked)?.lines ?? []) : []), ...(saved ? [saved] : [])];
     const rows = entries.slice(0, TOOLTIP_SERVICES).map((entry) => {
       const commit = short(entry.indexCommit);
       return commit ? `${nameOf(entry)} ${commit}` : nameOf(entry);
