@@ -1,0 +1,86 @@
+// Starts VS Code with this checkout's extension on a throwaway workspace, and
+// runs test/suite.ts inside the extension host. carrick#5220.
+//
+// The extension talks to the real CLI entry and the real language server; only
+// the native binary is the fake the npm package's own tests use, so what an
+// editor change can break is what runs. Needs `npm ci && npm run build` in
+// npm/carrick first (bin/carrick.mjs imports dist/). Reference:
+// plugin/TEST-PLAN.md row 4.1.
+
+import { runTests } from "@vscode/test-electron";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+// Compiled to out/test/, so the extension is two levels up and the repo four.
+const extensionPath = path.resolve(__dirname, "..", "..");
+const repo = path.resolve(extensionPath, "..", "..");
+
+/** The floor in `engines.vscode`, pinned so the test does not move under us. */
+const VSCODE_VERSION = "1.90.0";
+
+function lines(count: number): string {
+  const body = ['import { thing } from "./thing";'];
+  for (let n = 2; n <= count; n += 1) body.push(`  const value${n} = thing();`);
+  return `${body.join("\n")}\n`;
+}
+
+/** The layout `makeWorkspace` (npm/carrick/test/helpers.ts) writes, plus the settings. */
+function makeWorkspace(): { root: string; file: string } {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-editor-")));
+  fs.mkdirSync(path.join(root, ".carrick"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".carrick", "index.json"), "{}");
+  const file = path.join(root, "user-service", "src", "routes", "users.ts");
+  for (const target of [
+    file,
+    path.join(root, "order-service", "src", "clients", "users.ts"),
+    path.join(root, "order-service", "src", "server.ts"),
+  ]) {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, lines(130));
+  }
+  // The real CLI entry and server over the fake native binary.
+  const wrapper = path.join(root, "carrick-wrapper.sh");
+  const cli = path.join(repo, "npm", "carrick");
+  fs.writeFileSync(
+    wrapper,
+    [
+      "#!/bin/sh",
+      `CARRICK_BIN="${path.join(cli, "test", "fake-carrick.mjs")}" \\`,
+      `CARRICK_FAKE_FIXTURE="${path.join(cli, "test", "fixtures", "check-mismatch.json")}" \\`,
+      "CARRICK_FAKE_REBASE=1 CARRICK_NO_UPDATE_CHECK=1 \\",
+      `exec node "${path.join(cli, "bin", "carrick.mjs")}" "$@"`,
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  fs.mkdirSync(path.join(root, ".vscode"));
+  fs.writeFileSync(
+    path.join(root, ".vscode", "settings.json"),
+    JSON.stringify({ "carrick.binary": wrapper }),
+  );
+  return { root, file };
+}
+
+async function main(): Promise<void> {
+  const { root, file } = makeWorkspace();
+  const userData = `${root}-ud`;
+  try {
+    await runTests({
+      version: VSCODE_VERSION,
+      extensionDevelopmentPath: extensionPath,
+      extensionTestsPath: path.join(__dirname, "suite.js"),
+      // A short user-data dir: the IPC socket path inside a deep checkout is too long.
+      launchArgs: [root, "--disable-extensions", `--user-data-dir=${userData}`],
+      extensionTestsEnv: { CARRICK_EDITOR_TEST_FILE: file },
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(userData, { recursive: true, force: true });
+  }
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

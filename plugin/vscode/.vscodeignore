@@ -4,3 +4,7 @@ tsconfig.json
 bundle-server.mjs
 **/*.map
 **/*.vsix
+test/**
+out/test/**
+.vscode-test/**
+tsconfig.test.json

@@ -57,11 +57,13 @@
   },
   "scripts": {
     "build": "tsc -p .",
+    "test:editor": "npm run build && tsc -p tsconfig.test.json && node out/test/run.js",
     "vscode:prepublish": "node -e \"require('fs').copyFileSync('../../LICENSE.md', 'LICENSE.md')\" && npm run build"
   },
   "devDependencies": {
     "@types/node": "^24.13.3",
     "@types/vscode": "^1.90.0",
+    "@vscode/test-electron": "^3.1.0",
     "typescript": "^5.9.2"
   },
   "dependencies": {
