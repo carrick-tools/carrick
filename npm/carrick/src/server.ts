@@ -344,7 +344,8 @@ function publishBoundary(result: CheckResult): void {
 
 /** Whether this server asks the held compiler engine at all: an editor's channel, with the switch on. */
 function engineWanted(): boolean {
-  return channel.channel === "lsp" && surfaces.breakOnSave;
+  // A folder with no index has no fact rows to check, so no daemon is started for it.
+  return channel.channel === "lsp" && surfaces.breakOnSave && rootChoice?.markerFound === true;
 }
 
 /** How often, and how far apart, a save answered "starting" is asked again, so the status bar does not stay at "starting". */
@@ -387,13 +388,15 @@ function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RE
  * check would send them and an older extension ignores the new one.
  */
 function publishBreakNotice(result: CheckResult | null, notice: BreakNotice): void {
-  if (!surfaces.boundary) return;
+  // No service, no entry: the extension files a notice by service, and one
+  // with none would show as a service of its own.
+  if (!surfaces.boundary || !result?.service || result.error) return;
   send({
     method: "carrick/boundary",
     params: {
-      service: result?.service ?? null,
-      indexCommit: result?.index_commit ?? null,
-      lines: result && !result.error ? boundaryFor(result) : [],
+      service: result.service,
+      indexCommit: result.index_commit ?? null,
+      lines: boundaryFor(result),
       breakOnSave: notice,
     },
   });

@@ -126,6 +126,44 @@ test("a save the engine answers with a break shows it as an Error on the route, 
   assert.deepEqual(lastRows(client, workspace.file), stored, "back to the stored rows");
 });
 
+test("a break stated at a save of one file clears at a save of another file of the same service: the engine answers for its service", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv(ON);
+  const other = path.join(workspace.service, "src", "routes", "orders.ts");
+  fs.writeFileSync(other, "export const orders = 1;\n");
+  const daemon = await standIn(t, workspace.root, env, [
+    { state: "ready", lines: [routeLine(workspace.file, workspace.root)], ms: 90 },
+    { state: "ready", lines: [], ms: 80 },
+  ]);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  save(client, workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).some((r) => r.code === "break"), "the engine's break");
+  client.open(other);
+  save(client, other);
+  await client.waitFor(() => !lastRows(client, workspace.file).some((r) => r.code === "break"), "the break cleared by the other file's save");
+});
+
+test("a save the check names no service for sends no notice: the status bar gets no entry without a service", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const fixture = path.join(workspace.root, "no-service.json");
+  fs.writeFileSync(fixture, JSON.stringify({ schema: "carrick.check/0", file: "src/routes/users.ts", items: [] }));
+  const env = fakeEnv({ ...ON, CARRICK_FAKE_FIXTURE: fixture });
+  const daemon = await standIn(t, workspace.root, env, [{ state: "ready", lines: [], ms: 5 }]);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  save(client, workspace.file);
+  await client.waitFor(() => daemon.requests.some((r) => r.kind === "edit"), "the edit ask");
+  await client.settle(500);
+  assert.deepEqual(client.notifications.filter((n) => n.method === "carrick/boundary"), []);
+});
+
 test("an answer that checked nothing leaves the rows and says why in the status bar's notice", async (t) => {
   const workspace = makeWorkspace();
   t.after(() => workspace.cleanup());
