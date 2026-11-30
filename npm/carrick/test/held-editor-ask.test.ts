@@ -19,7 +19,8 @@ import { editorAsk } from "../src/break-on-save.ts";
 import { heldBuildId } from "../src/held/build.ts";
 import { askHeld } from "../src/held/client.ts";
 import { HeldDaemon } from "../src/held/daemon.ts";
-import { heldDir, socketPath, statePath } from "../src/held/paths.ts";
+import { heldDir, helloPath, lockPath, socketPath, statePath } from "../src/held/paths.ts";
+import { takeLock } from "../src/hook/lock.ts";
 import type { HeldLine, HeldRequest, ServiceEngine, ServiceInit, ServiceRuntime } from "../src/held/daemon.ts";
 import type { Diag, Engine } from "../src/held/engine.ts";
 import { createRuntime } from "../src/held/runtime.ts";
@@ -113,6 +114,9 @@ async function listen(t: { after: (fn: () => void | Promise<void>) => void }, da
   build ??= heldBuildId();
   const id = build;
   fs.mkdirSync(heldDir(home), { recursive: true });
+  // The lock and hello file a live daemon of this build keeps: a hello slowed by a loaded machine is waited for, not replaced.
+  assert.ok(takeLock(lockPath(root, home), process.pid, Date.now(), 30_000));
+  fs.writeFileSync(helloPath(root, home), JSON.stringify({ pid: process.pid, build_id: id }));
   const requests: HeldRequest[] = [];
   const server = net.createServer((conn) => {
     let buffer = "";
