@@ -244,6 +244,8 @@ export type FactStore = {
   repos: LocalRepo[];
   byName: (repo: string, name: string) => FactRow[];
   unnamed: (repo: string, file: string) => FactRow[];
+  /** Every op row of `file` in `repo` that stores the operation string written at its site (named or not). */
+  sited: (repo: string, file: string) => FactRow[];
   /** The `fn` rows of a function `name` in `repo`, in any file. */
   callers: (repo: string, name: string) => FnRow[];
   /** Whether the file holds any `fn` row: a fact file without them cannot answer a Read. */
@@ -344,6 +346,7 @@ export async function openFacts(root: string): Promise<FactStore | null> {
     const repos = open.prepare("SELECT repo, path FROM repos").all().map((raw) => ({ repo: String(raw["repo"]), path: String(raw["path"]) }));
     const byName = open.prepare("SELECT * FROM rows WHERE repo = ? AND name = ? ORDER BY id");
     const unnamed = open.prepare("SELECT * FROM rows WHERE repo = ? AND file = ? AND name IS NULL ORDER BY id");
+    const sited = open.prepare("SELECT * FROM rows WHERE repo = ? AND file = ? AND site IS NOT NULL ORDER BY id");
     const callers = open.prepare("SELECT * FROM fns WHERE repo = ? AND name = ? ORDER BY id");
     const anyFn = open.prepare("SELECT 1 AS present FROM fns LIMIT 1");
     const declarations = open.prepare("SELECT * FROM names WHERE name = ? ORDER BY repo, file, line");
@@ -364,6 +367,7 @@ export async function openFacts(root: string): Promise<FactStore | null> {
       repos,
       byName: (repo, name) => byName.all(repo, name).map((raw) => toRow(raw as Record<string, unknown>)),
       unnamed: (repo, rel) => unnamed.all(repo, rel).map((raw) => toRow(raw as Record<string, unknown>)),
+      sited: (repo, rel) => sited.all(repo, rel).map((raw) => toRow(raw as Record<string, unknown>)),
       callers: (repo, name) =>
         callers.all(repo, name).map((raw) => ({
           repo: String(raw["repo"]),
