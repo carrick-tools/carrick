@@ -11,7 +11,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { LspClient } from "./lsp-client.ts";
+import { fakeEnv, makeWorkspace } from "./helpers.ts";
 import { toCodeLenses } from "../src/lens.ts";
 import { definitionsAt } from "../src/definition.ts";
 import { toDiagnostics } from "../src/diagnostics.ts";
@@ -93,6 +95,38 @@ test("carrick#922: the lens spans the row's line text", () => {
     start: { line: 1, character: 4 },
     end: { line: 1, character: "    await fetch(url);".length },
   });
+});
+
+test("carrick#925: through the server, a symlinked workspace gets its mirrored rows under the client's spelling", async (t) => {
+  // makeWorkspace resolves its root (the carrick#924 sidestep); the client here
+  // opens it through a symlink and the fake CLI answers with the resolved path.
+  const workspace = makeWorkspace();
+  const link = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-link-")), "ws");
+  fs.symlinkSync(workspace.root, link);
+  const client = new LspClient({ env: fakeEnv() });
+  t.after(() => {
+    client.stop();
+    workspace.cleanup();
+    fs.rmSync(path.dirname(link), { recursive: true, force: true });
+  });
+
+  await client.initialize(link);
+  const opened = path.join(link, "user-service/src/routes/users.ts");
+  client.open(opened);
+  await client.waitFor(() => client.publishes.length >= 3, "diagnostics");
+  const uris = client.publishes.map((publish) => publish.uri);
+  const mirrored = pathToFileURL(path.join(link, "order-service/src/clients/users.ts")).toString();
+  assert.ok(uris.includes(mirrored), uris.join(", "));
+  assert.ok(!uris.some((uri) => uri.startsWith(pathToFileURL(workspace.root).toString())), uris.join(", "));
+
+  const lensId = client.request("textDocument/codeLens", { textDocument: { uri: pathToFileURL(opened).toString() } });
+  await client.waitFor(() => client.responses.has(lensId), "lens");
+  const lenses = client.responses.get(lensId) as Array<{
+    command: { arguments: Array<{ sites: Array<{ path: string | null }> }> };
+  }>;
+  const paths = lenses.flatMap((lens) => lens.command.arguments[0]?.sites.map((site) => site.path) ?? []);
+  assert.ok(paths.includes(path.join(link, "order-service/src/clients/users.ts")), paths.join(", "));
+  assert.ok(!paths.some((p) => p?.startsWith(workspace.root)), paths.join(", "));
 });
 
 test("carrick#922: the definition target spans the counterpart's line text", () => {

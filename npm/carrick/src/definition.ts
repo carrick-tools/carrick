@@ -20,7 +20,8 @@
 // **Never a guessed path.** A counterpart is `repo` plus `file`, stated
 // absolutely by the payload, and it is offered only when that path exists on
 // this machine. Nothing here searches for a repo by service name or tries the
-// workspace root: a counterpart this machine cannot point at yields no
+// workspace root to find it (the root only respells a path that already
+// resolved, carrick#925): a counterpart this machine cannot point at yields no
 // location, not a best-effort one. `resolveCounterpart` in diagnostics.ts is
 // the one place that rule lives.
 //

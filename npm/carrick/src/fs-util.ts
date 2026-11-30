@@ -33,7 +33,7 @@ export function realPath(target: string): string {
  */
 export function inSpellingOf(target: string, root: string): string {
   const within = path.relative(realPath(root), realPath(target));
-  if (within.startsWith("..") || path.isAbsolute(within)) return target;
+  if (within === ".." || within.startsWith(`..${path.sep}`) || path.isAbsolute(within)) return target;
   return within === "" ? path.resolve(root) : path.join(path.resolve(root), within);
 }
 

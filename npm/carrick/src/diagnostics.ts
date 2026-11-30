@@ -258,7 +258,9 @@ function messageTail(item: CheckItem): string[] {
  *
  * `repo` + `file`, and nothing else: the payload states the repo absolutely, so
  * a reader that also tried the workspace root or a directory named after the
- * service would be guessing at paths the producer already knows.
+ * service would be guessing at paths the producer already knows. `root`, when
+ * given, only respells a path that already resolved, in the spelling the client
+ * opened the workspace with (carrick#925); it never finds a file.
  */
 export function resolveCounterpart(
   counterpart: Counterpart,
