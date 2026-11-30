@@ -8,6 +8,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { SHOW_COUNTERPARTS, toCodeLenses } from "../src/lens.ts";
+import { MAX_PER_FILE } from "../src/diagnostics.ts";
 import { DEFAULT_SURFACES } from "../src/surfaces.ts";
 import type { CheckItem, CheckResult } from "../src/contract.ts";
 import { fixture } from "./helpers.ts";
@@ -152,4 +153,93 @@ test("turning carrick.codeLens off removes every lens and changes nothing else",
   });
   assert.equal(noBoundary.length, toCodeLenses(result, { exists }).length);
   assert.deepEqual((noBoundary[0]?.command?.arguments?.[0] as { boundary: string[] }).boundary, []);
+});
+
+// ------------------------------------------------- callers in other services
+//
+// carrick#878. The lens reads the `uses` the check answer already carries.
+
+const crossService = (): CheckResult => fixture("lens/check-uses-cross-service.json");
+
+test("a function used from another service gets a lens counted from those callers only", () => {
+  const lenses = toCodeLenses(crossService(), { exists });
+  const byLine = new Map(lenses.map((lens) => [lens.range.start.line + 1, lens.command?.title]));
+  assert.equal(byLine.get(12), "2 callers in 2 other services", "the same-service caller is not counted");
+  assert.equal(byLine.get(3), "1 route or call in 1 other service", "the type's other-service operation only");
+  assert.equal(byLine.get(40), "at least 1 caller in other services", "a clipped list is a floor");
+  assert.equal(byLine.has(30), false, "same-service callers only: no lens");
+  assert.equal(byLine.has(50), false, "a type read only in its own service: no lens");
+  assert.equal(lenses.length, 3);
+  const list = lenses.find((lens) => lens.range.start.line === 11)?.command?.arguments?.[0] as {
+    operation: string;
+    sites: Array<{ service: string; path: string | null; line: number | null }>;
+  };
+  assert.equal(list.operation, "readWidget");
+  assert.deepEqual(
+    list.sites.map((one) => [one.service, one.line]),
+    [["billing-svc", 20], ["web-svc", 9]],
+  );
+});
+
+test("the callers lens never says zero and is absent without `uses`", () => {
+  for (const lens of toCodeLenses(crossService(), { exists })) {
+    assert.equal(/\b0\b|\bno\b/i.test(lens.command?.title ?? ""), false);
+  }
+  const { uses: _uses, ...older } = crossService();
+  assert.deepEqual(toCodeLenses(older, { exists }), []);
+});
+
+test("carrick.callersLens off removes these lenses and leaves the row lenses", () => {
+  const withRow: CheckResult = { ...crossService(), items: [route(5, { counterparts: [consumer] })] };
+  assert.equal(toCodeLenses(withRow, { exists }).length, 4);
+  const off = toCodeLenses(withRow, { exists, surfaces: { ...DEFAULT_SURFACES, callersLens: false } });
+  assert.deepEqual(off.map((lens) => lens.command?.title), ["1 consumer"]);
+});
+
+// carrick#878 noise budget: at most MAX_PER_FILE lenses from `uses` in a file.
+function manyFunctions(count: number): CheckResult {
+  const base = crossService();
+  const functions = Array.from({ length: count }, (_, index) => {
+    // The later the line, the more other-service callers, so line order and
+    // weight order disagree and the cap has to pick by weight.
+    const others = 1 + Math.floor(index / 2);
+    return {
+      name: `fn${index}`,
+      line: 100 + index,
+      callers_total: others,
+      callers: Array.from({ length: others }, (_, n) => ({
+        service: `svc-${n}`,
+        file: "x/y.ts",
+        line: n + 1,
+        function: "f",
+      })),
+    };
+  });
+  return { ...base, uses: { functions, types: [] } };
+}
+
+test("the callers lens keeps the ten with the most other-service callers, ties by line", () => {
+  const lenses = toCodeLenses(manyFunctions(30), { exists });
+  assert.equal(lenses.length, MAX_PER_FILE);
+  const lines = lenses.map((lens) => lens.range.start.line + 1);
+  // fn29..fn20 weigh 15,15,14,14,...,11,11 (index/2 + 1): ten of them, heaviest first, ties by line.
+  assert.deepEqual(lines, [128, 129, 126, 127, 124, 125, 122, 123, 120, 121]);
+});
+
+test("under the cap every callers lens is kept", () => {
+  assert.equal(toCodeLenses(manyFunctions(10), { exists }).length, 10);
+});
+
+test("callers lens range spans the line like the row lenses", () => {
+  const result = manyFunctions(1);
+  const lenses = toCodeLenses(result, {
+    exists: () => true,
+    root: "/private/workspace",
+    file: "/private/workspace/x.ts",
+    lineText: () => "  export function fn0() {}  ",
+  });
+  assert.deepEqual(lenses[0]?.range, {
+    start: { line: 99, character: 2 },
+    end: { line: 99, character: 26 },
+  });
 });

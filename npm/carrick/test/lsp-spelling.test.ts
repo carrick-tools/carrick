@@ -137,3 +137,29 @@ test("carrick#922: the definition target spans the counterpart's line text", () 
     end: { line: 1, character: "    await fetch(url);".length },
   });
 });
+
+test("carrick#925: a callers lens site comes back in the client's spelling", () => {
+  const { link, real } = workspace();
+  const result = {
+    schema: "carrick.check/0",
+    file: "svc-a/src/routes.ts",
+    repo: real,
+    service: "svc-a",
+    items: [],
+    uses: {
+      functions: [
+        {
+          name: "readWidget",
+          line: 1,
+          callers_total: 1,
+          callers: [{ service: "svc-b", file: "svc-b/src/client.ts", line: 2, function: "load" }],
+        },
+      ],
+      types: [],
+    },
+  } as unknown as CheckResult;
+  const lens = toCodeLenses(result, { root: link });
+  assert.equal(lens.length, 1);
+  const sites = (lens[0]?.command?.arguments?.[0] as { sites: Array<{ path: string | null }> }).sites;
+  assert.equal(sites[0]?.path, path.join(link, "svc-b/src/client.ts"));
+});
