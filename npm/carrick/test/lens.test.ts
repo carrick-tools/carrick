@@ -158,7 +158,7 @@ test("turning carrick.codeLens off removes every lens and changes nothing else",
 //
 // carrick#878. The lens reads the `uses` the check answer already carries.
 
-const crossService = (): CheckResult => fixture("check-uses-cross-service.json");
+const crossService = (): CheckResult => fixture("lens/check-uses-cross-service.json");
 
 test("a function used from another service gets a lens counted from those callers only", () => {
   const lenses = toCodeLenses(crossService(), { exists });
