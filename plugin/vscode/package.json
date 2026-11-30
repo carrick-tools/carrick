@@ -55,7 +55,7 @@
         "carrick.breakOnSave": {
           "type": "boolean",
           "default": true,
-          "description": "When you save a file, ask Carrick's compiler engine whether a route's reply still matches what other services read, and show any mismatch as an error on the route. Off means the engine is never started or asked from the editor."
+          "description": "On save, checks whether a route's reply still matches what other services read and shows any mismatch as an error on the route. Off means the editor never starts or asks the compiler engine."
         }
       }
     }

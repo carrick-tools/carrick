@@ -351,6 +351,8 @@ function engineWanted(): boolean {
 /** How often, and how far apart, a save answered "starting" is asked again, so the status bar does not stay at "starting". */
 const COLD_RETRIES = 6;
 const COLD_RETRY_MS = 5_000;
+/** How long after a ready answer the file's count is read again (the daemon's after-pass rewrites it). */
+const RECOUNT_MS = 1_000;
 
 /**
  * Ask the held compiler engine about an opened (`read`) or saved (`edit`) file
@@ -376,13 +378,27 @@ function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RE
       const answer = held || !room.ask ? null : await askHeld(root, [absFile], editorAsk(kind, started, process.env));
       // An open only starts the engine; what was checked is said per save.
       if (kind === "read") return;
-      const state = held ? "other_build" : room.ask ? (answer?.state ?? "unavailable") : "capped";
+      const state: BreakNotice["state"] = held ? "other_build" : room.ask ? (answer?.state ?? "unavailable") : "capped";
       const notes = room.ask ? answer?.not_checked : [room.note];
       log(`engine ${relative(absFile)} (${kind}) -> ${state}, ${answer?.lines.length ?? 0} line(s) in ${Date.now() - started}ms`);
+      let mismatches = 0;
       if (answer !== null && (answer.state === "ready" || answer.state === "none")) {
-        republishEngine(service ?? path.resolve(absFile), breakDiagnostics(answer.lines, { root, lineText: lineTextReader() }));
+        const rows = breakDiagnostics(answer.lines, { root, lineText: lineTextReader() });
+        for (const list of rows.values()) mismatches += list.length;
+        republishEngine(service ?? path.resolve(absFile), rows);
       }
-      publishBreakNotice(result, breakNotice(root, absFile, service, { state, ...(notes ? { not_checked: notes } : {}) }));
+      const told = { state, ...(notes ? { not_checked: notes } : {}) };
+      const first = breakNotice(root, absFile, service, told, undefined, mismatches);
+      publishBreakNotice(result, first);
+      // The count is read from the daemon's placed file, which it rewrites after the answer is sent: read it once
+      // more a moment later, and say it again if it moved.
+      if (state === "ready") {
+        setTimeout(() => {
+          if (!engineWanted()) return;
+          const again = breakNotice(root, absFile, service, told, undefined, mismatches);
+          if (again.line !== first.line) publishBreakNotice(result, again);
+        }, RECOUNT_MS);
+      }
       if (answer?.state === "cold" && retries > 0) setTimeout(() => askHeldEngine(absFile, "edit", retries - 1), COLD_RETRY_MS);
     })
     .catch((error) => log("engine ask error", String(error)));

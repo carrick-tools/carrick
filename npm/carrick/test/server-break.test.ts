@@ -13,7 +13,7 @@ import { LspClient } from "./lsp-client.ts";
 import { fakeEnv, makeWorkspace } from "./helpers.ts";
 import { buildInputs, heldBuildId } from "../src/held/build.ts";
 import type { HeldAnswer, HeldLine, HeldRequest } from "../src/held/daemon.ts";
-import { heldDir, helloPath, lockPath, socketPath } from "../src/held/paths.ts";
+import { heldDir, helloPath, lockPath, placedPath, socketPath } from "../src/held/paths.ts";
 import { takeLock } from "../src/hook/lock.ts";
 
 type Row = { code?: string; severity: number; message: string; range: { start: { line: number } }; relatedInformation?: Array<{ message: string }> };
@@ -121,7 +121,7 @@ test("a save the engine answers with a break shows it as an Error on the route, 
   const notices = client.notifications.filter((n) => n.method === "carrick/boundary").map((n) => n.params as { service: string; breakOnSave?: { line: string } });
   const notice = notices.find((n) => n.breakOnSave !== undefined);
   assert.equal(notice?.service, "user-service", "the existing fields, as a check sends them");
-  assert.match(notice!.breakOnSave!.line, /^Break check at the last save of user-service\/src\/routes\/users\.ts: /);
+  assert.match(notice!.breakOnSave!.line, /^Break check at the last save of user-service\/src\/routes\/users\.ts: 1 mismatch listed in Problems \(possibly in another file\); /);
 
   save(client, workspace.file);
   await client.waitFor(() => !lastRows(client, workspace.file).some((r) => r.code === "break"), "the break cleared");
@@ -167,6 +167,32 @@ test("a save the check names no service for is told on its own notification, nev
   assert.equal(notice.line, "Break check at the last save of user-service/src/routes/users.ts: no route in this file has a reply type the compiler engine can check.");
 });
 
+test("the count is read again a moment after a ready answer, and said again when the daemon's after-pass moved it", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv(ON);
+  const daemon = await standIn(t, workspace.root, env, [{ state: "ready", lines: [], ms: 5 }]);
+  const placed = placedPath(workspace.root, "user-service", daemon.home);
+  fs.mkdirSync(path.dirname(placed), { recursive: true });
+  const write = (armed: number, unarmed: Array<{ reason: string; file: string }>): void =>
+    fs.writeFileSync(placed, JSON.stringify({ service: "user-service", armed: Array.from({ length: armed }, () => ({ file: "src/routes/users.ts" })), unarmed }));
+  write(2, []);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  save(client, workspace.file);
+  const lines = (): string[] => client.notifications.flatMap((n) => ((n.params as { breakOnSave?: { line: string } }).breakOnSave ? [(n.params as { breakOnSave: { line: string } }).breakOnSave.line] : []));
+  await client.waitFor(() => lines().length >= 1, "the save's notice");
+  // The daemon's after-pass disarms the row the save crossed.
+  write(1, [{ reason: "value_edited", file: "src/routes/users.ts" }]);
+  await client.waitFor(() => lines().length >= 2, "the notice said again");
+  assert.deepEqual(lines(), [
+    "Break check at the last save of user-service/src/routes/users.ts: 2 of 2 routes checked.",
+    "Break check at the last save of user-service/src/routes/users.ts: 1 of 2 routes checked. 1 route not checked: with a send position that cannot be checked as written.",
+  ]);
+});
+
 test("an engine that could not start is said at every save; silence never reads as checked", async (t) => {
   const workspace = makeWorkspace();
   t.after(() => workspace.cleanup());
@@ -179,7 +205,7 @@ test("an engine that could not start is said at every save; silence never reads 
   save(client, workspace.file);
   await client.waitFor(() => client.notifications.some((n) => (n.params as { breakOnSave?: unknown }).breakOnSave), "the notice");
   const notice = client.notifications.find((n) => (n.params as { breakOnSave?: unknown }).breakOnSave)!.params as { breakOnSave: { state: string; line: string } };
-  assert.deepEqual(notice.breakOnSave, { file: "user-service/src/routes/users.ts", state: "error", line: "Break check at the last save of user-service/src/routes/users.ts: not checked: it could not start." });
+  assert.deepEqual(notice.breakOnSave, { file: "user-service/src/routes/users.ts", state: "error", line: "Break check at the last save of user-service/src/routes/users.ts: not checked because it could not start." });
 });
 
 test("with no room for the file's engine the server does not ask, and says why", async (t) => {
@@ -195,7 +221,7 @@ test("with no room for the file's engine the server does not ask, and says why",
   await client.waitFor(() => client.notifications.filter((n) => (n.params as { breakOnSave?: unknown }).breakOnSave).length >= 1, "the save's notice");
   assert.deepEqual(daemon.requests, [], "no ask");
   const last = client.notifications.filter((n) => (n.params as { breakOnSave?: unknown }).breakOnSave).pop()!.params as { breakOnSave: { state: string; line: string } };
-  assert.equal(last.breakOnSave.line, "Break check at the last save of user-service/src/routes/users.ts: not checked: the memory budget of 1000 MB is held by 0 other engines.");
+  assert.equal(last.breakOnSave.line, "Break check at the last save of user-service/src/routes/users.ts: not checked because the memory budget of 1000 MB is held by 0 other engines.");
 });
 
 test("an answer that checked nothing leaves the rows and says why in the status bar's notice", async (t) => {
@@ -216,7 +242,7 @@ test("an answer that checked nothing leaves the rows and says why in the status 
   await client.waitFor(() => client.notifications.filter((n) => (n.params as { breakOnSave?: unknown }).breakOnSave).length >= 2, "the second notice");
   const last = client.notifications.filter((n) => (n.params as { breakOnSave?: unknown }).breakOnSave).pop()!.params as { breakOnSave: { line: string; state: string } };
   assert.equal(last.breakOnSave.state, "capped");
-  assert.equal(last.breakOnSave.line, "Break check at the last save of user-service/src/routes/users.ts: not checked: the memory budget of 4096 MB is held by 3 other engines.");
+  assert.equal(last.breakOnSave.line, "Break check at the last save of user-service/src/routes/users.ts: not checked because the memory budget of 4096 MB is held by 3 other engines.");
   assert.ok(lastRows(client, workspace.file).some((r) => r.code === "break"), "the last checked state stands");
 });
 

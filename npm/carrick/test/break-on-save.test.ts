@@ -110,8 +110,20 @@ test("a ready answer counts the saved file's rows and names the first reason for
     { reason: "top_type", file: "src/other.ts" },
   ]);
   const notice = breakNotice(root, path.join(root, "orders/src/routes.ts"), "orders", { state: "ready" }, home);
-  assert.equal(notice.line, "Break check at the last save of orders/src/routes.ts: 2 of 4 rows are checked. Not checked: 2 rows, the first with no stored send position.");
+  assert.equal(notice.line, "Break check at the last save of orders/src/routes.ts: 2 of 4 routes checked. 2 routes not checked, the first with no stored send position.");
   assert.equal(notice.state, "ready");
+  assert.doesNotMatch(notice.line, /\brows?\b/, "no 'rows' reaches a person");
+});
+
+test("one route not checked takes a colon, and a mismatch this save stated leads the line", (t) => {
+  const { root, home } = tree(t);
+  writePlaced(root, home, 1, [{ reason: "twin_passes", file: "src/routes.ts" }]);
+  const file = path.join(root, "orders/src/routes.ts");
+  assert.equal(breakNotice(root, file, "orders", { state: "ready" }, home).line, "Break check at the last save of orders/src/routes.ts: 1 of 2 routes checked. 1 route not checked: that would not fail the check on a deliberately wrong value.");
+  // The I07 shape: the saved file holds no route, the mismatch sits on a route in another file.
+  const other = path.join(root, "web/src/api.ts");
+  assert.equal(breakNotice(root, other, "orders", { state: "ready" }, home, 1).line, "Break check at the last save of web/src/api.ts: 1 mismatch listed in Problems (possibly in another file); no route in this file has a reply type the compiler engine can check.");
+  assert.equal(breakNotice(root, file, "orders", { state: "ready" }, home, 2).line, "Break check at the last save of orders/src/routes.ts: 2 mismatches listed in Problems (possibly in another file); 1 of 2 routes checked. 1 route not checked: that would not fail the check on a deliberately wrong value.");
 });
 
 test("a file with no row the engine holds says so", (t) => {
@@ -124,9 +136,10 @@ test("a file with no row the engine holds says so", (t) => {
 test("an answer that checked nothing says why, from the hook's own reasons", (t) => {
   const { root, home } = tree(t);
   const file = path.join(root, "orders/src/routes.ts");
-  assert.equal(breakNotice(root, file, "orders", { state: "cold", not_checked: [{ service: "orders", state: "cold", took_s: 14 }] }, home).line, "Break check at the last save of orders/src/routes.ts: not checked: it is starting, which took about 14 s last time.");
-  assert.equal(breakNotice(root, file, "orders", { state: "late" }, home).line, "Break check at the last save of orders/src/routes.ts: not checked: the compiler engine did not answer in time.");
-  assert.equal(breakNotice(root, file, "orders", { state: "other_build" }, home).line, "Break check at the last save of orders/src/routes.ts: not checked: the compiler engine running here belongs to another Carrick version.");
+  assert.equal(breakNotice(root, file, "orders", { state: "cold", not_checked: [{ service: "orders", state: "cold", took_s: 14 }] }, home).line, "Break check at the last save of orders/src/routes.ts: not checked because it is starting, which took about 14 s last time.");
+  assert.equal(breakNotice(root, file, "orders", { state: "late" }, home).line, "Break check at the last save of orders/src/routes.ts: not checked because the compiler engine timed out.");
+  assert.equal(breakNotice(root, file, "orders", { state: "other_build" }, home).line, "Break check at the last save of orders/src/routes.ts: not checked because the compiler engine is from a different Carrick version.");
+  assert.equal(breakNotice(root, file, "orders", { state: "unavailable" }, home).line, "Break check at the last save of orders/src/routes.ts: not checked because the compiler engine is not running.");
 });
 
 test("a live daemon of another build is never the editor's to replace", (t) => {

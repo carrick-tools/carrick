@@ -50,7 +50,7 @@ Each setting turns off its own surface and leaves the others standing. Changes t
 | `carrick.definition` | `true` | Cross-service *Go to Definition* between routes and their callers. |
 | `carrick.boundary` | `true` | The status bar item (service, commit) and its tooltip. |
 | `carrick.codeLens` | `true` | The lens above a route or call the index holds a counterpart or a mismatch for. |
-| `carrick.breakOnSave` | `true` | At each save, an error on a route whose reply no longer matches what another service reads, from Carrick's compiler engine. |
+| `carrick.breakOnSave` | `true` | At each save, shows an error on a route whose reply no longer matches what another service reads, checked by Carrick's compiler engine. |
 
 The full table, including what a non-VS-Code client sends instead and the cap on how many rows one check may publish, is in [the plugin README](../README.md).
 

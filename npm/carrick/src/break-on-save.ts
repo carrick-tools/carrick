@@ -189,30 +189,35 @@ export function breakNotice(
   service: string | null,
   answer: Pick<AskAnswer, "not_checked"> & { state: BreakNotice["state"] },
   home?: string,
+  /** The engine's mismatches this save put in Problems, in whatever file their route is. */
+  mismatches = 0,
 ): BreakNotice {
   const rel = path.relative(root, absFile);
   const head = `Break check at the last save of ${rel}:`;
   const notice = (line: string): BreakNotice => ({ file: rel, state: answer.state, line: `${head} ${line}` });
   const note = answer.not_checked?.[0];
   if (answer.state === "ready" || answer.state === "none") {
+    // A mismatch can sit on a route in another file than the one saved: said first, so the rest never reads as "nothing".
+    const lead = mismatches === 0 ? "" : `${mismatches === 1 ? "1 mismatch" : `${mismatches} mismatches`} listed in Problems (possibly in another file); `;
     const real = realPath(absFile);
     const isFile = (file: string): boolean => real === file || real.endsWith(path.sep + file.split("/").join(path.sep));
     const counted = service === null ? null : fileCoverage(root, service, isFile, home);
-    if (counted === null || counted.total === 0) return notice("no route in this file has a reply type the compiler engine can check.");
+    if (counted === null || counted.total === 0) return notice(`${lead}no route in this file has a reply type the compiler engine can check.`);
     const rest = counted.total - counted.checked;
-    const more = rest > 0 && counted.firstReason !== null ? ` Not checked: ${rest} ${rest === 1 ? "row" : "rows"}, the first ${counted.firstReason}.` : "";
-    return notice(`${counted.checked} of ${counted.total} rows are checked.${more}`);
+    // The singular takes a colon: one doctor phrase ("that would not fail the check on a deliberately wrong value") is no clause after a comma.
+    const more = rest === 0 || counted.firstReason === null ? "" : rest === 1 ? ` 1 route not checked: ${counted.firstReason}.` : ` ${rest} routes not checked, the first ${counted.firstReason}.`;
+    return notice(`${lead}${counted.checked} of ${counted.total} routes checked.${more}`);
   }
-  if (note !== undefined) return notice(`not checked: ${why(note)}.`);
+  if (note !== undefined) return notice(`not checked because ${why(note)}.`);
   switch (answer.state) {
     case "other_build":
-      return notice("not checked: the compiler engine running here belongs to another Carrick version.");
+      return notice("not checked because the compiler engine is from a different Carrick version.");
     case "late":
-      return notice("not checked: the compiler engine did not answer in time.");
+      return notice("not checked because the compiler engine timed out.");
     case "error":
       // No note: the daemon could not read the workspace's services, so no engine was started.
-      return notice(`not checked: ${why({ service: "", state: "error" })}.`);
+      return notice(`not checked because ${why({ service: "", state: "error" })}.`);
     default:
-      return notice("not checked: the compiler engine is not running.");
+      return notice("not checked because the compiler engine is not running.");
   }
 }
