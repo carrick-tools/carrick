@@ -36,8 +36,11 @@ import { fileCoverage } from "./held/coverage.ts";
 import type { HeldLine } from "./held/daemon.ts";
 import { earlyResult } from "./held/early.ts";
 import { helloPath, lockPath, LOCK_CAP_MS } from "./held/paths.ts";
+import { ADMISSION_MB, admits, isWorktreeEntry, liveEntries, memoryBudgetMb, worktreeSlotsMax } from "./held/registry.ts";
+import { readState, type NotChecked } from "./held/state.ts";
 import { lockHeld, readJson, type Lock } from "./hook/lock.ts";
 import { why } from "./hook/not-checked.ts";
+import { linkedCheckoutTop } from "./hook/worktree.ts";
 
 /** The code every engine diagnostic carries. */
 export const BREAK_CODE = "break";
@@ -78,6 +81,40 @@ export function otherBuildHolds(root: string, home?: string, buildId?: string): 
   if (hello === null || hello.pid !== held.pid || typeof hello.build_id !== "string") return false;
   return hello.build_id !== (buildId ?? (ownBuild ??= heldBuildId()));
 }
+
+/**
+ * Whether the editor may ask the engine about `absFile` (ruling of 30 Nov on carrick#878: an editor ask
+ * never costs an agent its engine). Yes when the service's engine is already live, or when the daemon
+ * can admit the engines the ask would start without evicting or capping anything: the same registry,
+ * budget and admission size the daemon counts (`held/daemon.ts` `makeRoom`, `admissionMb`). Otherwise
+ * no, with the note the hook would print for a capped engine. A file the check names no service for is
+ * asked only when one more engine fits.
+ */
+export function editorMayAsk(
+  root: string,
+  absFile: string,
+  service: string | null,
+  env: NodeJS.ProcessEnv,
+  home?: string,
+  totalBytes?: number,
+): { ask: true } | { ask: false; note: NotChecked } {
+  const main = realPath(root);
+  const top = linkedCheckoutTop(absFile);
+  const own = top !== null && !within(main, realPath(top)) ? realPath(top) : main;
+  const entries = liveEntries(home);
+  const live = (at: string): boolean => service !== null && entries.some((entry) => entry.root === at && entry.service === service);
+  if (live(own)) return { ask: true };
+  const settled = (at: string): number | undefined => (service === null ? undefined : readState(at, service, home)?.settled_mb);
+  // A worktree engine is counted at its own last size, else main's (`admissionMb`); it is cloned from main's, which starts first when it is not live.
+  let need = settled(own) ?? (own === main ? undefined : settled(main)) ?? ADMISSION_MB;
+  if (own !== main && !live(main)) need += settled(main) ?? ADMISSION_MB;
+  const budget = memoryBudgetMb(env, totalBytes);
+  const slotsFull = own !== main && entries.filter(isWorktreeEntry).length >= worktreeSlotsMax(env);
+  if (!slotsFull && admits(entries, budget, need)) return { ask: true };
+  return { ask: false, note: { service: service ?? path.relative(root, absFile), state: "capped", budget_mb: budget, holders: entries.length } };
+}
+
+const within = (dir: string, top: string): boolean => dir === top || dir.startsWith(top + path.sep);
 
 export type BreakOptions = {
   root: string;
@@ -172,6 +209,9 @@ export function breakNotice(
       return notice("not checked: the compiler engine running here belongs to another Carrick version.");
     case "late":
       return notice("not checked: the compiler engine did not answer in time.");
+    case "error":
+      // No note: the daemon could not read the workspace's services, so no engine was started.
+      return notice(`not checked: ${why({ service: "", state: "error" })}.`);
     default:
       return notice("not checked: the compiler engine is not running.");
   }

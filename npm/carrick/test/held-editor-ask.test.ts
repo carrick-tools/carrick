@@ -14,9 +14,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import ts from "typescript";
-import { editorAsk } from "../src/break-on-save.ts";
+import { editorAsk, editorMayAsk } from "../src/break-on-save.ts";
 import { HeldDaemon } from "../src/held/daemon.ts";
-import type { HeldLine, HeldRequest, ServiceInit } from "../src/held/daemon.ts";
+import type { HeldLine, HeldRequest, ServiceEngine, ServiceInit, ServiceRuntime } from "../src/held/daemon.ts";
 import type { Diag, Engine } from "../src/held/engine.ts";
 import { createRuntime } from "../src/held/runtime.ts";
 import { enqueue } from "../src/hook/rechecks.ts";
@@ -219,4 +219,51 @@ test("a filed ask between the two would change the agent's answer", async (t) =>
   await mixed.hook(B, `${B_TEXT}// a comment\n`);
   await mixed.filedOther(A, BROKEN_A);
   assert.deepEqual(marks(await mixed.hook(A, BROKEN_A)), [["GET /a", true]]);
+});
+
+// The ruling of 30 Nov: an editor ask never costs an agent its engine. With room for one engine only, the agent's
+// engine for service A live and idle past the eviction time, the editor does not ask about a file of service B, and A's
+// next answer is as it was. The counterfactual (asking anyway) evicts A, so the test can fail.
+async function twoServices(t: { after: (fn: () => void | Promise<void>) => void }) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "held-room-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir, "ws");
+  const home = path.join(dir, "home");
+  const inits: ServiceInit[] = ["api", "billing"].map((name) => {
+    fs.mkdirSync(path.join(root, name, "src"), { recursive: true });
+    fs.writeFileSync(path.join(root, name, "src", "a.ts"), "export const a = 1;\n");
+    return { repo: "shop", service: name, repo_path: root, sidecar_root: path.join(root, name), tsconfig: null, scan_root: root };
+  });
+  const clock = { now: 1_000_000 };
+  const runtime: ServiceRuntime = {
+    async start() {
+      const engine: ServiceEngine = { answer: async () => ({ lines: [] }), rss: () => 2000, close: async () => undefined };
+      return { engine };
+    },
+  };
+  // Room for one engine of the plateau size.
+  const env = { ...process.env, ...ON, CARRICK_HELD_MEMORY_MB: "3000" };
+  const daemon = new HeldDaemon({ root, home, env, clock: () => clock.now, totalmem: () => 16 * 1024 ** 3, programs: async () => inits, runtime });
+  t.after(() => daemon.close());
+  const file = (service: string): string => path.join(root, service, "src", "a.ts");
+  const ask = (service: string) => daemon.handle({ session: "agent", files: [file(service)], kind: "edit", edited_at: clock.now });
+  for (let i = 0; i < 100 && (await ask("api")).state !== "ready"; i += 1) await new Promise((r) => setTimeout(r, 10));
+  clock.now += 3 * 60_000;
+  return { root, home, env, file, ask };
+}
+
+test("with no room, the editor does not ask about another service, and the agent's engine is kept", async (t) => {
+  const w = await twoServices(t);
+  const decided = editorMayAsk(w.root, w.file("billing"), "billing", w.env, w.home);
+  assert.equal(decided.ask, false);
+  assert.deepEqual(decided.ask ? null : { state: decided.note.state, budget_mb: decided.note.budget_mb, holders: decided.note.holders }, { state: "capped", budget_mb: 3000, holders: 1 });
+  assert.equal(editorMayAsk(w.root, w.file("api"), "api", w.env, w.home).ask, true, "the agent's live engine may be asked");
+  assert.equal((await w.ask("api")).state, "ready", "not cold, not capped");
+});
+
+test("asking anyway would have evicted the agent's engine", async (t) => {
+  const w = await twoServices(t);
+  await w.ask("billing");
+  // api was evicted to start billing, and billing now holds the room: the agent's next edit is not checked.
+  assert.equal((await w.ask("api")).state, "capped");
 });

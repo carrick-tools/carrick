@@ -73,10 +73,17 @@ function short(commit: string | null): string {
 /** A check spoke about one service: its entry is replaced, and it is the last checked. */
 function takeCheck(entry: BoundaryEntry): void {
   const name = nameOf(entry);
-  const saved = entry.breakOnSave ?? known.get(name)?.breakOnSave;
-  known.set(name, { ...entry, lines: entry.lines ?? [], ...(saved ? { breakOnSave: saved } : {}) });
+  known.set(name, { ...entry, lines: entry.lines ?? [] });
+  if (entry.breakOnSave) lastSave = entry.breakOnSave.line;
   lastChecked = name;
 }
+
+/**
+ * The compiler engine's line for the last save the server asked it about
+ * (carrick#878), from a service's boundary notice or, for a file the check
+ * names no service for, from `carrick/breakOnSave`: never a service entry.
+ */
+let lastSave: string | undefined;
 
 /**
  * The start-up list. It can land after a first check's notification, so a
@@ -157,14 +164,17 @@ function boundaryWanted(): boolean {
 
 function renderStatus(): void {
   if (!status) return;
-  if (!boundaryWanted() || known.size === 0) {
+  // The last save's break check, one line, as the server worded it (carrick#878).
+  const saved = lastSave;
+  if (!boundaryWanted() || (known.size === 0 && !saved)) {
     status.hide();
     return;
   }
   const entries = [...known.values()];
-  // The last save's break check, one line, as the server worded it (carrick#878).
-  const saved = lastChecked ? known.get(lastChecked)?.breakOnSave?.line : undefined;
-  if (entries.length === 1) {
+  if (entries.length === 0) {
+    status.text = "$(link) Carrick";
+    status.tooltip = saved ?? "";
+  } else if (entries.length === 1) {
     const only = entries[0]!;
     const commit = short(only.indexCommit);
     status.text = `$(link) ${nameOf(only)}${commit ? ` ${commit}` : ""}`;
@@ -236,6 +246,11 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi {
       renderStatus();
     });
     if (workspace) context.subscriptions.push(workspace);
+    const saved = client?.onNotification("carrick/breakOnSave", (notice: { line: string }) => {
+      lastSave = notice.line;
+      renderStatus();
+    });
+    if (saved) context.subscriptions.push(saved);
   });
 
   // A setting changed is forwarded straight through, so a surface turned off
@@ -252,7 +267,7 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi {
 
   return {
     status: () =>
-      status && known.size > 0 && boundaryWanted()
+      status && (known.size > 0 || lastSave !== undefined) && boundaryWanted()
         ? { text: status.text, tooltip: String(status.tooltip ?? "") }
         : null,
   };

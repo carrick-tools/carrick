@@ -147,7 +147,7 @@ test("a break stated at a save of one file clears at a save of another file of t
   await client.waitFor(() => !lastRows(client, workspace.file).some((r) => r.code === "break"), "the break cleared by the other file's save");
 });
 
-test("a save the check names no service for sends no notice: the status bar gets no entry without a service", async (t) => {
+test("a save the check names no service for is told on its own notification, never as a service entry", async (t) => {
   const workspace = makeWorkspace();
   t.after(() => workspace.cleanup());
   const fixture = path.join(workspace.root, "no-service.json");
@@ -159,9 +159,41 @@ test("a save the check names no service for sends no notice: the status bar gets
   await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
   client.open(workspace.file);
   save(client, workspace.file);
-  await client.waitFor(() => daemon.requests.some((r) => r.kind === "edit"), "the edit ask");
-  await client.settle(500);
+  await client.waitFor(() => client.notifications.some((n) => n.method === "carrick/breakOnSave"), "the notice");
   assert.deepEqual(client.notifications.filter((n) => n.method === "carrick/boundary"), []);
+  const notice = client.notifications.find((n) => n.method === "carrick/breakOnSave")!.params as { line: string };
+  assert.equal(notice.line, "Break check at the last save of user-service/src/routes/users.ts: no route in this file has a reply type the compiler engine can check.");
+});
+
+test("an engine that could not start is said at every save; silence never reads as checked", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv(ON);
+  const daemon = await standIn(t, workspace.root, env, [{ state: "error", lines: [], ms: 30 }]);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  save(client, workspace.file);
+  await client.waitFor(() => client.notifications.some((n) => (n.params as { breakOnSave?: unknown }).breakOnSave), "the notice");
+  const notice = client.notifications.find((n) => (n.params as { breakOnSave?: unknown }).breakOnSave)!.params as { breakOnSave: { state: string; line: string } };
+  assert.deepEqual(notice.breakOnSave, { file: "user-service/src/routes/users.ts", state: "error", line: "Break check at the last save of user-service/src/routes/users.ts: not checked: it could not start." });
+});
+
+test("with no room for the file's engine the server does not ask, and says why", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv({ ...ON, CARRICK_HELD_MEMORY_MB: "1000" });
+  const daemon = await standIn(t, workspace.root, env, []);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  save(client, workspace.file);
+  await client.waitFor(() => client.notifications.filter((n) => (n.params as { breakOnSave?: unknown }).breakOnSave).length >= 1, "the save's notice");
+  assert.deepEqual(daemon.requests, [], "no ask");
+  const last = client.notifications.filter((n) => (n.params as { breakOnSave?: unknown }).breakOnSave).pop()!.params as { breakOnSave: { state: string; line: string } };
+  assert.equal(last.breakOnSave.line, "Break check at the last save of user-service/src/routes/users.ts: not checked: the memory budget of 1000 MB is held by 0 other engines.");
 });
 
 test("an answer that checked nothing leaves the rows and says why in the status bar's notice", async (t) => {

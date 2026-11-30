@@ -27,7 +27,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { breakDiagnostics, breakNotice, editorAsk, otherBuildHolds, type BreakNotice } from "./break-on-save.ts";
+import { breakDiagnostics, breakNotice, editorAsk, editorMayAsk, otherBuildHolds, type BreakNotice } from "./break-on-save.ts";
 import { check, status } from "./cli.ts";
 import { askHeld, ensureHeld } from "./held/client.ts";
 import { resolveChannel, type ChannelChoice } from "./channel.ts";
@@ -365,17 +365,24 @@ function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RE
     .then(async () => {
       if (!engineWanted()) return;
       const started = Date.now();
-      const held = otherBuildHolds(root);
-      const answer = held ? null : await askHeld(root, [absFile], editorAsk(kind, started, process.env));
-      if (kind === "read") return;
+      // The file's check, queued first, has its answer cached by then: one CLI call between them.
+      await queue;
       const result = await resultFor(absFile);
       const service = result?.service ?? null;
-      const state = answer?.state ?? "other_build";
-      log(`engine ${relative(absFile)} -> ${state}, ${answer?.lines.length ?? 0} line(s) in ${Date.now() - started}ms`);
+      // Never ask what would cost an agent its engine: a new engine is started only where it fits without
+      // evicting or capping one (ruling of 30 Nov), and a daemon of another build is never replaced.
+      const room = editorMayAsk(root, absFile, service, process.env);
+      const held = otherBuildHolds(root);
+      const answer = held || !room.ask ? null : await askHeld(root, [absFile], editorAsk(kind, started, process.env));
+      // An open only starts the engine; what was checked is said per save.
+      if (kind === "read") return;
+      const state = held ? "other_build" : room.ask ? (answer?.state ?? "unavailable") : "capped";
+      const notes = room.ask ? answer?.not_checked : [room.note];
+      log(`engine ${relative(absFile)} (${kind}) -> ${state}, ${answer?.lines.length ?? 0} line(s) in ${Date.now() - started}ms`);
       if (answer !== null && (answer.state === "ready" || answer.state === "none")) {
         republishEngine(service ?? path.resolve(absFile), breakDiagnostics(answer.lines, { root, lineText: lineTextReader() }));
       }
-      publishBreakNotice(result, breakNotice(root, absFile, service, { state, ...(answer?.not_checked ? { not_checked: answer.not_checked } : {}) }));
+      publishBreakNotice(result, breakNotice(root, absFile, service, { state, ...(notes ? { not_checked: notes } : {}) }));
       if (answer?.state === "cold" && retries > 0) setTimeout(() => askHeldEngine(absFile, "edit", retries - 1), COLD_RETRY_MS);
     })
     .catch((error) => log("engine ask error", String(error)));
@@ -388,9 +395,14 @@ function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RE
  * check would send them and an older extension ignores the new one.
  */
 function publishBreakNotice(result: CheckResult | null, notice: BreakNotice): void {
-  // No service, no entry: the extension files a notice by service, and one
-  // with none would show as a service of its own.
-  if (!surfaces.boundary || !result?.service || result.error) return;
+  if (!surfaces.boundary) return;
+  // A check that names no service: the extension files a boundary notice by
+  // service, and one with none would show as a service of its own, so this
+  // notice goes on a notification of its own. Silence never reads as checked.
+  if (!result?.service || result.error) {
+    send({ method: "carrick/breakOnSave", params: notice });
+    return;
+  }
   send({
     method: "carrick/boundary",
     params: {
