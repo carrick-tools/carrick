@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
-import { SEVERITY, resolveCounterpart, severityOf, toDiagnostics } from "../src/diagnostics.ts";
+import { SEVERITY, messageOf, resolveCounterpart, severityOf, toDiagnostics } from "../src/diagnostics.ts";
 import { fixture } from "./helpers.ts";
 
 const ROOT = "/workspace";
@@ -126,7 +126,7 @@ test("a diagnostic never prints the word null, and qualifies a finding with no t
   const messages = edited.map((diagnostic) => diagnostic.message).join("\n");
   assert.equal(/\bnull\b/.test(messages), false);
   const routing = edited.find((diagnostic) => diagnostic.code === "method_mismatch");
-  assert.match(routing?.message ?? "", /method_mismatch \(no type verdict\)/);
+  assert.match(routing?.message ?? "", /^POST \/api\/orders: order-service serves PUT at this path, and no type verdict bears on a routing mismatch/);
   assert.equal(
     edited.some((diagnostic) => diagnostic.message.includes("/api/audit/:id")),
     false,
@@ -638,5 +638,41 @@ test("a type mismatch states both shapes and the side that reads one", () => {
 
 test("a payload with no types keeps the sentence it had", () => {
   const rows = diagnosticsFor("check-mismatch.json").get(CHECKED_ABS) ?? [];
-  assert.match(rows[0]?.message ?? "", /^GET \/api\/users\/:id type_mismatch: /);
+  assert.match(rows[0]?.message ?? "", /^GET \/api\/users\/:id: /);
+});
+
+test("a row names its dispatch case, typed or not (carrick#5248)", () => {
+  const base = { kind: "route", method: "POST", path: "/types/check", line: 3, source: "fact", dispatch_label: "{action=get}" } as const;
+  const untyped = messageOf({ ...base, verdict: { state: "resolved", result: "type_mismatch", detail: "'total' has a different type." } });
+  assert.equal(untyped.split("\n")[0], "POST /types/check{action=get}: 'total' has a different type.");
+  const typed = messageOf({
+    ...base,
+    direction: "response",
+    actual_type: "{ total: string }",
+    expected_type: "{ total: number }",
+    sent_by: "producer",
+    verdict: { state: "resolved", result: "type_mismatch", detail: "why" },
+  });
+  assert.ok(typed.startsWith("POST /types/check{action=get}: "), typed);
+});
+
+test("an untyped row with a detail has no raw code in its sentence, and code keeps it (carrick#5248)", () => {
+  const item: CheckItem = { ...mismatch(7), verdict: { state: "resolved", result: "type_mismatch", detail: "the response lost a field" } };
+  assert.equal(messageOf(item), "GET /api/thing/7: the response lost a field");
+  assert.doesNotMatch(messageOf(item), /type_mismatch/);
+  const rows = toDiagnostics(payload([item]), ROOT, CHECKED, { exists }).get(CHECKED_ABS) ?? [];
+  assert.equal(rows[0]?.code, "type_mismatch");
+});
+
+test("an untyped row with no detail spells the result with spaces and keeps its state words (carrick#5248)", () => {
+  const route = { kind: "route", method: "GET", path: "/api/thing/1", line: 1, source: "fact" } as const;
+  assert.equal(messageOf({ ...route, verdict: { state: "resolved", result: "type_mismatch" } }), "GET /api/thing/1 type mismatch");
+  assert.equal(
+    messageOf({ ...route, verdict: { state: "not_checked", result: "method_mismatch" } }),
+    "GET /api/thing/1 method mismatch (no type verdict)",
+  );
+});
+
+test("a row with no dispatch label reads as before (carrick#5248)", () => {
+  assert.equal(messageOf({ kind: "route", method: "GET", path: "/a", line: 1, source: "fact", verdict: { state: "resolved", result: "compatible" } }), "GET /a compatible");
 });

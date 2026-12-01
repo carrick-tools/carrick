@@ -7,6 +7,7 @@
 
 import {
   connectedItems,
+  operationLabel,
   problemItems,
   statedMoved,
   type Boundary,
@@ -284,7 +285,7 @@ export function itemLine(
   const where = options.withholdLine
     ? `${file ?? "this file"}`
     : `${file ?? "this file"}:${item.line ?? 1}:${item.col ?? 1}`;
-  const operation = [item.method, item.path].filter(Boolean).join(" ") + (item.dispatch_label ?? "");
+  const operation = operationLabel(item);
   const counterparts = item.counterparts ?? [];
   // Locators only (carrick#2069): where the row is, what it is, and who is on
   // the other side. The Read hook has no edit to judge, so no verdict words.
