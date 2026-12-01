@@ -115,6 +115,8 @@ export type { CheckProgress } from './check.js';
 export {
   absentBodyApplies,
   absentBodyRule,
+  byteBodyDeclaration,
+  formBodyDeclaration,
   graphqlComparandLeafRule,
   graphqlComparandRule,
   graphqlExpectedRule,
