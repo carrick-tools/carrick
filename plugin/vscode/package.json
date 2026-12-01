@@ -56,6 +56,11 @@
           "type": "boolean",
           "default": true,
           "description": "On save, checks whether a route's reply still matches what other services read and shows any mismatch as an error on the route. Off means the editor never starts or asks the compiler engine."
+        },
+        "carrick.callersLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a lens above a function or type that code in another service uses, with how many do. Needs carrick.codeLens on."
         }
       }
     }

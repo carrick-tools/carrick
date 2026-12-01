@@ -37,6 +37,7 @@ const runs: Run[] = [
     fixture: "check-mismatch.json",
     env: { CARRICK_FAKE_REBASE: "1", CARRICK_FAKE_STATUS_FIXTURE: path.join(fixtures, "status-workspace.json") },
   },
+  { suite: "suite-uses.js", fixture: "lens/check-uses-cross-service.json", env: { CARRICK_FAKE_REBASE: "1" } },
 ];
 
 /** The layout `makeWorkspace` (npm/carrick/test/helpers.ts) writes, plus the settings. */

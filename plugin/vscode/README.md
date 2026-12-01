@@ -51,6 +51,7 @@ Each setting turns off its own surface and leaves the others standing. Changes t
 | `carrick.boundary` | `true` | The status bar item (service, commit) and its tooltip. |
 | `carrick.codeLens` | `true` | The lens above a route or call the index holds a counterpart or a mismatch for. |
 | `carrick.breakOnSave` | `true` | At each save, shows an error on a route whose reply no longer matches what another service reads, checked by Carrick's compiler engine. |
+| `carrick.callersLens` | `true` | The lens above a function or type that code in another service uses, with the count. |
 
 The full table, including what a non-VS-Code client sends instead and the cap on how many rows one check may publish, is in [the plugin README](../README.md).
 
