@@ -207,13 +207,40 @@ export function breakDiagnostics(lines: readonly HeldLine[], options: BreakOptio
   return out;
 }
 
-/** What the extension's status bar says about the last save the engine was asked about. */
-export type BreakNotice = { file: string; state: AskAnswer["state"] | "other_build"; line: string };
+/** The most routes one notice lists. */
+const MAX_NOTICE_ROUTES = 50;
 
 /**
- * One sentence on what the engine checked at a save of `absFile`. A ready
- * answer counts the file's rows from the daemon's placed file in the doctor's
- * words; any other answer names why nothing was checked.
+ * What the extension's status bar says about a file the engine was asked about. The numbers are optional
+ * additions (carrick#5247): an older extension ignores them, and an older server sends none.
+ */
+export type BreakNotice = {
+  file: string;
+  state: AskAnswer["state"] | "other_build";
+  line: string;
+  /** Mismatches this answer put in Problems; every notice of this version carries it, so its absence marks an older server. */
+  breaks?: number;
+  /** Routes of this file checked after an edit, and all routes of this file. */
+  checked?: number;
+  total?: number;
+  /** At most MAX_NOTICE_ROUTES, `why` in the words the sentence uses. */
+  routes?: Array<{ label: string; checked: boolean; why?: string }>;
+};
+
+// Every sentence this notice opens with, in one place so the wording can be replaced in one edit.
+const NOTICE_HEAD = {
+  saved: (rel: string): string => `Break check at the last save of ${rel}:`,
+  opened: (rel: string): string => `Break check for ${rel}:`,
+  /** An open has checked nothing yet: its count is what a save will check. */
+  counts: (kind: "read" | "edit", checked: number, total: number): string =>
+    kind === "read" ? `${checked} of ${total} routes will be checked on save.` : `${checked} of ${total} routes checked.`,
+};
+
+/**
+ * One sentence on what the engine checked at a save (or an open) of `absFile`, with the counts. A ready
+ * answer counts the file's rows from the daemon's placed file in the doctor's words; any other answer names
+ * why nothing was checked. Null when the file has nothing to say: ready, no break, and no route in it with a
+ * reply type (a consumer-side check is carrick#4525).
  */
 export function breakNotice(
   root: string,
@@ -223,10 +250,11 @@ export function breakNotice(
   home?: string,
   /** The engine's mismatches this save put in Problems, in whatever file their route is. */
   mismatches = 0,
-): BreakNotice {
+  kind: "read" | "edit" = "edit",
+): BreakNotice | null {
   const rel = path.relative(root, absFile);
-  const head = `Break check at the last save of ${rel}:`;
-  const notice = (line: string): BreakNotice => ({ file: rel, state: answer.state, line: `${head} ${line}` });
+  const head = kind === "read" ? NOTICE_HEAD.opened(rel) : NOTICE_HEAD.saved(rel);
+  const notice = (line: string, more: Partial<BreakNotice> = {}): BreakNotice => ({ file: rel, state: answer.state, line: `${head} ${line}`, breaks: mismatches, ...more });
   const note = answer.not_checked?.[0];
   if (answer.state === "ready" || answer.state === "none") {
     // A mismatch can sit on a route in another file than the one saved: said first, so the rest never reads as "nothing".
@@ -234,11 +262,18 @@ export function breakNotice(
     const real = realPath(absFile);
     const isFile = (file: string): boolean => real === file || real.endsWith(path.sep + file.split("/").join(path.sep));
     const counted = service === null ? null : fileCoverage(root, service, isFile, home);
-    if (counted === null || counted.total === 0) return notice(`${lead}no route in this file has a reply type the compiler engine can check.`);
+    if (counted === null || counted.total === 0) {
+      return mismatches === 0 ? null : notice(lead.replace(/; $/, "."));
+    }
     const rest = counted.total - counted.checked;
     // The singular takes a colon: one doctor phrase ("that would not fail the check on a deliberately wrong value") is no clause after a comma.
     const more = rest === 0 || counted.firstReason === null ? "" : rest === 1 ? ` 1 route not checked: ${counted.firstReason}.` : ` ${rest} routes not checked, the first ${counted.firstReason}.`;
-    return notice(`${lead}${counted.checked} of ${counted.total} routes checked.${more}`);
+    return notice(`${lead}${NOTICE_HEAD.counts(kind, counted.checked, counted.total)}${more}`, {
+      breaks: mismatches,
+      checked: counted.checked,
+      total: counted.total,
+      routes: counted.routes.slice(0, MAX_NOTICE_ROUTES),
+    });
   }
   if (note !== undefined) return notice(`not checked because ${why(note)}.`);
   switch (answer.state) {
