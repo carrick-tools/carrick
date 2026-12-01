@@ -1116,3 +1116,22 @@ test("T2: a row two groups name carries both groups' files", async () => {
   const result = earlyResult({ file, root }, [line("/w/a.ts"), line("/w/b.ts")]);
   assert.deepEqual(result.items?.[0]?.named_files, ["/w/a.ts", "/w/b.ts"]);
 });
+
+test("carrick#5281: earlyResult carries a line's cause to the item and to a moved row, and names the edited file's repo", async () => {
+  const { earlyResult } = await import("../src/held/early.ts");
+  const root = fs.realpathSync(os.tmpdir());
+  const file = path.join(root, "svc", "src", "events.ts");
+  const other = path.join(root, "svc", "src", "shapes.ts");
+  const cause = { path: other, line: 2, start: 4, end: 6, field: "ok", kind: "field" as const };
+  const line = (rowPath: string): HeldLine => ({
+    row_key: "k", group: 0, label: "GET /events", consumer: "web", file: "src/events.ts", line: 9, message: "Type 'number' is not assignable to type 'O3_0'.",
+    row_file: "src/events.ts", row_line: 7, row_path: rowPath, places: [{ service: "web", file: "src/pay.ts", line: 2 }], expected: "{ ok: boolean }", main_commit: COMMIT, named_files: [], cause,
+  });
+  const own = earlyResult({ file, root }, [line(file)]);
+  assert.deepEqual(own.items?.[0]?.cause, cause);
+  assert.equal(own.repo, root);
+  const moved = earlyResult({ file, root }, [line(other)]);
+  assert.deepEqual(moved.recheck?.moved?.[0]?.cause, cause);
+  const { cause: _drop, ...bare } = line(file);
+  assert.equal("cause" in (earlyResult({ file, root }, [bare as HeldLine]).items?.[0] ?? {}), false);
+});

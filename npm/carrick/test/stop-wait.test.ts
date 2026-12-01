@@ -1353,3 +1353,29 @@ test("a Stop that still sees the re-check running keeps waiting and says nothing
   assert.deepEqual(stopAnswers(SESSION, { home, ensure: () => false }).lines, [], "a gap that lands prints nothing");
   assert.equal(changedQueued(workspace.root).length, 1);
 });
+
+// --- carrick#5281: the cause line rides the same renderer through Stop and the late carrier ---
+
+const causeOf = (file: string) => ({ path: file, line: 5, start: 0, end: 2, field: "ok", kind: "field" as const });
+
+test("carrick#5281: Stop names the line that caused an early break when it is in another file, and says nothing extra for the edited file", (t) => {
+  const { workspace, home } = setup(t);
+  const other = otherFile(workspace);
+  editWithEarly(workspace.root, home, workspace.file, [zzBreak(workspace.file, { cause: causeOf(other) })]);
+  const text = stopAnswers(SESSION, { home, ensure: () => false }).lines.join("\n");
+  assert.match(text, /\n {2}The value's 'ok' is set at user-service\/src\/[^\n]*:5\./, text);
+});
+
+test("carrick#5281: Stop adds nothing for a cause in the edited file", (t) => {
+  const { workspace, home } = setup(t);
+  editWithEarly(workspace.root, home, workspace.file, [zzBreak(workspace.file, { cause: causeOf(workspace.file) })]);
+  assert.doesNotMatch(stopAnswers(SESSION, { home, ensure: () => false }).lines.join("\n"), /is set at/);
+});
+
+test("carrick#5281: the late carrier names the cause line in another file", (t) => {
+  const { workspace, home } = setup(t);
+  const other = otherFile(workspace);
+  editWithEarly(workspace.root, home, workspace.file, [zzBreak(workspace.file, { cause: causeOf(other) })]);
+  const text = deliverLate(SESSION, Date.now(), new Set(), home).join("\n");
+  assert.match(text, /\n {2}The value's 'ok' is set at user-service\/src\/[^\n]*:5\./, text);
+});

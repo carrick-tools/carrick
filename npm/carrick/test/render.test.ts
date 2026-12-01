@@ -1464,3 +1464,60 @@ test("carrick#4721: a moved row without `narrowed`, or with an empty list, is wo
   assert.match(plain[0]!, /agreed before the edit and now reads type_mismatch\.$/);
   assert.deepEqual(movedLines(earlyResultOf([earlyMoved({ narrowed: [] })])), plain);
 });
+
+// carrick#5281: the hook names the line that caused a break, only when it is in a file other than the edited one.
+const REPO = "/w/repo";
+const causeAt = (over: Record<string, unknown> = {}) => ({ path: `${REPO}/api/src/shapes.ts`, line: 14, start: 2, end: 6, field: "ok", kind: "field" as const, ...over });
+const withRepo = (result: CheckResult): CheckResult => ({ ...result, repo: REPO, file: "api/src/widgets.ts" });
+
+test("carrick#5281: a moved row whose cause is in another file prints it, after the row and before the copy line, for each kind", () => {
+  const cases: Array<[ReturnType<typeof causeAt>, string]> = [
+    [causeAt(), "  The value's 'ok' is set at api/src/shapes.ts:14."],
+    [causeAt({ kind: "variable" }), "  The value is the variable set at api/src/shapes.ts:14."],
+    [causeAt({ kind: "object" }), "  The value is the object at api/src/shapes.ts:14, which has no 'ok'."],
+  ];
+  for (const [cause, line] of cases) {
+    const lines = movedLines(withRepo(earlyResultOf([earlyMoved({ cause })])));
+    assert.equal(lines.length, 3, lines.join("\n"));
+    assert.match(lines[0]!, /^- api\/src\/widgets\.ts:9: /);
+    assert.equal(lines[1], line);
+    assert.match(lines[2]!, /^ {2}The caller's side was read from main/);
+  }
+});
+
+test("carrick#5281: a cause in the edited file adds nothing, and a row with no cause reads as before", () => {
+  const plain = movedLines(withRepo(earlyResultOf([earlyMoved()])));
+  assert.deepEqual(movedLines(withRepo(earlyResultOf([earlyMoved({ cause: causeAt({ path: `${REPO}/api/src/widgets.ts` }) })]))), plain);
+  assert.equal(plain.length, 2);
+  // Without the result naming its repo the edited file is unknown: nothing is added.
+  const { repo: _repo, ...unnamed } = earlyResultOf([earlyMoved({ cause: causeAt() })]);
+  assert.deepEqual(movedLines(unnamed), plain);
+});
+
+test("carrick#5281: an early item whose cause is in another file prints it between its line and its copy line; in the edited file nothing", () => {
+  const item = (cause: ReturnType<typeof causeAt>): CheckItem => ({
+    kind: "route",
+    method: "GET",
+    path: "/widgets",
+    line: 3,
+    direction: "response",
+    verdict: { state: "resolved", result: "type_mismatch", detail: "x" },
+    stated: true,
+    main_commit: "0123456789abcdef0123456789abcdef01234567",
+    cause,
+  });
+  const text = (cause: ReturnType<typeof causeAt>): string[] =>
+    (renderPostToolUse({ ...withRepo(rechecked()), items: [item(cause)] }, "api/src/widgets.ts", { early: true }) ?? "").split("\n");
+  const rows = text(causeAt());
+  const at = rows.findIndex((row) => row.startsWith("- api/src/widgets.ts:3"));
+  assert.equal(rows[at + 1], "  The value's 'ok' is set at api/src/shapes.ts:14.");
+  assert.equal(rows[at + 2], "  The caller's side was read from main at 0123456.");
+  const same = text(causeAt({ path: `${REPO}/api/src/widgets.ts` }));
+  assert.equal(same.some((row) => row.includes("is set at")), false);
+  assert.equal(same.length, rows.length - 1);
+});
+
+test("carrick#5281: the cause line is cut at the same length as the others", () => {
+  const lines = movedLines(withRepo(earlyResultOf([earlyMoved({ cause: causeAt({ field: "f".repeat(500) }) })])));
+  assert.equal(lines[1]!.length, MAX_EDIT_LINE_CHARS);
+});

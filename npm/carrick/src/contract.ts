@@ -9,6 +9,10 @@
 // renders a line here instead of nothing.
 
 import { isRecord } from "./fs-util.ts";
+import type { HeldLine } from "./held/daemon.ts";
+
+/** Where a break's field is written: `HeldLine.cause` (carrick#5281). */
+type HeldCause = NonNullable<HeldLine["cause"]>;
 
 /** A count with up to 200 of its reasons, mirroring `Counted` in src/boundary.rs. */
 export type Counted = {
@@ -142,6 +146,8 @@ export type CheckItem = {
   standing?: boolean;
   /** Early answers only: the check left these properties out, as they already differed from the caller's type (`HeldLine.narrowed`). */
   narrowed?: string[];
+  /** Early answers only: where the break's field is written (`HeldLine.cause`); the hook names it when it is in another file (carrick#5281). */
+  cause?: HeldCause;
   /** Early answers only: the run of the compiler's check this break belongs to (`HeldLine.run`). */
   run?: string;
   /**
@@ -398,6 +404,8 @@ export type MovedRow = {
   standing?: boolean;
   /** Early answers only, as `CheckItem.narrowed`. */
   narrowed?: string[];
+  /** Early answers only, as `CheckItem.cause`. */
+  cause?: HeldCause;
   /** Early answers only, as `CheckItem.run`. */
   run?: string;
   /** Early answers only, as `CheckItem.main_commit`. */
