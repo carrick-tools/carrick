@@ -603,8 +603,13 @@ function onInitialize(id: number | string | undefined, params: Record<string, un
   const info = params["clientInfo"] as { name?: string } | undefined;
   if (info?.name) clientName = info.name;
   const capabilities = params["capabilities"] as
-    | { workspace?: { codeLens?: { refreshSupport?: boolean } } }
+    | { workspace?: { codeLens?: { refreshSupport?: boolean } }; textDocument?: { publishDiagnostics?: unknown } }
     | undefined;
+  // One channel per client (carrick#5268): a client that shows pushed diagnostics
+  // would also show a pull answer as a second, separately cleared copy.
+  const clientTakesPushes =
+    typeof capabilities?.textDocument?.publishDiagnostics === "object" &&
+    capabilities.textDocument.publishDiagnostics !== null;
   clientRefreshesLenses = capabilities?.workspace?.codeLens?.refreshSupport === true;
   surfaces = readSurfaces(params["initializationOptions"]);
 
@@ -635,11 +640,15 @@ function onInitialize(id: number | string | undefined, params: Record<string, un
     result: {
       capabilities: {
         textDocumentSync: { openClose: true, change: 1, save: { includeText: false } },
-        diagnosticProvider: {
-          identifier: NAME,
-          interFileDependencies: true,
-          workspaceDiagnostics: false,
-        },
+        ...(clientTakesPushes
+          ? {}
+          : {
+              diagnosticProvider: {
+                identifier: NAME,
+                interFileDependencies: true,
+                workspaceDiagnostics: false,
+              },
+            }),
         // Declared whatever `carrick.codeLens` says, so a client that cached
         // the capability still gets an answer when the switch is flipped: the
         // answer is an empty list.

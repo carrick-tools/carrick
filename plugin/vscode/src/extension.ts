@@ -160,7 +160,9 @@ type CounterpartList = {
 async function showCounterparts(list: CounterpartList): Promise<void> {
   const items = list.sites.map((site) => ({
     label: site.service ? `${site.role} in ${site.service}` : site.role,
-    description: site.path ? `${site.path}${site.line ? `:${site.line}` : ""}` : "not on this machine",
+    description: site.path
+      ? `${vscode.workspace.asRelativePath(site.path, false)}${site.line ? `:${site.line}` : ""}`
+      : "not on this machine",
     site,
   }));
   const picked = await vscode.window.showQuickPick(items, {
