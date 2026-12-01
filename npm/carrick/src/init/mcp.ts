@@ -756,6 +756,12 @@ export function inspectMcpClients(env: McpEnvironment = realEnvironment()): McpI
       found.push({ client: "Codex", state: "connected", detail: MCP_URL });
     }
   }
+  return [...found, ...inspectFileClients(env)];
+}
+
+/** The half of [`inspectMcpClients`] that only reads files: no command is run. */
+export function inspectFileClients(env: McpEnvironment = realEnvironment()): McpInspection[] {
+  const found: McpInspection[] = [];
   for (const client of FILE_CLIENTS) {
     const directory = client.directory(env);
     const file = client.file(env);

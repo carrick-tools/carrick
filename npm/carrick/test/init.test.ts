@@ -2611,7 +2611,11 @@ test("the closing block names the clients offered but not ticked, and drops the 
   ]);
   const none = cloudNextLines(true, false, { connected: false, unticked: [] });
   assert.ok(!none.some((line) => line.includes(ASK_YOUR_AGENT_PROMPT)), none.join("\n"));
-  assert.match(none.join("\n"), /claude mcp add --scope user --transport http carrick https:\/\/api\.carrick\.tools\/mcp/);
+  assert.equal(none[0], "Add this MCP server to your agent: https://api.carrick.tools/mcp");
+  // A client found here is the way in: no generic line beside it.
+  assert.deepEqual(cloudNextLines(false, false, { connected: false, unticked: ["Cursor"] }), [
+    "Cursor was found on this machine but not connected. To connect it: carrick init --mcp Cursor",
+  ]);
   assert.match(none.join("\n"), /Codex: open `codex`/);
   assert.notEqual(cloudNextTitle(false), CLOUD_NEXT_TITLE);
   assert.equal(cloudNextTitle(true), CLOUD_NEXT_TITLE);
@@ -2835,6 +2839,30 @@ test("on that workspace repos in two projects get a line each, and skills that t
   } finally {
     fixture.restore();
   }
+});
+
+test("on that workspace a client nobody ticked is named, unless its own file already holds the server", posixNativeFixture, async () => {
+  const run = async (held: boolean): Promise<string> => {
+    const fixture = cloudWorkspace({ repos: { api: "indexed" }, editors: { windsurf: false }, noClaude: true });
+    try {
+      if (held) {
+        const file = path.join(fixture.root, "home", ".codeium", "windsurf", "mcp_config.json");
+        fs.writeFileSync(file, JSON.stringify({ mcpServers: { carrick: { serverUrl: "https://api.carrick.tools/mcp" } } }));
+      }
+      const out = silentTerminal();
+      assert.equal(await initWith([fixture.repo("api")], out, true), 0, out.lines.join("\n"));
+      return out.lines.join("\n");
+    } finally {
+      fixture.restore();
+    }
+  };
+  const without = await run(false);
+  assert.match(without, /Done\. No agent was connected\./);
+  assert.match(without, /Windsurf was found on this machine but not connected\./);
+  assert.ok(!without.includes(ASK_YOUR_AGENT_PROMPT), without);
+  const held = await run(true);
+  assert.ok(held.includes(ASK_YOUR_AGENT_PROMPT), held);
+  assert.doesNotMatch(held, /was found on this machine but not connected/);
 });
 
 test("on that workspace an editor found on this machine gets its entry unasked, and one that is not gets none", posixNativeFixture, async () => {

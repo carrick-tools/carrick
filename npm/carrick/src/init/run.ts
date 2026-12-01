@@ -53,6 +53,8 @@ import {
   codexFound,
   connectMcpClients,
   harnessesHere,
+  inspectFileClients,
+  MCP_URL,
   mcpLine,
   offeredFileClients,
   type Harnesses,
@@ -108,13 +110,13 @@ export const ASK_YOUR_AGENT_PROMPT =
 export type ClosingMcp = {
   /** At least one client ended the run with the Carrick server, written now or already there. */
   connected: boolean;
-  /** Clients found on this machine that the run did not connect, by the name `--mcp` takes. */
+  /** Clients found on this machine that hold no Carrick server, by the name `--mcp` takes. */
   unticked: string[];
 };
 
 /** The title the closing block carries: the new-session step only where an agent has the server. */
 export function cloudNextTitle(connected: boolean): string {
-  return connected ? CLOUD_NEXT_TITLE : "Done. No agent has the Carrick server yet.";
+  return connected ? CLOUD_NEXT_TITLE : "Done. No agent was connected.";
 }
 
 /**
@@ -127,9 +129,10 @@ export function cloudNextLines(codexTrust: boolean, indexPending: boolean, mcp: 
   const connect = (name: string): string =>
     `${name} was found on this machine but not connected. To connect it: carrick init --mcp ${name.includes(" ") ? `"${name}"` : name}`;
   return [
-    // The question needs an agent that has the server; with none, the block says so and gives the command.
-    mcp.connected ? `${ASK_YOUR_AGENT_PROMPT}.` : `Add the server with: ${mcpLine(null)}`,
-    ...(mcp.unticked.length > 0 ? ["", ...mcp.unticked.map(connect)] : []),
+    // The question needs an agent that has the server. With none, the block
+    // gives what connects one: a client found here, else the server's URL.
+    ...(mcp.connected ? [`${ASK_YOUR_AGENT_PROMPT}.`] : mcp.unticked.length === 0 ? [`Add this MCP server to your agent: ${MCP_URL}`] : []),
+    ...(mcp.unticked.length > 0 ? [...(mcp.connected ? [""] : []), ...mcp.unticked.map(connect)] : []),
     ...(indexPending ? ["", "The index is not on this machine yet: `carrick refresh` reads it in once Carrick has built it."] : []),
     ...(codexTrust ? ["", "Codex: open `codex` here once and trust the project's hooks, or it skips them."] : []),
   ];
@@ -1088,10 +1091,16 @@ export async function initWith(
     out.say(USAGE_NOTICE);
     markNoticed();
   }
+  // A file can hold the server without this run ticking its client (added by
+  // the client's own command), so the files are read, not only the outcomes.
+  const files = inspectFileClients();
   const closing: ClosingMcp = {
-    connected: mcp.some((outcome) => outcome.state === "written" || outcome.state === "present"),
-    // Offered (the client's folder is here) and not ticked: named once, with the command that connects it.
-    unticked: plan.offered.filter((client) => !editors.includes(client.name)).map((client) => client.name),
+    connected:
+      mcp.some((outcome) => outcome.state !== "failed" && (outcome.client === "Claude Code" || outcome.client === "Codex")) ||
+      files.some((client) => client.state === "connected"),
+    unticked: plan.offered
+      .filter((offer) => !editors.includes(offer.name) && files.some((f) => f.client === offer.name && f.state === "absent"))
+      .map((offer) => offer.name),
   };
   out.note(cloudNextTitle(closing.connected), cloudNextLines(codexTrust, plan.waiting.length > 0 || !downloaded, closing));
   return 0;
