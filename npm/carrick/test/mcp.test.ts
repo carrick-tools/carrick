@@ -46,6 +46,8 @@ type Machine = {
   terminal?: boolean;
   /** Environment variables this machine sets. */
   variables?: Record<string, string>;
+  platform?: NodeJS.Platform;
+  appData?: string;
 };
 
 function machine(state: Machine): { env: McpEnvironment; written: Record<string, string>; ran: string[] } {
@@ -71,8 +73,8 @@ function machine(state: Machine): { env: McpEnvironment; written: Record<string,
     },
     hasTerminal: () => state.terminal ?? false,
     home: HOME,
-    platform: "linux",
-    appData: null,
+    platform: state.platform ?? "linux",
+    appData: state.appData ?? null,
     installId: () => (state.installId === undefined ? INSTALL_ID : state.installId),
     storedInstallId: () => (state.installId === undefined ? INSTALL_ID : state.installId),
     readFile: (file) => files[file] ?? null,
@@ -740,4 +742,108 @@ test("an agent is here by its command or its settings folder, and neither found 
   assert.deepEqual(here({ directories: ["/opt/codex"], variables: { CODEX_HOME: "/opt/codex" } }), { claudeCode: false, codex: true, guessed: false });
   assert.deepEqual(here({ commands: ["codex"], directories: [path.join(HOME, ".claude")] }), { claudeCode: true, codex: true, guessed: false });
   assert.deepEqual(here({}), { claudeCode: true, codex: true, guessed: true });
+});
+
+// Devin Desktop and Antigravity (carrick#5241).
+
+const devinDir = path.join(HOME, ".config", "devin");
+const devinFile = path.join(devinDir, "mcp_config.json");
+const antigravityDir = path.join(HOME, ".gemini", "config");
+const antigravityFile = path.join(antigravityDir, "mcp_config.json");
+
+test("Devin Desktop and Antigravity are offered, each with its own file, on darwin, linux and win32", () => {
+  const appData = "C:\\Users\\dev\\AppData\\Roaming";
+  for (const platform of ["darwin", "linux"] as const) {
+    const { env } = machine({ platform, directories: [devinDir, antigravityDir] });
+    assert.deepEqual(
+      offeredFileClients(env).map((client) => [client.name, client.file, client.installed]),
+      [
+        ["Devin Desktop", devinFile, false],
+        ["Antigravity", antigravityFile, false],
+      ],
+      platform,
+    );
+  }
+  const windows = machine({ platform: "win32", appData, directories: [path.join(appData, "devin"), antigravityDir] });
+  assert.deepEqual(
+    offeredFileClients(windows.env).map((client) => [client.name, client.file]),
+    [
+      ["Devin Desktop", path.join(appData, "devin", "mcp_config.json")],
+      ["Antigravity", antigravityFile],
+    ],
+  );
+  // No APPDATA on win32: Devin has no folder to look in, so it is not offered.
+  assert.deepEqual(offeredFileClients(machine({ platform: "win32", directories: [devinDir] }).env), []);
+});
+
+test("each new client's file is written in its own shape, with the install id", () => {
+  const { env, written } = machine({ directories: [devinDir, antigravityDir] });
+  const outcomes = connectMcpClients(["Devin Desktop", "Antigravity"], env);
+  assert.deepEqual(outcomes.map((outcome) => [outcome.client, outcome.state]), [
+    ["Devin Desktop", "written"],
+    ["Antigravity", "written"],
+  ]);
+  assert.deepEqual(JSON.parse(written[devinFile]!), {
+    mcpServers: { carrick: { url: MCP_URL, headers: { [INSTALL_ID_HEADER]: INSTALL_ID } } },
+  });
+  assert.deepEqual(JSON.parse(written[antigravityFile]!), {
+    mcpServers: { carrick: { serverUrl: MCP_URL, headers: { [INSTALL_ID_HEADER]: INSTALL_ID } } },
+  });
+});
+
+test("the installed signal is the command on PATH, or the app on darwin; a directory alone only offers", () => {
+  const installed = (state: Machine): Record<string, boolean> =>
+    Object.fromEntries(
+      offeredFileClients(machine({ directories: [devinDir, antigravityDir], ...state }).env).map((c) => [c.name, c.installed]),
+    );
+  assert.deepEqual(installed({}), { "Devin Desktop": false, Antigravity: false });
+  assert.deepEqual(installed({ commands: ["devin", "agy"] }), { "Devin Desktop": true, Antigravity: true });
+  // Installing Devin Desktop puts no `devin` command on PATH: its app is the signal on a Mac.
+  assert.deepEqual(
+    installed({ platform: "darwin", directories: [devinDir, antigravityDir, "/Applications/Devin.app", "/Applications/Antigravity.app"] }),
+    { "Devin Desktop": true, Antigravity: true },
+  );
+  // The same folder on linux is not a signal.
+  assert.deepEqual(installed({ directories: [devinDir, antigravityDir, "/Applications/Devin.app"] }), {
+    "Devin Desktop": false,
+    Antigravity: false,
+  });
+});
+
+test("an invalid existing file is never overwritten, and an empty one is read as {}", () => {
+  for (const [file, name] of [
+    [devinFile, "Devin Desktop"],
+    [antigravityFile, "Antigravity"],
+  ] as const) {
+    const broken = machine({ directories: [path.dirname(file)], files: { [file]: "{ not json" } });
+    const outcome = connectMcpClients([name], broken.env)[0]!;
+    assert.equal(outcome.state, "failed");
+    assert.match(outcome.detail, /not valid JSON/);
+    assert.deepEqual(broken.written, {});
+    const empty = machine({ directories: [path.dirname(file)], files: { [file]: "" } });
+    assert.equal(connectMcpClients([name], empty.env)[0]?.state, "written");
+  }
+});
+
+test("remove and doctor cover both new clients", () => {
+  const { env, written } = machine({ directories: [devinDir, antigravityDir] });
+  connectMcpClients(["Devin Desktop", "Antigravity"], env);
+  const held = machine({ directories: [devinDir, antigravityDir], files: written });
+  assert.deepEqual(
+    inspectMcpClients(held.env).map((c) => [c.client, c.state]),
+    [
+      ["Devin Desktop", "connected"],
+      ["Antigravity", "connected"],
+    ],
+  );
+  const removals = disconnectMcpClients(held.env);
+  assert.deepEqual(
+    removals.map((r) => [r.client, r.state]),
+    [
+      ["Devin Desktop", "removed"],
+      ["Antigravity", "removed"],
+    ],
+  );
+  assert.deepEqual(JSON.parse(held.written[devinFile]!), {});
+  assert.deepEqual(JSON.parse(held.written[antigravityFile]!), {});
 });

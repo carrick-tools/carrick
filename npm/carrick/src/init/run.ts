@@ -104,15 +104,32 @@ export const CLOUD_NEXT_TITLE = "Done. Open a new agent session in this folder, 
 export const ASK_YOUR_AGENT_PROMPT =
   "Use Carrick to list every service in our project and the number of endpoints each one exposes";
 
+/** What the closing block needs to know of the MCP step (carrick#5241). */
+export type ClosingMcp = {
+  /** At least one client ended the run with the Carrick server, written now or already there. */
+  connected: boolean;
+  /** Clients found on this machine that the run did not connect, by the name `--mcp` takes. */
+  unticked: string[];
+};
+
+/** The title the closing block carries: the new-session step only where an agent has the server. */
+export function cloudNextTitle(connected: boolean): string {
+  return connected ? CLOUD_NEXT_TITLE : "Done. No agent has the Carrick server yet.";
+}
+
 /**
  * What a run closes on, under CLOUD_NEXT_TITLE: the first question to ask,
  * then only the steps still open. What init wrote is already listed while it
  * runs, and a failed step warns where it fails, so neither is repeated here.
  * Nobody scaffolds, so there is no instruction to paste (carrick#3286).
  */
-export function cloudNextLines(codexTrust: boolean, indexPending: boolean): string[] {
+export function cloudNextLines(codexTrust: boolean, indexPending: boolean, mcp: ClosingMcp): string[] {
+  const connect = (name: string): string =>
+    `${name} was found on this machine but not connected. To connect it: carrick init --mcp ${name.includes(" ") ? `"${name}"` : name}`;
   return [
-    `${ASK_YOUR_AGENT_PROMPT}.`,
+    // The question needs an agent that has the server; with none, the block says so and gives the command.
+    mcp.connected ? `${ASK_YOUR_AGENT_PROMPT}.` : `Add the server with: ${mcpLine(null)}`,
+    ...(mcp.unticked.length > 0 ? ["", ...mcp.unticked.map(connect)] : []),
     ...(indexPending ? ["", "The index is not on this machine yet: `carrick refresh` reads it in once Carrick has built it."] : []),
     ...(codexTrust ? ["", "Codex: open `codex` here once and trust the project's hooks, or it skips them."] : []),
   ];
@@ -570,6 +587,8 @@ type InitPlan = {
   /** The covered repos by project, as folder names, for the summary lines. */
   groups: Array<{ slug: string; repos: string[] }>;
   editors: string[];
+  /** Every client whose folder is on this machine, ticked or not. */
+  offered: OfferedClient[];
   /** The covered repos Carrick holds no index for yet. */
   waiting: string[];
   /** The covered repos and the services the workspace read holds for them. */
@@ -681,6 +700,7 @@ async function planRun(input: {
     project,
     groups,
     editors,
+    offered,
     waiting: repoNames(selected.filter((repo) => held(repo)!.services.length === 0)),
     counts: {
       repos: selected.length,
@@ -1068,6 +1088,11 @@ export async function initWith(
     out.say(USAGE_NOTICE);
     markNoticed();
   }
-  out.note(CLOUD_NEXT_TITLE, cloudNextLines(codexTrust, plan.waiting.length > 0 || !downloaded));
+  const closing: ClosingMcp = {
+    connected: mcp.some((outcome) => outcome.state === "written" || outcome.state === "present"),
+    // Offered (the client's folder is here) and not ticked: named once, with the command that connects it.
+    unticked: plan.offered.filter((client) => !editors.includes(client.name)).map((client) => client.name),
+  };
+  out.note(cloudNextTitle(closing.connected), cloudNextLines(codexTrust, plan.waiting.length > 0 || !downloaded, closing));
   return 0;
 }

@@ -193,6 +193,16 @@ function vsCodeUserDirectory(env: McpEnvironment): string | null {
   return path.join(env.home, ".config", "Code", "User");
 }
 
+/**
+ * Devin Desktop's folder: `~/.config/devin`, and `%APPDATA%\devin` on Windows
+ * (https://docs.devin.ai/cli/extensibility/mcp/configuration.md, the `-s user`
+ * line). Null on Windows with no APPDATA, where there is no folder to look in.
+ */
+function devinDirectory(env: McpEnvironment): string | null {
+  if (env.platform === "win32") return env.appData ? path.join(env.appData, "devin") : null;
+  return path.join(env.home, ".config", "devin");
+}
+
 const FILE_CLIENTS: FileClient[] = [
   {
     name: "Cursor",
@@ -222,6 +232,28 @@ const FILE_CLIENTS: FileClient[] = [
     container: "servers",
     urlKey: "url",
     statesType: true,
+    headers: true,
+  },
+  {
+    name: "Devin Desktop",
+    directory: devinDirectory,
+    file: (env) => {
+      const directory = devinDirectory(env);
+      return directory === null ? null : path.join(directory, "mcp_config.json");
+    },
+    container: "mcpServers",
+    urlKey: "url",
+    statesType: false,
+    headers: true,
+  },
+  {
+    // https://antigravity.google/docs/mcp.md: one file, on every platform.
+    name: "Antigravity",
+    directory: (env) => path.join(env.home, ".gemini", "config"),
+    file: (env) => path.join(env.home, ".gemini", "config", "mcp_config.json"),
+    container: "mcpServers",
+    urlKey: "serverUrl",
+    statesType: false,
     headers: true,
   },
 ];
@@ -451,6 +483,18 @@ const CLIENT_COMMANDS: Record<string, string> = {
   Cursor: "cursor",
   Windsurf: "windsurf",
   "VS Code": "code",
+  "Devin Desktop": "devin",
+  Antigravity: "agy",
+};
+
+/**
+ * The app a Mac holds where the command is not on PATH: installing Devin
+ * Desktop puts no `devin` command there. Only the app counts, never the
+ * configuration directory (carrick#1365).
+ */
+const MAC_APPS: Record<string, string> = {
+  "Devin Desktop": "/Applications/Devin.app",
+  Antigravity: "/Applications/Antigravity.app",
 };
 
 /**
@@ -469,7 +513,11 @@ export function offeredFileClients(env: McpEnvironment = realEnvironment()): Off
     if (directory === null || file === null) continue;
     if (!env.exists(directory) && !env.exists(file)) continue;
     const command = CLIENT_COMMANDS[client.name];
-    offered.push({ name: client.name, file, installed: command !== undefined && env.onPath(command) });
+    const app = MAC_APPS[client.name];
+    const installed =
+      (command !== undefined && env.onPath(command)) ||
+      (env.platform === "darwin" && app !== undefined && env.exists(app));
+    offered.push({ name: client.name, file, installed });
   }
   return offered;
 }
