@@ -183,13 +183,15 @@ const engineChanged = (row: EarlyRow, newest: NewestEarly | undefined): boolean 
  * names.
  */
 export function withoutUnsettled(result: CheckResult, earlies: Iterable<NewestEarly & { service?: string | undefined }>, newest: ReadonlyMap<string, NewestEarly>): CheckResult {
+  // A route's label and its side: an unsettled request break leaves part 2's response item of the same route alone (carrick#5284).
+  const sided = (label: string, side: string): string => `${label}\0${side}`;
   const labels = new Set<string>();
   for (const early of earlies) {
     const latest = early.service === undefined ? undefined : newest.get(early.service);
-    for (const row of earlyRows(early.result)) if (engineChanged(row, latest)) labels.add(row.label);
+    for (const row of earlyRows(early.result)) if (engineChanged(row, latest)) labels.add(sided(row.label, sideOf(row.item ?? row.moved ?? {})));
   }
   if (labels.size === 0) return result;
-  return { ...result, items: (result.items ?? []).filter((item) => !(item.kind === "route" && labels.has(itemLabel(item) ?? ""))) };
+  return { ...result, items: (result.items ?? []).filter((item) => !(item.kind === "route" && labels.has(sided(itemLabel(item) ?? "", sideOf(item))))) };
 }
 
 /**
@@ -223,8 +225,8 @@ export function unsettledFiles(earlies: Iterable<NewestEarly & { service?: strin
 export function withoutTold(full: CheckResult, relative: string, newest: Iterable<CheckResult>, told: (key: string) => boolean): { result: CheckResult; keys: string[] } {
   const keys: string[] = [];
   const drop = new Set<CheckItem | MovedRow>();
-  const judge = (row: CheckItem | MovedRow, listed: string): void => {
-    const runs = [...new Set(stillStanding(listed, newest).map((r) => toldBreak(listed, r.run)))];
+  const judge = (row: CheckItem | MovedRow, ...listings: string[]): void => {
+    const runs = [...new Set(listings.flatMap((listed) => stillStanding(listed, newest).map((r) => toldBreak(listed, r.run))))];
     if (runs.length === 0) return;
     // Withheld only when every standing break it may be was told.
     const untold = runs.filter((key) => !told(key));
@@ -235,7 +237,12 @@ export function withoutTold(full: CheckResult, relative: string, newest: Iterabl
     const label = itemLabel(item);
     if (label !== null) judge(item, breakListed(relative, label, item.direction, item.verdict?.result));
   }
-  for (const row of statedMoved(full)) judge(row, breakListed(row.file, `${row.method} ${row.path}`, null, row.after));
+  // A part-2 moved row carries no side (the CLI writes none), so it may be either side's break of the route: it is withheld when
+  // an early row of either side still stands and every such break was told (interim, TypeScript only; carrick#5284).
+  for (const row of statedMoved(full)) {
+    const label = `${row.method} ${row.path}`;
+    judge(row, ...(row.direction === undefined ? [breakListed(row.file, label, null, row.after), breakListed(row.file, label, "request", row.after)] : [breakListed(row.file, label, row.direction, row.after)]));
+  }
   if (drop.size === 0) return { result: full, keys };
   const moved = full.recheck?.moved?.filter((row) => !drop.has(row));
   return {
@@ -312,6 +319,12 @@ export function compareEarly(early: CheckResult, full: CheckResult | undefined):
     const at = items.filter((item) => item.kind === "call" && item.line === own.line && item.method === own.method && responseSide(item) && !matched.has(item) && itemLabel(item) === label);
     return at[0] ?? null;
   };
+  // An early moved route row's part-2 row, one to one. A part-2 moved row of the same side is its answer; the CLI writes no side
+  // on a moved row, so a row with none answers an early row of either side (interim; carrick#5284), the same-side one first.
+  const routeMatch = (own: MovedRow): MovedRow | null => {
+    const same = moved.filter((m) => m.role === "route" && m.file === own.file && `${m.method} ${m.path}` === `${own.method} ${own.path}` && !matched.has(m));
+    return same.find((m) => m.direction !== undefined && sideOf(m) === sideOf(own)) ?? same.find((m) => m.direction === undefined && sideOf(own) === "response") ?? same.find((m) => m.direction === undefined) ?? null;
+  };
   let compared: RowCompared[] = rows.map((row) => {
     if (row.item) {
       const own = row.item;
@@ -331,7 +344,7 @@ export function compareEarly(early: CheckResult, full: CheckResult | undefined):
     const match =
       own.role === "call"
         ? (moved.find((m) => m.role === "call" && m.method === own.method && `${m.method} ${m.path}` === row.label && !matched.has(m) && samePlace(m.file, m.line, { file: own.file, line: own.line ?? -1 })) ?? null)
-        : (moved.find((m) => m.role === "route" && m.file === own.file && `${m.method} ${m.path}` === row.label && sideOf(m) === sideOf(own)) ?? null);
+        : routeMatch(own);
     if (match === null) return { row, outcome: "part3_only", p2_state: "absent", corrected: false, match };
     matched.add(match);
     return { row, outcome: match.after === own.after ? "same" : "differ", corrected: false, match };

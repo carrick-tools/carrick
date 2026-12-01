@@ -496,7 +496,10 @@ export function arm(
     if (clean.some((d) => inside(d.start, c.declSpan))) { no("decl_error"); continue; }
     const bad = speaks(c, clean);
     if (bad) { no(`clean_check_fails:TS${bad.code}`); continue; }
-    if (!speaks(c, twin)) { no("twin_passes"); continue; }
+    // A twin error that starts at another check's callback is that check's own: a group nested inside this one (two groups of one
+    // value) must not arm this one by speaking in its span (carrick#5284, a caller group that sends a form body or nothing).
+    const mine = twin.filter((d) => !ov.checks.some((o) => o !== c && o.callback !== undefined && d.start === o.callback));
+    if (!speaks(c, mine)) { no("twin_passes"); continue; }
     armed.push(c.k);
   }
   return { armed, unarmed };

@@ -279,13 +279,13 @@ test("the editor's route list and the doctor's words name a request row", async 
   assert.equal(byLabel["POST /items"]?.checked, true, "the response row keeps its label");
   assert.equal(byLabel["POST /items (request body)"]?.checked, true);
   assert.equal(byLabel["POST /notes (request body)"]?.checked, false);
-  assert.match(String(byLabel["POST /notes (request body)"]?.why), /stored request position names a variable, not the value read/);
+  assert.match(String(byLabel["POST /notes (request body)"]?.why), /request position is a variable, not the schema/);
   // The two other reasons, from a hand-written placed file.
   const file = placedPath(r.root, SERVICE, r.home);
   const placed = JSON.parse(fs.readFileSync(file, "utf8")) as { unarmed: Wire[] };
   const row = (reason: string): Wire => ({ label: "POST /x", protocol: "http", file: REL, reason, group: 0, position: 0, direction: "request" });
   fs.writeFileSync(file, JSON.stringify({ ...placed, armed: [], unarmed: [row("request_rules_missing"), row("unwidened_unread")] }));
   const why = fileCoverage(r.root, SERVICE, (f) => f === REL, r.home)!.routes.map((x) => x.why);
-  assert.match(String(why[0]), /request rules the compiler engine did not give/);
-  assert.match(String(why[1]), /callers' literal values the scan did not read/);
+  assert.match(String(why[0]), /with no request rules from the compiler engine, usually an older version/);
+  assert.match(String(why[1]), /where the scan ran out of time reading a caller's literal value/);
 });

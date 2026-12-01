@@ -147,12 +147,12 @@ export type ContractRow = {
 };
 
 /**
- * A producer HTTP request row the held compiler may load (carrick#5284): every group carries the `unwidened` key. A fact
+ * A producer HTTP request row the held compiler may load (carrick#5284): it has at least one group and every group carries the `unwidened` key. A fact
  * file written before the field has none, so no request row of it is loaded and every output keeps its bytes. The one
  * answer: the store's reader and the held runtime's row filters both ask it.
  */
 export const heldRequestRow = (row: Pick<ContractRow, "side" | "protocol" | "direction" | "groups">): boolean =>
-  row.side === "producer" && row.protocol === "http" && row.direction === "request" && row.groups.every((group) => "unwidened" in group);
+  row.side === "producer" && row.protocol === "http" && row.direction === "request" && row.groups.length > 0 && row.groups.every((group) => "unwidened" in group);
 
 /**
  * One route a chain row reaches (`k: "chain"`, `routes[]`): its producer

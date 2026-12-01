@@ -158,6 +158,39 @@ test("a file with no route the engine holds gets no notice (carrick#5247, a cons
   assert.equal(told.breaks, 1);
 });
 
+// carrick#5284: a route's request entry is the same route as its reply; the route list keeps both entries.
+test("the notice counts a route once, though it has a reply entry and a request entry; the route list keeps both", (t) => {
+  const { root, home } = tree(t);
+  const file = path.join(root, "orders/src/routes.ts");
+  const placed = placedPath(root, "orders", home);
+  fs.mkdirSync(path.dirname(placed), { recursive: true });
+  const request = { direction: "request" };
+  fs.writeFileSync(placed, JSON.stringify({
+    service: "orders",
+    // POST /a: reply and request both armed. POST /b: reply unarmed, request armed. POST /c: request only, two caller groups, one armed.
+    // POST /d: reply armed, request unarmed. POST /e: request only, unarmed.
+    armed: [
+      { file: "src/routes.ts", label: "POST /a" }, { file: "src/routes.ts", label: "POST /a", ...request },
+      { file: "src/routes.ts", label: "POST /b", ...request },
+      { file: "src/routes.ts", label: "POST /c", group: 0, ...request },
+      { file: "src/routes.ts", label: "POST /d" },
+    ],
+    unarmed: [
+      { file: "src/routes.ts", label: "POST /b", reason: "top_type" },
+      { file: "src/routes.ts", label: "POST /c", group: 1, reason: "unwidened_unread", ...request },
+      { file: "src/routes.ts", label: "POST /d", reason: "value_not_an_expression", ...request },
+      { file: "src/routes.ts", label: "POST /e", reason: "request_rules_missing", ...request },
+    ],
+  }));
+  const notice = breakNotice(root, file, "orders", { state: "ready" }, home)!;
+  assert.deepEqual([notice.checked, notice.total], [4, 5], "five routes, four of them checked");
+  assert.equal(notice.line, "Break check at the last save of orders/src/routes.ts: 4 of 5 routes checked. 1 route not checked: with no request rules from the compiler engine, usually an older version.");
+  assert.deepEqual(notice.routes?.map((r) => `${r.label}:${r.checked}`), [
+    "POST /a:true", "POST /a (request body):true", "POST /b (request body):true", "POST /c (request body):true", "POST /d:true",
+    "POST /b:false", "POST /c (request body):false", "POST /d (request body):false", "POST /e (request body):false",
+  ]);
+});
+
 test("the notice carries the numbers: a break, partly checked, fully checked", (t) => {
   const { root, home } = tree(t);
   const file = path.join(root, "orders/src/routes.ts");

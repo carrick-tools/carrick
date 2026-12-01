@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { buildFacts, factsPath, openFacts } from "../src/facts/store.ts";
+import { buildFacts, factsPath, heldRequestRow, openFacts, type ContractRow } from "../src/facts/store.ts";
 
 const REPO = "shop";
 const group = (type: string, extra: Record<string, unknown> = {}): Record<string, unknown> => ({
@@ -67,4 +67,11 @@ test("a request row whose unwidened keys have the wrong type is not stored", asy
     row("POST /c", "request", [group("{ a: string; }", { unwidened: null, unwidened_unread: false })]),
   ]);
   assert.deepEqual(store.producerRequests().map((r) => r.label), ["POST /c"]);
+});
+
+test("a request row with no group is not one the held check loads (every() holds for an empty list)", () => {
+  const request = (groups: Array<Record<string, unknown>>): ContractRow => row("POST /items", "request", groups) as unknown as ContractRow;
+  assert.equal(heldRequestRow(request([])), false);
+  assert.equal(heldRequestRow(request([group("{ a: string }", { unwidened: null })])), true);
+  assert.equal(heldRequestRow(request([group("{ a: string }")])), false, "a group without the key");
 });

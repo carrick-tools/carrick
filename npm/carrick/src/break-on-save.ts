@@ -148,6 +148,8 @@ export function breakDiagnostics(lines: readonly HeldLine[], options: BreakOptio
         code: BREAK_CODE,
         source: SOURCE,
         message: messageOf(item),
+        // A request break says so (carrick#5284): it hides no stored reply row of its route (server.ts). A reply break keeps its bytes.
+        ...(item.direction === "request" ? { data: { direction: "request" } } : {}),
       };
       // The line that caused the break, when the engine located one (carrick#5246): its own row, and a link from the route's.
       const links: NonNullable<Diagnostic["relatedInformation"]> = [];

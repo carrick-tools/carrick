@@ -372,6 +372,27 @@ test("a break replaces only the response mismatch on its line; a request-side fi
   assert.match(online[2]!.message, /request body/);
 });
 
+// carrick#5284: a request break (a route's body read against its callers) is not the route's reply break: the stored
+// reply mismatch on the same line stays, and the request break is its own row.
+test("a request break on a route's line hides no stored response mismatch of that route", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const fixture = fixtureWith(workspace.root, () => undefined);
+  const env = fakeEnv({ ...ON, CARRICK_FAKE_FIXTURE: fixture });
+  const request: HeldLine = { ...routeLine(workspace.file, workspace.root), direction: "request", message: "Property 'name' is missing in type 'O1_0' but required in type '{ name: string; }'." };
+  const daemon = await standIn(t, workspace.root, env, [{ state: "ready", lines: [request], ms: 90 }]);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).some((r) => r.code === "type_mismatch" && r.range.start.line === 41), "the stored verdict on the route");
+  save(client, workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).some((r) => r.code === "break"), "the engine's request break");
+  const online = lastRows(client, workspace.file).filter((r) => r.range.start.line === 41);
+  assert.deepEqual(online.map((r) => r.code), ["break", "type_mismatch"], "the request break, and the stored response mismatch it did not replace");
+  assert.equal((online[0] as { data?: { direction?: string } }).data?.direction, "request");
+});
+
 // carrick#5246: a cause row is the same break shown where it was written. It is not a second mismatch in the
 // notice's count, and it hides no stored finding on the line it sits on.
 test("a cause row shows on its line, is not counted as a mismatch, and hides no stored response finding there", async (t) => {

@@ -172,7 +172,7 @@ function mergedFor(uriPath: string): Diagnostic[] {
 /**
  * The engine's breaks for a file, first, and the stored rows after them
  * (carrick#878, G6, G16). The engine judges a route's reply, so a stored
- * response type-mismatch on the same line gives way to its break; a stored
+ * response type-mismatch on the same line gives way to its reply break (a request break leaves it); a stored
  * request-side or routing finding there is another fact and stays, as do the
  * boundary, a refusal and an overflow row. Two different breaks on one line
  * both show. With `carrick.diagnostics` off no engine row is shown (G14).
@@ -190,8 +190,10 @@ function withEngineRows(uriPath: string, stored: Diagnostic[]): Diagnostic[] {
     }
   }
   // A cause row sits on the line that caused the break, not on a route: it hides no stored row (carrick#5246).
-  const lines = new Set(rows.filter((row) => row.data?.cause !== true).map((row) => row.range.start.line));
-  const replaced = (row: Diagnostic): boolean => lines.has(row.range.start.line) && row.code === "type_mismatch" && row.data?.direction === "response";
+  // An engine row hides the stored row of its own side only (carrick#5284): a request break leaves the route's stored reply mismatch.
+  const sided = (line: number, direction: string): string => `${line}\0${direction}`;
+  const lines = new Set(rows.filter((row) => row.data?.cause !== true).map((row) => sided(row.range.start.line, row.data?.direction ?? "response")));
+  const replaced = (row: Diagnostic): boolean => row.code === "type_mismatch" && row.data?.direction === "response" && lines.has(sided(row.range.start.line, "response"));
   return [...rows, ...stored.filter((row) => !replaced(row))];
 }
 

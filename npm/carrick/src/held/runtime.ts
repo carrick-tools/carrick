@@ -145,7 +145,9 @@ const callLine = (row: ContractRow): { line?: number | null } => (row.side === "
 const ownNamesOut = (message: string): string => message.replace(/\bO\d+_\d+\b/g, "O").replace(/\bsend\d+_\d+\b/g, "send");
 /** The once-per-session key of a held line: `contractKey` plus, for a consumer row, its index line (two emits of one event are two lines). */
 const heldKey = (row: ContractRow, g: number): string => `${contractKey(row, g)}${row.side === "consumer" ? `::line::${row.line ?? ""}` : ""}`;
-const groupKey = (row: ContractRow, group: number): string => `${identity(row)}\0${row.groups[group]!.type}`;
+/** A request group is keyed on the type its check states (`statedType`) and the unread flag, so a fact refresh that changes either is a new decision; a response key keeps its bytes. */
+const groupKey = (row: ContractRow, group: number): string =>
+  `${identity(row)}\0${isRequest(row) ? `${statedType(row, group)}\0${row.groups[group]!.unwidened_unread === true ? "unread" : ""}` : row.groups[group]!.type}`;
 /** One group at one position of its row's `values`. */
 const checkKey = (row: ContractRow, group: number, at: number): string => `${groupKey(row, group)}\0${at}`;
 const posId = (row: ContractRow, at: number): string => `${identity(row)}\0${at}`;

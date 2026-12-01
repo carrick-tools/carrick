@@ -74,6 +74,8 @@ type Rig = {
   ask: (rel: string, kind?: "read" | "edit", guest?: boolean) => Promise<HeldAnswer>;
   /** The daemon's home, where the placed file the status notice counts from lives. */
   home: string;
+  /** A fact refresh: the rows the daemon reads from now on, under a new stamp. */
+  refresh: (next: ContractRow[]) => void;
 };
 
 const git = (cwd: string, ...args: string[]): string =>
@@ -110,7 +112,8 @@ async function rig(
   git(root, "commit", "-q", "-m", "index");
   const commit = git(root, "rev-parse", "HEAD");
   const committed = (rel: string): string => fs.readFileSync(path.join(root, rel), "utf8");
-  const rows = rowsOf(committed);
+  let rows = rowsOf(committed);
+  let stamp = "fixed";
   before(root);
   const init: ServiceInit = { repo: "shop", service: "orders-api", repo_path: root, sidecar_root: root, tsconfig: null, scan_root: root };
   const env = { ...process.env, CARRICK_COMPILER_LINES: "1", CARRICK_CONTRACT_LINES: "1" };
@@ -121,7 +124,7 @@ async function rig(
     entry: path.join(SIDECAR, "dist", "src", "index.js"),
     rows: async () => rows,
     commits: async () => ({ shop: commit }),
-    stamp: () => "fixed",
+    stamp: () => stamp,
     makeEngine: (command, cwd) => wrap(lsp(command, cwd)),
     ...(graphqlTypes === undefined ? {} : { graphqlTypes: async () => graphqlTypes() }),
   });
@@ -162,6 +165,10 @@ async function rig(
         .map((l) => JSON.parse(l) as Record<string, unknown>),
     edit,
     ask,
+    refresh: (next) => {
+      rows = next;
+      stamp = `refreshed-${session}`;
+    },
   };
 }
 
@@ -946,6 +953,54 @@ test("carrick#5284: the stated type is the caller's unwidened one", { timeout: 3
   const answer = await printed.edit(REQ, narrowed);
   assert.equal(answer.lines.length, 1, JSON.stringify(answer.lines));
   assert.equal(answer.lines[0]!.direction, "request");
+});
+
+test("carrick#5284: a fact refresh that changes only the unwidened type does not restate an old difference as this edit's break; one that flips unwidened_unread unarms the check", { timeout: 300_000 }, async (t) => {
+  const narrowed = withSchema(REQ_SOURCE, 'z.object({ a: z.enum(["x", "y"]), n: z.number().optional() })');
+  const entry = (r: Rig): { armed: boolean; reason?: string } | null => {
+    const placed = r.placed();
+    const own = (x: { label: string; direction?: string }): boolean => x.label === "POST /items" && x.direction === "request";
+    const unarmed = placed.unarmed.find(own);
+    return placed.armed.some(own) ? { armed: true } : unarmed === undefined ? null : { armed: false, reason: unarmed.reason };
+  };
+  // The gate runs after the answer: wait for the placed file to decide the check, so no later edit races it.
+  const decided = async (r: Rig, want: (e: ReturnType<typeof entry>) => boolean): Promise<void> => {
+    for (let i = 0; i < 40 && !want(entry(r)); i++) await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.ok(want(entry(r)), JSON.stringify(r.placed()));
+  };
+  const r = await rig(t, reqRows([reqGroup(CALLER, '{ a: "x"; n?: number; }')]), withZod, undefined, undefined, { [REQ]: narrowed });
+  assert.equal(entry(r)?.armed, true);
+  const original = r.text(REQ);
+  assert.deepEqual((await r.edit(REQ, "// note\n" + original)).lines, []);
+  // The refresh drops the unwidened type: the stated type is now the printed one, which the enum does not accept.
+  r.refresh(reqRows([reqGroup(CALLER, null)])(() => original));
+  assert.deepEqual((await r.edit(REQ, "// note 2\n" + original)).lines, [], "a comment-only edit states no old difference");
+  await decided(r, (e) => e !== null);
+  assert.deepEqual((await r.edit(REQ, "// note 3\n" + original)).lines, [], "nor does the next one, now that the check is decided on this type");
+  // A refresh that says the callers' literals were not read unarms the check.
+  r.refresh(reqRows([{ ...reqGroup(CALLER, '{ a: "x"; n?: number; }'), unwidened_unread: true }])(() => original));
+  assert.deepEqual((await r.edit(REQ, "// note 4\n" + original)).lines, []);
+  await decided(r, (e) => e?.armed === false);
+  assert.equal(entry(r)?.reason, "unwidened_unread");
+  assert.deepEqual((await r.edit(REQ, withSchema("// note 5\n" + original, "z.object({ a: z.string(), m: z.string() })"))).lines.filter((l) => l.direction === "request"), [], "an unarmed check never speaks");
+});
+
+test("carrick#5284: a caller group that sends a form body or nothing is unarmed (twin_passes), alone or beside a group that reads the schema; the group that reads it still speaks", { timeout: 300_000 }, async (t) => {
+  const reasons = (r: Rig, group: number): string[] => r.placed().unarmed.filter((u: { label: string; direction?: string; group?: number }) => u.label === "POST /items" && u.direction === "request" && u.group === group).map((u) => u.reason);
+  const armedGroups = (r: Rig): Array<number | undefined> => r.placed().armed.filter((a) => a.label === "POST /items" && a.direction === "request").map((a) => a.group);
+  for (const sent of ["FormData", "undefined"]) {
+    const lone = await reqRig(t, [reqGroup(sent)]);
+    assert.deepEqual([armedGroups(lone), reasons(lone, 0)], [[], ["twin_passes"]], `${sent} alone`);
+    // The sibling reads the schema; the group of the form body is the outer check, whichever side it is listed on.
+    for (const groups of [[reqGroup(CALLER), reqGroup(sent)], [reqGroup(sent), reqGroup(CALLER)]]) {
+      const beside = await reqRig(t, groups);
+      const form = groups.findIndex((g) => g["type"] === sent);
+      assert.deepEqual(armedGroups(beside), [1 - form], `${sent} beside a schema group: only the schema group is armed`);
+      assert.deepEqual(reasons(beside, form), ["twin_passes"], `${sent} beside a schema group`);
+      const answer = await beside.edit(REQ, withSchema(beside.text(REQ), "z.object({ a: z.string(), m: z.string() })"));
+      assert.deepEqual(answer.lines.map((l) => l.group), [1 - form], `${sent}: one line, for the group that reads the schema`);
+    }
+  }
 });
 
 test("carrick#5284: two caller groups are two checks; a field made required is a line for the group that does not send it only", { timeout: 300_000 }, async (t) => {
