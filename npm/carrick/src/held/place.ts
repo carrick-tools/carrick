@@ -53,11 +53,20 @@ export type GraphqlForm = { kind: "graphql"; leaf: string | null };
 export type MessageForm = { kind: "message" };
 
 /**
+ * An HTTP request-body check (carrick#5284): the value is the schema a route reads its body from, the caller's sent type
+ * is held fixed in `O<k>`, and the check asks whether it is accepted by what the route reads from that schema
+ * (`__carrick_ReqExpected`, the engine's request rules, `write_shadow`'s `request`). The twin goes on the READ side
+ * (`__carrick_Tw<k>`): the sent side only grows under a twin, and a larger sent type still assigns, so a twin there
+ * would never fail.
+ */
+export type RequestForm = { kind: "request" };
+
+/**
  * One (row, position) pair, numbered across the overlay, with one stated type per group. A group marked `byPosition`
  * (carrick#4721: a split or narrowed check, whose stated type prints expanded and so never names its alias) has its own
  * diagnostics found at its callback, as a send-form check's are.
  */
-export type CheckInput = { n: number; value: Value; groups: Array<{ type: string; byPosition?: true }>; form?: GraphqlForm | MessageForm };
+export type CheckInput = { n: number; value: Value; groups: Array<{ type: string; byPosition?: true }>; form?: GraphqlForm | MessageForm | RequestForm };
 
 export type Check = {
   n: number;
@@ -296,9 +305,14 @@ export function overlay(file: string, text: string, checks: CheckInput[], wire: 
       if (form && isTopOrBytes(g.type)) return;
       placed += 1;
       const k = `${input.n}_${group}`;
-      const stated = mode === "twin" ? `(${g.type}) & { readonly __carrick_never: true }` : `(${g.type})`;
+      // A request check holds the caller's type fixed in both modes: its twin is on the read side (`__carrick_Tw<k>`).
+      const stated = mode === "twin" && form?.kind !== "request" ? `(${g.type}) & { readonly __carrick_never: true }` : `(${g.type})`;
       decls.push(`  type O${k} = ${stated};`);
-      if (form?.kind === "message") {
+      if (form?.kind === "request") {
+        const read = `__carrick_ReqExpected<V, __carrick_Tw${k}>`;
+        decls.push(`  type __carrick_Tw${k} = ${mode === "twin" ? "{ readonly __carrick_never: true }" : "unknown"};`);
+        decls.push(`  function send${k}<V>(v: V, c: (o: __carrick_ReqSent<O${k}, ${read}>) => ${read}): V;`);
+      } else if (form?.kind === "message") {
         decls.push(`  function send${k}<V>(v: V, c: (o: __carrick_MsgSent<V, O${k}>) => O${k}): V;`);
       } else if (form) {
         const leaf = form.leaf !== null;

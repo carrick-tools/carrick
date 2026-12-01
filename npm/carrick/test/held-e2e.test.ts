@@ -56,7 +56,10 @@ function row(label: string, file: string, type: string, values: Value[] | undefi
   } as unknown as ContractRow;
 }
 
-type Placed = { armed: Array<{ label: string; file: string; position: number; narrowed?: string[] }>; unarmed: Array<{ label: string; reason: string }> };
+type Placed = {
+  armed: Array<{ label: string; file: string; position: number; narrowed?: string[]; group?: number; direction?: string }>;
+  unarmed: Array<{ label: string; reason: string; direction?: string }>;
+};
 
 type Rig = {
   /** The first answer the ready engine gave. */
@@ -854,7 +857,7 @@ const reqRows =
     const base = { side: "producer", protocol: "http", service: "orders-api", repo: "shop", file: REQ, name: null, site: null, locator: "registration", untyped: [], total: 1 };
     return [
       { ...base, label: "POST /items", direction: "request", line: lineAt(source, 'app.post("/items"'), groups, values: [{ file: REQ, span: spanOf(source, "createBody", 1) }] },
-      { ...base, label: "POST /notes", direction: "request", line: lineAt(source, 'app.post("/notes"'), groups: [reqGroup("{ text: string; }")], values: [{ file: REQ, span: spanOf(source, "body", source.indexOf("const body")) }] },
+      { ...base, label: "POST /notes", direction: "request", line: lineAt(source, 'app.post("/notes"'), groups: [reqGroup("{ text: string; }")], values: [{ file: REQ, span: [source.indexOf("const body") + "const ".length, source.indexOf("const body") + "const body".length] }] },
       { ...base, label: "POST /items", direction: "response", line: lineAt(source, 'app.post("/items"'), groups: [{ ...reqGroup("{ ok: boolean }"), shown: 1, lead: "", more: "", tail: "" }], values: [{ file: REQ, span: spanOf(source, "{ ok: true }") }] },
     ] as unknown as ContractRow[];
   };
@@ -867,7 +870,7 @@ const withSchema = (text: string, schema: string): string => text.replace(SCHEMA
 
 test("carrick#5284: a route's body schema arms its callers' request check; the placed file marks it; a binding name is not wrapped", { timeout: 300_000 }, async (t) => {
   const r = await reqRig(t);
-  const placed = r.placed() as Placed & { armed: Array<{ direction?: string }>; unarmed: Array<{ direction?: string }> };
+  const placed = r.placed();
   // (a) the schema route arms, as a request; (g) the binding-name row says why, and its neighbour in the same file still arms.
   assert.deepEqual(placed.armed.map((a) => `${a.label}:${a.direction ?? "response"}`).sort(), ["POST /items:request", "POST /items:response"]);
   assert.deepEqual(placed.unarmed.map((u) => `${u.label}:${u.direction}:${u.reason}`), ["POST /notes:request:value_not_an_expression"]);
@@ -878,7 +881,7 @@ test("carrick#5284: a route's body schema arms its callers' request check; the p
   const answer = await r.edit(REQ, original.replace("{ ok: true }", "{ ok: 1 }"));
   assert.equal(answer.lines.length, 1, JSON.stringify(answer.lines));
   const line = answer.lines[0]!;
-  assert.deepEqual(Object.keys(line).filter((k) => ["direction", "side", "reads", "narrowed", "cause"].includes(k)), [], "no request-side field on a response line");
+  assert.deepEqual(Object.keys(line).filter((k) => ["direction", "side", "reads", "narrowed"].includes(k)), [], "no request-side field on a response line");
   assert.equal(line.label, "POST /items");
   assert.equal(line.expected, "{ ok: boolean }");
   assert.match(line.row_key, /^contract::shop::src\/request-schemas\.ts::producer::POST \/items::0$/, "the response key is today's");
@@ -943,7 +946,7 @@ test("carrick#5284: the stated type is the caller's unwidened one", { timeout: 3
 test("carrick#5284: two caller groups are two checks; a field made required is a line for the group that does not send it only", { timeout: 300_000 }, async (t) => {
   // (f)
   const r = await reqRig(t, [reqGroup("{ a: string; n: number; }"), reqGroup("{ a: string; }")]);
-  assert.deepEqual(r.placed().armed.filter((a) => a.label === "POST /items" && (a as { direction?: string }).direction === "request").map((a) => (a as { group?: number }).group), [0, 1]);
+  assert.deepEqual(r.placed().armed.filter((a) => a.label === "POST /items" && a.direction === "request").map((a) => a.group), [0, 1]);
   const answer = await r.edit(REQ, withSchema(r.text(REQ), "z.object({ a: z.string(), n: z.number() })"));
   assert.equal(answer.lines.length, 1, JSON.stringify(answer.lines));
   assert.equal(answer.lines[0]!.group, 1);

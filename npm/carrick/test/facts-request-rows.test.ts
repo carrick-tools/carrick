@@ -22,6 +22,8 @@ const row = (label: string, direction: "request" | "response", groups: Array<Rec
 async function open(t: { after: (fn: () => void) => void }, rows: Array<Record<string, unknown>>) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "carrick-reqrows-")));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, ".carrick", "hosted"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".carrick", "hosted", "snapshot.json"), JSON.stringify({ resolution: { repos: [{ project_slug: "shop" }] } }));
   const header = { schema: 1, writer: 12, project_id: "p", project_slug: "shop", digest: "d", built_at: "2026-01-01T00:00:00Z", repos: [{ repo: REPO, service: "orders", commit: "c".repeat(40) }] };
   await buildFacts([header, ...rows].map((r) => JSON.stringify(r)).join("\n") + "\n", factsPath(root), [{ repo: REPO, path: root }], new Date().toISOString());
   const store = await openFacts(root);

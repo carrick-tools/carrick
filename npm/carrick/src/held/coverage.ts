@@ -13,8 +13,8 @@ import type { ServiceState } from "./state.ts";
 type Fit = { strictNullChecks?: boolean; strictFunctionTypes?: boolean; exactOptionalPropertyTypes?: boolean };
 type Placed = {
   service?: string;
-  armed?: Array<{ file?: string; label?: string; narrowed?: string[] }>;
-  unarmed?: Array<{ reason?: string; file?: string; label?: string }>;
+  armed?: Array<{ file?: string; label?: string; narrowed?: string[]; direction?: string }>;
+  unarmed?: Array<{ reason?: string; file?: string; label?: string; direction?: string }>;
   /** Written with `options_differ`: both sides' values and the tsconfig the service's came from. */
   options?: { service?: Fit; judge?: Fit };
   tsconfig?: string;
@@ -56,6 +56,13 @@ function reasonText(reason: string, placed: Placed): string {
       return "needing a GraphQL type table that could not be used";
     case "message_rules_missing":
       return "needing message rules this service does not have";
+    // Awaiting the wording pass (carrick#5284): the three reasons a request row stays unarmed.
+    case "value_not_an_expression":
+      return "whose stored request position names a variable, not the value read";
+    case "request_rules_missing":
+      return "whose request rules the compiler engine did not give";
+    case "unwidened_unread":
+      return "whose callers' literal values the scan did not read";
     case "index_commit_not_fetched":
       return "waiting for you to run git fetch, as this clone lacks the commit the index was built from";
     case "index_text_unavailable":
@@ -111,9 +118,11 @@ export function fileCoverage(
   const rest = (placed.unarmed ?? []).filter((row) => typeof row.file === "string" && isFile(row.file));
   const first = rest[0]?.reason;
   const mine = (placed.armed ?? []).filter((row) => typeof row.file === "string" && isFile(row.file));
+  // A request row's label names the body (awaiting the wording pass), so it is not read as its route's reply.
+  const labelOf = (row: { label?: string; direction?: string }): string => (row.direction === "request" ? `${row.label ?? ""} (request body)` : (row.label ?? ""));
   const routes = [
-    ...mine.map((row) => ({ label: row.label ?? "", checked: true, ...(row.narrowed !== undefined && row.narrowed.length > 0 ? { why: exceptText(row.narrowed) } : {}) })),
-    ...rest.map((row) => ({ label: row.label ?? "", checked: false, why: reasonText(row.reason ?? "unknown", placed) })),
+    ...mine.map((row) => ({ label: labelOf(row), checked: true, ...(row.narrowed !== undefined && row.narrowed.length > 0 ? { why: exceptText(row.narrowed) } : {}) })),
+    ...rest.map((row) => ({ label: labelOf(row), checked: false, why: reasonText(row.reason ?? "unknown", placed) })),
   ];
   return { checked, total: checked + rest.length, firstReason: first === undefined ? null : reasonText(first, placed), routes };
 }

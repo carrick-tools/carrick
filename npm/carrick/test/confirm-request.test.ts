@@ -17,7 +17,7 @@ const route = (direction: "request" | "response", over: Partial<CheckItem> = {})
   counterparts: [{ role: "consumer", service: "web", file: "src/web.ts", line: 8 }], stated: true, ...over,
 });
 const result = (items: CheckItem[], moved: MovedRow[] = []): CheckResult => ({ schema: "carrick.check/0", file: "src/items.ts", items, recheck: { ...RAN, ...(moved.length > 0 ? { moved } : {}) } });
-const movedRow = (direction: "request" | "response" | undefined, over: Partial<MovedRow> = {}): MovedRow => ({
+const movedRow = (direction: "request" | undefined, over: Partial<MovedRow> = {}): MovedRow => ({
   file: "src/other.ts", line: 4, role: "route", method: "POST", path: "/items", before: "compatible", after: "type_mismatch", counterparts: [], reason: detail, not_judged_before: false, stated: true,
   ...(direction === undefined ? {} : { direction }), ...over,
 });

@@ -87,7 +87,7 @@ class FakeCompiler implements Engine {
         else if (request && text.includes(`type __carrick_Tw${k} = { readonly __carrick_never`)) diags.push({ range: at(m.index), code: 2322, message: "twin" });
         else if (request && value.startsWith("brokenBody")) diags.push({ range: at(callback), code: 2741, message: `Property 'm' is missing in type 'O${k}' but required in type '{ m: string; }'.` });
         else if (!request && new RegExp(`type O${k} = .*__carrick_never`).test(text)) diags.push({ range: at(m.index), code: 2322, message: `Type '{}' is not assignable to type 'O${k}'.` });
-        else if (!request && value.includes("BROKEN")) diags.push({ range: at(callback), code: 2322, message: "Types of property 'ok' are incompatible.\n  Type 'string' is not assignable to type 'boolean'." });
+        else if (!request && value.includes("BROKEN")) diags.push({ range: at(callback), code: 2322, message: `Type '{ ok: string; }' is not assignable to type 'O${k}'.\n  Types of property 'ok' are incompatible.\n    Type 'string' is not assignable to type 'boolean'.` });
       }
       out.set(file, diags);
     }
@@ -250,8 +250,9 @@ test("a group whose callers' literals were not read is unarmed (unwidened_unread
   const r = await rig(t, [requestRow({ groups: [group(CALLER, keys(null, true)), group("{ a: string; }", keys())] })]);
   assert.deepEqual(summary(r.placed().armed), ["POST /items request g1#0"]);
   assert.deepEqual(summary(r.placed().unarmed), ["POST /items request g0#0:unwidened_unread"]);
+  // Every group unread: the row is blocked at the start, like any row blocked as a whole (no position).
   const all = await rig(t, [requestRow({ groups: [group(CALLER, keys(null, true))] })]);
-  assert.deepEqual(summary(all.placed().unarmed), ["POST /items request g0#0:unwidened_unread"]);
+  assert.deepEqual(summary(all.placed().unarmed), ["POST /items request g0#null:unwidened_unread"]);
 });
 
 test("a fact file without the unwidened keys: no request row is loaded; every output keeps its bytes", async (t) => {

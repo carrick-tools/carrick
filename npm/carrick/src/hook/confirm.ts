@@ -85,7 +85,11 @@ export type EarlyRow = {
 };
 
 /** A call's key carries its line: two calls of one event in one file are two rows. */
-const keyOf = (file: string, label: string, line?: number): string => (line === undefined ? `${file}\0${label}` : `${file}\0${label}\0${line}`);
+const keyOf = (file: string, label: string, line?: number, direction?: string): string =>
+  `${file}\0${label}${line === undefined ? "" : `\0${line}`}${direction === "request" ? "\0request" : ""}`;
+
+/** The side a break states: an item or moved row with no direction is the response side. */
+const sideOf = (row: { direction?: string | null }): string => row.direction ?? "response";
 
 function placeOf(text: string): Place | null {
   const match = /^\S+ (.+):(\d+)$/.exec(text);
@@ -115,7 +119,7 @@ export function earlyRows(early: CheckResult): EarlyRow[] {
     if (label === null) continue;
     const places = (item.counterparts ?? []).flatMap((c) => (c.file && c.line !== undefined ? [{ file: c.file, line: c.line }] : []));
     out.push({
-      key: keyOf(file, label, item.kind === "call" ? (item.line ?? 0) : undefined),
+      key: keyOf(file, label, item.kind === "call" ? (item.line ?? 0) : undefined, item.direction),
       listed: breakListed(file, label, item.direction, item.verdict?.result),
       run: item.run ?? "",
       standing: item.standing === true,
@@ -127,8 +131,8 @@ export function earlyRows(early: CheckResult): EarlyRow[] {
   for (const row of statedMoved(early)) {
     const label = `${row.method} ${row.path}`;
     out.push({
-      key: keyOf(row.file, label, row.role === "call" ? (row.line ?? 0) : undefined),
-      listed: breakListed(row.file, label, null, row.after),
+      key: keyOf(row.file, label, row.role === "call" ? (row.line ?? 0) : undefined, row.direction),
+      listed: breakListed(row.file, label, row.direction, row.after),
       run: row.run ?? "",
       standing: row.standing === true,
       label,
@@ -310,7 +314,9 @@ export function compareEarly(early: CheckResult, full: CheckResult | undefined):
   };
   let compared: RowCompared[] = rows.map((row) => {
     if (row.item) {
-      const match = row.item.kind === "call" ? callMatch(row.item, row.label) : (items.find((item) => item.kind === "route" && itemLabel(item) === row.label && responseSide(item)) ?? null);
+      const own = row.item;
+      // A route item joins part 2's item of the same side as the early one (carrick#5284): a request break is not answered by a response one.
+      const match = own.kind === "call" ? callMatch(own, row.label) : (items.find((item) => item.kind === "route" && itemLabel(item) === row.label && sideOf(item) === sideOf(own)) ?? null);
       if (match) matched.add(match);
       const verdict = match?.verdict ?? null;
       if (match === null) return { row, outcome: "part3_only", p2_state: "absent", corrected: false, match };
@@ -325,7 +331,7 @@ export function compareEarly(early: CheckResult, full: CheckResult | undefined):
     const match =
       own.role === "call"
         ? (moved.find((m) => m.role === "call" && m.method === own.method && `${m.method} ${m.path}` === row.label && !matched.has(m) && samePlace(m.file, m.line, { file: own.file, line: own.line ?? -1 })) ?? null)
-        : (moved.find((m) => m.role === "route" && m.file === own.file && `${m.method} ${m.path}` === row.label) ?? null);
+        : (moved.find((m) => m.role === "route" && m.file === own.file && `${m.method} ${m.path}` === row.label && sideOf(m) === sideOf(own)) ?? null);
     if (match === null) return { row, outcome: "part3_only", p2_state: "absent", corrected: false, match };
     matched.add(match);
     return { row, outcome: match.after === own.after ? "same" : "differ", corrected: false, match };
@@ -430,7 +436,7 @@ export function keepRows(early: CheckResult, keep: (row: EarlyRow) => boolean): 
 
 /** An early break on a route in another file, as the item Stop counts: it is never listed, only counted and named. */
 function movedBreak(row: MovedRow): CheckItem {
-  return { kind: row.role, method: row.method, path: row.path, ...(row.role === "call" && row.line !== undefined ? { line: row.line } : {}), direction: "response", verdict: { state: "resolved", result: row.after, detail: row.reason }, stated: true };
+  return { kind: row.role, method: row.method, path: row.path, ...(row.role === "call" && row.line !== undefined ? { line: row.line } : {}), direction: row.direction ?? "response", verdict: { state: "resolved", result: row.after, detail: row.reason }, stated: true };
 }
 
 /**

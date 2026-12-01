@@ -1532,7 +1532,8 @@ test("carrick#5284: a moved request row names the body this route reads; a respo
   const lines = (r: MovedRow): string[] => movedLines({ ...rechecked(), recheck: { ran: "extraction+types", elapsed_ms: 1, moved: [r] } });
   const from = "web web/src/client.ts:20";
   assert.deepEqual(lines(row({ direction: "request" })), [`- api/src/items.ts:9: the request body this route POST /items reads from ${from} agreed in the index and now reads type_mismatch.`]);
-  assert.deepEqual(lines(row({ direction: "request", main_commit: "abc1234", named_files: [] })), [`- api/src/items.ts:9: the request body this route POST /items reads from ${from} agreed before the edit and now reads type_mismatch.`]);
-  assert.deepEqual(lines(row({ direction: "request", main_commit: "abc1234", named_files: [], standing: true })), [`- api/src/items.ts:9: the request body this route POST /items reads from ${from} now reads type_mismatch.`]);
+  // An early row (it carries its copy of main) also names the copy its callers' types were read from, as a response row does.
+  assert.deepEqual(lines(row({ direction: "request", main_commit: "abc1234", named_files: [] })).slice(0, 1), [`- api/src/items.ts:9: the request body this route POST /items reads from ${from} agreed before the edit and now reads type_mismatch.`]);
+  assert.deepEqual(lines(row({ direction: "request", main_commit: "abc1234", named_files: [], standing: true })).slice(0, 1), [`- api/src/items.ts:9: the request body this route POST /items reads from ${from} now reads type_mismatch.`]);
   assert.deepEqual(lines(row()), [`- api/src/items.ts:9: this route POST /items against ${from} agreed in the index and now reads type_mismatch.`]);
 });

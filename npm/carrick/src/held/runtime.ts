@@ -23,13 +23,13 @@ import { commitHeld, textAtCommit } from "../facts/diff.ts";
 import { contractKey } from "../facts/lines.ts";
 import { commitsOf, indexedCommit, localCheckouts } from "../facts/peers.ts";
 import { localNames, localRepos } from "../facts/repo-match.ts";
-import { factsPath, openFacts, type ContractGroup, type ContractRow, type GraphqlTypeTable, type FactStore } from "../facts/store.ts";
+import { factsPath, heldRequestRow, openFacts, type ContractGroup, type ContractRow, type GraphqlTypeTable, type FactStore } from "../facts/store.ts";
 import { realPath } from "../fs-util.ts";
 import { createLogger } from "../log.ts";
 import type { HeldLine, HeldRequest, ServiceEngine, ServiceInit, ServiceRuntime, StartOptions, StartResult } from "./daemon.ts";
 import { CAUSE_BUDGET_MS, causesOf, probePlan, type Cause, type Plan, type Spot } from "./cause.ts";
 import { StalePull, Ts7Lsp, type Diag as LspDiag, type Engine, type Place } from "./engine.ts";
-import { anchorsBetween } from "./anchor.ts";
+import { anchorsBetween, valueIsExpression } from "./anchor.ts";
 import { heldRootOf, placedPath, shadowDir } from "./paths.ts";
 import {
   arm,
@@ -49,6 +49,7 @@ import {
   type GraphqlForm,
   type MessageForm,
   type Overlay,
+  type RequestForm,
   type Region,
   type Value,
 } from "./place.ts";
@@ -88,9 +89,10 @@ export type RuntimeDeps = {
   makeEngine?: (command: string, cwd: string) => Engine;
 };
 
-type Unarmed = { label: string; protocol: string; file: string; reason: string; group: number; position: number | null; line?: number | null };
+/** `direction`: a request row's entry says so (carrick#5284); a response row's carries nothing, as it always did. */
+type Unarmed = { label: string; protocol: string; file: string; reason: string; group: number; position: number | null; line?: number | null; direction?: "request" };
 /** `narrowed`: the properties the check leaves out because they already differed from the caller's type at the gate (carrick#4721). */
-type Armed = { label: string; protocol: string; file: string; group: number; position: number; line?: number | null; narrowed?: string[] };
+type Armed = { label: string; protocol: string; file: string; group: number; position: number; line?: number | null; narrowed?: string[]; direction?: "request" };
 
 /** A GraphQL row's checks stay unarmed: the service's table is absent, or the compiler engine refused it. */
 const GRAPHQL_TABLE_UNUSABLE = "graphql_table_unusable";
@@ -102,6 +104,24 @@ const isGraphql = (row: ContractRow): boolean => row.protocol === "graphql";
 const isMessage = (row: ContractRow): boolean => row.protocol === "socket" && row.side === "consumer";
 /** A socket row's checks stay unarmed: the compiler engine answered without the judge's message rules. */
 const MESSAGE_RULES_MISSING = "message_rules_missing";
+
+/** A producer HTTP request row (carrick#5284): its check wraps the schema the route reads its body from and holds the callers' sent type fixed. */
+const isRequest = (row: ContractRow): boolean => row.direction === "request";
+/** A request row's checks stay unarmed: the compiler engine answered without the request rules. */
+const REQUEST_RULES_MISSING = "request_rules_missing";
+/** A request group's checks stay unarmed: the scan did not read its callers' literal values (the key PR B's writer adds). */
+const UNWIDENED_UNREAD = "unwidened_unread";
+/** A request row's stored position is the name of a declaration, not the value the route reads. */
+const VALUE_NOT_AN_EXPRESSION = "value_not_an_expression";
+/** What a request row's entries and lines add: the placed file and every line say which side they check. */
+const requestMark = (row: ContractRow): { direction?: "request" } => (isRequest(row) ? { direction: "request" } : {});
+/** The type a group's check states: a request group states its callers' unwidened type when the index has one, else the printed one. */
+const statedType = (row: ContractRow, g: number): string => {
+  const group = row.groups[g]!;
+  return isRequest(row) ? (group.unwidened ?? group.type) : group.type;
+};
+/** Whether a row is one this service's held compiler may check: a response row, or a request row `heldRequestRow` lets through. */
+const isHeld = (row: ContractRow): boolean => row.direction === "response" || (isRequest(row) && heldRequestRow(row));
 
 /** The roots a service's GraphQL rows answer, each once, in a stable order. */
 function rootsOf(rows: ContractRow[]): ShadowGraphql["roots"] {
@@ -117,7 +137,8 @@ const graphqlInput = (rows: ContractRow[], table: GraphqlTypeTable | null): stri
 type GraphqlChecks = { wire: string[]; leaves: Map<string, string>; reason: string | null; input: string };
 
 /** A row's identity. Emitter rows of one event in one file differ only by their line, so theirs carries it; the others' stay as they were. */
-const identity = (row: ContractRow): string => `${row.repo}\0${row.file}\0${row.label}\0${row.site ?? ""}${row.side === "consumer" ? `\0${row.side}\0${row.line ?? ""}` : ""}`;
+const identity = (row: ContractRow): string =>
+  `${row.repo}\0${row.file}\0${row.label}\0${row.site ?? ""}${row.side === "consumer" ? `\0${row.side}\0${row.line ?? ""}` : ""}${isRequest(row) ? "\0request" : ""}`;
 /** A consumer row's call line, for its placed row and its held key; every other row adds nothing (HTTP and GraphQL keep their keys). */
 const callLine = (row: ContractRow): { line?: number | null } => (row.side === "consumer" ? { line: row.line } : {});
 /** A compiler message without the check's own names (`O<row>_<group>`, `send<row>_<group>`), which a re-placed overlay may renumber. */
@@ -291,6 +312,8 @@ class HeldService implements ServiceEngine {
   private readonly gql: GraphqlChecks;
   /** The engine's message rules a file with a socket check appends; null when the engine gave none. */
   private readonly message: string[] | null;
+  /** The engine's request rules a file with a request check appends after `message`; null when the engine gave none (or no message rules they read). */
+  private readonly request: string[] | null;
   private readonly snapshot: Map<string, string | null>;
 
   constructor(
@@ -302,6 +325,7 @@ class HeldService implements ServiceEngine {
     wire: string[],
     gql: GraphqlChecks,
     message: string[] | null,
+    request: string[] | null,
     /** Each value file's text as it was when the start began (N2); the first gate arms on it, not on an edit made during the start. */
     snapshot: Map<string, string | null>,
   ) {
@@ -313,6 +337,7 @@ class HeldService implements ServiceEngine {
     this.wire = wire;
     this.gql = gql;
     this.message = message;
+    this.request = request;
     this.ownFiles = new Set(ownFiles);
     this.program = new Set(ownFiles);
     for (const rel of this.ownFiles) this.sigs.set(rel, this.sigOf(rel));
@@ -333,7 +358,7 @@ class HeldService implements ServiceEngine {
 
   loadRows(rows: ContractRow[]): void {
     this.byFile.clear();
-    this.rows = rows.filter((row) => row.repo === this.init.repo && row.service === this.init.service && row.direction === "response");
+    this.rows = rows.filter((row) => row.repo === this.init.repo && row.service === this.init.service && isHeld(row));
     const live = new Set<string>();
     const liveKeys = new Set<string>();
     for (const row of this.rows) {
@@ -409,7 +434,7 @@ class HeldService implements ServiceEngine {
       if (onlyNew && decided(key)) return;
       this.armed.delete(key);
       this.dropped.delete(key);
-      this.unarmed.set(key, { label: p.row.label, protocol: p.row.protocol, file: rel, reason, group: g, position: p.at, ...callLine(p.row) });
+      this.unarmed.set(key, { label: p.row.label, protocol: p.row.protocol, file: rel, reason, group: g, position: p.at, ...callLine(p.row), ...requestMark(p.row) });
     };
     const noneFor = (reason: string): void => {
       for (const p of positions) p.row.groups.forEach((_, g) => no(p, g, reason));
@@ -437,6 +462,7 @@ class HeldService implements ServiceEngine {
     if (typeof base === "string") return noneFor(base);
     const entries: Entry[] = [];
     const anchor = anchorsBetween(rel, base.old, text);
+    const isExpression = valueIsExpression(rel, text);
     const oldLines = positions.some((p) => p.row.side === "consumer") ? lineMap(base.old) : null;
     for (const p of positions) {
       if (oldLines !== null && p.row.side === "consumer") {
@@ -452,6 +478,10 @@ class HeldService implements ServiceEngine {
         p.row.groups.forEach((_, g) => no(p, g, MESSAGE_RULES_MISSING));
         continue;
       }
+      if (isRequest(p.row) && (this.request === null || this.message === null)) {
+        p.row.groups.forEach((_, g) => no(p, g, REQUEST_RULES_MISSING));
+        continue;
+      }
       const span = p.row.values![p.at]!.span;
       // A value an edit crossed is placed again by its holder (held/anchor.ts), never by a guess; when the holder refuses, it waits for a text that places it again.
       const stored = { file: rel, start: span[0], end: span[1] };
@@ -465,11 +495,22 @@ class HeldService implements ServiceEngine {
         }
         placed = again;
       }
+      // A request row's stored position must be an expression (M5): the name of a declaration wrapped in a check turns it into a call.
+      // Decided before the overlay, on the text the value was placed on.
+      if (isRequest(p.row) && !isExpression(placed)) {
+        p.row.groups.forEach((_, g) => no(p, g, VALUE_NOT_AN_EXPRESSION));
+        continue;
+      }
       this.values.set(p.id, placed);
+      // A request group whose callers' literal values the scan did not read stays unarmed (M4).
+      const unread = p.row.groups.map((_, g) => g).filter((g) => isRequest(p.row) && p.row.groups[g]!.unwidened_unread === true);
+      unread.forEach((g) => no(p, g, UNWIDENED_UNREAD));
       // A GraphQL check never arms on a stated top type or bytes (L-G1a): the engine's form composes none of the judge's gates for them.
-      // A socket check neither: a listener typed any, unknown, never or bytes states no contract the held form reads.
-      const typed = p.row.groups.map((_, g) => g).filter((g) => !((isGraphql(p.row) || isMessage(p.row)) && isTopOrBytes(p.row.groups[g]!.type)));
-      p.row.groups.forEach((_, g) => { if (!typed.includes(g)) no(p, g, "top_type"); });
+      // A socket check neither: a listener typed any, unknown, never or bytes states no contract the held form reads. Nor a request check.
+      const typed = p.row.groups
+        .map((_, g) => g)
+        .filter((g) => !unread.includes(g) && !((isGraphql(p.row) || isMessage(p.row) || isRequest(p.row)) && isTopOrBytes(statedType(p.row, g))));
+      p.row.groups.forEach((_, g) => { if (!typed.includes(g) && !unread.includes(g)) no(p, g, "top_type"); });
       // A caller type declared in a file this program also compiles moves with the value on an edit to it, while the check holds its text (T3, #4658).
       const groups = typed.filter((g) => !this.sharedHome(p.row, g));
       typed.forEach((g) => { if (!groups.includes(g)) no(p, g, "shared_home"); });
@@ -554,7 +595,8 @@ class HeldService implements ServiceEngine {
         return { u, key, input, type, keys: topKeys(type), value: entries[u.n]!.value };
       })
       // A GraphQL row (either form) keeps today's reason: the narrowed type accepts any property name, so the engine's unwrapping of a one-key envelope never happens (a gap, not measured further).
-      .filter((r) => r.keys !== null && r.input.form?.kind !== "graphql" && this.splitOn.get(r.key) !== text);
+      // A request row is never split either (M8): reversed narrowing is unmeasured.
+      .filter((r) => r.keys !== null && r.input.form?.kind !== "graphql" && r.input.form?.kind !== "request" && this.splitOn.get(r.key) !== text);
     if (rows.length === 0) return;
     const asInputs = (groupsOf: (r: (typeof rows)[number]) => string[]): CheckInput[] =>
       rows.map((r, n) => ({ n, value: r.value, groups: groupsOf(r).map((type) => ({ type, byPosition: true as const })), ...(r.input.form ? { form: r.input.form } : {}) }));
@@ -599,7 +641,7 @@ class HeldService implements ServiceEngine {
     return entries.map((e, n) => {
       const form = this.formOf(e.pos.row);
       const groups = e.groups.map((g) => {
-        const type = e.pos.row.groups[g]!.type;
+        const type = statedType(e.pos.row, g);
         const dropped = this.dropped.get(checkKey(e.pos.row, g, e.pos.at));
         if (dropped === undefined) return { type };
         // carrick#4721: a group with a dropped list states the type without them, found at its callback; `full` states the whole type there.
@@ -610,8 +652,9 @@ class HeldService implements ServiceEngine {
   }
 
   /** A GraphQL row's form: the scalar form where the engine gave its root a leaf, else the JSON form (P5). A socket emitter's: the message form. */
-  private formOf(row: ContractRow): GraphqlForm | MessageForm | undefined {
+  private formOf(row: ContractRow): GraphqlForm | MessageForm | RequestForm | undefined {
     if (isMessage(row)) return { kind: "message" };
+    if (isRequest(row)) return { kind: "request" };
     if (!isGraphql(row)) return undefined;
     const root = row.graphql_root;
     return { kind: "graphql", leaf: (root && this.gql.leaves.get(`${root.type}.${root.field}`)) ?? null };
@@ -625,9 +668,12 @@ class HeldService implements ServiceEngine {
    */
   private overlayOf(rel: string, text: string, inputs: CheckInput[], mode: "clean" | "twin" | "wire"): Overlay {
     const base = inputs.some((i) => i.form?.kind === "graphql") ? this.gql.wire : this.wire;
-    const withMessage = inputs.some((i) => i.form?.kind === "message") ? [...base, ...(this.message ?? [])] : base;
+    // A request check reads the message rules' silent gates (`__carrick_MsgSilent`), so its file appends them once, then the request rules.
+    const request = inputs.some((i) => i.form?.kind === "request");
+    const withMessage = request || inputs.some((i) => i.form?.kind === "message") ? [...base, ...(this.message ?? [])] : base;
+    const withRequest = request ? [...withMessage, ...(this.request ?? [])] : withMessage;
     // The narrowing helpers only where a check uses them, so every other file's overlay keeps its bytes.
-    const wire = inputs.some((i) => i.groups.some((g) => g.byPosition)) ? [...withMessage, ...NARROW_HELPERS] : withMessage;
+    const wire = inputs.some((i) => i.groups.some((g) => g.byPosition)) ? [...withRequest, ...NARROW_HELPERS] : withRequest;
     return overlay(this.shadow(rel), text, inputs, wire, mode);
   }
 
@@ -664,15 +710,15 @@ class HeldService implements ServiceEngine {
     const unarmed: Unarmed[] = [];
     for (const row of this.rows) {
       if (!hasValues(row)) {
-        row.groups.forEach((_, g) => unarmed.push({ label: row.label, protocol: row.protocol, file: row.file, reason: "no_values", group: g, position: null, ...callLine(row) }));
+        row.groups.forEach((_, g) => unarmed.push({ label: row.label, protocol: row.protocol, file: row.file, reason: "no_values", group: g, position: null, ...callLine(row), ...requestMark(row) }));
         continue;
       }
       row.values!.forEach((v, at) => {
         row.groups.forEach((_, g) => {
           const key = checkKey(row, g, at);
-          if (this.armed.has(key) && this.setAside.has(key)) unarmed.push({ label: row.label, protocol: row.protocol, file: v.file, reason: FIELD_RESOLVER_UNREAD, group: g, position: at, ...callLine(row) });
-          else if (this.armed.has(key) && !this.values.has(posId(row, at))) unarmed.push({ label: row.label, protocol: row.protocol, file: v.file, reason: "value_edited", group: g, position: at, ...callLine(row) });
-          else if (this.armed.has(key)) armed.push({ label: row.label, protocol: row.protocol, file: v.file, group: g, position: at, ...callLine(row), ...(this.dropped.has(key) ? { narrowed: [...this.dropped.get(key)!] } : {}) });
+          if (this.armed.has(key) && this.setAside.has(key)) unarmed.push({ label: row.label, protocol: row.protocol, file: v.file, reason: FIELD_RESOLVER_UNREAD, group: g, position: at, ...callLine(row), ...requestMark(row) });
+          else if (this.armed.has(key) && !this.values.has(posId(row, at))) unarmed.push({ label: row.label, protocol: row.protocol, file: v.file, reason: "value_edited", group: g, position: at, ...callLine(row), ...requestMark(row) });
+          else if (this.armed.has(key)) armed.push({ label: row.label, protocol: row.protocol, file: v.file, group: g, position: at, ...callLine(row), ...requestMark(row), ...(this.dropped.has(key) ? { narrowed: [...this.dropped.get(key)!] } : {}) });
           else if (this.unarmed.has(key)) unarmed.push(this.unarmed.get(key)!);
         });
       });
@@ -933,8 +979,9 @@ class HeldService implements ServiceEngine {
           row_line: row.line,
           row_path: path.join(this.init.repo_path, row.file),
           places: row.groups[g]!.places.map((p) => ({ service: p.service, file: p.file, line: p.line })),
-          expected: row.groups[g]!.type,
+          expected: statedType(row, g),
           ...this.otherSide(row.groups[g]!),
+          ...requestMark(row),
           // A consumer line names its protocol (the sentence's other side) and its call's line (part 2's join, HM4 D2).
           ...(isMessage(row) ? { side: "consumer" as const, protocol: row.protocol, call_line: callLineOf(entry) } : {}),
           run: spoke.get(key)!.run,
@@ -961,7 +1008,8 @@ class HeldService implements ServiceEngine {
       const entry = view.entries[check.n]!;
       const g = entry.groups[check.group]!;
       const key = `${heldKey(entry.pos.row, g)}\0${g}`;
-      if (said.has(key) || keys.has(key) || isMessage(entry.pos.row)) continue;
+      // A message row has no reply value to probe, and a request row's value is a schema: neither gets a cause lookup (M8).
+      if (said.has(key) || keys.has(key) || isMessage(entry.pos.row) || isRequest(entry.pos.row)) continue;
       keys.add(key);
       const plan = probePlan(diags[0]!.message);
       if (plan !== null) plans.set(check.k, plan);
@@ -1260,14 +1308,14 @@ export async function servicesWithRows(root: string): Promise<Set<string> | null
   const store = await openFacts(root);
   if (store === null) return null;
   store.close();
-  return new Set((await factRows(root)).filter((row) => row.direction === "response").map((row) => row.service));
+  return new Set((await factRows(root)).filter(isHeld).map((row) => row.service));
 }
 
 async function factRows(root: string): Promise<ContractRow[]> {
   const store = await openFacts(root);
   if (store === null) return [];
   try {
-    const rows = [...store.producerResponses(), ...store.graphqlProducerResponses(), ...messageSendRows(store.messageRows())];
+    const rows = [...store.producerResponses(), ...store.producerRequests(), ...store.graphqlProducerResponses(), ...messageSendRows(store.messageRows())];
     const names = renames(root, store);
     if (names.size === 0) return rows;
     const at = (repo: string) => named(names, repo);
@@ -1295,7 +1343,7 @@ async function factTable(root: string, repo: string, service: string): Promise<G
 
 /** Every row of `rows` unarmed, each for the reason `why` gives it. */
 const allUnarmed = (rows: ContractRow[], why: (row: ContractRow) => string): Unarmed[] =>
-  rows.flatMap((row) => row.groups.map((_, g) => ({ label: row.label, protocol: row.protocol, file: row.file, reason: why(row), group: g, position: null, ...callLine(row) })));
+  rows.flatMap((row) => row.groups.map((_, g) => ({ label: row.label, protocol: row.protocol, file: row.file, reason: why(row), group: g, position: null, ...callLine(row), ...requestMark(row) })));
 
 export function createRuntime(options: RuntimeDeps): ServiceRuntime {
   const env = options.env ?? process.env;
@@ -1326,7 +1374,7 @@ export function createRuntime(options: RuntimeDeps): ServiceRuntime {
       if (counted === null || counted.stamp !== stamp) {
         const counts = new Map<string, number>();
         for (const row of await deps.rows()) {
-          if (row.direction !== "response") continue;
+          if (!isHeld(row)) continue;
           const k = `${row.repo}\0${row.service}`;
           counts.set(k, (counts.get(k) ?? 0) + 1);
         }
@@ -1339,7 +1387,7 @@ export function createRuntime(options: RuntimeDeps): ServiceRuntime {
       if (entry === null) return { state: "error", reason: "the compiler engine is not built" };
       const out = shadowDir(heldRootOf(init, options.root), init.service, options.home);
       fs.rmSync(out, { recursive: true, force: true });
-      const mine = (await deps.rows()).filter((row) => row.repo === init.repo && row.service === init.service && row.direction === "response");
+      const mine = (await deps.rows()).filter((row) => row.repo === init.repo && row.service === init.service && isHeld(row));
       // N2: the value files as they are now, before the shadow is written and the engine starts; an edit made during the start is not in them.
       const snapshot = new Map<string, string | null>();
       for (const row of mine) for (const v of row.values ?? []) if (!snapshot.has(v.file)) snapshot.set(v.file, readText(path.join(init.scan_root, v.file)));
@@ -1393,8 +1441,17 @@ export function createRuntime(options: RuntimeDeps): ServiceRuntime {
         return { engine: new IdleService() };
       }
       const message = shadow.message ?? null;
+      const request = shadow.request ?? null;
       const blocked = (row: ContractRow): string | null =>
-        isGraphql(row) && graphqlReason !== null ? graphqlReason : isMessage(row) && message === null ? MESSAGE_RULES_MISSING : null;
+        isGraphql(row) && graphqlReason !== null
+          ? graphqlReason
+          : isMessage(row) && message === null
+            ? MESSAGE_RULES_MISSING
+            : isRequest(row) && (request === null || message === null)
+              ? REQUEST_RULES_MISSING
+              : isRequest(row) && row.groups.every((group) => group.unwidened_unread === true)
+                ? UNWIDENED_UNREAD
+                : null;
       const armable = (row: ContractRow): boolean => hasValues(row) && blocked(row) === null;
       if (!mine.some(armable)) {
         writePlaced(placedPath(heldRootOf(init, options.root), init.service, options.home), init.service, [], allUnarmed(mine, (row) => (hasValues(row) ? blocked(row)! : "no_values")));
@@ -1410,7 +1467,7 @@ export function createRuntime(options: RuntimeDeps): ServiceRuntime {
         reason: graphqlReason,
         input: graphqlInput(mine, table),
       };
-      const service = new HeldService(init, deps, engine, w, shadow.own_files, wire, gql, message, snapshot);
+      const service = new HeldService(init, deps, engine, w, shadow.own_files, wire, gql, message, request, snapshot);
       try {
         service.loadRows(mine);
         await service.gate(false);

@@ -129,6 +129,29 @@ export function anchorsBetween(file: string, oldText: string, newText: string, k
   };
 }
 
+/** The declarations whose `name` is a binding, never a value read (carrick#5284 M5). */
+const nameOwners = (n: ts.Node): boolean =>
+  ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isBindingElement(n) || ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n);
+
+/**
+ * Whether each stored value of `text` is an expression: the node whose `[getStart, end)` is exactly the value, and not
+ * the name of a declaration (a variable, parameter, binding element or property). A name wrapped in a check would turn
+ * the declaration into a call, and a neighbouring check of the same file failed clean (carrick#5284 M5). The text is
+ * parsed once, when the first value asks, however many values follow; a span that is no node is not an expression.
+ */
+export function valueIsExpression(file: string, text: string): (value: Value) => boolean {
+  let sf: ts.SourceFile | null = null;
+  return (value) => {
+    sf ??= parse(file, text);
+    const node = nodeAt(sf, value);
+    if (node === null) return false;
+    // A shorthand property or a bare parameter spans exactly its own name: the outermost node is the declaration itself.
+    if (ts.isShorthandPropertyAssignment(node) || ts.isParameter(node) || ts.isBindingElement(node) || ts.isVariableDeclaration(node)) return false;
+    const owner = node.parent;
+    return !(owner !== undefined && nameOwners(owner) && (owner as ts.Node & { name?: ts.Node }).name === node);
+  };
+}
+
 /** `value` of `oldText` on `newText`, or why not: `anchorsBetween` for one value. */
 export function reanchor(oldText: string, value: Value, newText: string, regions: Region[]): Value | Refused {
   return anchorsBetween(value.file, oldText, newText)(value, regions);
