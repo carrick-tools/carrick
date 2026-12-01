@@ -36,11 +36,13 @@ import { checkoutOf } from "../hook/worktree.ts";
 import { downloadHostedIndex, hostedReport, nativeRunner, STEP_LABEL } from "./hosted.ts";
 import { fetchFactsNow } from "../facts/fetch.ts";
 import { withQuietLog } from "../log.ts";
+import { typed } from "./remove.ts";
 import { listProjects, projectLabel, SLUG, type Project } from "./projects.ts";
 import {
   committedHooksAreOurs,
   holdsOurs,
   ownRepository,
+  partOfLargerRepository,
   repoCopyPathsFor,
   trackedPaths,
   writeFolderCopy,
@@ -764,6 +766,11 @@ export async function initWith(
       leftOut(excluded);
       throw error;
     }
+    // A folder below the git root is part of that repository: set up on its
+    // own it would be a second project beside the one the root is
+    // (carrick#5035). Decided before any sign-in, read or write.
+    const larger = partOfLargerRepository(derived.repos.map((repo) => repo.path), workspace);
+    if (larger !== null) throw new Stop(1, `${tilde(workspace)} is inside the repository at ${tilde(larger)}, and setup belongs at the repository root. Nothing was written. Run carrick init ${typed(larger)} instead.`);
     let candidates = derived.repos.map((repo) => repoIdentity(repo.path));
     // The read names the repos of this folder, or the `--repo` values alone: a
     // repo the reader left out is named in no request (carrick#1338).

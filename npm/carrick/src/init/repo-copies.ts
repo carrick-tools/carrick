@@ -33,6 +33,7 @@
 // Reference: `docs/reference/task-skills.md`, "Where they are written".
 
 import { realPath } from "../fs-util.ts";
+import { checkoutOf } from "../hook/worktree.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -191,6 +192,25 @@ export function trackedPaths(repo: string, relatives: string[]): Set<string> | n
   const answer = git(repo, ["ls-files", "-z", "--", ...relatives.map((relative) => relative.split(path.sep).join("/"))]);
   if (answer === null) return null;
   return new Set(answer.split("\0").filter((entry) => entry !== "").map((entry) => entry.split("/").join(path.sep)));
+}
+
+/**
+ * The top of the larger repository every one of these folders is only a part
+ * of, or null when any one of them is not (carrick#5035). A folder is part of
+ * a larger repository when a checkout above it, other than the workspace
+ * itself, tracks files under it. A clone, a submodule or a linked worktree has
+ * its own `.git` and is its own repository; a folder the outer repository
+ * tracks nothing of is not part of it. Names the first folder's top.
+ */
+export function partOfLargerRepository(folders: string[], workspace: string): string | null {
+  const root = realPath(workspace);
+  const tops = folders.map((folder) => {
+    const here = realPath(folder);
+    const top = checkoutOf(here)?.top;
+    if (top === undefined || top === here || top === root) return null;
+    return trackedPaths(top, [path.relative(top, here)])?.size ? top : null;
+  });
+  return tops.length > 0 && tops.every((top) => top !== null) ? tops[0]! : null;
 }
 
 function readOrNull(target: string): string | null {

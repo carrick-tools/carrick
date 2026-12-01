@@ -289,7 +289,7 @@ export function folderName(workspace: string): string {
 }
 
 /** A word as it would be typed in a shell, quoted only where it has to be. */
-function typed(word: string): string {
+export function typed(word: string): string {
   return /^[\w.@%+=:,/-]+$/.test(word) ? word : singleQuoted(word);
 }
 
