@@ -63,6 +63,8 @@ const log = createLogger("carrick-held-runtime");
 
 /** The longest each git call of the gate may take (a slower one is `index_text_unavailable`). */
 const GIT_BUDGET_MS = 2000;
+/** carrick#5281: the cause lookups stop this long before the asker's wait ends, so they never make an answer late. */
+const CAUSE_MARGIN_MS = 50;
 /** carrick#5262: the index names a commit this clone has not fetched. Re-tried at each edit answer (`retryCommit`), never by a fetch. */
 const COMMIT_NOT_FETCHED = "index_commit_not_fetched";
 
@@ -854,6 +856,8 @@ class HeldService implements ServiceEngine {
   }
 
   async answer(files: string[], request: HeldRequest): Promise<{ lines: HeldLine[]; steps: Steps; after: () => Promise<Steps>; commit?: () => void; engine?: string }> {
+    // When the cause lookups must be over: before the asker stops waiting (an ask that states no wait keeps the whole budget).
+    const causeBy = request.wait_ms === undefined ? null : Date.now() + request.wait_ms - CAUSE_MARGIN_MS;
     this.timer = new StepTimer();
     this.spokeKeys = null;
     await this.timer.run("refresh", () => this.refreshRows());
@@ -863,12 +867,12 @@ class HeldService implements ServiceEngine {
     await this.sync(requested);
     if (request.kind !== "edit") return { lines: [], steps: this.timer.steps(), after: () => this.afterAnswer() };
     await this.retryCommit();
-    const { lines, spoke } = await this.lines(request.guest === true);
+    const { lines, spoke } = await this.lines(causeBy);
     return { lines, steps: this.timer.steps(), after: () => this.afterAnswer(), commit: () => (this.spoke = spoke), engine: this.engineId };
   }
 
   /** Every view's lines, each marked against what the last filed answer spoke, and what this answer spoke (to commit when filed). */
-  private async lines(guest: boolean): Promise<{ lines: HeldLine[]; spoke: Map<string, { message: string; run: string }> }> {
+  private async lines(causeBy: number | null): Promise<{ lines: HeldLine[]; spoke: Map<string, { message: string; run: string }> }> {
     const rels = [...this.views.keys()];
     const spokeKeys = new Set<string>();
     if (rels.length === 0) {
@@ -897,8 +901,12 @@ class HeldService implements ServiceEngine {
       const own = attribute(view.ov, offsetDiags(view.ov.text, pulled.get(this.shadow(rel))));
       // One line per (row, group), at the first position that broke.
       const broken = [...own.lines].map(([k, diags]) => ({ check: view.ov.checks.find((c) => c.k === k)!, diags })).sort((a, b) => a.diags[0]!.start - b.diags[0]!.start);
-      // G19: the cause lookup is for an editor's (guest) ask only; an agent's answer keeps its bytes and its latency.
-      const causes = guest ? await this.timer.run("cause", () => this.causesIn(rel, view, broken, said, (deadline ??= Date.now() + CAUSE_BUDGET_MS))) : new Map<string, Cause>();
+      // carrick#5281: every ask gets the cause, the hook's and the editor's. Only a broken check makes a lookup, and none runs past the asker's wait.
+      const spent = causeBy !== null && Date.now() >= causeBy;
+      const causes =
+        broken.length === 0 || spent
+          ? new Map<string, Cause>()
+          : await this.timer.run("cause", () => this.causesIn(rel, view, broken, said, (deadline ??= Math.min(Date.now() + CAUSE_BUDGET_MS, causeBy ?? Infinity))));
       for (const { check, diags } of broken) {
         const entry = view.entries[check.n]!;
         const g = entry.groups[check.group]!;
