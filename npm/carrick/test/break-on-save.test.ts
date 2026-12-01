@@ -294,3 +294,12 @@ test("a consumer-side line never gets a cause row", (t) => {
   assert.equal(breakDiagnostics([consumer], { root }).get(path.join(root, "web/src/api.ts"))?.length, 1);
   assert.equal(breakDiagnostics([consumer], { root }).has(ROUTES(root)), false);
 });
+
+test("carrick#5262 (f): a file whose routes wait on a git fetch says so, and a text that could not be read says that", (t) => {
+  const { root, home } = tree(t);
+  const file = path.join(root, "orders/src/routes.ts");
+  writePlaced(root, home, 1, [{ reason: "index_commit_not_fetched", file: "src/routes.ts" }]);
+  assert.equal(breakNotice(root, file, "orders", { state: "ready" }, home)!.line, "Break check at the last save of orders/src/routes.ts: 1 of 2 routes checked. 1 route not checked: waiting for a git fetch: this clone does not hold the commit the index was built from.");
+  writePlaced(root, home, 1, [{ reason: "index_text_unavailable", file: "src/routes.ts" }]);
+  assert.equal(breakNotice(root, file, "orders", { state: "ready" }, home)!.line, "Break check at the last save of orders/src/routes.ts: 1 of 2 routes checked. 1 route not checked: whose text at the index commit could not be read.");
+});

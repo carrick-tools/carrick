@@ -47,6 +47,11 @@ function reasonText(reason: string, placed: Placed): string {
       return "needing a GraphQL type table that could not be used";
     case "message_rules_missing":
       return "needing message rules this service does not have";
+    // Placeholders (carrick#5262): the wording pass replaces both.
+    case "index_commit_not_fetched":
+      return "waiting for a git fetch: this clone does not hold the commit the index was built from";
+    case "index_text_unavailable":
+      return "whose text at the index commit could not be read";
     default:
       return `not checked (${reason})`;
   }

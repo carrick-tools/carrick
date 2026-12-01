@@ -19,6 +19,7 @@
 // more than `MAX_DIFF_LINES` changed lines, or git takes longer than
 // `DIFF_BUDGET_MS`. Never throws.
 
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { cooldownMs } from "../hook/refresh.ts";
@@ -49,14 +50,14 @@ export function gitFacts(dir: string, args: string[], env: NodeJS.ProcessEnv = p
   // and no credential prompt. A hook never uses the network. An explicit
   // `core.useReplaceRefs=true` (repo, global or env config) outranks
   // GIT_NO_REPLACE_OBJECTS, so the command line, read last, turns it off (R42.2).
-  return git(dir, ["-c", "core.useReplaceRefs=false", ...args], budgetMs, {
-    ...process.env,
-    ...env,
-    GIT_NO_REPLACE_OBJECTS: "1",
-    GIT_ALLOW_PROTOCOL: "none",
-    GIT_NO_LAZY_FETCH: "1",
-    GIT_TERMINAL_PROMPT: "0",
-  });
+  return git(dir, [...FACTS_GIT_PREFIX, ...args], budgetMs, factsEnv(env));
+}
+
+const FACTS_GIT_PREFIX = ["-c", "core.useReplaceRefs=false"];
+
+/** The environment of every fact-path git call: the four forbidding variables go last, so neither spread can override them. */
+function factsEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...process.env, ...env, GIT_NO_REPLACE_OBJECTS: "1", GIT_ALLOW_PROTOCOL: "none", GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" };
 }
 
 /** Whether each checkout is a partial clone, by its top, decided once per process. */
@@ -116,6 +117,20 @@ export function hunksOf(diff: string): Hunk[] {
 /** `file`'s text as `commit` held it, or null when git cannot say (no such commit or file, partial clone, over the budget). */
 export function textAtCommit(file: string, commit: string, env: NodeJS.ProcessEnv = process.env, budgetMs?: number): string | null {
   return gitFacts(path.dirname(file), ["show", "--no-textconv", `${commit}:./${path.basename(file)}`], env, budgetMs);
+}
+
+/**
+ * Whether this clone holds `commit` (carrick#5262), by a local `git cat-file -e` under the fact path's environment (no transport, no lazy
+ * fetch). "absent" only when git ran, in a full clone, and said no; a folder in no checkout, a partial clone, a malformed name, an overrun
+ * or a git that cannot start is "unknown", never "absent".
+ */
+export function commitHeld(dir: string, commit: string, env: NodeJS.ProcessEnv = process.env, budgetMs: number = factsGitBudgetMs(env)): "present" | "absent" | "unknown" {
+  if (!/^[0-9a-f]{7,64}$/i.test(commit)) return "unknown";
+  const checkout = checkoutOf(dir);
+  if (checkout === null || isPartialClone(checkout.top)) return "unknown";
+  const result = spawnSync("git", ["-C", dir, ...FACTS_GIT_PREFIX, "cat-file", "-e", `${commit}^{commit}`], { encoding: "utf8", timeout: budgetMs, env: factsEnv(env) });
+  if (result.error !== undefined || result.signal !== null || result.status === null) return "unknown";
+  return result.status === 0 ? "present" : "absent";
 }
 
 /** `git diff -U0` of `file` on disk against `commit`: "" when it reads the same, null when git cannot say. */
