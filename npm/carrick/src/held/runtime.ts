@@ -34,6 +34,7 @@ import { heldRootOf, placedPath, shadowDir } from "./paths.ts";
 import {
   arm,
   attribute,
+  speaks,
   checkWire,
   isTopOrBytes,
   mapValue,
@@ -533,7 +534,7 @@ class HeldService implements ServiceEngine {
    * property of its stated type (one overlay, one pull); the properties whose check speaks are its dropped list. A row
    * with some, not all, failing properties is armed as ONE check whose stated type leaves them out, through the same
    * clean-passes, twin-fails rule (`arm`). A row where none fails (it fails only by the weak-type rule) or all fail
-   * stays unarmed with its reason, as does a row whose narrowed check does not arm. The caller's try/finally restores
+   * stays unarmed with its reason, as does a row whose narrowed check does not arm. A GraphQL row is never split (a gap). The caller's try/finally restores
    * the file's text and handles a stale pull.
    */
   private async narrowRows(
@@ -550,15 +551,16 @@ class HeldService implements ServiceEngine {
         const type = input.groups[u.group]!.type;
         return { u, key, input, type, keys: topKeys(type), value: entries[u.n]!.value };
       })
-      // A scalar-form GraphQL root (unmeasured) keeps today's reason.
-      .filter((r) => r.keys !== null && !(r.input.form?.kind === "graphql" && r.input.form.leaf !== null) && this.splitOn.get(r.key) !== text);
+      // A GraphQL row (either form) keeps today's reason: the narrowed type accepts any property name, so the engine's unwrapping of a one-key envelope never happens (a gap, not measured further).
+      .filter((r) => r.keys !== null && r.input.form?.kind !== "graphql" && this.splitOn.get(r.key) !== text);
     if (rows.length === 0) return;
-    for (const r of rows) this.splitOn.set(r.key, text);
     const asInputs = (groupsOf: (r: (typeof rows)[number]) => string[]): CheckInput[] =>
       rows.map((r, n) => ({ n, value: r.value, groups: groupsOf(r).map((type) => ({ type, byPosition: true as const })), ...(r.input.form ? { form: r.input.form } : {}) }));
     const split = this.overlayOf(rel, text, asInputs((r) => r.keys!.map((k) => onlyType(r.type, k))), "clean");
     this.engine.set(shadow, split.text);
     const spoke = attribute(split, offsetDiags(split.text, (await this.engine.pull([shadow])).get(shadow))).lines;
+    // Marked once the split was answered: a stale pull leaves it unset, so the queued gate of the same text splits again.
+    for (const r of rows) this.splitOn.set(r.key, text);
     const failing = rows.map((r, n) => r.keys!.filter((_, g) => spoke.has(`${n}_${g}`)));
     const picked = rows.map((r, i) => ({ r, drop: failing[i]! })).filter(({ r, drop }) => drop.length > 0 && drop.length < r.keys!.length);
     if (picked.length === 0) return;
@@ -1101,7 +1103,7 @@ class HeldService implements ServiceEngine {
   /**
    * carrick#4721 (L6): after an answer that changed a file holding a narrowed check, the row's WHOLE type is checked once,
    * in one pull for all such files (the clean texts go back in a `finally`, as the twin pass does). A check with no
-   * diagnostic of its own then passes on the current text: it becomes a normal check (its list emptied), as today's K4
+   * diagnostic starting in its span (the gate's own rule: an error in the reply blocks it) then passes on the current text: it becomes a normal check (its list emptied), as today's K4
    * does for a row that passes. A list is never added to, only emptied.
    */
   private async widenPass(): Promise<void> {
@@ -1117,11 +1119,12 @@ class HeldService implements ServiceEngine {
       for (const w of wide) this.engine.set(w.shadow, w.full.text);
       const pulled = await this.engine.pull(wide.map((w) => w.shadow));
       for (const w of wide) {
-        const own = attribute(w.full, offsetDiags(w.full.text, pulled.get(w.shadow))).lines;
+        const diags = offsetDiags(w.full.text, pulled.get(w.shadow));
         for (const c of w.full.checks) {
           const entry = w.view.entries[c.n]!;
           const key = checkKey(entry.pos.row, entry.groups[c.group]!, entry.pos.at);
-          if (this.dropped.has(key) && !own.has(c.k)) {
+          // Widened only when nothing in the reply's span speaks, as the gate reads it: an error inside the reply (a name not declared yet) reads as `any` and would pass.
+          if (this.dropped.has(key) && speaks(c, diags) === undefined) {
             this.dropped.delete(key);
             widened = true;
           }

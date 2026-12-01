@@ -14,7 +14,7 @@ import path from "node:path";
 import ts from "typescript";
 import { HeldDaemon } from "../src/held/daemon.ts";
 import type { HeldLine, ServiceInit } from "../src/held/daemon.ts";
-import type { Diag, Engine, Place } from "../src/held/engine.ts";
+import { StalePull, type Diag, type Engine, type Place } from "../src/held/engine.ts";
 import { placedPath } from "../src/held/paths.ts";
 import { createRuntime } from "../src/held/runtime.ts";
 import { buildFacts, factsPath } from "../src/facts/store.ts";
@@ -69,6 +69,8 @@ class FakeCompiler implements Engine {
   readonly pulls: Pull[] = [];
   /** The field a cause lookup points at. */
   field = "name";
+  /** How many pulls of a split text are answered as stale (a StalePull) before the rest are answered. */
+  staleSplits = 0;
   set(file: string, body: string): void {
     this.texts.set(file, body);
   }
@@ -81,6 +83,10 @@ class FakeCompiler implements Engine {
   async pull(files: string[]): Promise<Map<string, Diag[]>> {
     const out = new Map<string, Diag[]>();
     const all = files.map((file) => this.texts.get(file) ?? "");
+    if (this.staleSplits > 0 && all.some((t) => t.includes("= (__carrick_Only<("))) {
+      this.staleSplits -= 1;
+      throw new StalePull("no answer for the text just sent");
+    }
     this.pulls.push({
       files,
       split: all.some((t) => t.includes("= (__carrick_Only<(")),
@@ -292,4 +298,22 @@ test("the list is cleared when the fact file reloads without the row, and when a
   await r.ask(A, A_AT_GATE);
   await r.settle();
   assert.equal([...r.service().dropped.keys()].some((key) => key.includes("GET /b")), false);
+});
+
+test("a split pull that gets no answer leaves the row to be split again at the next gate of the same text", async (t) => {
+  const allBad = text("{ id: BAD, name: BAD }");
+  const r = await rig(t, { [A]: allBad, [B]: B_AT_GATE });
+  await r.settle();
+  assert.equal(r.armedOf("GET /a"), undefined);
+  // The edit leaves `name` passing; the first split of its text is not answered, the queued gate of the same text splits again.
+  r.compiler.staleSplits = 1;
+  const edited = allBad.replace("name: BAD", "name: GOOD");
+  assert.deepEqual(await r.ask(A, edited), []);
+  await r.settle();
+  assert.equal(r.compiler.staleSplits, 0, "the stale answer was served");
+  assert.equal(r.armedOf("GET /a"), undefined, "nothing armed on a split nobody answered");
+  // The next answer gates the same text again (the queued gate): it splits again and arms.
+  await r.daemon.handle({ session: "read", files: [path.join(r.root, A)], kind: "read" });
+  await r.settle();
+  assert.deepEqual(r.armedOf("GET /a")?.narrowed, ["id"]);
 });

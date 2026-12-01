@@ -317,3 +317,12 @@ test("carrick#4721: a narrowed armed route counts as checked, and its entry in t
   ]);
   assert.match(notice.line, /2 of 2 routes checked\./);
 });
+
+test("carrick#4721: a route with one property left out reads 'which already differs'", (t) => {
+  const { root, home } = tree(t);
+  const file = placedPath(root, "orders", home);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ service: "orders", armed: [{ file: "src/routes.ts", label: "GET /a", narrowed: ["id"] }], unarmed: [] }));
+  const notice = breakNotice(root, path.join(root, "orders/src/routes.ts"), "orders", { state: "ready" }, home)!;
+  assert.deepEqual(notice.routes, [{ label: "GET /a", checked: true, why: "without id, which already differs from the caller's type" }]);
+});

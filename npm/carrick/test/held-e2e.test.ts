@@ -560,7 +560,7 @@ const bpGroup = (type: string, service: string, file: string, line: number, span
 });
 
 /** The fixture's rows: the HTTP and GraphQL producer replies and the socket pair, the emitter joined to its payload as the runtime joins it. */
-function bpRows(text: (rel: string) => string, gqlType: string): ContractRow[] {
+function bpRows(text: (rel: string) => string, gqlType: string, socketType = '{ id: string; status: "paid" | "open" }'): ContractRow[] {
   const base = { direction: "response", repo: "shop", name: null, site: null, untyped: [], total: 1 };
   const clientLine = lineAt(text(BP.client), "fetch(");
   const queryLine = lineAt(text(BP.query), "await request(");
@@ -573,9 +573,9 @@ function bpRows(text: (rel: string) => string, gqlType: string): ContractRow[] {
       groups: [bpGroup(gqlType, "web", BP.query, queryLine)], values: [{ file: BP.resolvers, span: spanOf(text(BP.resolvers), GQL_VALUE) }], graphql_root: { type: "Query", field: "order" } },
     // The listener (producer) carries the emit's payload span in its place; the emitter (consumer) is what arms.
     { ...base, side: "producer", protocol: "socket", label: SOCKET_LABEL, service: "web", file: BP.listen, line: listenLine, locator: "registration",
-      groups: [bpGroup('{ id: string; status: "paid" | "open" }', "orders-api", BP.notify, emitLine, spanOf(text(BP.notify), SOCKET_VALUE))], values: [{ file: BP.listen, span: spanOf(text(BP.listen), "payload") }] },
+      groups: [bpGroup(socketType, "orders-api", BP.notify, emitLine, spanOf(text(BP.notify), SOCKET_VALUE))], values: [{ file: BP.listen, span: spanOf(text(BP.listen), "payload") }] },
     { ...base, side: "consumer", protocol: "socket", label: SOCKET_LABEL, service: "orders-api", file: BP.notify, line: emitLine, locator: "call",
-      groups: [bpGroup('{ id: string; status: "paid" | "open" }', "web", BP.listen, listenLine)] },
+      groups: [bpGroup(socketType, "web", BP.listen, listenLine)] },
   ] as unknown as ContractRow[];
   return [...rows.filter((r) => r.protocol !== "socket"), ...messageSendRows(rows.filter((r) => r.protocol === "socket"))];
 }
@@ -773,4 +773,66 @@ test("carrick#4721: a route whose reply already differs from its caller's type i
   assert.equal(d.lines[0]!.narrowed, undefined, "the list is emptied once the whole row passed");
   for (let i = 0; i < 40 && at("GET /item")?.narrowed !== undefined; i++) await new Promise((resolve) => setTimeout(resolve, 250));
   assert.equal(at("GET /item")?.narrowed, undefined);
+});
+
+/** Waits for the after-answer work (the widen pass) to leave a route's list as `want` says, up to ten seconds. */
+async function listSettles(r: Rig, label: string, emptied: boolean): Promise<void> {
+  for (let i = 0; i < 40; i++) {
+    if ((r.placed().armed.find((a) => a.label === label)?.narrowed === undefined) === emptied) return;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}
+
+test("carrick#4721: a half-written edit (a name not declared yet) does not empty the list, and declaring the name later states nothing", { timeout: 300_000 }, async (t) => {
+  const fixture = fs.readFileSync(path.join(testDir, "fixtures", "held", "narrow-sends.ts"), "utf8");
+  const r = await rig(t, NARROW_ROWS, undefined, undefined, undefined, { [NARROW]: fixture });
+  const original = r.text(NARROW);
+  const at = (): { narrowed?: string[] } | undefined => r.placed().armed.find((a) => a.label === "GET /item");
+  assert.deepEqual(at()?.narrowed, ["id"]);
+  // Step 1: `id` is given a name that is not declared yet. The compiler reads it as `any`, and the reply holds an error.
+  const step1 = original.replace("id: 1,", "id: later,");
+  assert.deepEqual((await r.edit(NARROW, step1)).lines, []);
+  await r.ask(NARROW, "read");
+  await listSettles(r, "GET /item", true);
+  assert.deepEqual(at()?.narrowed, ["id"], "the list stands while the reply holds a compile error");
+  // Step 2: the name is declared (a number, as `id` was at the gate): an old difference is not a new break.
+  const step2 = step1.replace("export function getItem", "const later = 1;\nexport function getItem");
+  const second = await r.edit(NARROW, step2);
+  assert.deepEqual(second.lines, [], JSON.stringify(second.lines));
+});
+
+const GQL_ENVELOPE_TYPE = "{ id: string; total: string }";
+/** A table with no entry for the row's root: the root has no scalar leaf, so the row is read in the JSON form. */
+const GQL_JSON_FORM_TABLE = {
+  Query: { fields: { orderCount: { non_null: { scalar: "Int" } } } },
+};
+
+test("carrick#4721: a GraphQL row is not narrowed (a gap): with one property differing it stays unarmed, and wrapping its reply in an envelope states nothing", { timeout: 300_000 }, async (t) => {
+  const r = await rig(t, (text) => bpRows(text, GQL_ENVELOPE_TYPE), undefined, undefined, undefined, bpFiles(), async () => GQL_JSON_FORM_TABLE);
+  const gql = r.placed().unarmed.filter((u) => u.label === GQL_LABEL);
+  assert.equal(gql.length, 1, JSON.stringify(r.placed()));
+  assert.ok(gql[0]!.reason.startsWith("clean_check_fails"), gql[0]!.reason);
+  assert.ok(!r.placed().armed.some((a) => a.label === GQL_LABEL), "no GraphQL row is armed, narrowed or not");
+  const original = r.text(BP.resolvers);
+  const wrapped = original.replace(GQL_VALUE, `{ order: ${GQL_VALUE} }`);
+  assert.notEqual(wrapped, original);
+  assert.deepEqual((await r.edit(BP.resolvers, wrapped, true)).lines, []);
+  await r.edit(BP.resolvers, original, true);
+});
+
+test("carrick#4721: a socket emit whose stated type differs on one property is armed without it; a break of a kept property is one line, a harmless edit none", { timeout: 300_000 }, async (t) => {
+  // `id` is sent as a string and stated as a number: it differs at the gate. `status` is the kept property.
+  const r = await rig(t, (text) => bpRows(text, GQL_FIELD_TYPE, '{ id: number; status: "paid" | "open" }'), undefined, undefined, undefined, bpFiles(), async () => GQL_TABLE);
+  const armed = r.placed().armed.find((a) => a.label === SOCKET_LABEL);
+  assert.deepEqual(armed?.narrowed, ["id"], JSON.stringify(r.placed()));
+  const original = r.text(BP.notify);
+  assert.deepEqual((await r.edit(BP.notify, original.replace("export function pushUpdate", "// a note above the emit\nexport function pushUpdate"), true)).lines, [], "a harmless edit");
+  await r.edit(BP.notify, original, true);
+  const broken = original.replace("    status,\n  });", '    status: "closed",\n  });');
+  assert.notEqual(broken, original);
+  const answer = await r.edit(BP.notify, broken, true);
+  assert.equal(answer.lines.length, 1, JSON.stringify(answer.lines));
+  assert.equal(answer.lines[0]!.label, SOCKET_LABEL);
+  assert.deepEqual(answer.lines[0]!.narrowed, ["id"]);
+  assert.deepEqual((await r.edit(BP.notify, original, true)).lines, [], "the revert");
 });

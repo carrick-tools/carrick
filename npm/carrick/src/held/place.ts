@@ -459,7 +459,7 @@ export function attribute(ov: Overlay, diags: Diag[]): { lines: Map<string, Diag
 }
 
 /** A check "speaks" at the gate when anything but a syntax error (TS1xxx) starts in it. */
-function speaks(c: Check, diags: Diag[]): Diag | undefined {
+export function speaks(c: Check, diags: Diag[]): Diag | undefined {
   return diags.find((d) => d.code >= 2000 && inside(d.start, c.span));
 }
 

@@ -1451,6 +1451,14 @@ test("carrick#4721: an early moved row from a narrowed check says what it did no
   assert.doesNotMatch(lines[0]!, /agreed/);
 });
 
+test("carrick#4721: with one property left out the moved row's sentence agrees in number", () => {
+  const lines = movedLines(earlyResultOf([earlyMoved({ narrowed: ["id"] })]));
+  assert.equal(
+    lines[0],
+    "- api/src/widgets.ts:9: this route GET /api/widgets/:id against web web/src/client.ts:20 now reads type_mismatch, with id left out because it already differed from the caller's type.",
+  );
+});
+
 test("carrick#4721: a moved row without `narrowed`, or with an empty list, is worded as it was", () => {
   const plain = movedLines(earlyResultOf([earlyMoved()]));
   assert.match(plain[0]!, /agreed before the edit and now reads type_mismatch\.$/);

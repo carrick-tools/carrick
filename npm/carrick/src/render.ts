@@ -336,7 +336,7 @@ export function movedLines(result: CheckResult): string[] {
     const verdict = row.other_build
       ? `reads ${row.after} now; the index was built by another carrick version, so this edit may not be the cause`
       : row.narrowed !== undefined && row.narrowed.length > 0
-        ? `now reads ${row.after}, with ${propertyList(row.narrowed)} left out because they already differed from the caller's type`
+        ? `now reads ${row.after}, with ${propertyList(row.narrowed)} left out because ${row.narrowed.length === 1 ? "it" : "they"} already differed from the caller's type`
         : `${agreed} ${row.after}`;
     return [cutLine(`- ${at}: this ${what}${other} ${verdict}.`), ...heldCopyLines(row, row.role === "route")];
   });

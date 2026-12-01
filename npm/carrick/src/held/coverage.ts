@@ -26,7 +26,7 @@ type Held = { placed: Placed | null; state: ServiceState | null };
  * names no property, the editor's route list names them. One helper, one wording.
  */
 function exceptText(names?: readonly string[]): string {
-  return names === undefined ? "without the properties that already differ from the caller's type" : `without ${propertyList(names)}, which already differ from the caller's type`;
+  return names === undefined ? "without the properties that already differ from the caller's type" : `without ${propertyList(names)}, which already ${names.length === 1 ? "differs" : "differ"} from the caller's type`;
 }
 
 /** An unarmed reason as the phrase a person reads after "N rows". */
