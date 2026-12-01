@@ -52,7 +52,7 @@ function pure(): SimilarModule {
   assert.equal(similar.messageFor({ ...none, reason: "not_new" }), similar.WORDS.alreadyIndexed);
   assert.equal(similar.messageFor({ ...none, reason: "none" }), similar.WORDS.noneFound);
   assert.equal(similar.messageFor({ ...none, reason: "unsaved" }), similar.WORDS.unsaved);
-  assert.equal(similar.messageFor({ ...none, reason: "unavailable" }), similar.WORDS.olderServer);
+  assert.equal(similar.messageFor({ ...none, reason: "unavailable" }), similar.WORDS.unavailable);
   assert.equal(similar.messageFor({ function: { name: "f", line: 1 }, similar: rows }), null);
   return similar;
 }

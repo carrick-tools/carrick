@@ -195,7 +195,9 @@ async function findSimilar(): Promise<void> {
       position: { line: editor.selection.active.line, character: editor.selection.active.character },
     });
   } catch {
-    answer = { function: null, similar: [], reason: "unavailable" };
+    // The server does not know the request: an older carrick package.
+    await vscode.window.showInformationMessage(WORDS.olderServer);
+    return;
   }
   const message = messageFor(answer);
   if (message !== null) {

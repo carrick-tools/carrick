@@ -36,7 +36,7 @@ import type { CheckResult } from "./contract.ts";
 import { definitionsAt, positionOf } from "./definition.ts";
 import { SEVERITY, toDiagnostics, type Diagnostic, type LineText } from "./diagnostics.ts";
 import { toCodeLenses } from "./lens.ts";
-import { answerWith, similarAt, type SimilarAnswer } from "./similar.ts";
+import { answerWith, endLines, similarAt, type SimilarAnswer } from "./similar.ts";
 import { createLogger } from "./log.ts";
 import { Framer, frame, type LspMessage } from "./lsp-frame.ts";
 import { resolveRoot, rootNote, type RootChoice } from "./root.ts";
@@ -586,7 +586,15 @@ async function similarFor(absFile: string, line: number): Promise<SimilarAnswer>
     killSignal: "SIGKILL",
   });
   if (!outcome.result) log("no similar answer for", relative(absFile), outcome.failure ?? "");
-  return similarAt(outcome.result, line);
+  // Where each new function ends, from the file's syntax: a cursor below a new function is not in it.
+  let ends: Map<number, number> | undefined;
+  try {
+    const starts = (outcome.result?.recheck?.new_functions ?? []).map((made) => made.line);
+    ends = await endLines(absFile, fs.readFileSync(absFile, "utf8"), starts);
+  } catch (error) {
+    log("no function ends for", relative(absFile), String(error));
+  }
+  return similarAt(outcome.result, line, ends === undefined ? {} : { ends });
 }
 
 function pathOf(params: Record<string, unknown> | undefined): string | null {

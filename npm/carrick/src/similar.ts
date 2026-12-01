@@ -36,16 +36,44 @@ export const answerWith = (reason: SimilarReason): SimilarAnswer => ({ function:
 
 /**
  * The new function a position is in: the nearest one that starts at or above
- * it, so it ends where the next one starts. `line` is 0-based, as an editor
- * counts; the binary's lines are 1-based.
+ * it. `ends` gives the last line of the function that starts at a line (both
+ * 1-based), read from the file's own syntax: a position past that end is in
+ * some other, older function, and is in no new one. Without an end for it, the
+ * function runs to where the next new one starts. `line` is 0-based, as an
+ * editor counts; the binary's lines are 1-based.
  */
-export function functionAt(result: CheckResult, line: number): NewFunction | null {
+export function functionAt(result: CheckResult, line: number, ends?: ReadonlyMap<number, number>): NewFunction | null {
   let found: NewFunction | null = null;
   for (const made of result.recheck?.new_functions ?? []) {
     if (made.line > line + 1) continue;
     if (found === null || made.line > found.line) found = made;
   }
-  return found;
+  if (found === null) return null;
+  const end = ends?.get(found.line);
+  return end !== undefined && line + 1 > end ? null : found;
+}
+
+/**
+ * The last line (1-based) of the outermost declaration that starts on each of
+ * `starts`, from `text`'s syntax. A start no declaration begins on is left out.
+ * The compiler is loaded here, on the first ask: the server does not pay for it
+ * at start-up.
+ */
+export async function endLines(file: string, text: string, starts: readonly number[]): Promise<Map<number, number>> {
+  const out = new Map<number, number>();
+  if (starts.length === 0) return out;
+  const ts = (await import("typescript")).default;
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+  const wanted = new Set(starts);
+  const lineOf = (position: number): number => source.getLineAndCharacterOfPosition(position).line + 1;
+  const visit = (node: import("typescript").Node): void => {
+    const start = lineOf(node.getStart(source));
+    if (wanted.has(start) && !out.has(start)) out.set(start, lineOf(node.end));
+    // A class or a namespace starts above its members: look inside for the starts still wanted.
+    if (out.size < wanted.size) node.forEachChild(visit);
+  };
+  source.forEachChild(visit);
+  return out;
 }
 
 /** The candidate's file on this disk, or undefined when this machine does not hold it. */
@@ -63,13 +91,13 @@ function candidatePath(result: CheckResult, row: SimilarFunction, exists: ((targ
 export function similarAt(
   result: CheckResult | null,
   line: number,
-  options: { exists?: (target: string) => boolean } = {},
+  options: { exists?: (target: string) => boolean; ends?: ReadonlyMap<number, number> } = {},
 ): SimilarAnswer {
   const recheck = result?.recheck;
   if (!result || result.error || !recheck) return answerWith("unavailable");
   // A probe that stopped short (deferred, out of time, read model rebuilding) did not look: that is no answer, not "nothing new".
   if (recheck.ran === "none" && (recheck.deferred || recheck.deadline || recheck.rebuilding)) return answerWith("unavailable");
-  const made = functionAt(result, line);
+  const made = functionAt(result, line, options.ends);
   if (made === null) return answerWith("not_new");
   const similar = (made.similar ?? []).slice(0, MAX_SIMILAR).map((row): SimilarRow => {
     const found = candidatePath(result, row, options.exists);

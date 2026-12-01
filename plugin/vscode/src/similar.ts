@@ -3,18 +3,20 @@
 // test both read this module.
 
 /**
- * Every string a person reads from this command, in one place.
- * PLACEHOLDERS: awaiting the wording pass (copy-pass) before merge. The
- * command title is also written in package.json `contributes.commands`, which
- * cannot read this file; a test keeps the two equal.
+ * Every string a person reads from this command, in one place. The command
+ * title is also written in package.json `contributes.commands`, which cannot
+ * read this file; a test keeps the two equal.
  */
 export const WORDS = {
   commandTitle: "Carrick: Find Similar Functions",
-  pickerPlaceholder: "Similar functions",
-  alreadyIndexed: "This function is already in the index.",
-  noneFound: "No similar function found.",
-  unsaved: "Save the file first: the lookup reads the file on disk.",
-  olderServer: "This Carrick version cannot do this yet. Update it with npm install -g carrick.",
+  pickerPlaceholder: "Filter similar functions",
+  alreadyIndexed: "This function is already indexed. Only functions written since the last index are compared.",
+  noneFound: "No similar functions found.",
+  unsaved: "Save the file first. Carrick reads the file on disk.",
+  /** The server does not know the request at all. */
+  olderServer: "This command needs a newer carrick package. Run npm install -g carrick.",
+  /** The server knows it and has no answer: no index, out of time, or the index is being rebuilt. */
+  unavailable: "Carrick cannot look up similar functions right now. Try again later.",
 } as const;
 
 /** One candidate as the server sends it (`npm/carrick/src/similar.ts`). */
@@ -45,7 +47,7 @@ export function messageFor(answer: SimilarAnswer): string | null {
     case "unsaved":
       return WORDS.unsaved;
     case "unavailable":
-      return WORDS.olderServer;
+      return WORDS.unavailable;
     default:
       return answer.similar.length === 0 ? WORDS.noneFound : null;
   }

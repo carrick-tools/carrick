@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { functionAt, similarAt } from "../src/similar.ts";
+import { endLines, functionAt, similarAt } from "../src/similar.ts";
 import { LspClient } from "./lsp-client.ts";
 import { fakeEnv, fixture, fixturePath, makeWorkspace, sourceText, type Workspace } from "./helpers.ts";
 
@@ -28,8 +28,23 @@ type Answer = {
   reason?: string;
 };
 
+/** The checked file as real code: `slugify` on lines 12-29, `titleCase` on 31-38, then a function the index already holds (40-42). */
+function newFunctionsText(): string {
+  const lines: string[] = [];
+  for (let n = 1; n <= 11; n += 1) lines.push(`// line ${n}`);
+  lines.push("export function slugify(input: string): string {");
+  for (let n = 13; n <= 27; n += 1) lines.push("  // step");
+  lines.push("  return input;", "}", "");
+  lines.push("export function titleCase(input: string): string {");
+  for (let n = 32; n <= 36; n += 1) lines.push("  // step");
+  lines.push("  return input;", "}", "", "export function older(): number {", "  return 1;", "}");
+  return `${lines.join("\n")}\n`;
+}
+const IN_OLDER = 40;
+
 function workspaceWithCandidates(): Workspace {
   const workspace = makeWorkspace();
+  fs.writeFileSync(workspace.file, newFunctionsText());
   // The fixture's repo `/workspace/user-service` is rebased to the workspace's `user-service` folder.
   fs.mkdirSync(path.join(workspace.service, "src", "text"), { recursive: true });
   fs.writeFileSync(path.join(workspace.service, "src", "text", "slug.ts"), sourceText(20));
@@ -57,6 +72,18 @@ test("position rule: the nearest new function that starts at or above the positi
   assert.equal(functionAt(withNew, IN_TITLE_CASE)?.name, "titleCase", "past the next start, the next function holds it");
   assert.equal(functionAt(withNew, 29)?.name, "slugify", "the line above the next start is still the first function's");
   assert.equal(functionAt(withNew, ABOVE_BOTH), null);
+});
+
+test("a position below a new function's end is in no new function, when the file's syntax gives the end", async () => {
+  const text = ["// head", "export function made(a: number): number {", "  return a + 1;", "}", "", "export function older(): void {", "  return;", "}", "", "class Box {", "  size(): number {", "    return 1;", "  }", "}", ""].join("\n");
+  const ends = await endLines("x.ts", text, [2, 11, 40]);
+  assert.deepEqual([...ends], [[2, 4], [11, 13]], "a top-level function and a class member; a start nothing begins on is left out");
+  const result = { recheck: { ran: "none", new_functions: [{ name: "made", line: 2 }, { name: "Box.size", line: 11 }] } } as never;
+  assert.equal(functionAt(result, 2, ends)?.name, "made", "inside it");
+  assert.equal(functionAt(result, 6, ends), null, "in the older function below it");
+  assert.equal(functionAt(result, 6)?.name, "made", "without ends the old rule holds");
+  assert.equal(functionAt(result, 11, ends)?.name, "Box.size");
+  assert.equal(functionAt(result, 13, ends), null, "the class's closing line is past the member's end");
 });
 
 test("an answer carries the function and its candidates, a path only where the file is on this disk", () => {
@@ -124,6 +151,18 @@ test("a position in no new function answers not_new", async (t) => {
   });
   await client.initialize(workspace.root);
   assert.deepEqual(await ask(client, workspace.file, ABOVE_BOTH), { function: null, similar: [], reason: "not_new" });
+});
+
+test("a position in an older function below the last new one answers not_new", async (t) => {
+  const workspace = workspaceWithCandidates();
+  const client = new LspClient({ env: similarEnv() });
+  t.after(() => {
+    client.stop();
+    workspace.cleanup();
+  });
+  await client.initialize(workspace.root);
+  assert.equal(newFunctionsText().split("\n")[IN_OLDER], "  return 1;", "the position is inside `older`");
+  assert.deepEqual(await ask(client, workspace.file, IN_OLDER), { function: null, similar: [], reason: "not_new" });
 });
 
 test("a new function with an empty list answers none", async (t) => {
