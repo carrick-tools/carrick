@@ -95,8 +95,10 @@ export function similarAt(
 ): SimilarAnswer {
   const recheck = result?.recheck;
   if (!result || result.error || !recheck) return answerWith("unavailable");
-  // A probe that stopped short (deferred, out of time, read model rebuilding) did not look: that is no answer, not "nothing new".
-  if (recheck.ran === "none" && (recheck.deferred || recheck.deadline || recheck.rebuilding)) return answerWith("unavailable");
+  // The list of new functions is read before any re-scan, so a call asked not to scan (`deferred`, which
+  // `--no-rescan` always is for an edited file) still carries it. Only a probe that ran out of time or met a read
+  // model being rebuilt, and so carries no list, did not look: that is no answer, not "nothing new".
+  if (recheck.new_functions === undefined && recheck.ran === "none" && (recheck.deadline || recheck.rebuilding)) return answerWith("unavailable");
   const made = functionAt(result, line, options.ends);
   if (made === null) return answerWith("not_new");
   const similar = (made.similar ?? []).slice(0, MAX_SIMILAR).map((row): SimilarRow => {

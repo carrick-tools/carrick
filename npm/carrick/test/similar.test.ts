@@ -100,6 +100,25 @@ test("an answer carries the function and its candidates, a path only where the f
   );
 });
 
+test("the real answer's shape: a call asked not to scan is `deferred` and still carries the new functions", () => {
+  // What `check --recheck --no-rescan` prints for an edited file: nothing ran, the re-scan was deferred, the list is there.
+  const real = {
+    ...withNew,
+    recheck: {
+      ...withNew.recheck!,
+      ran: "none" as const,
+      deferred: true,
+      reason: "this edit needs a re-scan, which this call was asked not to start",
+    },
+  };
+  const answer = similarAt(real, IN_SLUGIFY);
+  assert.equal(answer.reason, undefined);
+  assert.equal(answer.function?.name, "slugify");
+  // An unchanged file carries no list and is not deferred: its functions are all in the index.
+  const unchanged = { ...withNew, recheck: { ran: "none" as const, elapsed_ms: 0, reason: "the file has not changed since the index" } };
+  assert.equal(similarAt(unchanged, IN_SLUGIFY).reason, "not_new");
+});
+
 test("an answer holds at most six candidates", () => {
   const row = { name: "a", repo: "user-service", file: "a.ts", line: 1, end_line: 2, score: 0.5, exported: true, called_from: 0 };
   const many = { ...withNew, recheck: { ...withNew.recheck!, new_functions: [{ name: "f", line: 1, similar: Array.from({ length: 9 }, () => row) }] } };
@@ -107,8 +126,10 @@ test("an answer holds at most six candidates", () => {
 });
 
 test("a probe that did not look is unavailable, not not_new", () => {
-  const deferred = { ...withNew, recheck: { ran: "none" as const, elapsed_ms: 0, deferred: true } };
-  assert.equal(similarAt(deferred, IN_SLUGIFY).reason, "unavailable");
+  const outOfTime = { ...withNew, recheck: { ran: "none" as const, elapsed_ms: 0, deadline: true } };
+  assert.equal(similarAt(outOfTime, IN_SLUGIFY).reason, "unavailable");
+  const rebuilding = { ...withNew, recheck: { ran: "none" as const, elapsed_ms: 0, rebuilding: true } };
+  assert.equal(similarAt(rebuilding, IN_SLUGIFY).reason, "unavailable");
   assert.equal(similarAt(null, 0).reason, "unavailable");
   const older = { ...withNew, recheck: undefined };
   assert.equal(similarAt(older, 0).reason, "unavailable");
