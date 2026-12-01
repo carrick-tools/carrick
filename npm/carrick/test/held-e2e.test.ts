@@ -300,6 +300,22 @@ test("three framework shapes arm on real TypeScript 7; a break is one line at th
   assert.deepEqual((await r.edit(EXPRESS, r.text(EXPRESS).replace("res.json({ orders })", "res.json({ orders, total })"))).lines, []);
 });
 
+test("carrick#5242: a send value replaced by a breaking expression on an armed route is one line at that answer; a harmless replacement stays armed and silent", { timeout: 300_000 }, async (t) => {
+  const r = await rig(t, rows);
+  const original = r.text(EXPRESS);
+  // Both edits replace the value from its first character: no arithmetic places it, its holder does.
+  const harmless = original.replace("res.json({ orders, total })", "res.json(Object.assign({}, { orders, total }))");
+  assert.deepEqual((await r.edit(EXPRESS, harmless)).lines, [], "a replacement the compiler finds no mismatch in states nothing");
+  assert.ok(r.placed().armed.some((a) => a.label === "GET /express/orders"), "and the check is still armed in the placed file");
+  const next = original.replace("res.json({ orders, total })", 'res.json(Object.assign({ orders }, { total: "x" }))');
+  const answer = await r.edit(EXPRESS, next);
+  assert.equal(answer.state, "ready");
+  assert.equal(answer.lines.length, 1, JSON.stringify(answer.lines));
+  assert.equal(answer.lines[0]!.label, "GET /express/orders");
+  assert.equal(answer.lines[0]!.line, lineAt(next, "res.json(Object.assign({ orders }"));
+  assert.deepEqual((await r.edit(EXPRESS, original)).lines, [], "restored");
+});
+
 test("an uncommitted change made before the engine starts still places (the hunk map); a row without values is silent", { timeout: 300_000 }, async (t) => {
   const r = await rig(t, rows, (root) => {
     // Lines added above both sends and a rename, none committed: the stored spans are the committed text's.

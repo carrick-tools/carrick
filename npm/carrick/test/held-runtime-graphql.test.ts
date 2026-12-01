@@ -332,11 +332,13 @@ test("s1-then-break: a set-aside check still states a break its clean check prov
   assert.deepEqual(summary(r.placed().armed), ARMED_ALL, "the clean check spoke at this answer: not set aside");
 });
 
-test("s1-cross: an edit across the value's bounds drops its check (value_edited) and states nothing: a crossed value is never placed by a guess", async (t) => {
+test("s1-cross: an edit across the value's bounds is re-anchored by its holder (carrick#5242): the check keeps its place and is judged as s1's is, so it is set aside, not dropped", async (t) => {
   const r = (await rig(t, rowsOf(true), TABLE)) as Rig;
   const crossed = RESOLVERS_TEXT.replace('({ id: "o1", total: 3 })', '({ id: "CONVERTED", total: 3 } as const)');
   assert.deepEqual(await r.edit(RESOLVERS, crossed), []);
-  assert.deepEqual(summary(r.placed().unarmed), ["graphql QUERY order#0:value_edited"]);
+  assert.deepEqual(summary(r.placed().unarmed), SET_ASIDE, "was value_edited: the check was dropped");
+  assert.deepEqual(summary(r.placed().armed), ["graphql MUTATION createOrder#0", "http GET /ok#0"]);
+  assert.match(shadowText(r, RESOLVERS), /__C\.send\d+_0\(\{ id: "CONVERTED", total: 3 \} as const/, "the check wraps the new value, with its `as const`");
 });
 
 test("resid: a check whose wire line already speaks at the gate is never set aside (F2)", async (t) => {
