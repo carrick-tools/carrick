@@ -9,7 +9,7 @@
 // slot. One candidate or none, never a search: a nearest-node search once put a check on a logger's argument.
 
 import ts from "typescript";
-import type { Region, Value } from "./place.ts";
+import { delta, type Region, type Value } from "./place.ts";
 
 /** Why a crossed value was not placed again. The reason is for the log only: the placed file keeps `value_edited`. */
 export type Refused =
@@ -18,12 +18,16 @@ export type Refused =
   | "holder_start_edited"
   | "holder_gone"
   | "holder_changed_outside_slot"
+  | "slot_not_an_expression"
   | "parse_error_in_holder";
 
 const BOM = 0xfeff;
 
 /** `file`'s text parsed once, a leading BOM dropped (a value's offsets never count it). The language kind comes from the file's extension. */
-const parse = (file: string, text: string): ts.SourceFile => ts.createSourceFile(file, text.charCodeAt(0) === BOM ? text.slice(1) : text, ts.ScriptTarget.Latest, true);
+const parse = (file: string, text: string): ts.SourceFile => (anchorParses.count += 1, ts.createSourceFile(file, text.charCodeAt(0) === BOM ? text.slice(1) : text, ts.ScriptTarget.Latest, true));
+
+/** How many texts this file has parsed: a test reads it to pin that a text is parsed once and kept. */
+export const anchorParses = { count: 0 };
 
 /** The outermost node whose `[getStart, end)` is exactly `value`. */
 function nodeAt(sf: ts.SourceFile, value: Value): ts.Node | null {
@@ -62,7 +66,7 @@ function outside(holder: ts.Node, slot: Slot, sf: ts.SourceFile): string[] {
     const args = holder.arguments ?? [];
     return [t(holder.expression), (holder.typeArguments ?? []).map(t).join(","), String(args.length), ...args.map((a, i) => (i === slot.index ? "<slot>" : t(a)))];
   }
-  if (ts.isArrowFunction(holder)) return [holder.parameters.map(t).join(","), t(holder.type), (holder.modifiers ?? []).map(t).join(",")];
+  if (ts.isArrowFunction(holder)) return [(holder.typeParameters ?? []).map(t).join(","), holder.parameters.map(t).join(","), t(holder.type), (holder.modifiers ?? []).map(t).join(",")];
   return [];
 }
 
@@ -88,17 +92,16 @@ function holderAt(sf: ts.SourceFile, start: number, kind: ts.SyntaxKind): ts.Nod
   return found;
 }
 
-const delta = (r: Region): number => r.newEnd - r.newStart - (r.oldEnd - r.oldStart);
-
 /**
  * The re-anchor of crossed values between two texts of one file. Each text is parsed at most once, when the first
- * value asks, however many values crossed.
+ * value asks, however many values crossed. `kept` holds the old text's parse for a caller that asks again with the
+ * same old text (the index commit's text): it is parsed once there, whatever the new text.
  */
-export function anchorsBetween(file: string, oldText: string, newText: string): (value: Value, regions: Region[]) => Value | Refused {
-  let a: ts.SourceFile | null = null;
+export function anchorsBetween(file: string, oldText: string, newText: string, kept: { old?: ts.SourceFile } = {}): (value: Value, regions: Region[]) => Value | Refused {
+  let a: ts.SourceFile | null = kept.old ?? null;
   let b: ts.SourceFile | null = null;
   return (value, regions) => {
-    a ??= parse(file, oldText);
+    a ??= kept.old = parse(file, oldText);
     const node = nodeAt(a, value);
     if (node === null) return "value_not_a_node";
     let held: ts.Node = node;
@@ -120,6 +123,8 @@ export function anchorsBetween(file: string, oldText: string, newText: string): 
     let sent = slotNode(next, slot);
     if (sent === undefined) return "holder_gone";
     while (ts.isParenthesizedExpression(sent)) sent = sent.expression;
+    // Only an expression is a value: a block body, a spread that was not one, or a comma list would be wrapped as a different value.
+    if (ts.isBlock(sent) || (ts.isSpreadElement(sent) && !ts.isSpreadElement(node)) || (ts.isBinaryExpression(sent) && sent.operatorToken.kind === ts.SyntaxKind.CommaToken)) return "slot_not_an_expression";
     return { file: value.file, start: sent.getStart(b), end: sent.end };
   };
 }

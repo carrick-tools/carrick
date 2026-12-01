@@ -240,7 +240,7 @@ export function isTopOrBytes(type: string): boolean {
   return members.length > 0 && members.every((m) => TOP_OR_BYTES.test(m));
 }
 
-const delta = (r: Region): number => r.newEnd - r.newStart - (r.oldEnd - r.oldStart);
+export const delta = (r: Region): number => r.newEnd - r.newStart - (r.oldEnd - r.oldStart);
 
 /**
  * V5, the two arithmetic cases. A region meets the value when it touches

@@ -214,7 +214,7 @@ class HeldService implements ServiceEngine {
    * fact stamp it was read under. A check that lost its place (an edit no rule could follow) is placed again from it when
    * the text comes back. Cleared when the fact file changes: its spans are then new and this text pairs with the old ones.
    */
-  private readonly indexText = new Map<string, { commit: string; stamp: string; text: string }>();
+  private readonly indexText = new Map<string, { commit: string; stamp: string; text: string; /** Its parse, kept by the first re-anchor that needs it. */ parsed: { old?: ts.SourceFile } }>();
   /** Set when a check lost or regained its place: the placed record is written after the answer. */
   private placedStale = false;
   private readonly unarmed = new Map<string, Unarmed>();
@@ -340,7 +340,9 @@ class HeldService implements ServiceEngine {
     const real = this.real(rel);
     const old = textAtCommit(real, commit, this.deps.env, GIT_BUDGET_MS);
     if (old === null) return "index_text_unavailable";
-    this.indexText.set(rel, { commit, stamp: this.stampSeen, text: old });
+    const held = this.indexText.get(rel);
+    const same = held !== undefined && held.commit === commit && held.stamp === this.stampSeen && held.text === old;
+    this.indexText.set(rel, same ? held : { commit, stamp: this.stampSeen, text: old, parsed: {} });
     if (old === text) return { old, regions: [] };
     return { old, regions: regionsBetween(old, text) };
   }
@@ -630,6 +632,11 @@ class HeldService implements ServiceEngine {
     }
   }
 
+  /** The positions of `rel` with an armed check and no place: what `replace` looks for. */
+  private lostIn(rel: string): Pos[] {
+    return (this.byFile.get(rel) ?? []).filter((pos) => !this.values.has(pos.id) && pos.row.groups.some((_, g) => this.armed.has(checkKey(pos.row, g, pos.at))));
+  }
+
   /**
    * carrick#5242 R2: place again the armed checks of `rel` that lost their place, from the index commit's text the gate read
    * (no git call here): the stored span moves by the regions between that text and `text`, or by its holder when one crossed it.
@@ -640,17 +647,29 @@ class HeldService implements ServiceEngine {
     if (cached === undefined || cached.stamp !== this.stampSeen || cached.commit !== indexedCommit(this.commits, this.init.repo)) return;
     let regions: Region[] | null = null;
     let anchor: ReturnType<typeof anchorsBetween> | null = null;
-    for (const pos of this.byFile.get(rel) ?? []) {
-      if (this.values.has(pos.id) || !pos.row.groups.some((_, g) => this.armed.has(checkKey(pos.row, g, pos.at)))) continue;
+    for (const pos of this.lostIn(rel)) {
       const span = pos.row.values![pos.at]!.span;
       const stored = { file: rel, start: span[0], end: span[1] };
       regions ??= regionsBetween(cached.text, text);
       const mapped = mapValue(stored, regions);
-      const placed = mapped === "crossed" ? (anchor ??= anchorsBetween(rel, cached.text, text))(stored, regions) : mapped;
+      const placed = mapped === "crossed" ? (anchor ??= anchorsBetween(rel, cached.text, text, cached.parsed))(stored, regions) : mapped;
       if (typeof placed === "string") continue;
       this.values.set(pos.id, placed);
       this.placedStale = true;
     }
+  }
+
+  /**
+   * carrick#5242 R2: a check of `rel` is lost and the index text is not held (the fact file changed, so the cache was cleared): read it
+   * again from the index commit, for the next answer's `replace`. Never placed at this answer: the new spans were not judged against it yet.
+   */
+  private refill(rel: string): void {
+    if (this.lostIn(rel).length === 0) return;
+    const commit = indexedCommit(this.commits, this.init.repo);
+    const cached = this.indexText.get(rel);
+    if (commit === null || (cached !== undefined && cached.stamp === this.stampSeen && cached.commit === commit)) return;
+    const text = textAtCommit(this.real(rel), commit, this.deps.env, GIT_BUDGET_MS);
+    if (text !== null) this.indexText.set(rel, { commit, stamp: this.stampSeen, text, parsed: {} });
   }
 
   /** Make the shadow and the engine agree with the disk for `rel`. */
@@ -678,6 +697,7 @@ class HeldService implements ServiceEngine {
       if (old !== undefined) {
         await this.timer.run("remap", () => this.remap(rel, old, text));
         this.replace(rel, text);
+        this.refill(rel);
       }
       this.queue(rel, this.transientIds(rel));
       await this.timer.run("view", () => this.setView(rel));

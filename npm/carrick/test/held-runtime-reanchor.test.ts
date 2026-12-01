@@ -13,6 +13,7 @@ import ts from "typescript";
 import type { HeldLine, ServiceInit } from "../src/held/daemon.ts";
 import type { Diag, Engine } from "../src/held/engine.ts";
 import { placedPath } from "../src/held/paths.ts";
+import { anchorParses } from "../src/held/anchor.ts";
 import { createRuntime } from "../src/held/runtime.ts";
 import { buildFacts, factsPath } from "../src/facts/store.ts";
 
@@ -143,6 +144,9 @@ const ORDER: Site = { label: "GET /order", file: A, text: A_TEXT, around: "res.j
 const ITEM: Site = { label: "GET /item", file: A, text: A_TEXT, around: "res.json({ ok: true })", value: "{ ok: true }" };
 const OLD: Site = { label: "GET /old", file: B, text: B_TEXT, around: "res.json({ BROKEN_AT_INDEX: true })", value: "{ BROKEN_AT_INDEX: true }" };
 const BOTH: Site = { label: "GET /both", file: D, text: D_TEXT, around: "res.json({ both: 1 })", value: "{ both: 1 }", types: ["{ ok: boolean }", "{ FAILS: boolean }"] };
+const E = "src/e.ts";
+const E_TEXT = "declare function loadOrder(id: string): { id: string };\nexport const readOrder = (args: { id: string }) => loadOrder(args.id);\n";
+const ARROW: Site = { label: "GET /arrow", file: E, text: E_TEXT, around: "=> loadOrder(args.id)", value: "loadOrder(args.id)" };
 const FIRST: Site = { label: "GET /first", file: C, text: C_TEXT, around: "res.json(built)", value: "built", nth: 0 };
 const SECOND: Site = { label: "GET /second", file: C, text: C_TEXT, around: "res.json(built)", value: "built", nth: 1 };
 
@@ -160,7 +164,7 @@ type Rig = {
   shadow: (rel: string) => string;
 };
 
-type Options = { files?: Record<string, string>; sites?: Site[] };
+type Options = { files?: Record<string, string>; sites?: Site[]; /** Texts written to the working tree after the index commit, before the engine starts. */ work?: Record<string, string> };
 
 async function rig(t: { after: (fn: () => void | Promise<void>) => void }, options: Options = {}): Promise<Rig> {
   const files = options.files ?? { [A]: A_TEXT, [B]: B_TEXT, [C]: C_TEXT, [D]: D_TEXT };
@@ -181,6 +185,7 @@ async function rig(t: { after: (fn: () => void | Promise<void>) => void }, optio
   const write = async (extra: Wire[]): Promise<void> => {
     await buildFacts([header, ...sites.map((s) => route(s)), ...extra].map((l) => JSON.stringify(l)).join("\n") + "\n", factsPath(root), [{ repo: REPO, path: root }], new Date().toISOString());
   };
+  for (const [rel, text] of Object.entries(options.work ?? {})) fs.writeFileSync(path.join(root, rel), text);
   await write([]);
   const entry = path.join(dir, "engine.mjs");
   fs.writeFileSync(entry, FAKE_ENGINE(Object.keys(files)));
@@ -281,6 +286,10 @@ test("f: the fact file changes while a check is lost: it is not placed again fro
   const lines = await r.edit(A, A_TEXT.replace("{ id: order.id }", "{ id: BROKEN }"));
   assert.deepEqual(lines, [], "the spans are new and the cached text is gone: the check stays lost");
   assert.deepEqual(unarmedOf(r), ["GET /extra#null:no_values", "GET /order#0:value_edited"]);
+  // The index text was read again for the lost check (carrick#5242 R2, refilled explicitly): the next answer places it, and it keeps speaking.
+  const broke = A_TEXT.replace("{ id: order.id }", "{ id: BROKEN }");
+  assert.deepEqual(labels(await r.edit(A, `${broke}// one\n`)), ["GET /order"], "placed again from the refilled index text at the second answer");
+  assert.deepEqual(labels(await r.edit(A, `${broke}// two\n`)), ["GET /order"], "and again at the third");
 });
 
 // (g)
@@ -322,4 +331,42 @@ test("i: a position with one armed group and one that fails its clean check: the
   assert.deepEqual(labels(await r.edit(D, D_TEXT.replace("{ both: 1 }", "{ both: BROKEN }"))), ["GET /both"]);
   assert.deepEqual(labels(await r.edit(D, `${D_TEXT.replace("{ both: 1 }", "{ both: BROKEN }")}// a note\n`)), ["GET /both"], "still stated at the next answer");
   assert.deepEqual(armedLabels(r), ["GET /both#0"]);
+});
+
+// carrick#5267 review fixes.
+test("j: an arrow's expression body rewritten as a block body states no line, and the check says value_edited (a block is no value)", async (t) => {
+  const r = await rig(t, { files: { [A]: A_TEXT, [E]: E_TEXT }, sites: [ARROW, ITEM] });
+  assert.deepEqual(armedLabels(r), ["GET /arrow#0", "GET /item#0"]);
+  assert.deepEqual(await r.edit(E, E_TEXT.replace("=> loadOrder(args.id);", "=> {\n  return loadOrder(args.id);\n};")), []);
+  assert.deepEqual(unarmedOf(r), ["GET /arrow#0:value_edited"]);
+  assert.deepEqual(armedLabels(r), ["GET /item#0"]);
+});
+
+test("k: the working tree already crosses the value when the engine starts: the gate's own re-anchor arms the check (R3)", async (t) => {
+  const r = await rig(t, { work: { [A]: REWRITE } });
+  assert.deepEqual(armedLabels(r), ALL_ARMED);
+  assert.deepEqual(r.placed().unarmed, []);
+});
+
+test("l: a check that stays lost parses the index text once, not at every later answer", async (t) => {
+  const r = await rig(t);
+  const refused = A_TEXT.replace("res.json(built);", "res.text(BROKEN);");
+  const parses = async (text: string): Promise<number> => {
+    const before = anchorParses.count;
+    await r.edit(A, text);
+    return anchorParses.count - before;
+  };
+  assert.equal(await parses(refused), 4, "the answer that loses the check: both texts of the edit and both of the retry");
+  assert.equal(await parses(`${refused}// one\n`), 1, "only the new text: the index text's parse is kept");
+  assert.equal(await parses(`${refused}// two\n`), 1);
+  assert.deepEqual(unarmedOf(r), ["GET /order#0:value_edited"]);
+});
+
+test("m: lost, then the facts refresh, then an answer whose after-answer work never runs: the next answer still places the check from the refilled index text", async (t) => {
+  const r = await rig(t);
+  assert.deepEqual(await r.edit(A, A_TEXT.replace("res.json(built);", "res.text(BROKEN);")), []);
+  await r.refreshFacts();
+  const broke = A_TEXT.replace("{ id: order.id }", "{ id: BROKEN }");
+  assert.deepEqual((await r.ask(A, broke)).lines, [], "this answer is the first after the refresh: nothing is placed yet");
+  assert.deepEqual(labels(await r.edit(A, `${broke}// one\n`)), ["GET /order"]);
 });

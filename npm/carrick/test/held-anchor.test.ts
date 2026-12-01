@@ -100,3 +100,25 @@ test("holder_changed_outside_slot: another argument, the callee and the event na
 test("parse_error_in_holder: the new text does not parse inside the holder", () => {
   assert.equal(moved(CALL, "order", CALL.replace("res.json(order)", "res.json({ a: )")), "parse_error_in_holder");
 });
+
+test("slot_not_an_expression: an arrow's expression body that becomes a block body is never re-anchored as a value", () => {
+  const before = "export const read = (id: string) => load(id);\n";
+  assert.equal(moved(before, "load(id)", before.replace("=> load(id);", "=> {\n  return load(id);\n};")), "slot_not_an_expression");
+});
+
+test("slot_not_an_expression: a spread that replaces a value is no value; a spread kept as a spread is", () => {
+  assert.equal(moved(CALL, "order", CALL.replace("res.json(order)", "res.json(...order)")), "slot_not_an_expression");
+  const spread = "export function read(): void {\n  send(...order);\n}\n";
+  assert.equal(moved(spread, "...order", spread.replace("send(...order)", "send(...other)")), "...other");
+});
+
+test("slot_not_an_expression: an arrow body that becomes a comma expression is refused (parenthesised or not)", () => {
+  const before = "export const read = (id: string) => load(id);\n";
+  assert.equal(moved(before, "load(id)", before.replace("=> load(id);", "=> (audit(), load(id));")), "slot_not_an_expression");
+  assert.equal(moved(CALL, "order", CALL.replace("res.json(order)", "res.json((audit(), order))")), "slot_not_an_expression");
+});
+
+test("an arrow's type parameters are held outside the slot", () => {
+  const before = "export const read = <T,>(x: T) => wrap(x);\n";
+  assert.equal(moved(before, "wrap(x)", before.replace("<T,>", "<T extends object>").replace("wrap(x)", "wrap2(x)")), "holder_changed_outside_slot");
+});
