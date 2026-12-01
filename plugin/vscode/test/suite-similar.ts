@@ -71,10 +71,13 @@ export async function run(): Promise<void> {
   assert.ok(contributed, "carrick.findSimilar is not contributed");
   assert.equal(contributed.title, words.commandTitle);
   assert.match(contributed.enablement ?? "", /typescript/);
-  assert.ok((await vscode.commands.getCommands(true)).includes("carrick.findSimilar"), "carrick.findSimilar is not registered");
 
   const uri = vscode.Uri.file(file);
   const editor = await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(uri));
+  // Registered on activation, which a TypeScript editor starts.
+  await until("carrick.findSimilar to be registered", async () =>
+    (await vscode.commands.getCommands(true)).includes("carrick.findSimilar") ? true : undefined,
+  );
   // The server has the file open once a check of it has been published.
   await until("the server to see the file", () => (vscode.languages.getDiagnostics(uri).length > 0 ? true : undefined));
 
