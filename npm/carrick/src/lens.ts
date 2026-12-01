@@ -60,6 +60,12 @@ export type CodeLens = {
 export type CounterpartList = {
   /** The row's own operation, e.g. `GET /api/users/:id`. */
   operation: string;
+  /**
+   * The clicked lens's own title, which the picker shows as its placeholder.
+   * Optional on the wire: a client reads it when present and keeps its own
+   * fallback when an older server sends none (carrick#5243).
+   */
+  title?: string;
   /** Absolute paths, already checked to exist, one per site. */
   sites: Array<{
     role: string;
@@ -150,6 +156,7 @@ function usesLenses(
       : `${count(others.length, "caller")} in ${otherServices(others.map((c) => c.service))}`;
     const list: CounterpartList = {
       operation: fn.name,
+      title,
       sites: others.map((c) => site("caller", c.service, c.file, c.line)),
       boundary,
     };
@@ -163,8 +170,10 @@ function usesLenses(
     if (!type.line) continue;
     const others = (type.operations ?? []).filter((operation) => operation.service !== result.service);
     if (others.length === 0) continue;
+    const title = `${others.length === 1 ? "1 route or call" : `${others.length} routes or calls`} in ${otherServices(others.map((o) => o.service))}`;
     const list: CounterpartList = {
       operation: type.symbol,
+      title,
       sites: others.map((o) => site(o.kind, o.service, o.file, o.line)),
       boundary,
     };
@@ -174,7 +183,7 @@ function usesLenses(
       lens: {
         range: span(type.line),
         command: {
-          title: `${others.length === 1 ? "1 route or call" : `${others.length} routes or calls`} in ${otherServices(others.map((o) => o.service))}`,
+          title,
           command: SHOW_COUNTERPARTS,
           arguments: [list],
         },
@@ -222,8 +231,10 @@ export function toCodeLenses(
     // has to stay countable when candidates gain one of their own.
     if (mismatch) clauses.push("1 mismatch");
 
+    const title = clauses.join(", ");
     const payload: CounterpartList = {
       operation: operationOf(item),
+      title,
       sites: counterparts.map((counterpart) => ({
         role: counterpart.role,
         service: counterpart.service ?? null,
@@ -235,7 +246,7 @@ export function toCodeLenses(
     lenses.push({
       range: lineSpan(options.file ?? "", item.line, item.col, options.file ? options.lineText : undefined),
       command: {
-        title: clauses.join(", "),
+        title,
         command: SHOW_COUNTERPARTS,
         arguments: [payload],
       },

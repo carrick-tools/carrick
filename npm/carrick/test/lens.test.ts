@@ -139,6 +139,16 @@ test("one lens per row, and the command carries the sites and the boundary", () 
   assert.match(list.boundary[0] ?? "", /A local index holds what the deterministic passes state/);
 });
 
+test("every lens hands the picker its own title, for the placeholder (carrick#5243)", () => {
+  const lenses = toCodeLenses(fixture("check-mismatch.json"), { exists });
+  assert.ok(lenses.length > 0);
+  for (const lens of lenses) {
+    const list = lens.command?.arguments?.[0] as { title?: string };
+    assert.ok(lens.command?.title);
+    assert.equal(list.title, lens.command?.title);
+  }
+});
+
 test("turning carrick.codeLens off removes every lens and changes nothing else", () => {
   const result = fixture("check-mismatch.json");
   assert.ok(toCodeLenses(result, { exists }).length > 0);
@@ -160,6 +170,15 @@ test("turning carrick.codeLens off removes every lens and changes nothing else",
 // carrick#878. The lens reads the `uses` the check answer already carries.
 
 const crossService = (): CheckResult => fixture("lens/check-uses-cross-service.json");
+
+test("a callers lens hands the picker its own title too (carrick#5243)", () => {
+  const lenses = toCodeLenses(crossService(), { exists });
+  assert.equal(lenses.length, 3);
+  for (const lens of lenses) {
+    const list = lens.command?.arguments?.[0] as { title?: string };
+    assert.equal(list.title, lens.command?.title);
+  }
+});
 
 test("a function used from another service gets a lens counted from those callers only", () => {
   const lenses = toCodeLenses(crossService(), { exists });
