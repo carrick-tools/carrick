@@ -33,7 +33,7 @@ import { realPath } from "./fs-util.ts";
 import type { AskAnswer, AskOptions } from "./held/client.ts";
 import { fileCoverage } from "./held/coverage.ts";
 import type { HeldLine } from "./held/daemon.ts";
-import { earlyResult } from "./held/early.ts";
+import { earlyResult, heldDetail } from "./held/early.ts";
 import { why } from "./hook/not-checked.ts";
 
 /** The code every engine diagnostic carries. */
@@ -83,6 +83,33 @@ export function placeTarget(line: Pick<HeldLine, "named_files">, file: string): 
 }
 
 /**
+ * The words of a cause row (carrick#5246), kept in this one block. `detail` is the compiler's sentence for the break, the one the route row carries too.
+ */
+export const CAUSE_WORDS = {
+  message: (c: Pick<CauseRow, "kind" | "route" | "field" | "detail">): string =>
+    c.kind === "field"
+      ? `${c.route} replies with the value set here. ${c.detail}`
+      : c.kind === "variable"
+        ? `${c.route} replies with this value as '${c.field}'. ${c.detail}`
+        : `${c.route} replies with this object. ${c.detail}`,
+  more: (n: number): string => ` (and ${n} more ${n === 1 ? "route" : "routes"})`,
+  routeLink: "the route",
+  causeLink: (field: string, kind: CauseRow["kind"] = "field"): string => (kind === "object" ? `the object missing '${field}'` : `where '${field}' is set`),
+};
+
+/** One cause row before it is a diagnostic. */
+type CauseRow = {
+  file: string;
+  route: string;
+  more: number;
+  kind: "field" | "variable" | "object";
+  field: string;
+  detail: string;
+  range: Diagnostic["range"];
+  related: NonNullable<Diagnostic["relatedInformation"]>;
+};
+
+/**
  * The engine's lines as diagnostics, keyed by the absolute file of the route
  * (or, on a consumer-side line, the call) in the client's spelling.
  */
@@ -92,7 +119,9 @@ export function breakDiagnostics(lines: readonly HeldLine[], options: BreakOptio
     const real = realPath(line.row_path);
     byRow.set(real, [...(byRow.get(real) ?? []), line]);
   }
-  const out = new Map<string, Diagnostic[]>();
+  const routeRows = new Map<string, Diagnostic[]>();
+  /** Cause rows by the place they sit at: several routes sharing one cause are one row, naming the first route and counting the rest. */
+  const causeRows = new Map<string, CauseRow>();
   for (const [real, mine] of byRow) {
     const file = resolveCounterpart({ role: "producer", file: real }, options.exists, options.root) ?? real;
     const result = earlyResult({ file: real, root: options.root }, mine);
@@ -102,7 +131,7 @@ export function breakDiagnostics(lines: readonly HeldLine[], options: BreakOptio
       const own = mine.filter(
         (line) => line.label === [item.method, item.path].filter(Boolean).join(" ") + (item.dispatch_label ?? "") && (consumerSide ? line.call_line === item.line : line.side !== "consumer"),
       );
-      const related = own.flatMap((line) =>
+      const relatedOf = (line: HeldLine): NonNullable<Diagnostic["relatedInformation"]> =>
         line.places.flatMap((place) => {
           const target = placeTarget(line, place.file);
           const site: Counterpart = { role: consumerSide ? "producer" : "consumer", service: place.service, ...(target === null ? {} : { file: target }) };
@@ -110,8 +139,8 @@ export function breakDiagnostics(lines: readonly HeldLine[], options: BreakOptio
           return at === null
             ? []
             : [{ location: { uri: pathToFileURL(at).toString(), range: lineSpan(at, place.line ?? undefined, 1, options.lineText) }, message: counterpartPhrase(site) }];
-        }),
-      );
+        });
+      const related = own.flatMap(relatedOf);
       const diagnostic: Diagnostic = {
         range: lineSpan(file, item.line, 1, options.lineText),
         severity: SEVERITY.error,
@@ -119,12 +148,61 @@ export function breakDiagnostics(lines: readonly HeldLine[], options: BreakOptio
         source: SOURCE,
         message: messageOf(item),
       };
-      if (related.length > 0) diagnostic.relatedInformation = related;
+      // The line that caused the break, when the engine located one (carrick#5246): its own row, and a link from the route's.
+      const links: NonNullable<Diagnostic["relatedInformation"]> = [];
+      for (const line of consumerSide ? [] : own) {
+        const cause = line.cause;
+        const detail = cause === undefined ? null : heldDetail(line);
+        if (cause === undefined || detail === null) continue;
+        const causeFile = resolveCounterpart({ role: "producer", file: cause.path }, options.exists, options.root) ?? cause.path;
+        // The route's own line already carries the break: no second row there.
+        if (causeFile === file && cause.line === item.line) continue;
+        const range =
+          cause.kind === "object"
+            ? lineSpan(causeFile, cause.line, 1, options.lineText)
+            : { start: { line: cause.line - 1, character: cause.start }, end: { line: cause.line - 1, character: cause.end } };
+        links.push({ location: { uri: pathToFileURL(causeFile).toString(), range }, message: CAUSE_WORDS.causeLink(cause.field, cause.kind) });
+        const key = `${causeFile}\0${cause.line}\0${cause.start}`;
+        const shared = causeRows.get(key);
+        if (shared !== undefined) {
+          shared.more += 1;
+          continue;
+        }
+        causeRows.set(key, {
+          file: causeFile,
+          route: line.label,
+          more: 0,
+          kind: cause.kind,
+          field: cause.field,
+          detail,
+          range,
+          related: [{ location: { uri: pathToFileURL(file).toString(), range: diagnostic.range }, message: CAUSE_WORDS.routeLink }, ...relatedOf(line)],
+        });
+      }
+      if (related.length + links.length > 0) diagnostic.relatedInformation = [...related, ...links];
       rows.push(diagnostic);
     }
     if (rows.length === 0) continue;
-    rows.sort((a, b) => a.range.start.line - b.range.start.line);
-    out.set(file, rows.slice(0, MAX_PER_FILE));
+    routeRows.set(file, rows);
+  }
+  // Per file: the route rows first, then the cause rows, within the cap.
+  const out = new Map<string, Diagnostic[]>();
+  const byLine = (a: Diagnostic, b: Diagnostic): number => a.range.start.line - b.range.start.line;
+  const causes = [...causeRows.values()].map((c): [string, Diagnostic] => [
+    c.file,
+    {
+      range: c.range,
+      severity: SEVERITY.error,
+      code: BREAK_CODE,
+      source: SOURCE,
+      message: CAUSE_WORDS.message(c) + (c.more > 0 ? CAUSE_WORDS.more(c.more) : ""),
+      relatedInformation: c.related,
+      data: { cause: true },
+    },
+  ]);
+  for (const file of new Set([...routeRows.keys(), ...causes.map(([f]) => f)])) {
+    const mine = causes.filter(([f]) => f === file).map(([, row]) => row);
+    out.set(file, [...(routeRows.get(file) ?? []).sort(byLine), ...mine.sort(byLine)].slice(0, MAX_PER_FILE));
   }
   return out;
 }

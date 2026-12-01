@@ -124,5 +124,7 @@ test("the overlay text for a file with no message check is byte for byte the tex
     { n: 0, value: span(RESOLVERS, "loadOrder(args.id)", "resolvers.ts"), groups: [group("{ id: string }")], form: { kind: "graphql", leaf: null } },
     { n: 1, value: span(RESOLVERS, '{ edges: [{ id: "1", total: 2 }], totalCount: 1 }', "resolvers.ts"), groups: [group("{ totalCount: number }"), group("unknown")], form: { kind: "graphql", leaf: '{"type":"Orders"}' } },
   ], GQL_WIRE, "twin");
-  assert.deepEqual(JSON.parse(JSON.stringify({ http, gql })), golden);
+  // `inserts` (carrick#5246) is a later field, the offsets of the text the overlay added; the golden predates it.
+  const plain = ({ inserts: _inserts, ...rest }: typeof http): Omit<typeof http, "inserts"> => rest;
+  assert.deepEqual(JSON.parse(JSON.stringify({ http: plain(http), gql: plain(gql) })), golden);
 });

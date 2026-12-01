@@ -128,3 +128,28 @@ test("a producer line of any protocol keeps the producer sentence", () => {
   assert.equal(form({ protocol: "http" }, SEND_WHOLE, "OrderView"), say(SEND_WHOLE, "OrderView"));
   assert.equal(form({ protocol: "graphql" }, SEND_WHOLE, "OrderView"), say(SEND_WHOLE, "OrderView"));
 });
+
+// carrick#5246: the field path the editor's cause lookup follows is read from the same lines the detail reads.
+import { fieldPath } from "../src/held/early.ts";
+
+test("fieldPath reads a changed field, a missing field, a nested union member and nothing for a whole-type mismatch", () => {
+  assert.deepEqual(
+    fieldPath("Type '{ total: string; }' is not assignable to type 'O1_0'.\n  Types of property 'total' are incompatible.\n    Type 'string' is not assignable to type 'number'."),
+    { path: ["total"], missing: false },
+    "a changed field",
+  );
+  assert.deepEqual(
+    fieldPath(`Type ${LONG_SENT} is not assignable to type 'O1_0'.\n  Property 'returned' is missing in type ${LONG_SENT} but required in type ${LONG_EXPECTED}.`),
+    { path: ["returned"], missing: true },
+    "a missing field names the field itself",
+  );
+  assert.deepEqual(
+    fieldPath(
+      "Type 'X' is not assignable to type 'O1_0'.\n  Types of property 'findings' are incompatible.\n    Types of property 'why' are incompatible.\n      Types of property 'more' are incompatible.\n        Type 'string' is not assignable to type 'number'.",
+    ),
+    { path: ["findings", "why", "more"], missing: false },
+    "a nested path",
+  );
+  assert.deepEqual(fieldPath("Type 'string' is not assignable to type 'O1_0'."), { path: [], missing: false }, "a whole-type mismatch has no path");
+  assert.equal(fieldPath("Cannot find name 'x'."), null, "anything else is no leaf");
+});

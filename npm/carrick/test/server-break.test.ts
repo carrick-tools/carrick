@@ -260,6 +260,35 @@ test("a break replaces only the response mismatch on its line; a request-side fi
   assert.match(online[2]!.message, /request body/);
 });
 
+// carrick#5246: a cause row is the same break shown where it was written. It is not a second mismatch in the
+// notice's count, and it hides no stored finding on the line it sits on.
+test("a cause row shows on its line, is not counted as a mismatch, and hides no stored response finding there", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const fixture = fixtureWith(workspace.root, (items) => {
+    items.push({ ...items[0]!, line: 10, direction: "response" });
+  });
+  const env = fakeEnv({ ...ON, CARRICK_FAKE_FIXTURE: fixture });
+  const withCause: HeldLine = {
+    ...routeLine(workspace.file, workspace.root),
+    message: "Type '{ id: string; }' is not assignable to type 'O1_0'.\n  Types of property 'id' are incompatible.\n    Type 'string' is not assignable to type 'number'.",
+    cause: { path: workspace.file, line: 10, start: 2, end: 4, field: "id", kind: "field" },
+  };
+  const daemon = await standIn(t, workspace.root, env, [{ state: "ready", lines: [withCause], ms: 90 }]);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).some((r) => r.code === "type_mismatch" && r.range.start.line === 9), "the stored verdict on the cause's line");
+  save(client, workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).filter((r) => r.code === "break").length === 2, "the route's break and its cause");
+  const online = lastRows(client, workspace.file).filter((r) => r.range.start.line === 9);
+  assert.deepEqual(online.map((r) => r.code), ["break", "type_mismatch"], "the cause row, and the stored response finding it did not replace");
+  await client.waitFor(() => client.notifications.some((n) => n.method === "carrick/boundary" && (n.params as { breakOnSave?: unknown }).breakOnSave), "the save's notice");
+  const notice = client.notifications.map((n) => n.params as { breakOnSave?: { line: string } }).find((p) => p.breakOnSave !== undefined);
+  assert.match(notice!.breakOnSave!.line, /: 1 mismatch listed in Problems /, "one break, though two rows show");
+});
+
 test("a save that changes the switches mid-ask publishes nothing from that ask", async (t) => {
   const workspace = makeWorkspace();
   t.after(() => workspace.cleanup());

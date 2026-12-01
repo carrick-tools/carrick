@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -170,3 +170,29 @@ for (const real of [false, true]) {
     }
   });
 }
+
+// carrick#5246: where the compiler says a property or a type is written.
+test("locate asks the real compiler for a definition and a type definition, and answers plain locations", async () => {
+  const cwd = realpathSync(mkdtempSync(path.join(os.tmpdir(), "held-engine-")));
+  const engine = new Ts7Lsp(nativeTsc(), cwd);
+  try {
+    cpSync(shadowFixture, cwd, { recursive: true });
+    const lib = path.join(cwd, "lib.ts");
+    const use = path.join(cwd, "use.ts");
+    const libText = "export interface Box { total: number; }\nexport const box: Box = { total: 1 };\n";
+    const useText = 'import { box } from "./lib";\nconst t = box.total;\nconst b = box;\n';
+    engine.set(lib, libText);
+    engine.set(use, useText);
+    const def = await engine.locate!(use, { line: 1, character: useText.split("\n")[1]!.indexOf("total") }, "definition");
+    assert.equal(def.length, 1);
+    assert.equal(def[0]!.file, lib);
+    assert.deepEqual(def[0]!.range.start, { line: 0, character: libText.indexOf("total") });
+    const ty = await engine.locate!(use, { line: 2, character: useText.split("\n")[2]!.indexOf("box") }, "typeDefinition");
+    assert.equal(ty.length, 1);
+    assert.equal(ty[0]!.file, lib);
+    assert.equal(ty[0]!.range.start.line, 0, "the interface");
+  } finally {
+    await engine.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});

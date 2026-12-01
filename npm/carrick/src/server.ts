@@ -188,7 +188,8 @@ function withEngineRows(uriPath: string, stored: Diagnostic[]): Diagnostic[] {
       rows.push(row);
     }
   }
-  const lines = new Set(rows.map((row) => row.range.start.line));
+  // A cause row sits on the line that caused the break, not on a route: it hides no stored row (carrick#5246).
+  const lines = new Set(rows.filter((row) => row.data?.cause !== true).map((row) => row.range.start.line));
   const replaced = (row: Diagnostic): boolean => lines.has(row.range.start.line) && row.code === "type_mismatch" && row.data?.direction === "response";
   return [...rows, ...stored.filter((row) => !replaced(row))];
 }
@@ -438,7 +439,8 @@ function takeEngineAnswer(absFile: string, answer: AskAnswer): number {
     const rows = surfaces.diagnostics ? breakDiagnostics(answer.lines, { root, lineText: lineTextReader() }) : new Map<string, Diagnostic[]>();
     engineOfFile.set(absFile, key);
     republishEngine(key, rows);
-    return [...rows.values()].reduce((n, list) => n + list.length, 0);
+    // A break is counted once, on its route: its cause row is the same break shown where it was written.
+    return [...rows.values()].reduce((n, list) => n + list.filter((row) => row.data?.cause !== true).length, 0);
   }
   const named = new Set((answer.not_checked ?? []).map((note) => note.service));
   for (const key of [...engineRows.keys()]) {

@@ -27,7 +27,8 @@ import { factsPath, openFacts, type ContractGroup, type ContractRow, type Graphq
 import { realPath } from "../fs-util.ts";
 import { createLogger } from "../log.ts";
 import type { HeldLine, HeldRequest, ServiceEngine, ServiceInit, ServiceRuntime, StartOptions, StartResult } from "./daemon.ts";
-import { StalePull, Ts7Lsp, type Diag as LspDiag, type Engine } from "./engine.ts";
+import { CAUSE_BUDGET_MS, causesOf, probePlan, type Cause, type Plan, type Spot } from "./cause.ts";
+import { StalePull, Ts7Lsp, type Diag as LspDiag, type Engine, type Place } from "./engine.ts";
 import { heldRootOf, placedPath, shadowDir } from "./paths.ts";
 import {
   arm,
@@ -36,7 +37,11 @@ import {
   isTopOrBytes,
   mapValue,
   overlay,
+  plainOffset,
+  probeOverlay,
   regionsBetween,
+  type ProbeOverlay,
+  type Check,
   type CheckInput,
   type Diag,
   type GraphqlForm,
@@ -117,9 +122,13 @@ const checkKey = (row: ContractRow, group: number, at: number): string => `${gro
 const posId = (row: ContractRow, at: number): string => `${identity(row)}\0${at}`;
 
 /** Lines and offsets of one text, TypeScript's own (the compiler states positions as line and character). */
-function lineMap(text: string): { offset: (line: number, character: number) => number; line: (offset: number) => number } {
+function lineMap(text: string): { offset: (line: number, character: number) => number; line: (offset: number) => number; position: (offset: number) => { line: number; character: number } } {
   const sf = ts.createSourceFile("held.ts", text, ts.ScriptTarget.Latest, false);
   return {
+    position: (offset) => {
+      const p = sf.getLineAndCharacterOfPosition(Math.min(Math.max(offset, 0), text.length));
+      return { line: p.line, character: p.character };
+    },
     offset: (line, character) => {
       try {
         return sf.getPositionOfLineAndCharacter(line, character);
@@ -663,12 +672,12 @@ class HeldService implements ServiceEngine {
       .filter((rel) => rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel));
     await this.sync(requested);
     if (request.kind !== "edit") return { lines: [], steps: this.timer.steps(), after: () => this.afterAnswer() };
-    const { lines, spoke } = await this.lines();
+    const { lines, spoke } = await this.lines(request.guest === true);
     return { lines, steps: this.timer.steps(), after: () => this.afterAnswer(), commit: () => (this.spoke = spoke), engine: this.engineId };
   }
 
   /** Every view's lines, each marked against what the last filed answer spoke, and what this answer spoke (to commit when filed). */
-  private async lines(): Promise<{ lines: HeldLine[]; spoke: Map<string, { message: string; run: string }> }> {
+  private async lines(guest: boolean): Promise<{ lines: HeldLine[]; spoke: Map<string, { message: string; run: string }> }> {
     const rels = [...this.views.keys()];
     const spokeKeys = new Set<string>();
     if (rels.length === 0) {
@@ -681,6 +690,8 @@ class HeldService implements ServiceEngine {
     const said = new Set<string>();
     const run = runOf(this.engineId, ++this.answers);
     const spoke = new Map<string, { message: string; run: string }>();
+    // The lookups' budget starts at the first lookup, so a slow pull before it does not spend it.
+    let deadline: number | null = null;
     for (const rel of rels) {
       const view = this.views.get(rel)!;
       const at = lineMap(view.ov.text);
@@ -695,6 +706,8 @@ class HeldService implements ServiceEngine {
       const own = attribute(view.ov, offsetDiags(view.ov.text, pulled.get(this.shadow(rel))));
       // One line per (row, group), at the first position that broke.
       const broken = [...own.lines].map(([k, diags]) => ({ check: view.ov.checks.find((c) => c.k === k)!, diags })).sort((a, b) => a.diags[0]!.start - b.diags[0]!.start);
+      // G19: the cause lookup is for an editor's (guest) ask only; an agent's answer keeps its bytes and its latency.
+      const causes = guest ? await this.timer.run("cause", () => this.causesIn(rel, view, broken, said, (deadline ??= Date.now() + CAUSE_BUDGET_MS))) : new Map<string, Cause>();
       for (const { check, diags } of broken) {
         const entry = view.entries[check.n]!;
         const g = entry.groups[check.group]!;
@@ -727,10 +740,83 @@ class HeldService implements ServiceEngine {
           ...(isMessage(row) ? { side: "consumer" as const, protocol: row.protocol, call_line: callLineOf(entry) } : {}),
           run: spoke.get(key)!.run,
           ...(standing ? { standing: true as const } : {}),
+          ...(causes.has(check.k) ? { cause: causes.get(check.k)! } : {}),
         });
       }
     }
     return { lines: out, spoke };
+  }
+
+  /**
+   * carrick#5246: the cause line of each break of `rel` that will be a line (not one already said, first position of its
+   * row and group), found by asking the engine where the mismatched field is written. The view's probe text is set, the
+   * lookups run, and the clean text goes back in a `finally`. A failure of any kind is no cause, never a failed answer.
+   */
+  private async causesIn(rel: string, view: View, broken: Array<{ check: Check; diags: Diag[] }>, said: Set<string>, deadline: number): Promise<Map<string, Cause>> {
+    const locate = this.engine.locate?.bind(this.engine);
+    if (locate === undefined) return new Map();
+    const plans = new Map<string, Plan>();
+    const keys = new Set<string>();
+    for (const { check, diags } of broken) {
+      const entry = view.entries[check.n]!;
+      const g = entry.groups[check.group]!;
+      const key = `${heldKey(entry.pos.row, g)}\0${g}`;
+      if (said.has(key) || keys.has(key) || isMessage(entry.pos.row)) continue;
+      keys.add(key);
+      const plan = probePlan(diags[0]!.message);
+      if (plan !== null) plans.set(check.k, plan);
+    }
+    if (plans.size === 0) return new Map();
+    const probe = probeOverlay(view.ov, [...plans].map(([k, plan]) => ({ k, expr: plan.expr })));
+    const at = lineMap(probe.text);
+    const file = this.shadow(rel);
+    try {
+      this.engine.set(file, probe.text);
+      return await causesOf({ locate, file, probe, positionAt: at.position, spot: (place) => this.spotOf(place, rel, view, probe), deadline }, plans);
+    } catch (error) {
+      log("cause lookup failed", String(error));
+      return new Map();
+    } finally {
+      this.engine.set(file, view.ov.text);
+    }
+  }
+
+  /**
+   * A place the engine named, on the real file and the plain text: null when it is not in this service's own files
+   * (the vendored program, the compiler's library, anything outside the shadow) or lies in text a check added.
+   */
+  private spotOf(place: Place, probeRel: string, probeView: View, probe: ProbeOverlay): Spot | null {
+    // The compiler may spell the shadow folder through a symlink: try the name as given, then both resolved.
+    const under = (root: string, file: string): string | null => {
+      const r = path.relative(root, file);
+      return r === "" || r.startsWith("..") || path.isAbsolute(r) ? null : r;
+    };
+    const rel = under(this.w, place.file) ?? under(realPath(this.w), realPath(place.file));
+    if (rel === null || !this.program.has(rel)) return null;
+    const view = this.views.get(rel);
+    const ov: Pick<Overlay, "bodyEnd" | "inserts"> | null = rel === probeRel ? probe : (view?.ov ?? null);
+    const engineText = rel === probeRel ? probe.text : (view?.ov.text ?? this.known.get(rel));
+    const plain = rel === probeRel ? probeView.text : (view?.text ?? this.known.get(rel));
+    if (engineText === undefined || plain === undefined) return null;
+    const here = lineMap(engineText);
+    const from = here.offset(place.range.start.line, place.range.start.character);
+    const to = here.offset(place.range.end.line, place.range.end.character);
+    const start = ov === null ? from : plainOffset(ov, from);
+    const last = ov === null ? to - 1 : plainOffset(ov, Math.max(to - 1, from));
+    if (start === null || last === null) return null;
+    const end = Math.max(last + 1, start);
+    const there = lineMap(plain);
+    const line = there.line(start);
+    const lineStart = there.offset(line - 1, 0);
+    const lineEnd = plain.indexOf("\n", start) < 0 ? plain.length : plain.indexOf("\n", start);
+    return {
+      path: realPath(this.real(rel)),
+      line,
+      start: start - lineStart,
+      end: Math.min(end, lineEnd) - lineStart,
+      text: plain.slice(start, end),
+      after: plain.slice(Math.min(end, lineEnd), lineEnd),
+    };
   }
 
   /**

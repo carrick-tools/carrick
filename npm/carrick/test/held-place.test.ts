@@ -346,3 +346,48 @@ test("checkWire composes the engine's declarations and tolerance helpers into th
   assert.match(text[3]!, /^type __carrick_Sent<S, E> = __carrick_IsVoid<E> extends true \? E : __carrick_Wire<S, E>;$/);
   assert.ok(!text.join("\n").includes("AbsentBody<S, E>, E>"), "an HTTP response gets no absent-body drop");
 });
+
+// carrick#5246: the probe the editor's cause lookup asks the compiler about.
+import { plainOffset, probeExpr, probeOverlay } from "../src/held/place.ts";
+
+const stripInserts = (ov: { text: string; inserts: Array<[number, number]> }): string => {
+  let out = "";
+  let last = 0;
+  for (const [at, len] of [...ov.inserts].sort((a, b) => a[0] - b[0])) {
+    out += ov.text.slice(last, at);
+    last = at + len;
+  }
+  return out + ov.text.slice(last);
+};
+
+test("probeOverlay adds a probe callback to the check and a third parameter to its send, and every added piece is an insert", () => {
+  const value = span(TEXT, "{ id: order.id, total: order.total }");
+  const clean = overlay("sends.ts", TEXT, [{ n: 0, value, groups: [group("{ id: string; total: number }")] }], WIRE, "clean");
+  const probe = probeOverlay(clean, [{ k: "0_0", expr: probeExpr(["total"])! }]);
+  assert.match(probe.text, /__C\.send0_0\(\{ id: order\.id, total: order\.total \}, \(o\) => o, \(v\) => __C\.at\(v, "total"\)\.total\)/);
+  assert.match(probe.text, /function send0_0<V>\(v: V, c: \(o: __carrick_Sent<V, O0_0>\) => O0_0, p\?: \(v: Awaited<V>\) => unknown\): V;/);
+  assert.match(probe.text, /type __Has<T, K>/);
+  assert.equal(probe.text.slice(probe.probes.get("0_0")!).startsWith('__C.at(v, "total").total'), true, "the probe's start offset");
+  const body = (ov: { text: string; bodyEnd: number; inserts: Array<[number, number]> }): string => stripInserts({ text: ov.text.slice(0, ov.bodyEnd), inserts: ov.inserts });
+  assert.equal(body(probe), body(clean), "in the file's body nothing but inserts differs from the clean overlay");
+  assert.equal(body(clean), TEXT, "and the clean overlay's inserts are all it added");
+});
+
+test("plainOffset maps an offset past the inserts back to the plain text and refuses inserted text and the appended namespace", () => {
+  const value = span(TEXT, "{ id: order.id, total: order.total }");
+  const clean = overlay("sends.ts", TEXT, [{ n: 0, value, groups: [group("{ id: string; total: number }")] }], WIRE, "clean");
+  const probe = probeOverlay(clean, [{ k: "0_0", expr: probeExpr(["total"])! }]);
+  const tail = probe.text.indexOf("\n", probe.text.indexOf("total: order.total }, (o) => o"));
+  assert.equal(plainOffset(probe, tail), TEXT.indexOf("\n", value.end), "the end of the line holding the send");
+  assert.equal(plainOffset(probe, probe.text.indexOf("id: order.id")), TEXT.indexOf("id: order.id"), "just after the wrap's opening");
+  assert.equal(plainOffset(probe, probe.probes.get("0_0")! + 3), null, "inside inserted text");
+  assert.equal(plainOffset(probe, probe.text.indexOf("declare namespace")), null, "past the end of the file body");
+  assert.equal(plainOffset(probe, probe.text.length + 5), null);
+  assert.equal(plainOffset(probe, 0), 0);
+});
+
+test("probeExpr names no segment that is not an identifier", () => {
+  assert.equal(probeExpr([]), "v");
+  assert.equal(probeExpr(["a", "b"]), '__C.at(__C.at(v, "a").a, "b").b');
+  assert.equal(probeExpr(["my-field"]), null);
+});

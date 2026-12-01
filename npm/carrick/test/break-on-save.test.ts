@@ -8,8 +8,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { BREAK_CODE, breakDiagnostics, breakNotice, placeTarget } from "../src/break-on-save.ts";
-import { MAX_PER_FILE, SEVERITY } from "../src/diagnostics.ts";
+import { BREAK_CODE, breakDiagnostics, breakNotice, CAUSE_WORDS, placeTarget } from "../src/break-on-save.ts";
+import { MAX_PER_FILE, SEVERITY, type Diagnostic } from "../src/diagnostics.ts";
+import { heldDetail } from "../src/held/early.ts";
 import type { HeldLine } from "../src/held/daemon.ts";
 import { placedPath } from "../src/held/paths.ts";
 
@@ -151,4 +152,100 @@ test("a related location is given only when exactly one named file is the place'
   assert.equal(placeTarget({ named_files: [path.join(root, "web/src/api.ts")] }, "src/api.ts"), path.join(root, "web/src/api.ts"));
   const [row] = breakDiagnostics([line(root, { named_files: two.named_files })], { root }).get(path.join(root, "orders/src/routes.ts")) ?? [];
   assert.equal(row?.relatedInformation, undefined, "no location rather than the wrong service's file");
+});
+
+// carrick#5246: the line that caused the break.
+const CHANGED = "Type '{ total: string; }' is not assignable to type 'O1_0'.\n  Types of property 'total' are incompatible.\n    Type 'string' is not assignable to type 'number'.";
+const cause = (root: string, over: Partial<NonNullable<HeldLine["cause"]>> = {}): NonNullable<HeldLine["cause"]> => ({
+  path: path.join(root, "orders/src/routes.ts"),
+  line: 5,
+  start: 2,
+  end: 7,
+  field: "total",
+  kind: "field",
+  ...over,
+});
+const ROUTES = (root: string): string => path.join(root, "orders/src/routes.ts");
+
+test("a cause is its own Error under the field, after the route's row, linked both ways, and carries data.cause", (t) => {
+  const { root } = tree(t);
+  const rows = breakDiagnostics([line(root, { message: CHANGED, cause: cause(root) })], { root }).get(ROUTES(root))!;
+  assert.equal(rows.length, 2);
+  const [route, at] = rows as [Diagnostic, Diagnostic];
+  assert.equal(route.range.start.line, 11, "the route's row first");
+  assert.equal(at.severity, SEVERITY.error);
+  assert.equal(at.code, BREAK_CODE);
+  assert.deepEqual(at.data, { cause: true });
+  assert.deepEqual([at.range.start, at.range.end], [{ line: 4, character: 2 }, { line: 4, character: 7 }], "exact columns under the field");
+  assert.equal(at.message, CAUSE_WORDS.message({ kind: "field", route: "GET /orders/:id", field: "total", detail: heldDetail({ message: CHANGED, symbol: null })! }));
+  assert.deepEqual(at.relatedInformation?.map((r) => [r.message, r.location.range.start.line]), [
+    [CAUSE_WORDS.routeLink, 11],
+    ["consumer in web", 6],
+  ]);
+  assert.deepEqual(route.relatedInformation?.map((r) => [r.message, r.location.range.start.line]), [
+    ["consumer in web", 6],
+    [CAUSE_WORDS.causeLink("total"), 4],
+  ]);
+  assert.equal(route.data, undefined, "the route's row is not a cause");
+});
+
+test("a variable cause names the field it is sent as, and an object cause underlines its line", (t) => {
+  const { root } = tree(t);
+  const variable = breakDiagnostics([line(root, { message: CHANGED, cause: cause(root, { kind: "variable" }) })], { root }).get(ROUTES(root))![1]!;
+  assert.match(variable.message, /replies with this value as 'total'\./);
+  const lineText = (file: string, n: number): string | null => fs.readFileSync(file, "utf8").split("\n")[n - 1] ?? null;
+  const object = breakDiagnostics([line(root, { message: CHANGED, cause: cause(root, { kind: "object", start: 4, end: 5 }) })], { root, lineText }).get(ROUTES(root))![1]!;
+  assert.match(object.message, /replies with this object\./);
+  assert.deepEqual([object.range.start.character, object.range.end.character], [2, 9], "the line's text, not the object's columns");
+  const route = breakDiagnostics([line(root, { message: CHANGED, cause: cause(root, { kind: "object", start: 4, end: 5 }) })], { root, lineText }).get(ROUTES(root))![0]!;
+  assert.equal(route.relatedInformation?.at(-1)?.message, "the object missing 'total'", "the link to an object says the field is missing there, not set");
+});
+
+test("a cause in another file is a row of that file", (t) => {
+  const { root } = tree(t);
+  const byFile = breakDiagnostics([line(root, { message: CHANGED, cause: cause(root, { path: path.join(root, "web/src/api.ts") }) })], { root });
+  assert.equal(byFile.get(ROUTES(root))?.length, 1, "the route's file keeps only the route's row");
+  assert.equal(byFile.get(path.join(root, "web/src/api.ts"))?.length, 1);
+  assert.deepEqual(byFile.get(path.join(root, "web/src/api.ts"))![0]!.data, { cause: true });
+});
+
+test("a cause on the route's own line gets no row of its own and no link", (t) => {
+  const { root } = tree(t);
+  const rows = breakDiagnostics([line(root, { message: CHANGED, cause: cause(root, { line: 12 }) })], { root }).get(ROUTES(root))!;
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0]!.relatedInformation?.map((r) => r.message), ["consumer in web"]);
+});
+
+test("routes that share one cause line share one row, naming the first route and counting the rest", (t) => {
+  const { root } = tree(t);
+  const second = line(root, { label: "GET /orders", row_line: 20, message: CHANGED, cause: cause(root) });
+  const third = line(root, { label: "GET /orders/all", row_line: 25, message: CHANGED, cause: cause(root) });
+  const rows = breakDiagnostics([line(root, { message: CHANGED, cause: cause(root) }), second, third], { root }).get(ROUTES(root))!;
+  const causes = rows.filter((r) => r.data?.cause === true);
+  assert.equal(rows.length, 4, "three routes and one cause");
+  assert.equal(causes.length, 1);
+  assert.match(causes[0]!.message, /^GET \/orders\/:id /);
+  assert.ok(causes[0]!.message.endsWith(CAUSE_WORDS.more(2)), "the count of the others");
+  assert.equal(rows.filter((r) => r.data === undefined).every((r) => r.relatedInformation?.some((x) => x.message === CAUSE_WORDS.causeLink("total"))), true, "each route links to it");
+});
+
+test("the cap keeps route rows first: causes take only what is left", (t) => {
+  const { root } = tree(t);
+  const many = Array.from({ length: MAX_PER_FILE }, (_, i) => line(root, { label: `GET /r${i}`, row_line: i + 1, message: CHANGED, cause: cause(root, { line: 30, start: i }) }));
+  const rows = breakDiagnostics(many, { root }).get(ROUTES(root))!;
+  assert.equal(rows.length, MAX_PER_FILE);
+  assert.equal(rows.some((r) => r.data?.cause === true), false);
+});
+
+test("a line with no cause, or one whose detail shows the machinery, gives the route's row alone", (t) => {
+  const { root } = tree(t);
+  assert.equal(breakDiagnostics([line(root, { message: CHANGED })], { root }).get(ROUTES(root))?.length, 1);
+  assert.equal(breakDiagnostics([line(root, { message: "__carrick_Wire failed", cause: cause(root) })], { root }).size, 0);
+});
+
+test("a consumer-side line never gets a cause row", (t) => {
+  const { root } = tree(t);
+  const consumer = line(root, { label: "EMIT order.paid", side: "consumer", protocol: "socket", call_line: 20, message: CHANGED, row_path: path.join(root, "web/src/api.ts"), cause: cause(root) });
+  assert.equal(breakDiagnostics([consumer], { root }).get(path.join(root, "web/src/api.ts"))?.length, 1);
+  assert.equal(breakDiagnostics([consumer], { root }).has(ROUTES(root)), false);
 });

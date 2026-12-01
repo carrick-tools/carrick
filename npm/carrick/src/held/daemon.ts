@@ -104,6 +104,12 @@ export type HeldLine = {
   /** Its check spoke the same message at the engine's previous edit answer: not this edit's break (T1 P1.1). */
   standing?: true;
   /**
+   * Where the break's field is written (carrick#5246): the line that caused it, found by asking the compiler.
+   * Only a guest (editor) ask gets one (G19), and only the editor reads it; the hook and `earlyResult` ignore it.
+   * `path` is absolute and real, `line` 1-based, `start` and `end` UTF-16 columns on that line.
+   */
+  cause?: { path: string; line: number; start: number; end: number; field: string; kind: "field" | "variable" | "object" };
+  /**
    * The commit of main the other side's types were read from: the fact file's
    * commit for the places' repo, or null when it names none (T2 P2.1). The check
    * holds the other side fixed at that copy, whatever the session has edited since.
