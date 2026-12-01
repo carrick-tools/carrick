@@ -52,8 +52,12 @@ export type GraphqlForm = { kind: "graphql"; leaf: string | null };
  */
 export type MessageForm = { kind: "message" };
 
-/** One (row, position) pair, numbered across the overlay, with one stated type per group. */
-export type CheckInput = { n: number; value: Value; groups: Array<{ type: string }>; form?: GraphqlForm | MessageForm };
+/**
+ * One (row, position) pair, numbered across the overlay, with one stated type per group. A group marked `byPosition`
+ * (carrick#4721: a split or narrowed check, whose stated type prints expanded and so never names its alias) has its own
+ * diagnostics found at its callback, as a send-form check's are.
+ */
+export type CheckInput = { n: number; value: Value; groups: Array<{ type: string; byPosition?: true }>; form?: GraphqlForm | MessageForm };
 
 export type Check = {
   n: number;
@@ -65,7 +69,7 @@ export type Check = {
   /** The check's declaration lines in the appended namespace. */
   declSpan: [number, number];
   /**
-   * A GraphQL or message form check only: where the callback's body (the `o` of
+   * A GraphQL or message form check, or a `byPosition` group: where the callback's body (the `o` of
    * `, (o) => o)`) starts. Its own diagnostics start exactly there (P8).
    */
   callback?: number;
@@ -308,7 +312,7 @@ export function overlay(file: string, text: string, checks: CheckInput[], wire: 
       ops.push({ at: start, s: `__C.send${k}(`, side: "pre", seq, start, end });
       ops.push({ at: end, s: POST, side: "post", seq, start, end });
       seq += 1;
-      made.push({ n: input.n, group, k, span: [0, 0], declSpan: [0, 0], ...(form ? { callback: 0 } : {}) });
+      made.push({ n: input.n, group, k, span: [0, 0], declSpan: [0, 0], ...(form || g.byPosition ? { callback: 0 } : {}) });
     });
     if (form && placed === 0) unplaced.push({ n: input.n, reason: "top_type" });
   }
@@ -455,7 +459,7 @@ export function attribute(ov: Overlay, diags: Diag[]): { lines: Map<string, Diag
 }
 
 /** A check "speaks" at the gate when anything but a syntax error (TS1xxx) starts in it. */
-function speaks(c: Check, diags: Diag[]): Diag | undefined {
+export function speaks(c: Check, diags: Diag[]): Diag | undefined {
   return diags.find((d) => d.code >= 2000 && inside(d.start, c.span));
 }
 

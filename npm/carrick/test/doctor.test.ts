@@ -880,3 +880,16 @@ test("checkFacts: a tie is one warn, a picked project beside another's repo one 
     for (const dir of [tie, partial, whole]) fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("carrick#4721: the doctor adds one clause when armed rows leave properties out, and none when no row does", () => {
+  const { root, home, repos } = heldFixture();
+  const env = { CARRICK_COMPILER_LINES: "1", CARRICK_CONTRACT_LINES: "1" };
+  const api = (): string => checkCompilerCoverage(root, repos, home, env).map((l) => l.text).find((l) => l.includes('service "api"')) ?? "";
+  assert.doesNotMatch(api(), /already differ/);
+  const file = placedPath(root, "api", home);
+  const placed = JSON.parse(fs.readFileSync(file, "utf8")) as { armed: Array<Record<string, unknown>> };
+  placed.armed[0]!.narrowed = ["id"];
+  placed.armed[1]!.narrowed = ["name"];
+  fs.writeFileSync(file, JSON.stringify(placed));
+  assert.match(api(), /4 of 8 rows are checked after an edit\. 2 of them are checked without the properties that already differ from the caller's type\. Not checked: /, api());
+});

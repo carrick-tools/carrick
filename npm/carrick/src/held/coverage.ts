@@ -6,19 +6,28 @@
 import fs from "node:fs";
 import path from "node:path";
 import { readJson } from "../hook/lock.ts";
+import { propertyList } from "../contract.ts";
 import { placedPath, serviceFilesDir } from "./paths.ts";
 import type { ServiceState } from "./state.ts";
 
 type Fit = { strictNullChecks?: boolean; strictFunctionTypes?: boolean; exactOptionalPropertyTypes?: boolean };
 type Placed = {
   service?: string;
-  armed?: Array<{ file?: string; label?: string }>;
+  armed?: Array<{ file?: string; label?: string; narrowed?: string[] }>;
   unarmed?: Array<{ reason?: string; file?: string; label?: string }>;
   /** Written with `options_differ`: both sides' values and the tsconfig the service's came from. */
   options?: { service?: Fit; judge?: Fit };
   tsconfig?: string;
 };
 type Held = { placed: Placed | null; state: ServiceState | null };
+
+/**
+ * What a check leaves out when its row already differed from the caller's type (carrick#4721): the doctor's clause
+ * names no property, the editor's route list names them. One helper, one wording.
+ */
+function exceptText(names?: readonly string[]): string {
+  return names === undefined ? "without the properties that already differ from the caller's type" : `without ${propertyList(names)}, which already ${names.length === 1 ? "differs" : "differ"} from the caller's type`;
+}
 
 /** An unarmed reason as the phrase a person reads after "N rows". */
 function reasonText(reason: string, placed: Placed): string {
@@ -103,7 +112,7 @@ export function fileCoverage(
   const first = rest[0]?.reason;
   const mine = (placed.armed ?? []).filter((row) => typeof row.file === "string" && isFile(row.file));
   const routes = [
-    ...mine.map((row) => ({ label: row.label ?? "", checked: true })),
+    ...mine.map((row) => ({ label: row.label ?? "", checked: true, ...(row.narrowed !== undefined && row.narrowed.length > 0 ? { why: exceptText(row.narrowed) } : {}) })),
     ...rest.map((row) => ({ label: row.label ?? "", checked: false, why: reasonText(row.reason ?? "unknown", placed) })),
   ];
   return { checked, total: checked + rest.length, firstReason: first === undefined ? null : reasonText(first, placed), routes };
@@ -155,7 +164,10 @@ function serviceLine(head: string, { placed, state }: Held, typed: boolean | nul
   const counts = new Map<string, number>();
   for (const row of unarmed) counts.set(row.reason ?? "unknown", (counts.get(row.reason ?? "unknown") ?? 0) + 1);
   const rest = [...counts].map(([reason, n]) => `${n} ${n === 1 ? "row" : "rows"} ${reasonText(reason, placed)}`);
-  return `${head} ${armed} of ${total} rows are checked after an edit.${rest.length > 0 ? ` Not checked: ${rest.join("; ")}.` : ""}${engine}`;
+  const narrowed = (placed.armed ?? []).filter((row) => row.narrowed !== undefined && row.narrowed.length > 0).length;
+  // carrick#4721: the armed count is unchanged; one clause says how many are checked in part.
+  const part = narrowed > 0 ? ` ${narrowed} of them are checked ${exceptText()}.` : "";
+  return `${head} ${armed} of ${total} rows are checked after an edit.${part}${rest.length > 0 ? ` Not checked: ${rest.join("; ")}.` : ""}${engine}`;
 }
 
 /**

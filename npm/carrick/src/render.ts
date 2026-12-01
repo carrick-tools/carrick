@@ -9,6 +9,7 @@ import {
   connectedItems,
   operationLabel,
   problemItems,
+  propertyList,
   statedMoved,
   type Boundary,
   type ChangedResult,
@@ -331,9 +332,12 @@ export function movedLines(result: CheckResult): string[] {
     // An early row (it carries its copy of main) is the compiler's clean pass on the working tree, never an index verdict (T2 P2.4);
     // one that already stood at the previous edit makes no claim about before it.
     const agreed = row.main_commit === undefined ? "agreed in the index and now reads" : row.standing ? "now reads" : "agreed before the edit and now reads";
+    // carrick#4721: a narrowed check makes no claim about before the edit (the gate text can already hold an edit) and names what it left out.
     const verdict = row.other_build
       ? `reads ${row.after} now; the index was built by another carrick version, so this edit may not be the cause`
-      : `${agreed} ${row.after}`;
+      : row.narrowed !== undefined && row.narrowed.length > 0
+        ? `now reads ${row.after}, with ${propertyList(row.narrowed)} left out because ${row.narrowed.length === 1 ? "it" : "they"} already differed from the caller's type`
+        : `${agreed} ${row.after}`;
     return [cutLine(`- ${at}: this ${what}${other} ${verdict}.`), ...heldCopyLines(row, row.role === "route")];
   });
   if (moved.length > MAX_MOVED_ROWS) {
