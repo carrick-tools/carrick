@@ -104,6 +104,11 @@ export type HeldLine = {
   /** Its check spoke the same message at the engine's previous edit answer: not this edit's break (T1 P1.1). */
   standing?: true;
   /**
+   * carrick#4721: the properties this check leaves out because they already differed from the caller's type when it was
+   * armed. Absent on a check of the whole type.
+   */
+  narrowed?: string[];
+  /**
    * Where the break's field is written (carrick#5246): the line that caused it, found by asking the compiler.
    * Only a guest (editor) ask gets one (G19), and only the editor reads it; the hook and `earlyResult` ignore it.
    * `path` is absolute and real, `line` 1-based, `start` and `end` UTF-16 columns on that line.

@@ -303,3 +303,17 @@ test("carrick#5262 (f): a file whose routes wait on a git fetch says so, and a t
   writePlaced(root, home, 1, [{ reason: "index_text_unavailable", file: "src/routes.ts" }]);
   assert.equal(breakNotice(root, file, "orders", { state: "ready" }, home)!.line, "Break check at the last save of orders/src/routes.ts: 1 of 2 routes checked. 1 route not checked: whose file could not be read at the commit the index was built from.");
 });
+
+test("carrick#4721: a narrowed armed route counts as checked, and its entry in the route list says what is left out, in the doctor's words", (t) => {
+  const { root, home } = tree(t);
+  const file = placedPath(root, "orders", home);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ service: "orders", armed: [{ file: "src/routes.ts", label: "GET /a", narrowed: ["id", "name"] }, { file: "src/routes.ts", label: "GET /b" }], unarmed: [] }));
+  const notice = breakNotice(root, path.join(root, "orders/src/routes.ts"), "orders", { state: "ready" }, home)!;
+  assert.equal(notice.checked, 2);
+  assert.deepEqual(notice.routes, [
+    { label: "GET /a", checked: true, why: "except the properties that already differ from the caller's type (id, name)" },
+    { label: "GET /b", checked: true },
+  ]);
+  assert.match(notice.line, /2 of 2 routes checked\./);
+});

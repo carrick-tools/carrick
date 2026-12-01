@@ -52,6 +52,7 @@ import {
   type Value,
 } from "./place.ts";
 import { runOf } from "./early.ts";
+import { NARROW_HELPERS, narrowedType, onlyType, topKeys } from "./narrow.ts";
 import { messageSendRows } from "./message-rows.ts";
 import { heldBuildId } from "./build.ts";
 import { cloneShadowOffLoop, engineEntry, writeShadow, writeShadowStamp, type CloneRefused, type FitOptions, type ShadowAnswer, type ShadowGraphql } from "./shadow.ts";
@@ -85,7 +86,8 @@ export type RuntimeDeps = {
 };
 
 type Unarmed = { label: string; protocol: string; file: string; reason: string; group: number; position: number | null; line?: number | null };
-type Armed = { label: string; protocol: string; file: string; group: number; position: number; line?: number | null };
+/** `narrowed`: the properties the check leaves out because they already differed from the caller's type at the gate (carrick#4721). */
+type Armed = { label: string; protocol: string; file: string; group: number; position: number; line?: number | null; narrowed?: string[] };
 
 /** A GraphQL row's checks stay unarmed: the service's table is absent, or the compiler engine refused it. */
 const GRAPHQL_TABLE_UNUSABLE = "graphql_table_unusable";
@@ -212,6 +214,16 @@ class HeldService implements ServiceEngine {
   private readonly leads = new Map<string, number>();
   private readonly armed = new Set<string>();
   /**
+   * carrick#4721: an armed check whose stated type leaves properties out, by check key: the properties that already
+   * differed from the caller's type on the gate text. Fixed at the gate (K2): an edit never adds to a list. Cleared with
+   * the key's armed state, and when a pass finds the whole row's check silent (`widenPass`).
+   */
+  private readonly dropped = new Map<string, string[]>();
+  /** carrick#4721: the text each unarmed `clean_check_fails` key was last split on, so an unchanged text is not split again. */
+  private readonly splitOn = new Map<string, string>();
+  /** The files whose text the requests since the last after-answer changed: what `widenPass` looks at. */
+  private changedNow = new Set<string>();
+  /**
    * carrick#5242 R2: each file's text at the index commit, as `baseline()` read it at the gate, with the commit and the
    * fact stamp it was read under. A check that lost its place (an edit no rule could follow) is placed again from it when
    * the text comes back. Cleared when the fact file changes: its spans are then new and this text pairs with the old ones.
@@ -333,6 +345,8 @@ class HeldService implements ServiceEngine {
     for (const id of [...this.leads.keys()]) if (!live.has(id)) this.leads.delete(id);
     for (const key of [...this.wireAtGate.keys()]) if (!liveKeys.has(key)) this.wireAtGate.delete(key);
     for (const key of [...this.setAside]) if (!liveKeys.has(key)) this.setAside.delete(key);
+    for (const key of [...this.dropped.keys()]) if (!liveKeys.has(key)) this.dropped.delete(key);
+    for (const key of [...this.splitOn.keys()]) if (!liveKeys.has(key)) this.splitOn.delete(key);
   }
 
   /** The text of `rel` at the index commit and the regions `text` (the text being gated) changed it by; or why neither is known. */
@@ -391,6 +405,7 @@ class HeldService implements ServiceEngine {
       if (keep.has(key)) return;
       if (onlyNew && decided(key)) return;
       this.armed.delete(key);
+      this.dropped.delete(key);
       this.unarmed.set(key, { label: p.row.label, protocol: p.row.protocol, file: rel, reason, group: g, position: p.at, ...callLine(p.row) });
     };
     const noneFor = (reason: string): void => {
@@ -410,6 +425,7 @@ class HeldService implements ServiceEngine {
       for (const p of positions) for (const key of keysOf(p)) {
         if (keep.has(key)) continue;
         this.armed.delete(key);
+        this.dropped.delete(key);
         this.unarmed.delete(key);
       }
     }
@@ -491,10 +507,15 @@ class HeldService implements ServiceEngine {
           this.armed.add(key);
           this.unarmed.delete(key);
         }
+        // carrick#4721: a check that fails clean is split per top-level property; the ones that pass are checked, narrowed.
+        const open: Array<{ u: (typeof verdict.unarmed)[number]; key: string }> = [];
         for (const u of verdict.unarmed) {
           const e = entries[u.n]!;
+          const key = checkKey(e.pos.row, e.groups[u.group]!, e.pos.at);
+          if (!keep.has(key) && !(onlyNew && decided(key)) && u.reason.startsWith("clean_check_fails")) open.push({ u, key });
           no(e.pos, e.groups[u.group]!, u.reason);
         }
+        await this.narrowRows(rel, text, entries, inputs, open);
       } catch (error) {
         // No report for the text sent: these positions arm nothing and keep no reason; they are gated again after the next answer.
         if (!(error instanceof StalePull)) throw error;
@@ -505,6 +526,56 @@ class HeldService implements ServiceEngine {
       }
     }
     this.known.set(rel, text);
+  }
+
+  /**
+   * carrick#4721 (L1, L2, L4). The rows that failed clean on the gate text, each split into one check per top-level
+   * property of its stated type (one overlay, one pull); the properties whose check speaks are its dropped list. A row
+   * with some, not all, failing properties is armed as ONE check whose stated type leaves them out, through the same
+   * clean-passes, twin-fails rule (`arm`). A row where none fails (it fails only by the weak-type rule) or all fail
+   * stays unarmed with its reason, as does a row whose narrowed check does not arm. The caller's try/finally restores
+   * the file's text and handles a stale pull.
+   */
+  private async narrowRows(
+    rel: string,
+    text: string,
+    entries: Entry[],
+    inputs: CheckInput[],
+    open: Array<{ u: { k: string; n: number; group: number }; key: string }>,
+  ): Promise<void> {
+    const shadow = this.shadow(rel);
+    const rows = open
+      .map(({ u, key }) => {
+        const input = inputs[u.n]!;
+        const type = input.groups[u.group]!.type;
+        return { u, key, input, type, keys: topKeys(type), value: entries[u.n]!.value };
+      })
+      // A scalar-form GraphQL root (unmeasured) keeps today's reason.
+      .filter((r) => r.keys !== null && !(r.input.form?.kind === "graphql" && r.input.form.leaf !== null) && this.splitOn.get(r.key) !== text);
+    if (rows.length === 0) return;
+    for (const r of rows) this.splitOn.set(r.key, text);
+    const asInputs = (groupsOf: (r: (typeof rows)[number]) => string[]): CheckInput[] =>
+      rows.map((r, n) => ({ n, value: r.value, groups: groupsOf(r).map((type) => ({ type, byPosition: true as const })), ...(r.input.form ? { form: r.input.form } : {}) }));
+    const split = this.overlayOf(rel, text, asInputs((r) => r.keys!.map((k) => onlyType(r.type, k))), "clean");
+    this.engine.set(shadow, split.text);
+    const spoke = attribute(split, offsetDiags(split.text, (await this.engine.pull([shadow])).get(shadow))).lines;
+    const failing = rows.map((r, n) => r.keys!.filter((_, g) => spoke.has(`${n}_${g}`)));
+    const picked = rows.map((r, i) => ({ r, drop: failing[i]! })).filter(({ r, drop }) => drop.length > 0 && drop.length < r.keys!.length);
+    if (picked.length === 0) return;
+    const narrowedInputs: CheckInput[] = picked.map(({ r, drop }, n) => ({ n, value: r.value, groups: [{ type: narrowedType(r.type, drop), byPosition: true as const }], ...(r.input.form ? { form: r.input.form } : {}) }));
+    const clean = this.overlayOf(rel, text, narrowedInputs, "clean");
+    this.engine.set(shadow, clean.text);
+    const cleanDiags = offsetDiags(clean.text, (await this.engine.pull([shadow])).get(shadow));
+    const twin = this.overlayOf(rel, text, narrowedInputs, "twin");
+    this.engine.set(shadow, twin.text);
+    const twinDiags = offsetDiags(twin.text, (await this.engine.pull([shadow])).get(shadow));
+    for (const k of arm(clean, cleanDiags, twinDiags).armed) {
+      const { r, drop } = picked[clean.checks.find((c) => c.k === k)!.n]!;
+      this.armed.add(r.key);
+      this.unarmed.delete(r.key);
+      this.splitOn.delete(r.key);
+      this.dropped.set(r.key, drop);
+    }
   }
 
   /**
@@ -520,10 +591,17 @@ class HeldService implements ServiceEngine {
   }
 
   /** The checks' inputs: one per entry, numbered by its place in `entries`. */
-  private inputsOf(entries: Entry[]): CheckInput[] {
+  private inputsOf(entries: Entry[], full = false): CheckInput[] {
     return entries.map((e, n) => {
       const form = this.formOf(e.pos.row);
-      return { n, value: e.value, groups: e.groups.map((g) => ({ type: e.pos.row.groups[g]!.type })), ...(form ? { form } : {}) };
+      const groups = e.groups.map((g) => {
+        const type = e.pos.row.groups[g]!.type;
+        const dropped = this.dropped.get(checkKey(e.pos.row, g, e.pos.at));
+        if (dropped === undefined) return { type };
+        // carrick#4721: a group with a dropped list states the type without them, found at its callback; `full` states the whole type there.
+        return { type: full ? type : narrowedType(type, dropped), byPosition: true as const };
+      });
+      return { n, value: e.value, groups, ...(form ? { form } : {}) };
     });
   }
 
@@ -543,7 +621,9 @@ class HeldService implements ServiceEngine {
    */
   private overlayOf(rel: string, text: string, inputs: CheckInput[], mode: "clean" | "twin" | "wire"): Overlay {
     const base = inputs.some((i) => i.form?.kind === "graphql") ? this.gql.wire : this.wire;
-    const wire = inputs.some((i) => i.form?.kind === "message") ? [...base, ...(this.message ?? [])] : base;
+    const withMessage = inputs.some((i) => i.form?.kind === "message") ? [...base, ...(this.message ?? [])] : base;
+    // The narrowing helpers only where a check uses them, so every other file's overlay keeps its bytes.
+    const wire = inputs.some((i) => i.groups.some((g) => g.byPosition)) ? [...withMessage, ...NARROW_HELPERS] : withMessage;
     return overlay(this.shadow(rel), text, inputs, wire, mode);
   }
 
@@ -588,7 +668,7 @@ class HeldService implements ServiceEngine {
           const key = checkKey(row, g, at);
           if (this.armed.has(key) && this.setAside.has(key)) unarmed.push({ label: row.label, protocol: row.protocol, file: v.file, reason: FIELD_RESOLVER_UNREAD, group: g, position: at, ...callLine(row) });
           else if (this.armed.has(key) && !this.values.has(posId(row, at))) unarmed.push({ label: row.label, protocol: row.protocol, file: v.file, reason: "value_edited", group: g, position: at, ...callLine(row) });
-          else if (this.armed.has(key)) armed.push({ label: row.label, protocol: row.protocol, file: v.file, group: g, position: at, ...callLine(row) });
+          else if (this.armed.has(key)) armed.push({ label: row.label, protocol: row.protocol, file: v.file, group: g, position: at, ...callLine(row), ...(this.dropped.has(key) ? { narrowed: [...this.dropped.get(key)!] } : {}) });
           else if (this.unarmed.has(key)) unarmed.push(this.unarmed.get(key)!);
         });
       });
@@ -716,6 +796,7 @@ class HeldService implements ServiceEngine {
     fs.writeFileSync(this.shadow(rel), text);
     this.known.set(rel, text);
     if (!unmoved) this.textMoved = true;
+    if (old !== undefined) this.changedNow.add(rel);
     if (this.byFile.has(rel)) {
       if (old !== undefined) {
         await this.timer.run("remap", () => this.remap(rel, old, text));
@@ -762,6 +843,7 @@ class HeldService implements ServiceEngine {
         row.groups.forEach((_, g) => {
           const key = checkKey(row, g, at);
           this.armed.delete(key);
+          this.dropped.delete(key);
           this.unarmed.set(key, { label: row.label, protocol: row.protocol, file: v.file, reason, group: g, position: at, ...callLine(row) });
         });
       });
@@ -847,6 +929,7 @@ class HeldService implements ServiceEngine {
           ...(isMessage(row) ? { side: "consumer" as const, protocol: row.protocol, call_line: callLineOf(entry) } : {}),
           run: spoke.get(key)!.run,
           ...(standing ? { standing: true as const } : {}),
+          ...(this.dropped.has(checkKey(row, g, entry.pos.at)) ? { narrowed: [...this.dropped.get(checkKey(row, g, entry.pos.at))!] } : {}),
           ...(causes.has(check.k) ? { cause: causes.get(check.k)! } : {}),
         });
       }
@@ -963,6 +1046,7 @@ class HeldService implements ServiceEngine {
       moved = true;
       await this.afterTimer.run("regate", () => this.regatePending());
     }
+    await this.afterTimer.run("widen", () => this.widenPass());
     if (this.needsGate) {
       this.needsGate = false;
       moved = true;
@@ -1012,6 +1096,48 @@ class HeldService implements ServiceEngine {
     const changed = next.size !== this.setAside.size || [...next].some((key) => !this.setAside.has(key));
     this.setAside = next;
     if (changed) this.writePlaced();
+  }
+
+  /**
+   * carrick#4721 (L6): after an answer that changed a file holding a narrowed check, the row's WHOLE type is checked once,
+   * in one pull for all such files (the clean texts go back in a `finally`, as the twin pass does). A check with no
+   * diagnostic of its own then passes on the current text: it becomes a normal check (its list emptied), as today's K4
+   * does for a row that passes. A list is never added to, only emptied.
+   */
+  private async widenPass(): Promise<void> {
+    const changed = this.changedNow;
+    this.changedNow = new Set<string>();
+    const wide = [...changed]
+      .map((rel) => ({ rel, view: this.views.get(rel) }))
+      .filter((v): v is { rel: string; view: View } => v.view !== undefined && v.view.entries.some((e) => e.groups.some((g) => this.dropped.has(checkKey(e.pos.row, g, e.pos.at)))))
+      .map(({ rel, view }) => ({ rel, view, shadow: this.shadow(rel), full: this.overlayOf(rel, view.text, this.inputsOf(view.entries, true), "clean") }));
+    if (wide.length === 0) return;
+    let widened = false;
+    try {
+      for (const w of wide) this.engine.set(w.shadow, w.full.text);
+      const pulled = await this.engine.pull(wide.map((w) => w.shadow));
+      for (const w of wide) {
+        const own = attribute(w.full, offsetDiags(w.full.text, pulled.get(w.shadow))).lines;
+        for (const c of w.full.checks) {
+          const entry = w.view.entries[c.n]!;
+          const key = checkKey(entry.pos.row, entry.groups[c.group]!, entry.pos.at);
+          if (this.dropped.has(key) && !own.has(c.k)) {
+            this.dropped.delete(key);
+            widened = true;
+          }
+        }
+      }
+    } catch (error) {
+      // No report for the text sent: the lists stay as they are until a later edit.
+      if (!(error instanceof StalePull)) throw error;
+      log("widen pull stale", String(error));
+    } finally {
+      for (const w of wide) this.engine.set(w.shadow, w.view.ov.text);
+    }
+    if (widened) {
+      for (const w of wide) this.setView(w.rel);
+      this.writePlaced();
+    }
   }
 
   /**

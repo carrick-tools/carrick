@@ -228,9 +228,10 @@ export function engineOfRun(run: string): string {
  * this edit's, and the copy of the other side the check read (T2): main's commit
  * and the files that hold it.
  */
-const marks = (line: HeldLine): { run?: string; standing?: boolean; main_commit: string | null; named_files: string[] } => ({
+const marks = (line: HeldLine): { run?: string; standing?: boolean; narrowed?: string[]; main_commit: string | null; named_files: string[] } => ({
   ...(line.run === undefined ? {} : { run: line.run }),
   ...(line.standing ? { standing: true } : {}),
+  ...(line.narrowed === undefined ? {} : { narrowed: [...line.narrowed] }),
   main_commit: line.main_commit,
   named_files: [...line.named_files],
 });

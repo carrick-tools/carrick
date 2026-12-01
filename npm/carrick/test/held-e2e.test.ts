@@ -56,7 +56,7 @@ function row(label: string, file: string, type: string, values: Value[] | undefi
   } as unknown as ContractRow;
 }
 
-type Placed = { armed: Array<{ label: string; file: string; position: number }>; unarmed: Array<{ label: string; reason: string }> };
+type Placed = { armed: Array<{ label: string; file: string; position: number; narrowed?: string[] }>; unarmed: Array<{ label: string; reason: string }> };
 
 type Rig = {
   /** The first answer the ready engine gave. */
@@ -709,4 +709,68 @@ test("carrick#5265: a GraphQL row stored in the wrapped form is unarmed today wi
   const answer = await r.edit(BP.resolvers, original.replace(c.rowBreak.from, c.rowBreak.to), true);
   assert.deepEqual(answer.lines, []);
   await r.edit(BP.resolvers, original, true);
+});
+
+const NARROW = "src/narrow-sends.ts";
+const NARROW_ROWS = (text: (rel: string) => string): ContractRow[] => [
+  row("GET /item", NARROW, "{ id: string; name: string; tags: string[]; note?: string }", [{ file: NARROW, span: spanOf(text(NARROW), '{ id: 1, name: "x", tags: [] }') }]),
+  row("GET /basket", NARROW, "{ items: { id: string }[]; total: number }", [{ file: NARROW, span: spanOf(text(NARROW), '{ items: [{ id: "a" }] }') }]),
+  row("GET /tagged", NARROW, "{ id: string; note?: string; label?: string }", [{ file: NARROW, span: spanOf(text(NARROW), "{ id: 1 }", 0) }]),
+  row("GET /bare", NARROW, "{ note?: string; label?: string }", [{ file: NARROW, span: spanOf(text(NARROW), "{ id: 1 }", 1) }]),
+];
+
+test("carrick#4721: a route whose reply already differs from its caller's type is checked on the properties that do not differ", { timeout: 300_000 }, async (t) => {
+  const fixture = fs.readFileSync(path.join(testDir, "fixtures", "held", "narrow-sends.ts"), "utf8");
+  const r = await rig(t, NARROW_ROWS, undefined, undefined, undefined, { [NARROW]: fixture });
+  const original = r.text(NARROW);
+  const at = (label: string): { narrowed?: string[] } | undefined => r.placed().armed.find((a) => a.label === label);
+
+  // The gate: the first route fails clean on `id` alone (TS2322 today), so it is armed with that one property left out.
+  assert.deepEqual(at("GET /item")?.narrowed, ["id"], JSON.stringify(r.placed()));
+  assert.deepEqual(at("GET /basket")?.narrowed, ["total"], "(f) a property missing at the gate is dropped");
+  assert.deepEqual(at("GET /tagged")?.narrowed, ["id"], "(e) the only required property is dropped, and the rest is not a weak type");
+  assert.equal(at("GET /bare"), undefined, "L4: no property differs, the row fails only by the weak-type rule and stays unarmed");
+  assert.match(r.placed().unarmed.find((u) => u.label === "GET /bare")?.reason ?? "", /^clean_check_fails/);
+
+  // (a) edits that break nothing the check reads.
+  const quiet = [
+    original.replace("export function getItem", "// a note above the route\nexport function getItem"),
+    original.replace('{ id: 1, name: "x", tags: [] }', '{ tags: [], name: "x", id: 1 }'),
+    original.replace('{ id: 1, name: "x", tags: [] }', '{ id: 1, name: "x", tags: [], extra: 1 }'),
+    original.replace('res.json({ id: 1, name: "x", tags: [] });', 'const value = { id: 1, name: "x", tags: [] };\n  res.json({ ...value });'),
+  ];
+  for (const text of quiet) {
+    assert.deepEqual((await r.edit(NARROW, text)).lines, [], text);
+    assert.deepEqual((await r.edit(NARROW, original)).lines, []);
+  }
+  // (e) an added property on the route whose only required property differs: not a weak type.
+  assert.deepEqual((await r.edit(NARROW, original.replace("res.json({ id: 1 });", "res.json({ id: 1, extra: 2 });"))).lines, []);
+  assert.deepEqual((await r.edit(NARROW, original)).lines, []);
+
+  // (b) a property that did not differ now does: one line naming it.
+  const b = await r.edit(NARROW, original.replace('name: "x"', "name: 1"));
+  assert.equal(b.lines.length, 1, JSON.stringify(b.lines));
+  assert.equal(b.lines[0]!.label, "GET /item");
+  assert.deepEqual(b.lines[0]!.narrowed, ["id"]);
+  assert.match(heldDetail(b.lines[0]!) ?? "", /name/);
+  assert.deepEqual((await r.edit(NARROW, original)).lines, []);
+
+  // (c) a property already left out is not stated.
+  assert.deepEqual((await r.edit(NARROW, original.replace("id: 1,", "id: true,"))).lines, []);
+  assert.deepEqual((await r.edit(NARROW, original)).lines, []);
+
+  // (f) the second route: an element's wrong property is one line.
+  const f = await r.edit(NARROW, original.replace('[{ id: "a" }]', "[{ id: 2 }]"));
+  assert.equal(f.lines.length, 1, JSON.stringify(f.lines));
+  assert.equal(f.lines[0]!.label, "GET /basket");
+  assert.deepEqual((await r.edit(NARROW, original)).lines, []);
+
+  // (d) every dropped property fixed, then broken again: the whole check takes over (widened), so the second edit is a line.
+  assert.deepEqual((await r.edit(NARROW, original.replace("id: 1,", 'id: "1",'))).lines, []);
+  const d = await r.edit(NARROW, original);
+  assert.equal(d.lines.length, 1, JSON.stringify(d.lines));
+  assert.equal(d.lines[0]!.label, "GET /item");
+  assert.equal(d.lines[0]!.narrowed, undefined, "the list is emptied once the whole row passed");
+  for (let i = 0; i < 40 && at("GET /item")?.narrowed !== undefined; i++) await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(at("GET /item")?.narrowed, undefined);
 });

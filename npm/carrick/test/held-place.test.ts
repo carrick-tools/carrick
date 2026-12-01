@@ -391,3 +391,21 @@ test("probeExpr names no segment that is not an identifier", () => {
   assert.equal(probeExpr(["a", "b"]), '__C.at(__C.at(v, "a").a, "b").b');
   assert.equal(probeExpr(["my-field"]), null);
 });
+
+test("carrick#4721: a byPosition check has a callback, and its own diagnostic is found there whatever the message names", () => {
+  const value = span(TEXT, "{ id: order.id, total: order.total }");
+  const type = '__carrick_Omit<({ id: string; total: number }), "id">';
+  const plain = overlay("sends.ts", TEXT, [{ n: 0, value, groups: [group("{ id: string; total: number }")] }], WIRE, "clean");
+  assert.equal(plain.checks[0]!.callback, undefined, "a plain HTTP check is found by its alias, as before");
+  const ov = overlay("sends.ts", TEXT, [{ n: 0, value, groups: [{ type, byPosition: true }] }], WIRE, "clean");
+  const check = ov.checks[0]!;
+  assert.equal(ov.text.slice(check.callback! - 5, check.callback! + 2), ") => o)");
+  // A message that prints the expanded type and never the alias is the check's line when it starts at the callback...
+  const own = diag(check.callback!, 2322, "Type '{ total: string; }' is not assignable to type '{ total: number; }'.");
+  assert.deepEqual(attribute(ov, [own]).lines.get("0_0"), [own]);
+  // ...and one elsewhere in the check's span is not, even when it names the alias.
+  const elsewhere = diag(check.span[0] + 3, 2322, "Type 'x' is not assignable to type 'O0_0'.");
+  const got = attribute(ov, [elsewhere]);
+  assert.equal(got.lines.size, 0);
+  assert.deepEqual(got.outside, [elsewhere]);
+});

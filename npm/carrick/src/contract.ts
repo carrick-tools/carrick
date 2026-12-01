@@ -140,6 +140,8 @@ export type CheckItem = {
    * not this edit's. Absent when false.
    */
   standing?: boolean;
+  /** Early answers only: the check left these properties out, as they already differed from the caller's type (`HeldLine.narrowed`). */
+  narrowed?: string[];
   /** Early answers only: the run of the compiler's check this break belongs to (`HeldLine.run`). */
   run?: string;
   /**
@@ -394,6 +396,8 @@ export type MovedRow = {
   stated?: boolean;
   /** Early answers only, as `CheckItem.standing`. */
   standing?: boolean;
+  /** Early answers only, as `CheckItem.narrowed`. */
+  narrowed?: string[];
   /** Early answers only, as `CheckItem.run`. */
   run?: string;
   /** Early answers only, as `CheckItem.main_commit`. */
@@ -863,6 +867,9 @@ export function isCandidate(item: CheckItem): boolean {
 export function problemItems(result: CheckResult): CheckItem[] {
   return (result.items ?? []).filter((item) => item.stated === true);
 }
+
+/** The properties a narrowed check left out, as the hook line, the doctor and the editor name them (carrick#4721; awaiting the wording pass). */
+export const propertyList = (names: readonly string[]): string => names.join(", ");
 
 /** The rows outside the edited file a hook states as moved by the edit: the ones the CLI marked `stated`. */
 export function statedMoved(result: CheckResult): MovedRow[] {

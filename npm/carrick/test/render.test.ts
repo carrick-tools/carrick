@@ -1440,3 +1440,19 @@ test("T2: an early item line is followed by its copy line, outside the 400-chara
   assert.ok(rows[at]!.length <= 400, `${rows[at]!.length}`);
   assert.equal(rows[at + 1], "  The caller's side was read from main at 0123456.");
 });
+
+// carrick#4721: a narrowed check makes no claim about before the edit and names what it left out.
+test("carrick#4721: an early moved row from a narrowed check says what it did not check, and claims nothing about before the edit", () => {
+  const lines = movedLines(earlyResultOf([earlyMoved({ narrowed: ["id", "name"] })]));
+  assert.equal(
+    lines[0],
+    "- api/src/widgets.ts:9: this route GET /api/widgets/:id against web web/src/client.ts:20 now reads type_mismatch; id, name already differ from the caller's type and are not checked.",
+  );
+  assert.doesNotMatch(lines[0]!, /agreed/);
+});
+
+test("carrick#4721: a moved row without `narrowed`, or with an empty list, is worded as it was", () => {
+  const plain = movedLines(earlyResultOf([earlyMoved()]));
+  assert.match(plain[0]!, /agreed before the edit and now reads type_mismatch\.$/);
+  assert.deepEqual(movedLines(earlyResultOf([earlyMoved({ narrowed: [] })])), plain);
+});
