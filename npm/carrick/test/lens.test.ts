@@ -171,6 +171,15 @@ test("turning carrick.codeLens off removes every lens and changes nothing else",
 
 const crossService = (): CheckResult => fixture("lens/check-uses-cross-service.json");
 
+test("a callers lens hands the picker its own title too (carrick#5243)", () => {
+  const lenses = toCodeLenses(crossService(), { exists });
+  assert.equal(lenses.length, 3);
+  for (const lens of lenses) {
+    const list = lens.command?.arguments?.[0] as { title?: string };
+    assert.equal(list.title, lens.command?.title);
+  }
+});
+
 test("a function used from another service gets a lens counted from those callers only", () => {
   const lenses = toCodeLenses(crossService(), { exists });
   const byLine = new Map(lenses.map((lens) => [lens.range.start.line + 1, lens.command?.title]));

@@ -156,6 +156,7 @@ function usesLenses(
       : `${count(others.length, "caller")} in ${otherServices(others.map((c) => c.service))}`;
     const list: CounterpartList = {
       operation: fn.name,
+      title,
       sites: others.map((c) => site("caller", c.service, c.file, c.line)),
       boundary,
     };
@@ -169,8 +170,10 @@ function usesLenses(
     if (!type.line) continue;
     const others = (type.operations ?? []).filter((operation) => operation.service !== result.service);
     if (others.length === 0) continue;
+    const title = `${others.length === 1 ? "1 route or call" : `${others.length} routes or calls`} in ${otherServices(others.map((o) => o.service))}`;
     const list: CounterpartList = {
       operation: type.symbol,
+      title,
       sites: others.map((o) => site(o.kind, o.service, o.file, o.line)),
       boundary,
     };
@@ -180,7 +183,7 @@ function usesLenses(
       lens: {
         range: span(type.line),
         command: {
-          title: `${others.length === 1 ? "1 route or call" : `${others.length} routes or calls`} in ${otherServices(others.map((o) => o.service))}`,
+          title,
           command: SHOW_COUNTERPARTS,
           arguments: [list],
         },
