@@ -35,6 +35,7 @@ import {
   type LanguageClientOptions,
   type ServerOptions,
 } from "vscode-languageclient/node";
+import { noticeFor, remember, routeRows, suffixOf, type FileNotice } from "./notice";
 
 let client: LanguageClient | undefined;
 let status: vscode.StatusBarItem | undefined;
@@ -49,7 +50,7 @@ type BoundaryEntry = {
    * service (carrick#878): the server's own sentence. Absent from an older
    * server and from a check's notification, which keeps the last one.
    */
-  breakOnSave?: { file: string; state: string; line: string };
+  breakOnSave?: FileNotice;
 };
 
 /** The workspace's services at start-up (`carrick/workspace`): no lines yet. */
@@ -74,16 +75,31 @@ function short(commit: string | null): string {
 function takeCheck(entry: BoundaryEntry): void {
   const name = nameOf(entry);
   known.set(name, { ...entry, lines: entry.lines ?? [] });
-  if (entry.breakOnSave) lastSave = entry.breakOnSave.line;
+  if (entry.breakOnSave) takeNotice(entry.breakOnSave);
   lastChecked = name;
 }
 
 /**
- * The compiler engine's line for the last save the server asked it about
- * (carrick#878), from a service's boundary notice or, for a file the check
- * names no service for, from `carrick/breakOnSave`: never a service entry.
+ * What the compiler engine checked at the last save or open of each file
+ * (carrick#878, #5247), from a service's boundary notice or, for a file the
+ * check names no service for, from `carrick/breakOnSave`: never a service
+ * entry. The status bar shows the active editor's.
  */
-let lastSave: string | undefined;
+const notices = new Map<string, FileNotice>();
+/** The newest notice, shown while no text editor is active. */
+let latest: FileNotice | undefined;
+
+function takeNotice(notice: FileNotice): void {
+  remember(notices, notice);
+  latest = notice;
+}
+
+/** The notice of the file in the active editor. */
+function activeNotice(): FileNotice | undefined {
+  const document = vscode.window.activeTextEditor?.document;
+  if (!document) return latest;
+  return noticeFor(notices, vscode.workspace.asRelativePath(document.uri, false));
+}
 
 /**
  * The start-up list. It can land after a first check's notification, so a
@@ -166,26 +182,29 @@ function boundaryWanted(): boolean {
 
 function renderStatus(): void {
   if (!status) return;
-  // The last save's break check, one line, as the server worded it (carrick#878).
-  const saved = lastSave;
-  if (!boundaryWanted() || (known.size === 0 && !saved)) {
+  // The active file's break check, one line, as the server worded it (carrick#878).
+  const notice = activeNotice();
+  const saved = notice?.line;
+  // The break line follows its own switch: with the boundary off it still shows, alone.
+  const entries = boundaryWanted() ? [...known.values()] : [];
+  if (entries.length === 0 && !saved) {
     status.hide();
     return;
   }
-  const entries = [...known.values()];
+  let base: string;
   if (entries.length === 0) {
-    status.text = "$(link) Carrick";
+    base = "$(link) Carrick";
     status.tooltip = saved ?? "";
   } else if (entries.length === 1) {
     const only = entries[0]!;
     const commit = short(only.indexCommit);
-    status.text = `$(link) ${nameOf(only)}${commit ? ` ${commit}` : ""}`;
+    base = `$(link) ${nameOf(only)}${commit ? ` ${commit}` : ""}`;
     // The CLI's own sentences, as they arrived. Nothing is reworded here.
     status.tooltip = [...only.lines, ...(saved ? [saved] : [])].join("\n");
   } else {
     const commits = new Set(entries.map((entry) => entry.indexCommit));
     const shared = commits.size === 1 ? short(entries[0]!.indexCommit) : "";
-    status.text = `$(link) ${entries.length} services${shared ? ` ${shared}` : ""}`;
+    base = `$(link) ${entries.length} services${shared ? ` ${shared}` : ""}`;
     const own = [...(lastChecked ? (known.get(lastChecked)?.lines ?? []) : []), ...(saved ? [saved] : [])];
     const rows = entries.slice(0, TOOLTIP_SERVICES).map((entry) => {
       const commit = short(entry.indexCommit);
@@ -194,12 +213,24 @@ function renderStatus(): void {
     if (entries.length > TOOLTIP_SERVICES) rows.push(`and ${entries.length - TOOLTIP_SERVICES} more`);
     status.tooltip = [...own, ...(own.length ? [""] : []), ...rows].join("\n");
   }
+  // Icons and numbers only (carrick#5247); a break turns the item red.
+  status.text = `${base}${suffixOf(notice)}`;
+  status.backgroundColor = (notice?.breaks ?? 0) > 0 ? new vscode.ThemeColor("statusBarItem.errorBackground") : undefined;
+  status.command = "carrick.showLastCheck";
   status.show();
+}
+
+/** A click on the status item: the active file's routes, each checked or not and why. */
+async function showLastCheck(): Promise<void> {
+  const notice = activeNotice();
+  await vscode.window.showQuickPick(routeRows(notice, String(status?.tooltip ?? notice?.line ?? "")), {
+    title: notice?.file ?? "Carrick",
+  });
 }
 
 /** What the extension shows, for a test to read: null while the item is hidden. */
 export type ExtensionApi = {
-  status(): { text: string; tooltip: string } | null;
+  status(): { text: string; tooltip: string; command: string; error: boolean } | null;
 };
 
 export function activate(context: vscode.ExtensionContext): ExtensionApi {
@@ -212,6 +243,9 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi {
 
   context.subscriptions.push(
     vscode.commands.registerCommand("carrick.showCounterparts", showCounterparts),
+    vscode.commands.registerCommand("carrick.showLastCheck", showLastCheck),
+    // The file in the active editor changed: its own notice shows.
+    vscode.window.onDidChangeActiveTextEditor(() => renderStatus()),
   );
 
   const settings = vscode.workspace.getConfiguration("carrick");
@@ -249,8 +283,11 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi {
     });
     if (workspace) context.subscriptions.push(workspace);
     // A notice with no line clears it: the server sends one when `carrick.breakOnSave` is turned off.
-    const saved = client?.onNotification("carrick/breakOnSave", (notice: { line: string | null }) => {
-      lastSave = notice.line ?? undefined;
+    const saved = client?.onNotification("carrick/breakOnSave", (notice: FileNotice | { line: null }) => {
+      if (notice.line === null) {
+        notices.clear();
+        latest = undefined;
+      } else takeNotice(notice as FileNotice);
       renderStatus();
     });
     if (saved) context.subscriptions.push(saved);
@@ -270,8 +307,13 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi {
 
   return {
     status: () =>
-      status && (known.size > 0 || lastSave !== undefined) && boundaryWanted()
-        ? { text: status.text, tooltip: String(status.tooltip ?? "") }
+      status && ((known.size > 0 && boundaryWanted()) || activeNotice() !== undefined)
+        ? {
+            text: status.text,
+            tooltip: String(status.tooltip ?? ""),
+            command: typeof status.command === "string" ? status.command : String(status.command?.command ?? ""),
+            error: status.backgroundColor !== undefined,
+          }
         : null,
   };
 }

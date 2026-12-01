@@ -12,8 +12,8 @@ import type { ServiceState } from "./state.ts";
 type Fit = { strictNullChecks?: boolean; strictFunctionTypes?: boolean; exactOptionalPropertyTypes?: boolean };
 type Placed = {
   service?: string;
-  armed?: Array<{ file?: string }>;
-  unarmed?: Array<{ reason?: string; file?: string }>;
+  armed?: Array<{ file?: string; label?: string }>;
+  unarmed?: Array<{ reason?: string; file?: string; label?: string }>;
   /** Written with `options_differ`: both sides' values and the tsconfig the service's came from. */
   options?: { service?: Fit; judge?: Fit };
   tsconfig?: string;
@@ -91,13 +91,18 @@ export function fileCoverage(
   service: string,
   isFile: (file: string) => boolean,
   home?: string,
-): { checked: number; total: number; firstReason: string | null } | null {
+): { checked: number; total: number; firstReason: string | null; routes: Array<{ label: string; checked: boolean; why?: string }> } | null {
   const placed = readJson<Placed>(placedPath(root, service, home));
   if (placed === null) return null;
   const checked = (placed.armed ?? []).filter((row) => typeof row.file === "string" && isFile(row.file)).length;
   const rest = (placed.unarmed ?? []).filter((row) => typeof row.file === "string" && isFile(row.file));
   const first = rest[0]?.reason;
-  return { checked, total: checked + rest.length, firstReason: first === undefined ? null : reasonText(first, placed) };
+  const mine = (placed.armed ?? []).filter((row) => typeof row.file === "string" && isFile(row.file));
+  const routes = [
+    ...mine.map((row) => ({ label: row.label ?? "", checked: true })),
+    ...rest.map((row) => ({ label: row.label ?? "", checked: false, why: reasonText(row.reason ?? "unknown", placed) })),
+  ];
+  return { checked, total: checked + rest.length, firstReason: first === undefined ? null : reasonText(first, placed), routes };
 }
 
 /** More services than this with no typed route are one line with a count. */

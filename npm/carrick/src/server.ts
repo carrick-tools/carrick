@@ -397,24 +397,23 @@ function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RE
       // kept, never replaced (G12). The switch is read again after every wait (G13).
       const answer = await askHeld(root, [absFile], editorAsk(kind, started, process.env));
       if (!engineWanted()) return;
-      // An open only starts the engine; what was checked is said per save.
-      if (kind === "read") return;
       const state: BreakNotice["state"] = answer.other_build ? "other_build" : answer.state;
       log(`engine ${relative(absFile)} (${kind}) -> ${state}, ${answer.lines.length} line(s) in ${Date.now() - started}ms`);
-      const mismatches = takeEngineAnswer(path.resolve(absFile), answer);
+      // An open starts the engine and says where the file stands; it states no break rows (a save does).
+      const mismatches = kind === "read" ? 0 : takeEngineAnswer(path.resolve(absFile), answer);
       const told = { state, ...(answer.not_checked ? { not_checked: answer.not_checked } : {}) };
-      const first = breakNotice(root, absFile, service, told, undefined, mismatches);
-      publishBreakNotice(result, first);
+      const first = breakNotice(root, absFile, service, told, undefined, mismatches, kind);
+      if (first !== null) publishBreakNotice(result, first);
       // The count is read from the daemon's placed file, which it rewrites after the answer is sent: read it once
       // more a moment later, and say it again if it moved.
-      if (state === "ready") {
+      if (state === "ready" && kind === "edit") {
         setTimeout(() => {
           if (!engineWanted()) return;
-          const again = breakNotice(root, absFile, service, told, undefined, mismatches);
-          if (again.line !== first.line) publishBreakNotice(result, again);
+          const again = breakNotice(root, absFile, service, told, undefined, mismatches, kind);
+          if (again !== null && again.line !== first?.line) publishBreakNotice(result, again);
         }, RECOUNT_MS);
       }
-      if (answer.state === "cold" && retries > 0) setTimeout(() => askHeldEngine(absFile, "edit", retries - 1), COLD_RETRY_MS);
+      if (answer.state === "cold" && retries > 0) setTimeout(() => askHeldEngine(absFile, kind, retries - 1), COLD_RETRY_MS);
     })
     .catch((error) => log("engine ask error", String(error)));
 }
@@ -457,11 +456,12 @@ function takeEngineAnswer(absFile: string, answer: AskAnswer): number {
  * check would send them and an older extension ignores the new one.
  */
 function publishBreakNotice(result: CheckResult | null, notice: BreakNotice): void {
-  if (!surfaces.boundary) return;
+  // The break line follows its own switch (`engineWanted` reads `breakOnSave`), not the boundary's: with the
+  // boundary off it goes on the notification of its own.
   // A check that names no service: the extension files a boundary notice by
   // service, and one with none would show as a service of its own, so this
   // notice goes on a notification of its own. Silence never reads as checked.
-  if (!result?.service || result.error) {
+  if (!surfaces.boundary || !result?.service || result.error) {
     send({ method: "carrick/breakOnSave", params: notice });
     return;
   }
