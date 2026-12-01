@@ -25,10 +25,28 @@ function lines(count: number): string {
   return `${body.join("\n")}\n`;
 }
 
+/**
+ * The checked file as real code for the find-similar run: `slugify` on lines 12-29 and `titleCase` on 31-38, where
+ * check-new-functions-similar.json says they start, so the server can read where each one ends.
+ */
+function newFunctions(count: number): string {
+  const body = lines(count).split("\n");
+  body[11] = "export function slugify(input: string): string {";
+  for (let n = 13; n <= 27; n += 1) body[n - 1] = "  // step";
+  body[27] = "  return input;";
+  body[28] = "}";
+  body[29] = "";
+  body[30] = "export function titleCase(input: string): string {";
+  for (let n = 32; n <= 36; n += 1) body[n - 1] = "  // step";
+  body[36] = "  return input;";
+  body[37] = "}";
+  return body.join("\n");
+}
+
 const fixtures = path.join(repo, "npm", "carrick", "test", "fixtures");
 
 /** One launch of VS Code: a suite in `out/test/`, the check answer the fake CLI gives, and any more fake env. */
-type Run = { suite: string; fixture: string; env?: Record<string, string> };
+type Run = { suite: string; fixture: string; env?: Record<string, string>; /** The checked file's text, when a run needs real code in it. */ text?: string };
 
 const runs: Run[] = [
   { suite: "suite.js", fixture: "check-mismatch.json", env: { CARRICK_FAKE_REBASE: "1" } },
@@ -43,6 +61,7 @@ const runs: Run[] = [
     suite: "suite-similar.js",
     fixture: "check-mismatch.json",
     env: { CARRICK_FAKE_REBASE: "1", CARRICK_FAKE_PROBE_FIXTURE: path.join(fixtures, "check-new-functions-similar.json") },
+    text: newFunctions(130),
   },
   {
     suite: "suite-notice.js",
@@ -65,7 +84,7 @@ function makeWorkspace(run: Run): { root: string; file: string } {
     path.join(root, "user-service", "src", "text", "slug.ts"),
   ]) {
     fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, lines(130));
+    fs.writeFileSync(target, target === file && run.text !== undefined ? run.text : lines(130));
   }
   // The real CLI entry and server over the fake native binary.
   const wrapper = path.join(root, "carrick-wrapper.sh");
