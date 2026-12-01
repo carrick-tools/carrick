@@ -188,6 +188,50 @@ test("a pull request for diagnostics is answered from the same check", async (t)
   assert.equal(result.items.length, 3);
 });
 
+test("a client that declares publishDiagnostics gets no pull provider (one channel)", async (t) => {
+  const workspace = makeWorkspace();
+  const client = new LspClient({ env: fakeEnv() });
+  t.after(() => {
+    client.stop();
+    workspace.cleanup();
+  });
+
+  await client.initialize(workspace.root, "Visual Studio Code", undefined, {
+    textDocument: { publishDiagnostics: { relatedInformation: true } },
+  });
+  assert.equal("diagnosticProvider" in (client.initializeResult?.capabilities ?? {}), false);
+
+  // The handler stays: a client that asks anyway is still answered.
+  const id = client.request("textDocument/diagnostic", {
+    textDocument: { uri: `file://${workspace.file}` },
+  });
+  await client.waitFor(() => client.responses.has(id), "a pull response");
+  const result = client.responses.get(id) as { kind: string; items: unknown[] };
+  assert.equal(result.kind, "full");
+  assert.equal(result.items.length, 3);
+});
+
+test("a client that does not declare publishDiagnostics keeps the pull provider", async (t) => {
+  const workspace = makeWorkspace();
+  const client = new LspClient({ env: fakeEnv() });
+  t.after(() => {
+    client.stop();
+    workspace.cleanup();
+  });
+
+  await client.initialize(workspace.root, "Visual Studio Code", undefined, { textDocument: {} });
+  assert.deepEqual(client.initializeResult?.capabilities?.["diagnosticProvider"], {
+    identifier: "carrick",
+    interFileDependencies: true,
+    workspaceDiagnostics: false,
+  });
+  const id = client.request("textDocument/diagnostic", {
+    textDocument: { uri: `file://${workspace.file}` },
+  });
+  await client.waitFor(() => client.responses.has(id), "a pull response");
+  assert.equal((client.responses.get(id) as { kind: string }).kind, "full");
+});
+
 test("a CLI that fails publishes nothing and keeps the server alive", async (t) => {
   const workspace = makeWorkspace();
   const client = new LspClient({ env: fakeEnv({ CARRICK_FAKE_EXIT: "3" }) });
