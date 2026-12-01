@@ -60,6 +60,12 @@ export type CodeLens = {
 export type CounterpartList = {
   /** The row's own operation, e.g. `GET /api/users/:id`. */
   operation: string;
+  /**
+   * The clicked lens's own title, which the picker shows as its placeholder.
+   * Optional on the wire: a client reads it when present and keeps its own
+   * fallback when an older server sends none (carrick#5243).
+   */
+  title?: string;
   /** Absolute paths, already checked to exist, one per site. */
   sites: Array<{
     role: string;
@@ -222,8 +228,10 @@ export function toCodeLenses(
     // has to stay countable when candidates gain one of their own.
     if (mismatch) clauses.push("1 mismatch");
 
+    const title = clauses.join(", ");
     const payload: CounterpartList = {
       operation: operationOf(item),
+      title,
       sites: counterparts.map((counterpart) => ({
         role: counterpart.role,
         service: counterpart.service ?? null,
@@ -235,7 +243,7 @@ export function toCodeLenses(
     lenses.push({
       range: lineSpan(options.file ?? "", item.line, item.col, options.file ? options.lineText : undefined),
       command: {
-        title: clauses.join(", "),
+        title,
         command: SHOW_COUNTERPARTS,
         arguments: [payload],
       },

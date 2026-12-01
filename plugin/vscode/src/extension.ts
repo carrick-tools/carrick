@@ -127,6 +127,8 @@ type CounterpartSite = {
 
 type CounterpartList = {
   operation: string;
+  /** The clicked lens's title; absent from an older server. */
+  title?: string;
   sites: CounterpartSite[];
   boundary: string[];
 };
@@ -136,9 +138,8 @@ type CounterpartList = {
  *
  * A site the server could not point at on this disk is shown and not opened:
  * saying "order-service, not on this machine" is the true answer, and a guessed
- * path would be a worse one. The boundary rides along as the placeholder,
- * because `vscode-languageclient` drops a command tooltip and this is the only
- * place a lens can carry it.
+ * path would be a worse one. The placeholder is the lens's own title; the
+ * boundary stays in the status bar tooltip.
  */
 async function showCounterparts(list: CounterpartList): Promise<void> {
   const items = list.sites.map((site) => ({
@@ -148,7 +149,7 @@ async function showCounterparts(list: CounterpartList): Promise<void> {
   }));
   const picked = await vscode.window.showQuickPick(items, {
     title: list.operation,
-    placeHolder: list.boundary[0] ?? "The other side of this operation",
+    placeHolder: list.title ?? "The other side of this operation",
   });
   const site = picked?.site;
   if (!site?.path) return;

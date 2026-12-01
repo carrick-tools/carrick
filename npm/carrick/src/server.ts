@@ -29,6 +29,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { breakDiagnostics, breakNotice, editorAsk, type BreakNotice } from "./break-on-save.ts";
 import { check, status } from "./cli.ts";
+import { inSpellingOf } from "./fs-util.ts";
 import { askHeld, ensureHeld, type AskAnswer } from "./held/client.ts";
 import { resolveChannel, type ChannelChoice } from "./channel.ts";
 import type { CheckResult } from "./contract.ts";
@@ -298,7 +299,21 @@ async function resultFor(absFile: string): Promise<CheckResult | null> {
   return outcome.result;
 }
 
+/**
+ * Whether a file is one this workspace's index could speak for. A file outside
+ * the root (the editor's own `lib.es5.d.ts`, followed from a symbol) or under
+ * `node_modules` is nobody's code here, and the "not under any repo" advice
+ * would land on it as a row in Problems (carrick#5243). Compared in the root's
+ * own spelling, so a symlinked or differently-cased root still matches.
+ */
+function inWorkspaceCode(absFile: string): boolean {
+  const within = path.relative(path.resolve(root), inSpellingOf(absFile, root));
+  if (within === ".." || within.startsWith(`..${path.sep}`) || path.isAbsolute(within)) return false;
+  return !within.split(path.sep).includes("node_modules");
+}
+
 async function checkAndPublish(absFile: string): Promise<void> {
+  if (!inWorkspaceCode(absFile)) return;
   const relFile = relative(absFile);
   const started = Date.now();
   const result = await resultFor(absFile);

@@ -139,6 +139,16 @@ test("one lens per row, and the command carries the sites and the boundary", () 
   assert.match(list.boundary[0] ?? "", /A local index holds what the deterministic passes state/);
 });
 
+test("every lens hands the picker its own title, for the placeholder (carrick#5243)", () => {
+  const lenses = toCodeLenses(fixture("check-mismatch.json"), { exists });
+  assert.ok(lenses.length > 0);
+  for (const lens of lenses) {
+    const list = lens.command?.arguments?.[0] as { title?: string };
+    assert.ok(lens.command?.title);
+    assert.equal(list.title, lens.command?.title);
+  }
+});
+
 test("turning carrick.codeLens off removes every lens and changes nothing else", () => {
   const result = fixture("check-mismatch.json");
   assert.ok(toCodeLenses(result, { exists }).length > 0);
