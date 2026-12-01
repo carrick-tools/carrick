@@ -17,7 +17,7 @@
 
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Counterpart } from "./contract.ts";
+import { operationLabel, type Counterpart } from "./contract.ts";
 import {
   counterpartPhrase,
   lineSpan,
@@ -129,7 +129,7 @@ export function breakDiagnostics(lines: readonly HeldLine[], options: BreakOptio
     for (const item of result.items ?? []) {
       const consumerSide = item.kind === "call";
       const own = mine.filter(
-        (line) => line.label === [item.method, item.path].filter(Boolean).join(" ") + (item.dispatch_label ?? "") && (consumerSide ? line.call_line === item.line : line.side !== "consumer"),
+        (line) => line.label === operationLabel(item) && (consumerSide ? line.call_line === item.line : line.side !== "consumer"),
       );
       const relatedOf = (line: HeldLine): NonNullable<Diagnostic["relatedInformation"]> =>
         line.places.flatMap((place) => {

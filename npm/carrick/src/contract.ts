@@ -837,6 +837,15 @@ export function parseStatusResult(stdout: string): StatusResult | null {
   return result;
 }
 
+/**
+ * The operation a row is about, with the dispatch case when one names it:
+ * `POST /types/check {action=get}`. One spelling for the hook's renderer, the
+ * editor's rows and the match against the engine's lines.
+ */
+export function operationLabel(item: Pick<CheckItem, "method" | "path" | "dispatch_label">): string {
+  return [item.method, item.path].filter(Boolean).join(" ") + (item.dispatch_label ?? "");
+}
+
 /** True when the row is the model's reading alone (R1). */
 export function isCandidate(item: CheckItem): boolean {
   return item.source === "candidate";

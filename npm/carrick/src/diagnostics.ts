@@ -49,6 +49,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   isCandidate,
+  operationLabel,
   type CheckItem,
   type CheckResult,
   type Counterpart,
@@ -210,7 +211,7 @@ function counterpartWhere(counterpart: Counterpart): string {
 }
 
 export function messageOf(item: CheckItem): string {
-  const operation = [item.method, item.path].filter(Boolean).join(" ");
+  const operation = operationLabel(item);
   const verdict = item.verdict;
   // The two shapes the compiler compared, when the payload holds them: a
   // reader learns what the other side declares without opening it
@@ -222,17 +223,24 @@ export function messageOf(item: CheckItem): string {
     if (verdict?.detail) parts.push(verdict.detail);
     return [...parts, ...messageTail(item)].join("\n");
   }
+  // With the compiler's detail the sentence is the detail, as in the typed
+  // branch, and the result word stays in `code` (carrick#5248). Without one,
+  // the result is shown as words, not as the raw code.
+  if (verdict?.detail) {
+    return [`${operation ? `${operation}: ` : ""}${verdict.detail}`, ...messageTail(item)].join("\n");
+  }
   // `result` is null wherever the state is the whole statement, and a result
   // whose state is not `resolved` has no compiler verdict behind it.
+  const resultWords = verdict?.result?.replaceAll("_", " ");
   const verdictWords = verdict
-    ? verdict.result == null
+    ? resultWords == null
       ? stateWord(verdict.state)
       : verdict.state === "resolved"
-        ? verdict.result
-        : `${verdict.result} (${stateWord(verdict.state)})`
+        ? resultWords
+        : `${resultWords} (${stateWord(verdict.state)})`
     : "";
   const head = [operation, verdictWords].filter(Boolean).join(" ");
-  const parts: string[] = [verdict?.detail ? `${head}: ${verdict.detail}` : head];
+  const parts: string[] = [head];
   return [...parts, ...messageTail(item)].join("\n");
 }
 
