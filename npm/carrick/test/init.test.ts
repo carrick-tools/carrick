@@ -486,12 +486,12 @@ test("the hook entries land beside everything else the settings file holds", () 
   assert.equal(written.hooks.SessionStart[1].hooks[0].command, `${CLAUDE_LAUNCHER_CALL} hook session-start`);
   assert.equal(written.hooks.PostToolUse[0].hooks[0].command, `${CLAUDE_LAUNCHER_CALL} hook post-edit`);
   // The Read hook (carrick#2069) is its own group beside the Edit one.
-  assert.equal(written.hooks.PostToolUse[0].matcher, "Write|Edit|MultiEdit");
-  assert.equal(written.hooks.PostToolUse[1].matcher, "Read");
+  assert.equal(written.hooks.PostToolUse[0].matcher, "Write|Edit|MultiEdit|write|edit|apply_patch");
+  assert.equal(written.hooks.PostToolUse[1].matcher, "Read|read");
   assert.equal(written.hooks.PostToolUse[1].hooks[0].command, `${CLAUDE_LAUNCHER_CALL} hook post-read`);
   assert.equal(written.hooks.PostToolUse[1].hooks[0].timeout, 5);
   // The same answer for a file a shell command reads.
-  assert.equal(written.hooks.PostToolUse[2].matcher, "Bash");
+  assert.equal(written.hooks.PostToolUse[2].matcher, "Bash|exec");
   assert.equal(written.hooks.PostToolUse[2].hooks[0].command, `${CLAUDE_LAUNCHER_CALL} hook post-bash`);
   // The end-of-task delivery of the background re-checks (carrick#3198), which
   // never waits. Installed beside the other two rather than by anything the

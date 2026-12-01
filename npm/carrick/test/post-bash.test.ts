@@ -157,7 +157,7 @@ test("bashTargets reads the shapes the agents use and skips writes", (t) => {
 });
 
 test("carrickHooks registers one Bash entry and self-update adds it to an existing install", (t) => {
-  const bash = carrickHooks().PostToolUse!.filter((group) => group.matcher === "Bash");
+  const bash = carrickHooks().PostToolUse!.filter((group) => group.matcher === "Bash|exec");
   assert.equal(bash.length, 1);
   assert.match(bash[0]!.hooks[0]!.command, /carrick-hook\.sh" hook post-bash$/);
 
@@ -176,7 +176,7 @@ test("carrickHooks registers one Bash entry and self-update adds it to an existi
 });
 
 test("the search entry carries Grep, Glob and MCP calls, and self-update adds it to an existing install", (t) => {
-  const search = carrickHooks().PostToolUse!.filter((group) => group.matcher === "Grep|Glob|mcp__.*");
+  const search = carrickHooks().PostToolUse!.filter((group) => group.matcher === "Grep|Glob|grep|glob|mcp__.*");
   assert.equal(search.length, 1);
   assert.match(search[0]!.hooks[0]!.command, /carrick-hook\.sh" hook post-search$/);
 
@@ -184,7 +184,7 @@ test("the search entry carries Grep, Glob and MCP calls, and self-update adds it
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
   fs.mkdirSync(path.join(base, ".claude"), { recursive: true });
   const without = carrickHooks();
-  without.PostToolUse = without.PostToolUse!.filter((group) => group.matcher !== "Grep|Glob|mcp__.*");
+  without.PostToolUse = without.PostToolUse!.filter((group) => group.matcher !== "Grep|Glob|grep|glob|mcp__.*");
   const target = path.join(base, ".claude", "settings.local.json");
   fs.writeFileSync(target, JSON.stringify({ hooks: without }, null, 2));
   assert.ok(updateHooks(base, base, "9.9.9").length > 0);

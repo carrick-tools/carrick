@@ -28,6 +28,7 @@ import { MAX_FACT_FILE_BYTES } from "../facts/files.ts";
 import type { FactEdit } from "../facts/lines.ts";
 import { addedFromPayload } from "./added.ts";
 import { markInvoker } from "./invoker.ts";
+import { isWriteTool } from "./tool-names.ts";
 import { deliverLateFirst, emitPostToolUse } from "./late.ts";
 import { editFlow } from "./edit-flow.ts";
 import { sessionKey } from "./session-key.ts";
@@ -197,7 +198,7 @@ async function changesFromPayload(payload: Payload, edited: string[], cwd: strin
   // when it created the file; over an existing file it says nothing, even
   // though its result carries hunks too.
   const kind = payload.tool_response?.type;
-  if (payload.tool_name === "Write" || kind === "create" || kind === "update") {
+  if (isWriteTool(payload.tool_name) || kind === "create" || kind === "update") {
     if (kind === "create" && (await untracked(edited[0]!))) return new Map([[edited[0]!, { whole: true }]]);
     // Over an existing file the call's own hunks are not read (a `Write` says
     // little of what it changed): the file's diff against HEAD is.

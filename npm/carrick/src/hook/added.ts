@@ -6,6 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { textAtCommit, untrackedFile } from "../facts/diff.ts";
+import { isWriteTool } from "./tool-names.ts";
 
 /**
  * What the edit added, from the hook input. `whole`: the file was created by
@@ -85,7 +86,7 @@ export async function addedFromPayload(payload: EditPayload, edited: string[], c
   const original = payload.tool_response?.originalFile;
   if (kind === "create") {
     out.set(file, { whole: true });
-  } else if (payload.tool_name === "Write" || kind === "update") {
+  } else if (isWriteTool(payload.tool_name) || kind === "update") {
     if (typeof original === "string") {
       try {
         const { regionsBetween } = await import("../held/place.ts");

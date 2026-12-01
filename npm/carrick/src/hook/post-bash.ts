@@ -65,7 +65,8 @@ async function main(timing: Timing): Promise<void> {
   }
   const command = payload.tool_input?.command;
   if (!command || !(MENTIONS_FACT_SOURCE.test(command) || SEARCH_WORD.test(command))) return lateOnly(sessionKey(payload));
-  const cwd = payload.cwd ?? process.cwd();
+  // Devin sends no `cwd`; it sets CLAUDE_PROJECT_DIR for the hook.
+  const cwd = payload.cwd ?? process.env["CLAUDE_PROJECT_DIR"] ?? process.cwd();
   const { reads, writes, factWrites } = bashTargets(command, path.resolve(cwd), { durationMs: payload.duration_ms });
   const candidates = writes.length + factWrites.length > 0 && !movesTreeInBulk(command, path.resolve(cwd)) ? [...writes, ...factWrites] : [];
   // A search for a function's name: the index sites its output did not print.

@@ -354,7 +354,7 @@ test("a settings file holding last version's entries is a finding, not a pass", 
   const oldMatcher = workspace({ ".claude/settings.json": settings("Write|Edit") });
   const matcherLines = checkHooks(oldMatcher, onPath);
   assert.equal(findingCount(matcherLines), 1);
-  assert.match(matcherLines[0]!.text, /PostToolUse .+ \(matcher Write\|Edit\|MultiEdit\)/);
+  assert.match(matcherLines[0]!.text, /PostToolUse .+ \(matcher Write\|Edit\|MultiEdit\|write\|edit\|apply_patch\)/);
 
   for (const root of [noSessionStart, oldMatcher]) fs.rmSync(root, { recursive: true, force: true });
 });
