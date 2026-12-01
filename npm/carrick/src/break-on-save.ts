@@ -230,7 +230,10 @@ export type BreakNotice = {
 // Every sentence this notice opens with, in one place so the wording can be replaced in one edit.
 const NOTICE_HEAD = {
   saved: (rel: string): string => `Break check at the last save of ${rel}:`,
-  opened: (rel: string): string => `Break check ${rel}:`,
+  opened: (rel: string): string => `Break check for ${rel}:`,
+  /** An open has checked nothing yet: its count is what a save will check. */
+  counts: (kind: "read" | "edit", checked: number, total: number): string =>
+    kind === "read" ? `${checked} of ${total} routes will be checked on save.` : `${checked} of ${total} routes checked.`,
 };
 
 /**
@@ -265,7 +268,7 @@ export function breakNotice(
     const rest = counted.total - counted.checked;
     // The singular takes a colon: one doctor phrase ("that would not fail the check on a deliberately wrong value") is no clause after a comma.
     const more = rest === 0 || counted.firstReason === null ? "" : rest === 1 ? ` 1 route not checked: ${counted.firstReason}.` : ` ${rest} routes not checked, the first ${counted.firstReason}.`;
-    return notice(`${lead}${counted.checked} of ${counted.total} routes checked.${more}`, {
+    return notice(`${lead}${NOTICE_HEAD.counts(kind, counted.checked, counted.total)}${more}`, {
       breaks: mismatches,
       checked: counted.checked,
       total: counted.total,

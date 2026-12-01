@@ -25,6 +25,11 @@ export function remember(notices: Map<string, FileNotice>, notice: FileNotice): 
   while (notices.size > MAX_NOTICE_FILES) notices.delete(notices.keys().next().value as string);
 }
 
+/** Forgets one file's notice (the server took it back). */
+export function forget(notices: Map<string, FileNotice>, file: string): void {
+  notices.delete(slashed(file));
+}
+
 /** The notice for the file at `relative` (its path under the workspace folder), if the server has spoken about it. */
 export function noticeFor(notices: ReadonlyMap<string, FileNotice>, relative: string): FileNotice | undefined {
   const wanted = slashed(relative);

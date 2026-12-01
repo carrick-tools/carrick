@@ -35,7 +35,7 @@ import {
   type LanguageClientOptions,
   type ServerOptions,
 } from "vscode-languageclient/node";
-import { noticeFor, remember, routeRows, suffixOf, type FileNotice } from "./notice";
+import { forget, noticeFor, remember, routeRows, suffixOf, type FileNotice } from "./notice";
 
 let client: LanguageClient | undefined;
 let status: vscode.StatusBarItem | undefined;
@@ -282,9 +282,13 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi {
       renderStatus();
     });
     if (workspace) context.subscriptions.push(workspace);
-    // A notice with no line clears it: the server sends one when `carrick.breakOnSave` is turned off.
-    const saved = client?.onNotification("carrick/breakOnSave", (notice: FileNotice | { line: null }) => {
-      if (notice.line === null) {
+    // A notice with no line clears: one file's when it names the file (its break is fixed and nothing is left to
+    // say), every file's when it names none (the server sends that when `carrick.breakOnSave` is turned off).
+    const saved = client?.onNotification("carrick/breakOnSave", (notice: FileNotice | { file?: string; line: null }) => {
+      if (notice.line === null && typeof notice.file === "string") {
+        forget(notices, notice.file);
+        if (latest?.file === notice.file) latest = undefined;
+      } else if (notice.line === null) {
         notices.clear();
         latest = undefined;
       } else takeNotice(notice as FileNotice);

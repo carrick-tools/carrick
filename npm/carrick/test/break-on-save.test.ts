@@ -174,7 +174,7 @@ test("an open's sentence names the file without the 'at the last save of' clause
   const { root, home } = tree(t);
   writePlaced(root, home, 2, []);
   const opened = breakNotice(root, path.join(root, "orders/src/routes.ts"), "orders", { state: "ready" }, home, 0, "read")!;
-  assert.equal(opened.line, "Break check orders/src/routes.ts: 2 of 2 routes checked.");
+  assert.equal(opened.line, "Break check for orders/src/routes.ts: 2 of 2 routes will be checked on save.");
   assert.doesNotMatch(opened.line, /last save/);
 });
 

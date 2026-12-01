@@ -213,7 +213,7 @@ test("an open publishes a notice: the file's counts, no break, and no 'last save
   client.open(workspace.file);
   await client.waitFor(() => sentNotices(client).length >= 1, "the open's notice");
   const [notice] = sentNotices(client);
-  assert.equal(notice!.line, "Break check user-service/src/routes/users.ts: 1 of 2 routes checked. 1 route not checked: with no stored send position.");
+  assert.equal(notice!.line, "Break check for user-service/src/routes/users.ts: 1 of 2 routes will be checked on save. 1 route not checked: with no stored send position.");
   assert.deepEqual([notice!.breaks, notice!.checked, notice!.total], [0, 1, 2]);
   assert.deepEqual(daemon.requests.map((r) => r.kind), ["read"], "no save was made");
 });
@@ -232,6 +232,50 @@ test("a file with calls and no routes gets no notice on open or on save", async 
   await client.waitFor(() => daemon.requests.length >= 2, "both asks");
   await client.settle(1_500);
   assert.deepEqual(sentNotices(client), []);
+});
+
+test("a notice that has nothing left to say is taken back for its file, not left standing", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv(ON);
+  const other = path.join(workspace.service, "src", "routes", "orders.ts");
+  fs.writeFileSync(other, "export const orders = 1;\n");
+  // The saved file has no route of its own: its first save breaks a route in another file, its second fixes it.
+  const daemon = await standIn(t, workspace.root, env, [
+    { state: "ready", lines: [routeLine(workspace.file, workspace.root)], ms: 90 },
+    { state: "ready", lines: [], ms: 80 },
+  ]);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(other);
+  save(client, other);
+  await client.waitFor(() => sentNotices(client).some((n) => n.breaks === 1), "the break's notice");
+  const told = sentNotices(client).find((n) => n.breaks === 1)!;
+  save(client, other);
+  const cleared = (): unknown[] => client.notifications.filter((n) => n.method === "carrick/breakOnSave" && (n.params as { line?: unknown }).line === null).map((n) => n.params);
+  await client.waitFor(() => cleared().length >= 1, "the notice taken back");
+  assert.deepEqual(cleared(), [{ file: told.file, line: null }], "once, naming the file");
+});
+
+test("reopening a file keeps the count of the breaks its last save left in Problems", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv(ON);
+  const daemon = await standIn(t, workspace.root, env, [{ state: "ready", lines: [routeLine(workspace.file, workspace.root)], ms: 90 }]);
+  placeRoutes(workspace.root, daemon.home, 1);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  save(client, workspace.file);
+  await client.waitFor(() => sentNotices(client).some((n) => n.breaks === 1), "the save's notice");
+  const before = sentNotices(client).length;
+  client.open(workspace.file);
+  await client.waitFor(() => sentNotices(client).length > before, "the reopen's notice");
+  const reopened = sentNotices(client).at(-1)!;
+  assert.equal(reopened.breaks, 1, "the break is still in Problems");
+  assert.match(reopened.line, /^Break check for /);
 });
 
 test("with the boundary switched off the break notice still comes, on its own notification", async (t) => {

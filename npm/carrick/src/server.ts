@@ -400,10 +400,13 @@ function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RE
       const state: BreakNotice["state"] = answer.other_build ? "other_build" : answer.state;
       log(`engine ${relative(absFile)} (${kind}) -> ${state}, ${answer.lines.length} line(s) in ${Date.now() - started}ms`);
       // An open starts the engine and says where the file stands; it states no break rows (a save does).
-      const mismatches = kind === "read" ? 0 : takeEngineAnswer(path.resolve(absFile), answer);
+      // An open keeps the count of the breaks its last save left in Problems, so reopening a file does not hide them.
+      const mismatches = kind === "read" ? heldBreaks(path.resolve(absFile)) : takeEngineAnswer(path.resolve(absFile), answer);
       const told = { state, ...(answer.not_checked ? { not_checked: answer.not_checked } : {}) };
       const first = breakNotice(root, absFile, service, told, undefined, mismatches, kind);
       if (first !== null) publishBreakNotice(result, first);
+      // Nothing to say now: a notice said earlier for this file (a break since fixed) is taken back, not left standing.
+      else clearBreakNotice(absFile);
       // The count is read from the daemon's placed file, which it rewrites after the answer is sent: read it once
       // more a moment later, and say it again if it moved.
       if (state === "ready" && kind === "edit") {
@@ -426,6 +429,23 @@ function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RE
  * no row outlives an engine that is gone, and the notice says why. Returns how
  * many breaks this answer shows.
  */
+/** The breaks the last save of `absFile` left in Problems: the rows of the services that answered it. */
+function heldBreaks(absFile: string): number {
+  const key = engineOfFile.get(absFile);
+  const rows = key === undefined ? undefined : engineRows.get(key);
+  return rows === undefined ? 0 : [...rows.values()].reduce((n, list) => n + list.length, 0);
+}
+
+/** Files a break notice was sent for and not taken back. */
+const noticed = new Set<string>();
+
+/** Takes back the notice of one file: `line: null` with the file named (without a file it clears every notice). */
+function clearBreakNotice(absFile: string): void {
+  const file = path.relative(root, absFile);
+  if (!noticed.delete(file)) return;
+  send({ method: "carrick/breakOnSave", params: { file, line: null } });
+}
+
 function takeEngineAnswer(absFile: string, answer: AskAnswer): number {
   const before = engineOfFile.get(absFile);
   if (answer.state === "ready" || answer.state === "none") {
@@ -456,6 +476,7 @@ function takeEngineAnswer(absFile: string, answer: AskAnswer): number {
  * check would send them and an older extension ignores the new one.
  */
 function publishBreakNotice(result: CheckResult | null, notice: BreakNotice): void {
+  noticed.add(notice.file);
   // The break line follows its own switch (`engineWanted` reads `breakOnSave`), not the boundary's: with the
   // boundary off it goes on the notification of its own.
   // A check that names no service: the extension files a boundary notice by
