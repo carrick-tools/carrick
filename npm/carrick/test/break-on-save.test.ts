@@ -63,6 +63,27 @@ test("a break is one Error on the route's line, naming the consumer, with the co
   ]);
 });
 
+// carrick#5284 C8b: a route's request line and its response line are two items on the route's line; each line attaches to
+// the item of its own direction, so each break names only its own callers.
+test("a request line and a response line of one route attach to their own items", (t) => {
+  const { root } = tree(t);
+  fs.writeFileSync(path.join(root, "web/src/form.ts"), "export const form = 1;\n");
+  const request = line(root, {
+    direction: "request",
+    message: "Property 'm' is missing in type 'O2_0' but required in type '{ m: string; }'.",
+    expected: "{ a: string; }",
+    places: [{ service: "form", file: "src/form.ts", line: 3 }],
+    named_files: [path.join(root, "web/src/form.ts")],
+  });
+  const rows = breakDiagnostics([line(root), request], { root }).get(path.join(root, "orders/src/routes.ts")) ?? [];
+  assert.equal(rows.length, 2, "one diagnostic per direction");
+  const byText = (re: RegExp): Diagnostic => rows.find((r) => re.test(r.message))!;
+  const bodyRow = byText(/'m' is missing\. The caller sends/);
+  const replyRow = byText(/the caller expects '\{ total: number \}'/);
+  assert.deepEqual(bodyRow.relatedInformation?.map((r) => r.message), ["consumer in form"], "the request item names only its own callers");
+  assert.deepEqual(replyRow.relatedInformation?.map((r) => r.message), ["consumer in web"], "the response item names only its own callers");
+});
+
 test("a consumer-side line lands on its call line and names the producer", (t) => {
   const { root } = tree(t);
   const consumer = line(root, {

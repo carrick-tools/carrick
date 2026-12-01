@@ -836,3 +836,127 @@ test("carrick#4721: a socket emit whose stated type differs on one property is a
   assert.deepEqual(answer.lines[0]!.narrowed, ["id"]);
   assert.deepEqual((await r.edit(BP.notify, original, true)).lines, [], "the revert");
 });
+
+// carrick#5284: the request form on the real compiler. A route reads its body through a zod schema; each caller's sent
+// type is held fixed and must be accepted by what the route reads from the schema. The schema library is the compiler
+// engine's own dependency (zod 3), copied into the fixture's `node_modules` before the engine starts.
+const REQ = "src/request-schemas.ts";
+const REQ_SOURCE = fs.readFileSync(path.join(testDir, "fixtures", "held", "request-schemas.ts"), "utf8");
+const SCHEMA = "z.object({ a: z.string(), n: z.number().optional() })";
+const CALLER = "{ a: string; n?: number; }";
+const reqGroup = (type: string, unwidened: string | null = null): Record<string, unknown> => ({
+  type, symbol: null, home: null, places: [{ service: "web", repo: "shop", file: "web/items.ts", line: 4, loc: "web/items.ts:4" }], total: 1, shown: 0, lead: null, more: null, tail: null, shortened: false, unwidened, unwidened_unread: false,
+});
+const reqRows =
+  (groups: Array<Record<string, unknown>>) =>
+  (text: (rel: string) => string): ContractRow[] => {
+    const source = text(REQ);
+    const base = { side: "producer", protocol: "http", service: "orders-api", repo: "shop", file: REQ, name: null, site: null, locator: "registration", untyped: [], total: 1 };
+    return [
+      { ...base, label: "POST /items", direction: "request", line: lineAt(source, 'app.post("/items"'), groups, values: [{ file: REQ, span: spanOf(source, "createBody", 1) }] },
+      { ...base, label: "POST /notes", direction: "request", line: lineAt(source, 'app.post("/notes"'), groups: [reqGroup("{ text: string; }")], values: [{ file: REQ, span: spanOf(source, "body", source.indexOf("const body")) }] },
+      { ...base, label: "POST /items", direction: "response", line: lineAt(source, 'app.post("/items"'), groups: [{ ...reqGroup("{ ok: boolean }"), shown: 1, lead: "", more: "", tail: "" }], values: [{ file: REQ, span: spanOf(source, "{ ok: true }") }] },
+    ] as unknown as ContractRow[];
+  };
+const withZod = (root: string): void => {
+  fs.cpSync(path.join(SIDECAR, "node_modules", "zod"), path.join(root, "node_modules", "zod"), { recursive: true, dereference: true });
+};
+const reqRig = (t: Parameters<typeof rig>[0], groups: Array<Record<string, unknown>> = [reqGroup(CALLER)]): Promise<Rig> =>
+  rig(t, reqRows(groups), withZod, undefined, undefined, { [REQ]: REQ_SOURCE });
+const withSchema = (text: string, schema: string): string => text.replace(SCHEMA, schema);
+
+test("carrick#5284: a route's body schema arms its callers' request check; the placed file marks it; a binding name is not wrapped", { timeout: 300_000 }, async (t) => {
+  const r = await reqRig(t);
+  const placed = r.placed() as Placed & { armed: Array<{ direction?: string }>; unarmed: Array<{ direction?: string }> };
+  // (a) the schema route arms, as a request; (g) the binding-name row says why, and its neighbour in the same file still arms.
+  assert.deepEqual(placed.armed.map((a) => `${a.label}:${a.direction ?? "response"}`).sort(), ["POST /items:request", "POST /items:response"]);
+  assert.deepEqual(placed.unarmed.map((u) => `${u.label}:${u.direction}:${u.reason}`), ["POST /notes:request:value_not_an_expression"]);
+  // (h) the response row of the same route keeps its key and its entry, and a reply edit gives today's line.
+  const response = placed.armed.find((a) => a.direction === undefined)!;
+  assert.deepEqual(Object.keys(response).sort(), ["file", "group", "label", "position", "protocol"]);
+  const original = r.text(REQ);
+  const answer = await r.edit(REQ, original.replace("{ ok: true }", "{ ok: 1 }"));
+  assert.equal(answer.lines.length, 1, JSON.stringify(answer.lines));
+  const line = answer.lines[0]!;
+  assert.deepEqual(Object.keys(line).filter((k) => ["direction", "side", "reads", "narrowed", "cause"].includes(k)), [], "no request-side field on a response line");
+  assert.equal(line.label, "POST /items");
+  assert.equal(line.expected, "{ ok: boolean }");
+  assert.match(line.row_key, /^contract::shop::src\/request-schemas\.ts::producer::POST \/items::0$/, "the response key is today's");
+  assert.equal(line.line, lineAt(original.replace("{ ok: true }", "{ ok: 1 }"), "{ ok: 1 }"));
+  assert.deepEqual((await r.edit(REQ, original)).lines, []);
+});
+
+test("carrick#5284: a field the route starts requiring is one line in the caller's voice; harmless schema edits are none", { timeout: 300_000 }, async (t) => {
+  const r = await reqRig(t);
+  const original = r.text(REQ);
+  // (b) a required field the callers do not send.
+  const broken = await r.edit(REQ, withSchema(original, "z.object({ a: z.string(), n: z.number().optional(), m: z.string() })"));
+  assert.equal(broken.lines.length, 1, JSON.stringify(broken.lines));
+  const line = broken.lines[0]!;
+  assert.equal(line.direction, "request");
+  assert.equal(line.label, "POST /items");
+  assert.equal(line.expected, CALLER);
+  const said = heldDetail(line);
+  assert.ok(said !== null && said.startsWith("'m' is missing. The caller sends "), String(said));
+  assert.match(said!, /; this code expects /);
+  assert.ok(!MACHINERY.test(said!), said!);
+  assert.equal("cause" in line, false);
+  assert.deepEqual((await r.edit(REQ, original)).lines, [], "reverted");
+  // (c) edits the callers do not feel.
+  const harmless = [
+    "z.object({ a: z.string(), n: z.number().optional(), m: z.string().optional() })",
+    'z.object({ a: z.string(), n: z.number().optional(), m: z.string().default("x") })',
+    "z.object({ n: z.number().optional(), a: z.string() })",
+    "z.object({ a: z.string().refine(() => true), n: z.number().optional() })",
+    `${SCHEMA}.partial()`,
+  ];
+  for (const schema of harmless) {
+    assert.deepEqual((await r.edit(REQ, withSchema(original, schema))).lines, [], schema);
+    assert.deepEqual((await r.edit(REQ, original)).lines, [], `${schema}: reverted`);
+  }
+  assert.deepEqual((await r.edit(REQ, `// a note above the schema\n${original}`)).lines, [], "a comment");
+});
+
+test("carrick#5284: an empty schema and a schema sharing no name with the caller state nothing", { timeout: 300_000 }, async (t) => {
+  const r = await reqRig(t);
+  const original = r.text(REQ);
+  // (d) removing every field: the route reads `{}`, never `Record<string, never>` (NoKeys).
+  assert.deepEqual((await r.edit(REQ, withSchema(original, "z.object({})"))).lines, [], "an empty object reads {}");
+  assert.deepEqual((await r.edit(REQ, original)).lines, []);
+  // The only field renamed to an optional one: a stripping schema ignores names it does not read (NotWeakR).
+  assert.deepEqual((await r.edit(REQ, withSchema(original, "z.object({ c: z.string().optional() })"))).lines, [], "a renamed optional field is not a break");
+  assert.deepEqual((await r.edit(REQ, original)).lines, []);
+});
+
+test("carrick#5284: the stated type is the caller's unwidened one", { timeout: 300_000 }, async (t) => {
+  const narrowed = withSchema(REQ_SOURCE, "z.object({ a: z.enum([\"x\", \"y\"]), n: z.number().optional() })");
+  // (e) the caller writes the literal "x": its unwidened type is accepted.
+  const unwidened = await reqRig(t, [reqGroup(CALLER, '{ a: "x"; n?: number; }')]);
+  assert.deepEqual((await unwidened.edit(REQ, narrowed)).lines, []);
+  // With no unwidened type, the printed `string` is stated, and a narrowing is a line.
+  const printed = await reqRig(t);
+  const answer = await printed.edit(REQ, narrowed);
+  assert.equal(answer.lines.length, 1, JSON.stringify(answer.lines));
+  assert.equal(answer.lines[0]!.direction, "request");
+});
+
+test("carrick#5284: two caller groups are two checks; a field made required is a line for the group that does not send it only", { timeout: 300_000 }, async (t) => {
+  // (f)
+  const r = await reqRig(t, [reqGroup("{ a: string; n: number; }"), reqGroup("{ a: string; }")]);
+  assert.deepEqual(r.placed().armed.filter((a) => a.label === "POST /items" && (a as { direction?: string }).direction === "request").map((a) => (a as { group?: number }).group), [0, 1]);
+  const answer = await r.edit(REQ, withSchema(r.text(REQ), "z.object({ a: z.string(), n: z.number() })"));
+  assert.equal(answer.lines.length, 1, JSON.stringify(answer.lines));
+  assert.equal(answer.lines[0]!.group, 1);
+  assert.equal(answer.lines[0]!.expected, "{ a: string; }");
+});
+
+test("carrick#5284: a request line reaches the editor's diagnostic through the same earlyResult", { timeout: 300_000 }, async (t) => {
+  const r = await reqRig(t);
+  const answer = await r.edit(REQ, withSchema(r.text(REQ), "z.object({ a: z.string(), m: z.string() })"), true);
+  assert.equal(answer.lines.length, 1, JSON.stringify(answer.lines));
+  const byFile = breakDiagnostics(answer.lines, { root: r.root });
+  const rows = byFile.get(r.file(REQ)) ?? [];
+  assert.equal(rows.length, 1, JSON.stringify([...byFile]));
+  assert.match(rows[0]!.message, /POST \/items/);
+  assert.match(rows[0]!.message, /'m' is missing\. The caller sends /);
+});

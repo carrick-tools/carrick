@@ -1521,3 +1521,18 @@ test("carrick#5281: the cause line is cut at the same length as the others", () 
   const lines = movedLines(withRepo(earlyResultOf([earlyMoved({ cause: causeAt({ field: "f".repeat(500) }) })])));
   assert.equal(lines[1]!.length, MAX_EDIT_LINE_CHARS);
 });
+
+// carrick#5284 C9: a moved row of the request side reads as the route's body; a response row reads as today. The
+// wording is awaiting the wording pass (copy-pass).
+test("carrick#5284: a moved request row names the body this route reads; a response row is unchanged", () => {
+  const row = (over: Partial<MovedRow> = {}): MovedRow => ({
+    file: "api/src/items.ts", line: 9, role: "route", method: "POST", path: "/items", before: "compatible", after: "type_mismatch",
+    counterparts: ["web web/src/client.ts:20"], reason: "x", not_judged_before: false, stated: true, ...over,
+  });
+  const lines = (r: MovedRow): string[] => movedLines({ ...rechecked(), recheck: { ran: "extraction+types", elapsed_ms: 1, moved: [r] } });
+  const from = "web web/src/client.ts:20";
+  assert.deepEqual(lines(row({ direction: "request" })), [`- api/src/items.ts:9: the request body this route POST /items reads from ${from} agreed in the index and now reads type_mismatch.`]);
+  assert.deepEqual(lines(row({ direction: "request", main_commit: "abc1234", named_files: [] })), [`- api/src/items.ts:9: the request body this route POST /items reads from ${from} agreed before the edit and now reads type_mismatch.`]);
+  assert.deepEqual(lines(row({ direction: "request", main_commit: "abc1234", named_files: [], standing: true })), [`- api/src/items.ts:9: the request body this route POST /items reads from ${from} now reads type_mismatch.`]);
+  assert.deepEqual(lines(row()), [`- api/src/items.ts:9: this route POST /items against ${from} agreed in the index and now reads type_mismatch.`]);
+});

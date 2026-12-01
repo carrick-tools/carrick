@@ -1135,3 +1135,28 @@ test("carrick#5281: earlyResult carries a line's cause to the item and to a move
   const { cause: _drop, ...bare } = line(file);
   assert.equal("cause" in (earlyResult({ file, root }, [bare as HeldLine]).items?.[0] ?? {}), false);
 });
+
+// carrick#5284 C7: a request line (the route's body read against its callers) has its own voice, its own item and its own moved row.
+test("carrick#5284: a request line reads in the caller's voice and is its own item, beside the route's response item", async () => {
+  const { earlyResult } = await import("../src/held/early.ts");
+  const root = fs.realpathSync(os.tmpdir());
+  const file = path.join(root, "svc", "src", "items.ts");
+  const other = path.join(root, "svc", "src", "other.ts");
+  const missing =
+    "Property 'm' is missing in type 'O3_0' but required in type '{ m: string; } & { [__carrick_k: string]: any; }'.\n  Property 'm' is missing in type 'O3_0' but required in type '{ m: string; }'.";
+  const line = (rowPath: string, over: Partial<HeldLine> = {}): HeldLine => ({
+    row_key: "k", group: 0, label: "POST /items", consumer: "web", file: "src/items.ts", line: 9, message: "Type 'number' is not assignable to type 'O4_0'.",
+    row_file: "src/items.ts", row_line: 7, row_path: rowPath, places: [{ service: "web", file: "src/pay.ts", line: 2 }], expected: "{ a: string; }", main_commit: COMMIT, named_files: [], ...over,
+  });
+  const result = earlyResult({ file, root }, [line(file, { direction: "request", message: missing }), line(file, { expected: "{ ok: boolean }" })]);
+  assert.equal(result.items?.length, 2, "two items: one per direction");
+  const item = result.items!.find((i) => i.direction === "request")!;
+  assert.equal(item.verdict?.detail, "'m' is missing. The caller sends '{ a: string; }'; this code expects '{ m: string; }'.");
+  assert.equal(item.expected_type, undefined, "a request item states no expected type (the caller's is not what this code expects)");
+  assert.equal("cause" in item, false);
+  const response = result.items!.find((i) => i.direction === "response")!;
+  assert.match(response.verdict?.detail ?? "", /^This code sends .*; the caller expects /, "the response voice is today's");
+  // Another file: the moved rows are kept apart by direction too.
+  const moved = earlyResult({ file, root }, [line(other, { direction: "request", message: missing }), line(other)]);
+  assert.deepEqual(moved.recheck?.moved?.map((m) => m.direction), ["request", undefined]);
+});
