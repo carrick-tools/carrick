@@ -73,6 +73,9 @@ export function coversPosition(item: CheckItem, position: Position): boolean {
 function locationsFor(item: CheckItem, options: DefinitionOptions): Location[] {
   const locations: Location[] = [];
   for (const counterpart of item.counterparts ?? []) {
+    // No line (the file changed since the index) means no jump: a range at
+    // line 1 would send the editor to a line the index never stated (carrick#5249).
+    if (typeof counterpart.line !== "number") continue;
     const resolved = resolveCounterpart(counterpart, options.exists, options.root);
     if (!resolved) continue;
     locations.push({

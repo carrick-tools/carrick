@@ -320,3 +320,30 @@ test("a hosted-only counterpart never becomes a local absolute-file jump", () =>
   }];
   assert.deepEqual(definitionsAt(result, ROUTE, { exists: onDisk }), []);
 });
+
+// ------------------------------------------------------------ unknown line (carrick#5249)
+
+test("an unknown counterpart line gives no location, never line 1", () => {
+  const result = structuredClone(mismatch);
+  const item = result.items?.[0];
+  assert.ok(item);
+  item.counterparts = [
+    { role: "consumer", repo: "/workspace/web", file: "src/a.ts", line_note: "changed since the index" },
+    { role: "consumer", repo: "/workspace/web", file: "src/b.ts", line: null as never },
+  ];
+  assert.deepEqual(definitionsAt(result, ROUTE, { exists: onDisk }), []);
+});
+
+test("a located counterpart stays when its sibling has no line", () => {
+  const result = structuredClone(mismatch);
+  const item = result.items?.[0];
+  assert.ok(item);
+  item.counterparts = [
+    { role: "consumer", repo: "/workspace/web", file: "src/a.ts" },
+    { role: "consumer", repo: "/workspace/web", file: "src/b.ts", line: 18 },
+  ];
+  const locations = definitionsAt(result, ROUTE, { exists: onDisk });
+  assert.equal(locations.length, 1);
+  assert.equal(localPath(locations[0] as never), path.resolve("/workspace/web/src/b.ts"));
+  assert.deepEqual(locations[0]?.range.start, { line: 17, character: 0 });
+});
