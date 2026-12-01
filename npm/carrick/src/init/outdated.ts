@@ -41,6 +41,7 @@ import { CODEX_DIR, CODEX_HOOKS_FILE, codexInUse, expectedCodexHooks, readHooksF
 import {
   expectedCarrickHooks,
   installedCarrickHooks,
+  launcherCallFor,
   SETTINGS_FILES,
   type InstalledHook,
 } from "./settings.ts";
@@ -120,7 +121,11 @@ export function outdatedInstall(workspace: string): Outdated {
     } catch {
       continue;
     }
-    if (entriesAreStale(body, expectedCarrickHooks) || launcherIsStale(body, path.join(workspace, path.dirname(relative)))) {
+    // Whether git tracks the file is not asked here (no subprocess), so either call
+    // is current in the local file: self-update, which asks, moves an untracked one.
+    const calls = [launcherCallFor(workspace, relative), launcherCallFor(workspace, relative, true)];
+    const stale = calls.every((call) => entriesAreStale(body, () => expectedCarrickHooks(call)));
+    if (stale || launcherIsStale(body, path.join(workspace, path.dirname(relative)))) {
       hooks.push(relative);
     }
   }

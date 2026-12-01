@@ -13,7 +13,7 @@ import { execFileSync } from "node:child_process";
 import { fakeEnv, fixturePath, makeWorkspace, runHook } from "./helpers.ts";
 import { currentVersion } from "../src/update.ts";
 import { CODEX_HOOKS_FILE, codexHooks } from "../src/init/codex.ts";
-import { carrickHooks, mergeCarrickHooks } from "../src/init/settings.ts";
+import { carrickHooks, launcherCallFor, mergeCarrickHooks } from "../src/init/settings.ts";
 import { renderCheckSection, renderRules, RULES_FILE } from "../src/init/agents-section.ts";
 import { bringUpToDate, updateHooks } from "../src/init/self-update.ts";
 import { recordWrittenSkills, skillFile, SKILL_ROOTS, stamped, TASK_SKILLS, writeTaskSkills } from "../src/init/task-skills.ts";
@@ -73,7 +73,8 @@ test("a session start rewrites our stale entries, keeps the user's hook and keys
   assert.equal(run.stdout.match(/brought its hook entries/g)?.length, 1);
 
   const after = JSON.parse(fs.readFileSync(file, "utf8"));
-  const expected = carrickHooks();
+  // The local file holds the per-machine call (carrick#5035).
+  const expected = carrickHooks(launcherCallFor(workspace.root, LOCAL));
   const ours = (event: string) =>
     (after.hooks[event] as { hooks: { command: string; timeout?: number }[] }[]).filter((group) =>
       group.hooks.some((entry) => /\bhook\b/.test(entry.command) && !entry.command.startsWith("echo")),
@@ -223,8 +224,8 @@ test("a session started in a repo of the folder rewrites that repo's entries aft
   assert.deepEqual(updateHooks(workspace.root, workspace.root, running), [LOCAL]);
   assert.deepEqual(updateHooks(workspace.root, repo, running), [LOCAL]);
 
-  const expected = carrickHooks();
-  for (const file of [own, inRepo]) {
+  for (const [file, folder] of [[own, workspace.root], [inRepo, repo]] as const) {
+    const expected = carrickHooks(launcherCallFor(folder, LOCAL));
     const after = JSON.parse(fs.readFileSync(file, "utf8"));
     assert.deepEqual(after.hooks.Stop, expected.Stop, `${file} holds this version's entries`);
   }
@@ -593,8 +594,8 @@ test("a Codex session start rewrites the AGENTS.md section and skills, never .co
 });
 
 /** Our current entries without the allow entry, as an install from before it was written. */
-function withoutAllow(): string {
-  const document = JSON.parse(mergeCarrickHooks(null).body);
+function withoutAllow(root: string, tracked = false): string {
+  const document = JSON.parse(mergeCarrickHooks(null, launcherCallFor(root, LOCAL, tracked)).body);
   delete document.permissions;
   return `${JSON.stringify(document, null, 2)}\n`;
 }
@@ -602,7 +603,7 @@ function withoutAllow(): string {
 test("an untracked file with current hooks gains the allow entry, a tracked one is left with no line", (t) => {
   const workspace = makeWorkspace();
   t.after(() => workspace.cleanup());
-  const untracked = put(workspace.root, LOCAL, withoutAllow());
+  const untracked = put(workspace.root, LOCAL, withoutAllow(workspace.root));
   writeLauncher(path.dirname(untracked));
   assert.deepEqual(bringUpToDate(workspace.root, workspace.root, running), [
     `Carrick allowed its read-only MCP tools in ${LOCAL}, so headless runs (\`claude -p\`) can call them.`,
@@ -610,14 +611,14 @@ test("an untracked file with current hooks gains the allow entry, a tracked one 
   assert.deepEqual(JSON.parse(fs.readFileSync(untracked, "utf8")).permissions, { allow: ["mcp__carrick"] });
 
   const repo = path.join(workspace.root, "tracked");
-  const tracked = put(repo, LOCAL, withoutAllow());
+  const tracked = put(repo, LOCAL, withoutAllow(repo, true));
   writeLauncher(path.dirname(tracked));
   git(repo, "init", "-q");
   git(repo, "add", "-f", LOCAL);
   git(repo, "commit", "-q", "-m", "tracked");
   const held: string[] = [];
   assert.deepEqual(bringUpToDate(workspace.root, repo, running, () => {}, held), []);
-  assert.equal(fs.readFileSync(tracked, "utf8"), withoutAllow());
+  assert.equal(fs.readFileSync(tracked, "utf8"), withoutAllow(repo, true));
   assert.deepEqual(held, []);
 });
 
@@ -630,23 +631,23 @@ function nextRelease(): string {
 test("an allow entry the developer took out after Carrick gave it stays out at the next release", (t) => {
   const workspace = makeWorkspace();
   t.after(() => workspace.cleanup());
-  const file = put(workspace.root, LOCAL, withoutAllow());
+  const file = put(workspace.root, LOCAL, withoutAllow(workspace.root));
   writeLauncher(path.dirname(file));
   bringUpToDate(workspace.root, workspace.root, running);
-  fs.writeFileSync(file, withoutAllow());
+  fs.writeFileSync(file, withoutAllow(workspace.root));
   assert.deepEqual(bringUpToDate(workspace.root, workspace.root, nextRelease()), []);
-  assert.equal(fs.readFileSync(file, "utf8"), withoutAllow());
+  assert.equal(fs.readFileSync(file, "utf8"), withoutAllow(workspace.root));
 });
 
 test("an allow entry init wrote, then taken out, is not added back by a session start", (t) => {
   const workspace = makeWorkspace();
   t.after(() => workspace.cleanup());
-  const file = put(workspace.root, LOCAL, mergeCarrickHooks(null).body);
+  const file = put(workspace.root, LOCAL, mergeCarrickHooks(null, launcherCallFor(workspace.root, LOCAL)).body);
   writeLauncher(path.dirname(file));
   assert.deepEqual(bringUpToDate(workspace.root, workspace.root, running), []);
-  fs.writeFileSync(file, withoutAllow());
+  fs.writeFileSync(file, withoutAllow(workspace.root));
   assert.deepEqual(bringUpToDate(workspace.root, workspace.root, nextRelease()), []);
-  assert.equal(fs.readFileSync(file, "utf8"), withoutAllow());
+  assert.equal(fs.readFileSync(file, "utf8"), withoutAllow(workspace.root));
 });
 
 // Which project's fact lines a folder gets, said at session start (carrick#5171).

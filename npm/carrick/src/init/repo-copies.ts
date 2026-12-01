@@ -42,6 +42,7 @@ import { LAUNCHER_FILE, launcherSource } from "./launcher.ts";
 import {
   holdsCarrickAllow,
   installedCarrickHooks,
+  launcherCallFor,
   carrickHooks,
   mergeCarrickHooks,
   mergeHookSet,
@@ -328,7 +329,7 @@ function copyInto(repo: string, scope: SkillScope, own: boolean, agents: CopyAge
       // The committed entries run already; a second set here would run twice.
       if (holdsOurs(localExisting)) hooksFile(LOCAL_SETTINGS, () => removeCarrickHooks(localExisting!).body, true);
     } else if (agents.claudeCode || holdsOurs(localExisting)) {
-      hooksFile(LOCAL_SETTINGS, () => mergeCarrickHooks(localExisting).body, true);
+      hooksFile(LOCAL_SETTINGS, () => mergeCarrickHooks(localExisting, launcherCallFor(repo, LOCAL_SETTINGS)).body, true);
     }
     // A launcher the team committed is theirs to commit again: kept current in
     // place, out of the exclude block, so the change self-update asks them to

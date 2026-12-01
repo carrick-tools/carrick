@@ -465,6 +465,22 @@ test("a grep run from a sub-folder matches its output paths against the folder",
   assert.equal(run.stdout, "");
 });
 
+test("a grep from a sub-folder, where Claude Code sets CLAUDE_PROJECT_DIR to that folder, still reads the index at the root", async (t) => {
+  const w = indexedWorkspace(t);
+  const src = path.join(w.root, "src");
+  const out = "a.ts:3:readWidget\n";
+  const run = await runHook("post-bash.ts", {
+    payload: { ...bashPayload(src, "grep -n readWidget a.ts", "sess-g5"), tool_response: { stdout: out } },
+    cwd: src,
+    env: fakeEnv({ HOME: w.home, CLAUDE_PROJECT_DIR: src }),
+  });
+  assert.equal(run.code, 0);
+  assert.equal(
+    contextOf(run.stdout),
+    "Carrick: `readWidget` (src/lib.ts:4) is also called where this search did not reach: src/b.ts:9, src/c.ts:2.",
+  );
+});
+
 // The Bash hook writes the timing row the edit hook writes (carrick#4415).
 
 function timingRows(root: string) {

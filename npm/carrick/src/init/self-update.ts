@@ -69,6 +69,7 @@ import {
   expectedCarrickHooks,
   holdsCarrickAllow,
   installedCarrickHooks,
+  launcherCallFor,
   mergeCarrickHooks,
   SETTINGS_FILES,
   withCarrickAllow,
@@ -141,7 +142,9 @@ export function updateHooks(
       const folder = path.dirname(target);
       const ours = installedCarrickHooks(body).length > 0;
       const launcherStale = ours && launcherDiffers(folder);
-      const stale = entriesAreStale(body, expectedCarrickHooks) || launcherStale;
+      // The call this file holds: per machine in the local file, none in one git tracks.
+      const call = launcherCallFor(projectDir, relative, tracked.has(relative));
+      const stale = entriesAreStale(body, () => expectedCarrickHooks(call)) || launcherStale;
       // The allow entry is no staleness. It is given once per file: added where the
       // file is ours alone to write, and never again once a file has held it, so a
       // developer who takes it out keeps it out. A tracked file is left without a
@@ -156,7 +159,7 @@ export function updateHooks(
       const lacksAllow = ours && !holdsAllow;
       const addAllow = lacksAllow && !allowGiven && !tracked.has(relative);
       if (!stale && !addAllow) continue;
-      let merged = merge(body);
+      let merged = merge(body, call);
       if (lacksAllow && allowGiven) {
         const kept = withCarrickAllow(merged.body, false);
         merged = { body: kept, changed: kept !== body };

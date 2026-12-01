@@ -121,7 +121,11 @@ async function main(timing: Timing): Promise<void> {
   const output = typeof response === "string" ? response : response?.stdout;
   if (channel.channel === "hook" && searched.names.length > 0 && typeof output === "string") {
     const { resolveRoot } = await import("../root.ts");
-    const root = resolveRoot({ clientRoot: payload.cwd ?? null, projectDir: process.env["CLAUDE_PROJECT_DIR"] ?? null }).root;
+    const root = resolveRoot({
+      clientRoot: payload.cwd ?? null,
+      projectDir: process.env["CLAUDE_PROJECT_DIR"] ?? null,
+      filePath: path.resolve(cwd),
+    }).root;
     const { missedSites } = await import("./grep-missed.ts");
     const line = missedSites(searched.names, searched.operands, output, root, path.resolve(cwd), session);
     if (line !== null) answers.push(line);

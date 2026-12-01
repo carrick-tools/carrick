@@ -23,6 +23,11 @@ export function realPath(target: string): string {
   }
 }
 
+/** A word as one single-quoted sh word: always quoted, a quote in it closed, escaped and reopened. */
+export function singleQuoted(word: string): string {
+  return `'${word.replaceAll("'", `'\\''`)}'`;
+}
+
 /**
  * `target` in the spelling of `root` when both name the same place on disk
  * (carrick#925). A client opens a workspace through whatever path it was given

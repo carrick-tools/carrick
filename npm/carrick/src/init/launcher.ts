@@ -16,6 +16,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 
+import { realPath, singleQuoted } from "../fs-util.ts";
 import { sameText, writeIfChanged } from "./files.ts";
 import { templatesDir } from "../templates.ts";
 
@@ -27,6 +28,22 @@ export const LAUNCHER_FILE = "carrick-hook.sh";
  * is set by Claude Code for every hook, so no machine path is in the file.
  */
 export const CLAUDE_LAUNCHER_CALL = `sh "$CLAUDE_PROJECT_DIR/.claude/${LAUNCHER_FILE}"`;
+
+/**
+ * What a Claude Code entry in a PER-MACHINE settings file (`settings.local.json`)
+ * runs before `hook <event>` (carrick#5035). A session started in a subfolder or
+ * a linked worktree loads only the main checkout's local file, and sets
+ * `CLAUDE_PROJECT_DIR` to the START folder, where no launcher is: so the entry
+ * prefers the launcher under `$CLAUDE_PROJECT_DIR` when there is one (a dev
+ * container, a moved repo) and otherwise runs the one in the folder `carrick
+ * init` wrote it for. The folder is resolved once here, so `/var` and
+ * `/private/var` never make one root two entries. Never for a committed file.
+ */
+export function localLauncherCall(root: string): string {
+  const own = `$CLAUDE_PROJECT_DIR/.claude/${LAUNCHER_FILE}`;
+  const folder = `$(if [ -f "${own}" ]; then printf %s "$CLAUDE_PROJECT_DIR"; else printf %s ${singleQuoted(realPath(root))}; fi)`;
+  return `sh "${folder}/.claude/${LAUNCHER_FILE}"`;
+}
 
 /**
  * The same for Codex, which sets no project variable: the repository root,
