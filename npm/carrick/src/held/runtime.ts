@@ -19,7 +19,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
-import { textAtCommit } from "../facts/diff.ts";
+import { commitHeld, textAtCommit } from "../facts/diff.ts";
 import { contractKey } from "../facts/lines.ts";
 import { commitsOf, indexedCommit, localCheckouts } from "../facts/peers.ts";
 import { localNames, localRepos } from "../facts/repo-match.ts";
@@ -61,6 +61,8 @@ const log = createLogger("carrick-held-runtime");
 
 /** The longest each git call of the gate may take (a slower one is `index_text_unavailable`). */
 const GIT_BUDGET_MS = 2000;
+/** carrick#5262: the index names a commit this clone has not fetched. Re-tried at each edit answer (`retryCommit`), never by a fetch. */
+const COMMIT_NOT_FETCHED = "index_commit_not_fetched";
 
 export type RuntimeDeps = {
   root: string;
@@ -334,12 +336,12 @@ class HeldService implements ServiceEngine {
   }
 
   /** The text of `rel` at the index commit and the regions `text` (the text being gated) changed it by; or why neither is known. */
-  private baseline(rel: string, text: string): { old: string; regions: Region[] } | "index_text_unavailable" {
+  private baseline(rel: string, text: string): { old: string; regions: Region[] } | "index_text_unavailable" | typeof COMMIT_NOT_FETCHED {
     const commit = indexedCommit(this.commits, this.init.repo);
     if (commit === null) return "index_text_unavailable";
     const real = this.real(rel);
     const old = textAtCommit(real, commit, this.deps.env, GIT_BUDGET_MS);
-    if (old === null) return "index_text_unavailable";
+    if (old === null) return commitHeld(path.dirname(real), commit, this.deps.env, GIT_BUDGET_MS) === "absent" ? COMMIT_NOT_FETCHED : "index_text_unavailable";
     const held = this.indexText.get(rel);
     const same = held !== undefined && held.commit === commit && held.stamp === this.stampSeen && held.text === old;
     this.indexText.set(rel, same ? held : { commit, stamp: this.stampSeen, text: old, parsed: {} });
@@ -364,7 +366,8 @@ class HeldService implements ServiceEngine {
   private queue(rel: string, ids: Iterable<string>): void {
     const held = this.regate.get(rel) ?? new Set<string>();
     for (const id of ids) held.add(id);
-    this.regate.set(rel, held);
+    // No positions: nothing to gate, and an empty entry would run the gate's git reads for nothing at every edit (carrick#5262).
+    if (held.size > 0) this.regate.set(rel, held);
   }
 
   /**
@@ -593,6 +596,26 @@ class HeldService implements ServiceEngine {
     writePlaced(placedPath(heldRootOf(this.init, this.deps.root), this.init.service, this.deps.home), this.init.service, armed, unarmed);
   }
 
+  /**
+   * carrick#5262: while any key holds `index_commit_not_fetched`, an edit answer checks once, locally, whether the commit the index
+   * names is in the clone now (the fact file is read again first, so a new stamp's commit is the one looked for). When it is, the
+   * positions holding the reason are queued for the regate after the answer. No fetch, no timer, never on a read answer.
+   */
+  private async retryCommit(): Promise<void> {
+    const held = new Map<string, string[]>();
+    for (const [rel, positions] of this.byFile) {
+      const ids = positions.filter((p) => p.row.groups.some((_, g) => this.unarmed.get(checkKey(p.row, g, p.at))?.reason === COMMIT_NOT_FETCHED)).map((p) => p.id);
+      if (ids.length > 0) held.set(rel, ids);
+    }
+    if (held.size === 0) return;
+    this.commits = await this.deps.commits();
+    const commit = indexedCommit(this.commits, this.init.repo);
+    if (commit === null) return;
+    const rel = held.keys().next().value!;
+    if (commitHeld(path.dirname(this.real(rel)), commit, this.deps.env, GIT_BUDGET_MS) !== "present") return;
+    for (const [file, ids] of held) this.queue(file, ids);
+  }
+
   /** The positions of `rel` that are unarmed for a reason an edit can change. */
   private transientIds(rel: string): string[] {
     return (this.byFile.get(rel) ?? [])
@@ -755,6 +778,7 @@ class HeldService implements ServiceEngine {
       .filter((rel) => rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel));
     await this.sync(requested);
     if (request.kind !== "edit") return { lines: [], steps: this.timer.steps(), after: () => this.afterAnswer() };
+    await this.retryCommit();
     const { lines, spoke } = await this.lines(request.guest === true);
     return { lines, steps: this.timer.steps(), after: () => this.afterAnswer(), commit: () => (this.spoke = spoke), engine: this.engineId };
   }
