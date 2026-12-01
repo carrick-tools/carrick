@@ -40,6 +40,11 @@ const runs: Run[] = [
   { suite: "suite-uses.js", fixture: "lens/check-uses-cross-service.json", env: { CARRICK_FAKE_REBASE: "1" } },
   { suite: "suite-duplicates.js", fixture: "check-mismatch.json", env: { CARRICK_FAKE_REBASE: "1" } },
   {
+    suite: "suite-similar.js",
+    fixture: "check-mismatch.json",
+    env: { CARRICK_FAKE_REBASE: "1", CARRICK_FAKE_PROBE_FIXTURE: path.join(fixtures, "check-new-functions-similar.json") },
+  },
+  {
     suite: "suite-notice.js",
     fixture: "check-mismatch.json",
     env: { CARRICK_FAKE_REBASE: "1", CARRICK_FAKE_STATUS_FIXTURE: path.join(fixtures, "status-workspace.json") },
@@ -56,6 +61,8 @@ function makeWorkspace(run: Run): { root: string; file: string } {
     file,
     path.join(root, "order-service", "src", "clients", "users.ts"),
     path.join(root, "order-service", "src", "server.ts"),
+    // A candidate of check-new-functions-similar.json, in the edited repo.
+    path.join(root, "user-service", "src", "text", "slug.ts"),
   ]) {
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, lines(130));

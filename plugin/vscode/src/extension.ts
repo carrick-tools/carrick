@@ -36,6 +36,7 @@ import {
   type ServerOptions,
 } from "vscode-languageclient/node";
 import { forget, noticeFor, remember, routeRows, suffixOf, type FileNotice } from "./notice";
+import { messageFor, similarRows, WORDS, type SimilarAnswer } from "./similar";
 
 let client: LanguageClient | undefined;
 let status: vscode.StatusBarItem | undefined;
@@ -178,6 +179,46 @@ async function showCounterparts(list: CounterpartList): Promise<void> {
   });
 }
 
+/**
+ * `carrick.findSimilar` (carrick#5273): ask the server which existing
+ * functions the new function under the cursor may already be, and list them.
+ * It does nothing until run. A server that does not know the request answers
+ * "method not handled", which reads as the older-server message.
+ */
+async function findSimilar(): Promise<void> {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor || !client) return;
+  let answer: SimilarAnswer;
+  try {
+    answer = await client.sendRequest<SimilarAnswer>("carrick/similar", {
+      textDocument: { uri: editor.document.uri.toString() },
+      position: { line: editor.selection.active.line, character: editor.selection.active.character },
+    });
+  } catch {
+    answer = { function: null, similar: [], reason: "unavailable" };
+  }
+  const message = messageFor(answer);
+  if (message !== null) {
+    await vscode.window.showInformationMessage(message);
+    return;
+  }
+  const items = similarRows(answer.similar, (absolute) => {
+    const within = vscode.workspace.asRelativePath(absolute, false);
+    return within === absolute ? null : within;
+  });
+  const picked = await vscode.window.showQuickPick(items, {
+    title: answer.function?.name,
+    placeHolder: WORDS.pickerPlaceholder,
+    matchOnDescription: true,
+    matchOnDetail: true,
+  });
+  // A candidate with no path on this disk is listed and not opened.
+  if (!picked?.row.path) return;
+  const document = await vscode.workspace.openTextDocument(picked.row.path);
+  const line = Math.max(0, picked.row.line - 1);
+  await vscode.window.showTextDocument(document, { selection: new vscode.Range(line, 0, line, 0) });
+}
+
 function boundaryWanted(): boolean {
   return vscode.workspace.getConfiguration("carrick").get<boolean>("boundary") ?? true;
 }
@@ -246,6 +287,7 @@ export function activate(context: vscode.ExtensionContext): ExtensionApi {
   context.subscriptions.push(
     vscode.commands.registerCommand("carrick.showCounterparts", showCounterparts),
     vscode.commands.registerCommand("carrick.showLastCheck", showLastCheck),
+    vscode.commands.registerCommand("carrick.findSimilar", findSimilar),
     // The file in the active editor changed: its own notice shows.
     vscode.window.onDidChangeActiveTextEditor(() => renderStatus()),
   );

@@ -36,6 +36,7 @@ import type { CheckResult } from "./contract.ts";
 import { definitionsAt, positionOf } from "./definition.ts";
 import { SEVERITY, toDiagnostics, type Diagnostic, type LineText } from "./diagnostics.ts";
 import { toCodeLenses } from "./lens.ts";
+import { answerWith, similarAt, type SimilarAnswer } from "./similar.ts";
 import { createLogger } from "./log.ts";
 import { Framer, frame, type LspMessage } from "./lsp-frame.ts";
 import { resolveRoot, rootNote, type RootChoice } from "./root.ts";
@@ -553,6 +554,41 @@ function scheduleCheck(absFile: string, debounceMs: number): void {
   );
 }
 
+/** How long the on-demand re-check may run: it is a person's request, not an edit, and answers in about a third of a second. */
+const SIMILAR_LIMIT_MS = 3000;
+
+/** Whether the client's open text of a file is not what is on disk, which is all the lookup reads. */
+function unsavedText(absFile: string): boolean {
+  const open = openDocuments.get(path.resolve(absFile));
+  // An empty text on didOpen tells us nothing (see lineTextReader), so it reads as not open.
+  if (!open) return false;
+  try {
+    return fs.readFileSync(absFile, "utf8") !== open;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * `carrick/similar` (carrick#5273): the existing functions the new function at
+ * the cursor may already be. The edit hook's own answer, `check --recheck
+ * --no-rescan`, run now and never cached: it reads the index and the file on
+ * disk and starts no scan.
+ */
+async function similarFor(absFile: string, line: number): Promise<SimilarAnswer> {
+  if (unsavedText(absFile)) return answerWith("unsaved");
+  const outcome = await check(relative(absFile), {
+    cwd: root,
+    workspace: root,
+    recheck: true,
+    noRescan: true,
+    limitMs: SIMILAR_LIMIT_MS,
+    killSignal: "SIGKILL",
+  });
+  if (!outcome.result) log("no similar answer for", relative(absFile), outcome.failure ?? "");
+  return similarAt(outcome.result, line);
+}
+
 function pathOf(params: Record<string, unknown> | undefined): string | null {
   const document = params?.["textDocument"] as { uri?: string } | undefined;
   if (!document?.uri) return null;
@@ -767,6 +803,20 @@ function handle(message: Message): void {
       void enqueue(async () => {
         const result = await resultFor(file);
         send({ id, result: result ? definitionsAt(result, position, { root, lineText: lineTextReader() }) : [] });
+      });
+      return;
+    }
+    case "carrick/similar": {
+      // A request, answered on the hook channel as `textDocument/definition` is: the channel decides who
+      // speaks unasked, and a person asked. Only `off` (Carrick says nothing at all) answers `unavailable`.
+      const file = pathOf(params);
+      const position = positionOf(params);
+      if (!file || !position || channel.channel === "off") {
+        send({ id, result: answerWith("unavailable") });
+        return;
+      }
+      void enqueue(async () => {
+        send({ id, result: await similarFor(file, position.line) });
       });
       return;
     }

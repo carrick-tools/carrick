@@ -24,6 +24,21 @@
   ],
   "main": "./out/extension.js",
   "contributes": {
+    "commands": [
+      {
+        "command": "carrick.findSimilar",
+        "title": "Carrick: Find Similar Functions",
+        "enablement": "editorLangId == typescript || editorLangId == typescriptreact"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "carrick.findSimilar",
+          "when": "editorLangId == typescript || editorLangId == typescriptreact"
+        }
+      ]
+    },
     "configuration": {
       "title": "Carrick",
       "properties": {
