@@ -16,7 +16,9 @@ import { heldDetail } from "../src/held/early.ts";
 import { StalePull, Ts7Lsp, type Engine } from "../src/held/engine.ts";
 import { createRuntime } from "../src/held/runtime.ts";
 import { logPath, placedPath } from "../src/held/paths.ts";
-import type { ContractRow } from "../src/facts/store.ts";
+import { breakDiagnostics, breakNotice } from "../src/break-on-save.ts";
+import type { ContractRow, GraphqlTypeTable } from "../src/facts/store.ts";
+import { messageSendRows } from "../src/held/message-rows.ts";
 import { testDir } from "./helpers.ts";
 
 const SIDECAR = path.resolve(testDir, "..", "..", "..", "src", "sidecar");
@@ -65,8 +67,10 @@ type Rig = {
   placed: () => Placed;
   /** The daemon's request log, one parsed row per line. */
   log: () => Array<Record<string, unknown>>;
-  edit: (rel: string, text: string) => Promise<HeldAnswer>;
-  ask: (rel: string, kind?: "read" | "edit") => Promise<HeldAnswer>;
+  edit: (rel: string, text: string, guest?: boolean) => Promise<HeldAnswer>;
+  ask: (rel: string, kind?: "read" | "edit", guest?: boolean) => Promise<HeldAnswer>;
+  /** The daemon's home, where the placed file the status notice counts from lives. */
+  home: string;
 };
 
 const git = (cwd: string, ...args: string[]): string =>
@@ -86,6 +90,8 @@ async function rig(
   lsp: (command: string, cwd: string) => Ts7Lsp = (command, cwd) => new Ts7Lsp(command, cwd),
   /** Files added to the fixture before the index commit, by path from the root. */
   files: Record<string, string> = {},
+  /** A service's GraphQL SDL table, for a rig whose rows include a GraphQL one. */
+  graphqlTypes?: () => Promise<GraphqlTypeTable | null>,
 ): Promise<Rig> {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "held-e2e-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -114,18 +120,20 @@ async function rig(
     commits: async () => ({ shop: commit }),
     stamp: () => "fixed",
     makeEngine: (command, cwd) => wrap(lsp(command, cwd)),
+    ...(graphqlTypes === undefined ? {} : { graphqlTypes: async () => graphqlTypes() }),
   });
   const daemon = new HeldDaemon({ root, home, env, programs: async () => [init], runtime });
   t.after(() => daemon.close());
   let session = 0;
   const file = (rel: string): string => path.join(root, rel);
-  const ask = (rel: string, kind: "read" | "edit" = "edit"): Promise<HeldAnswer> => daemon.handle({ session: `s${session++}`, files: [file(rel)], kind, edited_at: Date.now() });
-  const edit = async (rel: string, text: string): Promise<HeldAnswer> => {
+  const ask = (rel: string, kind: "read" | "edit" = "edit", guest = false): Promise<HeldAnswer> =>
+    daemon.handle({ session: `s${session++}`, files: [file(rel)], kind, edited_at: Date.now(), ...(guest ? { guest: true as const } : {}) });
+  const edit = async (rel: string, text: string, guest = false): Promise<HeldAnswer> => {
     fs.writeFileSync(file(rel), text);
     // Bump the mtime past the filesystem's resolution.
     const later = new Date(Date.now() + 5000 * (session + 1));
     fs.utimesSync(file(rel), later, later);
-    return ask(rel);
+    return ask(rel, "edit", guest);
   };
   // The first request starts the engine and answers cold; wait for it to be ready.
   assert.equal((await ask("src/orders.ts", "read")).state, "cold");
@@ -139,6 +147,7 @@ async function rig(
   return {
     first: ready,
     root,
+    home,
     file,
     text: (rel) => fs.readFileSync(file(rel), "utf8"),
     placed: () => JSON.parse(fs.readFileSync(placedPath(root, "orders-api", home), "utf8")) as Placed,
@@ -507,4 +516,197 @@ test("a real break of the reply, made with two edits around it while the engine 
   assert.equal(r.first.lines.length, 1, JSON.stringify(r.first.lines));
   assert.equal(r.first.lines[0]!.label, "POST /upload");
   assert.equal(r.first.lines[0]!.line, lineAt(broken, "return c.json({ ok: true"));
+});
+
+// ---------------------------------------------------------------------------
+// carrick#5264: break on save across protocols, on the real compiler. One
+// fixture service (`test/fixtures/break-protocols`): an HTTP reply, a GraphQL
+// resolver's return (a field-level row) and a socket emit, each with a
+// consumer, and a helper file that builds each value. Every name is invented.
+// ---------------------------------------------------------------------------
+
+const BP_FIXTURE = path.join(testDir, "fixtures", "break-protocols", "src");
+const bpFiles = (): Record<string, string> =>
+  Object.fromEntries(fs.readdirSync(BP_FIXTURE).map((name) => [`src/${name}`, fs.readFileSync(path.join(BP_FIXTURE, name), "utf8")]));
+
+const BP = {
+  routes: "src/bp-routes.ts",
+  httpTotal: "src/bp-http-total.ts",
+  resolvers: "src/bp-resolvers.ts",
+  gqlTotal: "src/bp-gql-total.ts",
+  notify: "src/bp-notify.ts",
+  status: "src/bp-status.ts",
+  client: "src/bp-web-client.ts",
+  query: "src/bp-web-query.ts",
+  listen: "src/bp-web-listen.ts",
+};
+const HTTP_LABEL = "GET /orders/:id";
+const GQL_LABEL = "QUERY order";
+const SOCKET_LABEL = "SERVER->CLIENT order:update";
+const HTTP_VALUE = "{\n    id: req.params.id,\n    total,\n  }";
+const GQL_VALUE = "{\n        id: args.id,\n        total,\n      }";
+const SOCKET_VALUE = "{\n    id,\n    status,\n  }";
+const GQL_FIELD_TYPE = "{ id: string; total: number } | null";
+const GQL_WRAPPED_TYPE = "{ order: { id: string; total: number } | null }";
+const GQL_TABLE = {
+  Query: { fields: { order: { type: "Order" } } },
+  Order: { fields: { id: { non_null: { scalar: "ID" } }, total: { non_null: { scalar: "Int" } } } },
+};
+
+const bpGroup = (type: string, service: string, file: string, line: number, span?: [number, number]) => ({
+  type,
+  symbol: null,
+  places: [{ service, repo: "shop", file, line, loc: `${file}:${line}`, ...(span === undefined ? {} : { span }) }],
+});
+
+/** The fixture's rows: the HTTP and GraphQL producer replies and the socket pair, the emitter joined to its payload as the runtime joins it. */
+function bpRows(text: (rel: string) => string, gqlType: string): ContractRow[] {
+  const base = { direction: "response", repo: "shop", name: null, site: null, untyped: [], total: 1 };
+  const clientLine = lineAt(text(BP.client), "fetch(");
+  const queryLine = lineAt(text(BP.query), "await request(");
+  const listenLine = lineAt(text(BP.listen), "socket.on(");
+  const emitLine = lineAt(text(BP.notify), "io.emit(");
+  const rows = [
+    { ...base, side: "producer", protocol: "http", label: HTTP_LABEL, service: "orders-api", file: BP.routes, line: lineAt(text(BP.routes), "app.get("), locator: "registration",
+      groups: [bpGroup("{ id: string; total: number }", "web", BP.client, clientLine)], values: [{ file: BP.routes, span: spanOf(text(BP.routes), HTTP_VALUE) }] },
+    { ...base, side: "producer", protocol: "graphql", label: GQL_LABEL, service: "orders-api", file: BP.resolvers, line: lineAt(text(BP.resolvers), "order: async"), locator: "registration",
+      groups: [bpGroup(gqlType, "web", BP.query, queryLine)], values: [{ file: BP.resolvers, span: spanOf(text(BP.resolvers), GQL_VALUE) }], graphql_root: { type: "Query", field: "order" } },
+    // The listener (producer) carries the emit's payload span in its place; the emitter (consumer) is what arms.
+    { ...base, side: "producer", protocol: "socket", label: SOCKET_LABEL, service: "web", file: BP.listen, line: listenLine, locator: "registration",
+      groups: [bpGroup('{ id: string; status: "paid" | "open" }', "orders-api", BP.notify, emitLine, spanOf(text(BP.notify), SOCKET_VALUE))], values: [{ file: BP.listen, span: spanOf(text(BP.listen), "payload") }] },
+    { ...base, side: "consumer", protocol: "socket", label: SOCKET_LABEL, service: "orders-api", file: BP.notify, line: emitLine, locator: "call",
+      groups: [bpGroup('{ id: string; status: "paid" | "open" }', "web", BP.listen, listenLine)] },
+  ] as unknown as ContractRow[];
+  return [...rows.filter((r) => r.protocol !== "socket"), ...messageSendRows(rows.filter((r) => r.protocol === "socket"))];
+}
+
+type BpCase = {
+  protocol: "http" | "graphql" | "socket";
+  label: string;
+  rowFile: string;
+  helperFile: string;
+  /** The file the consumer sits in: a related location of the route row. */
+  consumerFile: string;
+  /** A breaking edit in the row's file, and the snippet whose line is the line stated. */
+  rowBreak: { from: string; to: string; at: string };
+  helperBreak: { from: string; to: string };
+  harmless: { from: string; to: string };
+  /** The line the helper's result is bound at, where a guest ask's cause names it. Unset for sockets: no cause is given today (carrick#5266). */
+  boundAt?: string;
+};
+
+const BP_CASES: BpCase[] = [
+  {
+    protocol: "http",
+    label: HTTP_LABEL,
+    rowFile: BP.routes,
+    helperFile: BP.httpTotal,
+    consumerFile: BP.client,
+    rowBreak: { from: "    total,\n  });", to: "    total: String(total),\n  });", at: "total: String(total),\n  })" },
+    helperBreak: { from: "): number {\n  return id.length * 2;", to: "): string {\n  return String(id.length * 2);" },
+    harmless: { from: "app.get(", to: "// a note above the route\napp.get(" },
+    boundAt: "const total = httpTotal(",
+  },
+  {
+    protocol: "graphql",
+    label: GQL_LABEL,
+    rowFile: BP.resolvers,
+    helperFile: BP.gqlTotal,
+    consumerFile: BP.query,
+    rowBreak: { from: "        id: args.id,", to: "        id: args.id || undefined,", at: "id: args.id || undefined,\n        total,\n      }" },
+    helperBreak: { from: "): number {\n  return id.length * 3;", to: "): number | undefined {\n  return id ? id.length * 3 : undefined;" },
+    harmless: { from: "  Query: {", to: "  // a note above the root\n  Query: {" },
+    boundAt: "const total = gqlTotal(",
+  },
+  {
+    protocol: "socket",
+    label: SOCKET_LABEL,
+    rowFile: BP.notify,
+    helperFile: BP.status,
+    consumerFile: BP.listen,
+    rowBreak: { from: "    status,\n  });", to: '    status: "closed",\n  });', at: 'status: "closed",\n  }' },
+    helperBreak: { from: '): "paid" | "open" {', to: "): string {" },
+    harmless: { from: "export function pushUpdate", to: "// a note above the emit\nexport function pushUpdate" },
+  },
+];
+
+test("carrick#5264: HTTP, GraphQL (field-level row) and socket emit arm on the real compiler; each break is one line, a harmless edit none, the revert none; the editor's rows and notice are as pinned", { timeout: 300_000 }, async (t) => {
+  const r = await rig(t, (text) => bpRows(text, GQL_FIELD_TYPE), undefined, undefined, undefined, bpFiles(), async () => GQL_TABLE);
+
+  // Every protocol arms.
+  const placed = r.placed();
+  assert.deepEqual(placed.armed.map((a) => `${a.label}#${a.position}`).sort(), [`${GQL_LABEL}#0`, `${HTTP_LABEL}#0`, `${SOCKET_LABEL}#0`].sort());
+  assert.deepEqual(placed.unarmed, []);
+
+  for (const c of BP_CASES) {
+    const original = { row: r.text(c.rowFile), helper: r.text(c.helperFile) };
+
+    // A break in the row's file: one line, the right label, at the broken line; the notice counts it and one route of one.
+    const rowText = original.row.replace(c.rowBreak.from, c.rowBreak.to);
+    assert.notEqual(rowText, original.row, `${c.protocol}: the edit applies`);
+    const broken = await r.edit(c.rowFile, rowText, true);
+    assert.equal(broken.state, "ready", c.protocol);
+    assert.equal(broken.lines.length, 1, `${c.protocol} row-file break: ${JSON.stringify(broken.lines)}`);
+    assert.equal(broken.lines[0]!.label, c.label);
+    // The engine states the value's closing line, where the value ends.
+    assert.equal(broken.lines[0]!.line, lineAt(rowText, c.rowBreak.at) + c.rowBreak.at.split("\n").length - 1, `${c.protocol}: the line`);
+    const rowNote = breakNotice(r.root, r.file(c.rowFile), "orders-api", broken, r.home, 1);
+    assert.deepEqual([rowNote?.breaks, rowNote?.checked, rowNote?.total], [1, 1, 1], `${c.protocol}: row-file notice`);
+
+    // A break in the helper file: one line, the same label.
+    await r.edit(c.rowFile, original.row, true);
+    const helperText = original.helper.replace(c.helperBreak.from, c.helperBreak.to);
+    assert.notEqual(helperText, original.helper, `${c.protocol}: the helper edit applies`);
+    const viaHelper = await r.edit(c.helperFile, helperText, true);
+    assert.equal(viaHelper.lines.length, 1, `${c.protocol} helper break: ${JSON.stringify(viaHelper.lines)}`);
+    assert.equal(viaHelper.lines[0]!.label, c.label);
+
+    // The editor's rows: the route row with the consumer as a related location, and the cause row where there is a cause.
+    const shown = [...breakDiagnostics(viaHelper.lines, { root: r.root }).values()].flat();
+    const routeRows = shown.filter((d) => d.data?.cause !== true);
+    const causeRows = shown.filter((d) => d.data?.cause === true);
+    assert.equal(routeRows.length, 1, `${c.protocol}: one route row`);
+    assert.ok(routeRows[0]!.message.startsWith(c.label), routeRows[0]!.message);
+    assert.ok((routeRows[0]!.relatedInformation ?? []).some((rel) => rel.location.uri.endsWith(c.consumerFile)), `${c.protocol}: the consumer is a related location`);
+    if (c.boundAt !== undefined) {
+      // A guest ask names the cause: where the helper's result is bound in the row's file.
+      assert.equal(viaHelper.lines[0]!.cause?.path, r.file(c.rowFile), `${c.protocol}: cause file`);
+      assert.equal(viaHelper.lines[0]!.cause?.line, lineAt(original.row, c.boundAt), `${c.protocol}: cause line`);
+      assert.equal(causeRows.length, 1, `${c.protocol}: one cause row`);
+      assert.equal(causeRows[0]!.range.start.line + 1, lineAt(original.row, c.boundAt));
+      assert.ok(causeRows[0]!.relatedInformation!.some((rel) => rel.location.uri.endsWith(c.rowFile) && rel.message === "the route"), `${c.protocol}: the cause links the route`);
+      assert.ok(routeRows[0]!.relatedInformation!.some((rel) => rel.message.startsWith("where '")), `${c.protocol}: the route links the cause`);
+    } else {
+      // KNOWN GAP carrick#5266: a socket emit gets no cause line, so a break made in a helper shows on the emit only.
+      // This fails when the gap is fixed; then assert the cause as the other protocols do.
+      assert.equal(viaHelper.lines[0]!.cause, undefined, "carrick#5266: the socket line carries no cause today");
+      assert.equal(causeRows.length, 0, "carrick#5266: the socket has no cause row today");
+    }
+
+    // The helper's notice counts the break and no routes (the helper file has none).
+    const note = breakNotice(r.root, r.file(c.helperFile), "orders-api", viaHelper, r.home, routeRows.length);
+    assert.deepEqual([note?.breaks, note?.checked, note?.total], [1, undefined, undefined], `${c.protocol}: helper notice`);
+
+    // A harmless edit: no line, one route of one checked. The reverts: none.
+    await r.edit(c.helperFile, original.helper, true);
+    const harmless = await r.edit(c.rowFile, original.row.replace(c.harmless.from, c.harmless.to), true);
+    assert.deepEqual(harmless.lines, [], `${c.protocol}: a harmless edit`);
+    const harmlessNote = breakNotice(r.root, r.file(c.rowFile), "orders-api", harmless, r.home, 0);
+    assert.deepEqual([harmlessNote?.breaks, harmlessNote?.checked, harmlessNote?.total], [0, 1, 1], `${c.protocol}: harmless notice`);
+    assert.deepEqual((await r.edit(c.rowFile, original.row, true)).lines, [], `${c.protocol}: the revert`);
+  }
+});
+
+test("carrick#5265: a GraphQL row stored in the wrapped form is unarmed today with clean_check_fails, and a break of its resolver states nothing", { timeout: 300_000 }, async (t) => {
+  const r = await rig(t, (text) => bpRows(text, GQL_WRAPPED_TYPE), undefined, undefined, undefined, bpFiles(), async () => GQL_TABLE);
+  // KNOWN GAP carrick#5265: the expected side is not unwrapped by its root field. When it is fixed the row arms: update this test.
+  const gql = r.placed().unarmed.filter((u) => u.label === GQL_LABEL);
+  assert.equal(gql.length, 1, JSON.stringify(r.placed()));
+  assert.ok(gql[0]!.reason.startsWith("clean_check_fails"), gql[0]!.reason);
+  assert.ok(!r.placed().armed.some((a) => a.label === GQL_LABEL));
+  const original = r.text(BP.resolvers);
+  const c = BP_CASES[1]!;
+  const answer = await r.edit(BP.resolvers, original.replace(c.rowBreak.from, c.rowBreak.to), true);
+  assert.deepEqual(answer.lines, []);
+  await r.edit(BP.resolvers, original, true);
 });
