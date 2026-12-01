@@ -1,6 +1,7 @@
-// The cause lookup runs for an editor's (guest) ask only (carrick#5246, G19), through the real daemon and the real
-// runtime over a fake compiler (as `held-editor-ask.test.ts` does). A guest's answer carries the line that caused the
-// break, mapped onto the real file and the plain text; an agent's ask makes no lookup, and its line has no `cause`.
+// The cause lookup runs for every edit ask that has a broken check, a hook's or an editor's (carrick#5246; carrick#5281
+// lifted the editor-only gate G19), through the real daemon and the real runtime over a fake compiler (as
+// `held-editor-ask.test.ts` does). The answer carries the line that caused the break, mapped onto the real file and the
+// plain text; an answer with no break makes no lookup and no extra `set`.
 // Every name is invented: service `orders`, route `GET /a`.
 
 import test from "node:test";
@@ -14,6 +15,7 @@ import { HeldDaemon } from "../src/held/daemon.ts";
 import type { HeldLine, ServiceInit } from "../src/held/daemon.ts";
 import type { Diag, Engine, Place } from "../src/held/engine.ts";
 import { createRuntime } from "../src/held/runtime.ts";
+import { causesOf, MAX_LOOKUPS, type Plan } from "../src/held/cause.ts";
 import { buildFacts, factsPath } from "../src/facts/store.ts";
 
 const ON = { CARRICK_COMPILER_LINES: "1", CARRICK_CONTRACT_LINES: "1" };
@@ -49,6 +51,10 @@ const MESSAGE = (k: string): string => `Type '{ ok: string; }' is not assignable
 class FakeCompiler implements Engine {
   readonly texts = new Map<string, string>();
   readonly asked: Array<{ file: string; kind: string }> = [];
+  /** Every text handed to the engine, in order. */
+  readonly sets: Array<{ file: string; text: string }> = [];
+  /** When set, a lookup never answers. */
+  hang = false;
   /** Where the answer to a lookup points: the text's own `ok` unless a test points it elsewhere. */
   target: (file: string, text: string) => Place[] = (file, text) => {
     const at = text.indexOf("ok:");
@@ -58,9 +64,11 @@ class FakeCompiler implements Engine {
   };
   set(file: string, text: string): void {
     this.texts.set(file, text);
+    this.sets.push({ file, text });
   }
   async locate(file: string, _position: { line: number; character: number }, kind: "definition" | "typeDefinition"): Promise<Place[]> {
     this.asked.push({ file, kind });
+    if (this.hang) return new Promise<Place[]>(() => undefined);
     return this.target(file, this.texts.get(file) ?? "");
   }
   async pull(files: string[]): Promise<Map<string, Diag[]>> {
@@ -171,13 +179,48 @@ test("a location inside the text a check added is no cause", async (t) => {
   assert.equal((await r.guest(BROKEN_A))[0]?.cause, undefined);
 });
 
-test("an agent's ask makes no lookup and its line has no cause key", async (t) => {
+test("carrick#5281: a hook's (non-guest) breaking ask carries the cause, as a guest's does", async (t) => {
   const r = await rig(t);
   const [line] = await r.hook(BROKEN_A);
   assert.equal(line?.label, "GET /a");
-  assert.equal(r.compiler.asked.length, 0, "no lookup, so no latency added");
-  assert.equal("cause" in (line ?? {}), false);
-  assert.equal(JSON.stringify(line).includes('"cause"'), false, "the bytes are the hook's own");
+  const column = BROKEN_A.split("\n")[1]!.indexOf("ok:");
+  assert.deepEqual(line?.cause, { path: r.real, line: 2, start: column, end: column + 2, field: "ok", kind: "field" });
+  assert.deepEqual(r.compiler.asked.map((a) => a.kind), ["definition"]);
+});
+
+test("carrick#5281: a clean edit answer makes no lookup and no probe set; a breaking one makes lookups", async (t) => {
+  const r = await rig(t);
+  const probed = () => r.compiler.sets.filter((s) => s.text.includes("(v) =>")).length;
+  assert.deepEqual(await r.hook(A_TEXT + "// clean\n"), []);
+  assert.equal(r.compiler.asked.length, 0, "no break, so no lookup");
+  assert.equal(probed(), 0, "no break, so no probe text set on the engine");
+  const setsClean = r.compiler.sets.length;
+  await r.hook(BROKEN_A);
+  assert.ok(r.compiler.asked.length >= 1, "a break makes at least one lookup");
+  assert.ok(probed() >= 1, "the probe text is set for the lookup");
+  assert.ok(r.compiler.sets.length > setsClean);
+});
+
+test("carrick#5281: a hook's ask that outlasts the 250 ms budget gives no cause and does not hang the answer", async (t) => {
+  const r = await rig(t);
+  r.compiler.hang = true;
+  const began = Date.now();
+  const [line] = await r.hook(BROKEN_A);
+  assert.equal(line?.label, "GET /a", "the break is still stated");
+  assert.equal(line?.cause, undefined);
+  assert.ok(Date.now() - began < 3_000, "gave up near the budget");
+});
+
+test("carrick#5281: the lookup cap of 10 holds", async () => {
+  const plans = new Map<string, Plan>();
+  const probes = new Map<string, number>();
+  for (let i = 0; i < 25; i += 1) {
+    plans.set(`k${i}`, { expr: "v.ok", parts: ["ok"], field: "ok", missing: false } as unknown as Plan);
+    probes.set(`k${i}`, i);
+  }
+  let asked = 0;
+  await causesOf({ locate: async () => (asked += 1, []), file: "x.ts", probe: { probes } as never, positionAt: () => ({ line: 0, character: 0 }), spot: () => null, deadline: Date.now() + 5_000 }, plans);
+  assert.equal(asked, MAX_LOOKUPS);
 });
 
 test("an engine without a lookup states no cause and does not fail the answer", async (t) => {

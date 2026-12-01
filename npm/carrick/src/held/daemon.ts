@@ -110,7 +110,7 @@ export type HeldLine = {
   narrowed?: string[];
   /**
    * Where the break's field is written (carrick#5246): the line that caused it, found by asking the compiler.
-   * Only a guest (editor) ask gets one (G19), and only the editor reads it; the hook and `earlyResult` ignore it.
+   * Every edit ask with a broken check gets one (carrick#5281); only the editor reads it, the hook and `earlyResult` ignore it.
    * `path` is absolute and real, `line` 1-based, `start` and `end` UTF-16 columns on that line.
    */
   cause?: { path: string; line: number; start: number; end: number; field: string; kind: "field" | "variable" | "object" };

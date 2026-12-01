@@ -863,12 +863,12 @@ class HeldService implements ServiceEngine {
     await this.sync(requested);
     if (request.kind !== "edit") return { lines: [], steps: this.timer.steps(), after: () => this.afterAnswer() };
     await this.retryCommit();
-    const { lines, spoke } = await this.lines(request.guest === true);
+    const { lines, spoke } = await this.lines();
     return { lines, steps: this.timer.steps(), after: () => this.afterAnswer(), commit: () => (this.spoke = spoke), engine: this.engineId };
   }
 
   /** Every view's lines, each marked against what the last filed answer spoke, and what this answer spoke (to commit when filed). */
-  private async lines(guest: boolean): Promise<{ lines: HeldLine[]; spoke: Map<string, { message: string; run: string }> }> {
+  private async lines(): Promise<{ lines: HeldLine[]; spoke: Map<string, { message: string; run: string }> }> {
     const rels = [...this.views.keys()];
     const spokeKeys = new Set<string>();
     if (rels.length === 0) {
@@ -897,8 +897,8 @@ class HeldService implements ServiceEngine {
       const own = attribute(view.ov, offsetDiags(view.ov.text, pulled.get(this.shadow(rel))));
       // One line per (row, group), at the first position that broke.
       const broken = [...own.lines].map(([k, diags]) => ({ check: view.ov.checks.find((c) => c.k === k)!, diags })).sort((a, b) => a.diags[0]!.start - b.diags[0]!.start);
-      // G19: the cause lookup is for an editor's (guest) ask only; an agent's answer keeps its bytes and its latency.
-      const causes = guest ? await this.timer.run("cause", () => this.causesIn(rel, view, broken, said, (deadline ??= Date.now() + CAUSE_BUDGET_MS))) : new Map<string, Cause>();
+      // carrick#5281: every ask gets the cause, the hook's and the editor's. Only a broken check makes a lookup.
+      const causes = broken.length === 0 ? new Map<string, Cause>() : await this.timer.run("cause", () => this.causesIn(rel, view, broken, said, (deadline ??= Date.now() + CAUSE_BUDGET_MS)));
       for (const { check, diags } of broken) {
         const entry = view.entries[check.n]!;
         const g = entry.groups[check.group]!;
