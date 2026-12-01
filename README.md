@@ -41,7 +41,7 @@ Available on the Visual Studio Marketplace and Open VSX, or runnable as a standa
 
 ### In your pull request
 
-Bring the exact same index into CI to catch contract risks, duplicate work, and silent version drift. When a producer and consumer fall out of sync—regardless of protocol—Carrick flags the exact mismatch directly on your PR before it merges. It also checks dependency versions across services to catch conflicting package updates early.
+Carrick checks each pull request against the same index to catch contract risks, duplicate work, and silent version drift. When a producer and consumer fall out of sync—regardless of protocol—Carrick flags the exact mismatch directly on your PR before it merges. It also checks dependency versions across services to catch conflicting package updates early.
 
 ## Skills
 
@@ -52,7 +52,7 @@ Carrick ships with five skills. Four cover the most common agent failures — br
 | [`carrick-impact`](https://docs.carrick.tools/carrick-impact) | Before changing or deleting a route, handler, response shape, event or shared function, or to ask "who calls this?" | Everything that depends on the code you are about to change, with a file and line for each, and a type verdict for each consumer |
 | [`carrick-reuse`](https://docs.carrick.tools/carrick-reuse) | At the end of a task that added or changed functions, or to ask "does this already exist?" | The new functions compared against the whole function index, and the places the project has built the same thing twice |
 | [`carrick-drift`](https://docs.carrick.tools/carrick-drift) | Before changing a request or response type, or when a compatibility verdict names a problem you cannot place | The producer's type, each consumer call site's expected type and the stored verdict, side by side, one operation at a time |
-| [`carrick-census`](https://docs.carrick.tools/carrick-census) | For "find every place that does X" questions | Every match for two wordings of one concept, paged to the end and joined into one list with a receipt |
+| [`carrick-census`](https://docs.carrick.tools/carrick-census) | For "which endpoints do X?" questions, and before changing a shared helper | Every endpoint that reaches the helper, with the call chain, and each endpoint's callers in other services |
 | [`carrick-audit`](https://docs.carrick.tools/carrick-audit) | To ask what is wrong in this codebase, what to clean up, or where the project has built the same thing twice | A whole-project audit from the index covering calls that reach no route, type mismatches, and functions and routes written twice, each proven in source, with a fix list at the end |
 
 ## Ask your agent
