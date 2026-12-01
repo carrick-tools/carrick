@@ -55,25 +55,27 @@ export function carrickHooks(command = CLAUDE_LAUNCHER_CALL): Record<string, Hoo
     // the edit rather than the turn after it.
     PostToolUse: [
       {
-        matcher: "Write|Edit|MultiEdit",
+        // Claude Code's names, then Devin's, which reads this same file
+        // (carrick#5240). Codex's `hooks.json` has its own (`codex.ts`).
+        matcher: "Write|Edit|MultiEdit|write|edit|apply_patch",
         hooks: [{ type: "command", command: `${command} hook post-edit`, timeout: 15 }],
       },
       // Who depends on a file, delivered when the agent opens it rather than
       // after it has edited (carrick#2069).
       {
-        matcher: "Read",
+        matcher: "Read|read",
         hooks: [{ type: "command", command: `${command} hook post-read`, timeout: 5 }],
       },
       // The same answer for a file a shell command reads (`sed -n`, `cat`,
       // `git show ref:path`), where the Read tool never fires.
       {
-        matcher: "Bash",
+        matcher: "Bash|exec",
         hooks: [{ type: "command", command: `${command} hook post-bash`, timeout: 15 }],
       },
       // Searches and MCP calls read no file we answer for; they only carry a
       // background re-check that landed since the last hook spoke (`late.ts`).
       {
-        matcher: "Grep|Glob|mcp__.*",
+        matcher: "Grep|Glob|grep|glob|mcp__.*",
         hooks: [{ type: "command", command: `${command} hook post-search`, timeout: 5 }],
       },
     ],
