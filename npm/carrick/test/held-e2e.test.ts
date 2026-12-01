@@ -300,6 +300,35 @@ test("three framework shapes arm on real TypeScript 7; a break is one line at th
   assert.deepEqual((await r.edit(EXPRESS, r.text(EXPRESS).replace("res.json({ orders })", "res.json({ orders, total })"))).lines, []);
 });
 
+test("carrick#5242: a send value replaced by a breaking expression on an armed route is one line at that answer; a harmless replacement stays armed and silent", { timeout: 300_000 }, async (t) => {
+  const r = await rig(t, rows);
+  const original = r.text(EXPRESS);
+  // Both edits replace the value from its first character: no arithmetic places it, its holder does.
+  const harmless = original.replace("res.json({ orders, total })", "res.json(Object.assign({}, { orders, total }))");
+  assert.deepEqual((await r.edit(EXPRESS, harmless)).lines, [], "a replacement the compiler finds no mismatch in states nothing");
+  assert.ok(r.placed().armed.some((a) => a.label === "GET /express/orders"), "and the check is still armed in the placed file");
+  const next = original.replace("res.json({ orders, total })", 'res.json(Object.assign({ orders }, { total: "x" }))');
+  const answer = await r.edit(EXPRESS, next);
+  assert.equal(answer.state, "ready");
+  assert.equal(answer.lines.length, 1, JSON.stringify(answer.lines));
+  assert.equal(answer.lines[0]!.label, "GET /express/orders");
+  assert.equal(answer.lines[0]!.line, lineAt(next, "res.json(Object.assign({ orders }"));
+  assert.deepEqual((await r.edit(EXPRESS, original)).lines, [], "restored");
+});
+
+test("carrick#5242: an arrow's expression body rewritten as a block body on an armed route states no line, and the check is lost with value_edited", { timeout: 300_000 }, async (t) => {
+  const ARROW = "src/arrow.ts";
+  const text = "type Order = { id: string; total: number };\ndeclare function loadOrder(id: string): Order;\nexport const readOrder = (args: { id: string }) => loadOrder(args.id);\n";
+  const r = await rig(t, (read) => [row("GET /arrow", ARROW, "{ id: string; total: number }", [{ file: ARROW, span: spanOf(read(ARROW), "loadOrder(args.id)") }])], undefined, undefined, undefined, { [ARROW]: text });
+  assert.deepEqual(r.placed().armed.map((a) => a.label), ["GET /arrow"]);
+  const answer = await r.edit(ARROW, text.replace("=> loadOrder(args.id);", "=> {\n  return loadOrder(args.id);\n};"));
+  assert.equal(answer.state, "ready");
+  assert.deepEqual(answer.lines, [], "the block is no value: a correct value is not stated as a break");
+  // The placed file is written after the answer.
+  for (let i = 0; i < 40 && r.placed().unarmed.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.deepEqual(r.placed().unarmed.map((u) => `${u.label}:${u.reason}`), ["GET /arrow:value_edited"]);
+});
+
 test("an uncommitted change made before the engine starts still places (the hunk map); a row without values is silent", { timeout: 300_000 }, async (t) => {
   const r = await rig(t, rows, (root) => {
     // Lines added above both sends and a rename, none committed: the stored spans are the committed text's.

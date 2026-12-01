@@ -29,6 +29,7 @@ import { createLogger } from "../log.ts";
 import type { HeldLine, HeldRequest, ServiceEngine, ServiceInit, ServiceRuntime, StartOptions, StartResult } from "./daemon.ts";
 import { CAUSE_BUDGET_MS, causesOf, probePlan, type Cause, type Plan, type Spot } from "./cause.ts";
 import { StalePull, Ts7Lsp, type Diag as LspDiag, type Engine, type Place } from "./engine.ts";
+import { anchorsBetween } from "./anchor.ts";
 import { heldRootOf, placedPath, shadowDir } from "./paths.ts";
 import {
   arm,
@@ -208,6 +209,14 @@ class HeldService implements ServiceEngine {
    */
   private readonly leads = new Map<string, number>();
   private readonly armed = new Set<string>();
+  /**
+   * carrick#5242 R2: each file's text at the index commit, as `baseline()` read it at the gate, with the commit and the
+   * fact stamp it was read under. A check that lost its place (an edit no rule could follow) is placed again from it when
+   * the text comes back. Cleared when the fact file changes: its spans are then new and this text pairs with the old ones.
+   */
+  private readonly indexText = new Map<string, { commit: string; stamp: string; text: string; /** Its parse, kept by the first re-anchor that needs it. */ parsed: { old?: ts.SourceFile } }>();
+  /** Set when a check lost or regained its place: the placed record is written after the answer. */
+  private placedStale = false;
   private readonly unarmed = new Map<string, Unarmed>();
   /**
    * carrick#4940, per scalar-form GraphQL check: whether the judge's wire line
@@ -331,6 +340,9 @@ class HeldService implements ServiceEngine {
     const real = this.real(rel);
     const old = textAtCommit(real, commit, this.deps.env, GIT_BUDGET_MS);
     if (old === null) return "index_text_unavailable";
+    const held = this.indexText.get(rel);
+    const same = held !== undefined && held.commit === commit && held.stamp === this.stampSeen && held.text === old;
+    this.indexText.set(rel, same ? held : { commit, stamp: this.stampSeen, text: old, parsed: {} });
     if (old === text) return { old, regions: [] };
     return { old, regions: regionsBetween(old, text) };
   }
@@ -367,8 +379,13 @@ class HeldService implements ServiceEngine {
     const keysOf = (p: Pos): string[] => p.row.groups.map((_, g) => checkKey(p.row, g, p.at));
     const decided = (key: string): boolean => this.armed.has(key) || this.unarmed.has(key);
     if (onlyNew && positions.every((p) => keysOf(p).every(decided))) return;
+    // carrick#5242 K2/R4: a check armed on the gate text is judged once. A regate of a position leaves its armed keys as they are
+    // and only places their value; the keys that are not armed are judged on this text (K4).
+    const keep = new Set<string>();
+    if (ids !== null) for (const p of positions) for (const key of keysOf(p)) if (this.armed.has(key)) keep.add(key);
     const no = (p: Pos, g: number, reason: string): void => {
       const key = checkKey(p.row, g, p.at);
+      if (keep.has(key)) return;
       if (onlyNew && decided(key)) return;
       this.armed.delete(key);
       this.unarmed.set(key, { label: p.row.label, protocol: p.row.protocol, file: rel, reason, group: g, position: p.at, ...callLine(p.row) });
@@ -388,6 +405,7 @@ class HeldService implements ServiceEngine {
     if (text !== null && held !== undefined && held !== text) return this.queue(rel, positions.map((p) => p.id));
     if (!onlyNew) {
       for (const p of positions) for (const key of keysOf(p)) {
+        if (keep.has(key)) continue;
         this.armed.delete(key);
         this.unarmed.delete(key);
       }
@@ -396,6 +414,7 @@ class HeldService implements ServiceEngine {
     const base = this.baseline(rel, text);
     if (typeof base === "string") return noneFor(base);
     const entries: Entry[] = [];
+    const anchor = anchorsBetween(rel, base.old, text);
     const oldLines = positions.some((p) => p.row.side === "consumer") ? lineMap(base.old) : null;
     for (const p of positions) {
       if (oldLines !== null && p.row.side === "consumer") {
@@ -412,11 +431,17 @@ class HeldService implements ServiceEngine {
         continue;
       }
       const span = p.row.values![p.at]!.span;
-      // A value an edit crossed is never placed by a guess: it waits for a text that places it by arithmetic again.
-      const placed = mapValue({ file: rel, start: span[0], end: span[1] }, base.regions);
+      // A value an edit crossed is placed again by its holder (held/anchor.ts), never by a guess; when the holder refuses, it waits for a text that places it again.
+      const stored = { file: rel, start: span[0], end: span[1] };
+      let placed = mapValue(stored, base.regions);
       if (placed === "crossed") {
-        p.row.groups.forEach((_, g) => no(p, g, "value_edited"));
-        continue;
+        const again = anchor(stored, base.regions);
+        if (typeof again === "string") {
+          log(`value_edited ${this.init.service} ${rel} ${again}`);
+          p.row.groups.forEach((_, g) => no(p, g, "value_edited"));
+          continue;
+        }
+        placed = again;
       }
       this.values.set(p.id, placed);
       // A GraphQL check never arms on a stated top type or bytes (L-G1a): the engine's form composes none of the judge's gates for them.
@@ -426,6 +451,7 @@ class HeldService implements ServiceEngine {
       // A caller type declared in a file this program also compiles moves with the value on an edit to it, while the check holds its text (T3, #4658).
       const groups = typed.filter((g) => !this.sharedHome(p.row, g));
       typed.forEach((g) => { if (!groups.includes(g)) no(p, g, "shared_home"); });
+      for (let i = groups.length - 1; i >= 0; i -= 1) if (keep.has(checkKey(p.row, groups[i]!, p.at))) groups.splice(i, 1);
       if (groups.length > 0) entries.push({ pos: p, value: placed, groups });
     }
     const shadow = this.shadow(rel);
@@ -546,6 +572,7 @@ class HeldService implements ServiceEngine {
   }
 
   private writePlaced(): void {
+    this.placedStale = false;
     const armed: Armed[] = [];
     const unarmed: Unarmed[] = [];
     for (const row of this.rows) {
@@ -557,6 +584,7 @@ class HeldService implements ServiceEngine {
         row.groups.forEach((_, g) => {
           const key = checkKey(row, g, at);
           if (this.armed.has(key) && this.setAside.has(key)) unarmed.push({ label: row.label, protocol: row.protocol, file: v.file, reason: FIELD_RESOLVER_UNREAD, group: g, position: at, ...callLine(row) });
+          else if (this.armed.has(key) && !this.values.has(posId(row, at))) unarmed.push({ label: row.label, protocol: row.protocol, file: v.file, reason: "value_edited", group: g, position: at, ...callLine(row) });
           else if (this.armed.has(key)) armed.push({ label: row.label, protocol: row.protocol, file: v.file, group: g, position: at, ...callLine(row) });
           else if (this.unarmed.has(key)) unarmed.push(this.unarmed.get(key)!);
         });
@@ -581,17 +609,67 @@ class HeldService implements ServiceEngine {
    */
   private remap(rel: string, old: string, text: string): void {
     const regions = regionsBetween(old, text);
+    const anchor = anchorsBetween(rel, old, text);
     for (const pos of this.byFile.get(rel) ?? []) {
       const value = this.values.get(pos.id);
       if (value === undefined) continue;
       const moved = mapValue(value, regions);
-      if (moved === "crossed") {
-        this.values.delete(pos.id);
-        this.queue(rel, [pos.id]);
-      } else {
+      if (moved !== "crossed") {
         this.values.set(pos.id, moved);
+        continue;
       }
+      // carrick#5242 K1/R1: the holder places a crossed value again. A check armed on the gate text is never judged again (K2): when the
+      // holder refuses, it is lost until a text places it again (`replace`); a position with no armed check keeps its regate (K4).
+      const again = anchor(value, regions);
+      if (typeof again !== "string") {
+        this.values.set(pos.id, again);
+        continue;
+      }
+      log(`value_lost ${this.init.service} ${rel} ${again}`);
+      this.values.delete(pos.id);
+      if (pos.row.groups.some((_, g) => this.armed.has(checkKey(pos.row, g, pos.at)))) this.placedStale = true;
+      else this.queue(rel, [pos.id]);
     }
+  }
+
+  /** The positions of `rel` with an armed check and no place: what `replace` looks for. */
+  private lostIn(rel: string): Pos[] {
+    return (this.byFile.get(rel) ?? []).filter((pos) => !this.values.has(pos.id) && pos.row.groups.some((_, g) => this.armed.has(checkKey(pos.row, g, pos.at))));
+  }
+
+  /**
+   * carrick#5242 R2: place again the armed checks of `rel` that lost their place, from the index commit's text the gate read
+   * (no git call here): the stored span moves by the regions between that text and `text`, or by its holder when one crossed it.
+   * Nothing is placed when the cache is gone (the fact file changed, so the spans are new); the next gate places it.
+   */
+  private replace(rel: string, text: string): void {
+    const cached = this.indexText.get(rel);
+    if (cached === undefined || cached.stamp !== this.stampSeen || cached.commit !== indexedCommit(this.commits, this.init.repo)) return;
+    let regions: Region[] | null = null;
+    let anchor: ReturnType<typeof anchorsBetween> | null = null;
+    for (const pos of this.lostIn(rel)) {
+      const span = pos.row.values![pos.at]!.span;
+      const stored = { file: rel, start: span[0], end: span[1] };
+      regions ??= regionsBetween(cached.text, text);
+      const mapped = mapValue(stored, regions);
+      const placed = mapped === "crossed" ? (anchor ??= anchorsBetween(rel, cached.text, text, cached.parsed))(stored, regions) : mapped;
+      if (typeof placed === "string") continue;
+      this.values.set(pos.id, placed);
+      this.placedStale = true;
+    }
+  }
+
+  /**
+   * carrick#5242 R2: a check of `rel` is lost and the index text is not held (the fact file changed, so the cache was cleared): read it
+   * again from the index commit, for the next answer's `replace`. Never placed at this answer: the new spans were not judged against it yet.
+   */
+  private refill(rel: string): void {
+    if (this.lostIn(rel).length === 0) return;
+    const commit = indexedCommit(this.commits, this.init.repo);
+    const cached = this.indexText.get(rel);
+    if (commit === null || (cached !== undefined && cached.stamp === this.stampSeen && cached.commit === commit)) return;
+    const text = textAtCommit(this.real(rel), commit, this.deps.env, GIT_BUDGET_MS);
+    if (text !== null) this.indexText.set(rel, { commit, stamp: this.stampSeen, text, parsed: {} });
   }
 
   /** Make the shadow and the engine agree with the disk for `rel`. */
@@ -616,7 +694,11 @@ class HeldService implements ServiceEngine {
     this.known.set(rel, text);
     if (!unmoved) this.textMoved = true;
     if (this.byFile.has(rel)) {
-      if (old !== undefined) await this.timer.run("remap", () => this.remap(rel, old, text));
+      if (old !== undefined) {
+        await this.timer.run("remap", () => this.remap(rel, old, text));
+        this.replace(rel, text);
+        this.refill(rel);
+      }
       this.queue(rel, this.transientIds(rel));
       await this.timer.run("view", () => this.setView(rel));
     } else this.engine.set(this.shadow(rel), text);
@@ -638,6 +720,7 @@ class HeldService implements ServiceEngine {
     const stamp = this.deps.stamp();
     if (stamp === this.stampSeen) return;
     this.stampSeen = stamp;
+    this.indexText.clear();
     this.loadRows(await this.deps.rows());
     this.needsGate = true;
     if (this.gql.reason === null && this.rows.some(isGraphql)) {
@@ -861,6 +944,7 @@ class HeldService implements ServiceEngine {
       moved = true;
       await this.afterTimer.run("gate", () => this.gate(true));
     }
+    if (this.placedStale) this.writePlaced();
     const spoke = this.spokeKeys;
     if (moved && spoke !== null) await this.afterTimer.run("fill", () => this.fillPass(spoke));
     return this.afterTimer.steps();

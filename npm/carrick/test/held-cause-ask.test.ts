@@ -187,3 +187,14 @@ test("an engine without a lookup states no cause and does not fail the answer", 
   assert.equal(line?.label, "GET /a");
   assert.equal(line?.cause, undefined);
 });
+
+test("carrick#5242: a guest's ask on a re-anchored breaking value still carries its cause", async (t) => {
+  const r = await rig(t);
+  // The edit crosses the value's end (an `as` added after it): its holder, the arrow function, re-anchors it.
+  const crossed = A_TEXT.replace("({ ok: true })", "({ ok: true } /*BROKEN*/ as { ok: boolean })");
+  const [line] = await r.guest(crossed);
+  assert.equal(line?.label, "GET /a", "the re-anchored value is checked at this answer");
+  const column = crossed.split("\n")[1]!.indexOf("ok:");
+  assert.deepEqual(line?.cause, { path: r.real, line: 2, start: column, end: column + 2, field: "ok", kind: "field" });
+  assert.deepEqual(r.compiler.asked.map((a) => a.kind), ["definition"]);
+});

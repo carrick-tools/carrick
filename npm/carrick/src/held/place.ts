@@ -16,9 +16,9 @@
 //   attribute (R3)  which diagnostics are a check's own, and so may be a line
 //
 // A value is only ever placed by arithmetic. A value an edit crosses is never
-// placed again by a guess at the node it became: its check is dropped
-// (`value_edited`) until the text places it by arithmetic again. Nothing here
-// parses a value.
+// placed again by a guess at the node it became: held/anchor.ts re-anchors it by
+// its holder (one candidate or none), and a value it refuses is dropped
+// (`value_edited`) until the text places it again. Nothing here parses a value.
 
 import { lineStarts } from "../facts/match.ts";
 
@@ -240,7 +240,7 @@ export function isTopOrBytes(type: string): boolean {
   return members.length > 0 && members.every((m) => TOP_OR_BYTES.test(m));
 }
 
-const delta = (r: Region): number => r.newEnd - r.newStart - (r.oldEnd - r.oldStart);
+export const delta = (r: Region): number => r.newEnd - r.newStart - (r.oldEnd - r.oldStart);
 
 /**
  * V5, the two arithmetic cases. A region meets the value when it touches
