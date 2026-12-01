@@ -55,6 +55,8 @@ class FakeCompiler implements Engine {
   readonly sets: Array<{ file: string; text: string }> = [];
   /** When set, a lookup never answers. */
   hang = false;
+  /** When set, a lookup answers after this long. */
+  delayMs = 0;
   /** Where the answer to a lookup points: the text's own `ok` unless a test points it elsewhere. */
   target: (file: string, text: string) => Place[] = (file, text) => {
     const at = text.indexOf("ok:");
@@ -69,6 +71,7 @@ class FakeCompiler implements Engine {
   async locate(file: string, _position: { line: number; character: number }, kind: "definition" | "typeDefinition"): Promise<Place[]> {
     this.asked.push({ file, kind });
     if (this.hang) return new Promise<Place[]>(() => undefined);
+    if (this.delayMs > 0) await new Promise((r) => setTimeout(r, this.delayMs));
     return this.target(file, this.texts.get(file) ?? "");
   }
   async pull(files: string[]): Promise<Map<string, Diag[]>> {
@@ -137,16 +140,16 @@ async function rig(t: { after: (fn: () => void | Promise<void>) => void }) {
     await new Promise((r) => setTimeout(r, 20));
   }
   let n = 0;
-  const ask = async (guest: boolean, text: string): Promise<HeldLine[]> => {
+  const ask = async (guest: boolean, text: string, waitMs?: number): Promise<HeldLine[]> => {
     const file = path.join(root, A);
     fs.writeFileSync(file, text);
     const later = new Date(Date.now() + 5000 * ++n);
     fs.utimesSync(file, later, later);
-    const answer = await daemon.handle({ session: guest ? "editor-1" : "agent", files: [file], kind: "edit", edited_at: Date.now(), ...(guest ? { guest: true as const } : {}) });
+    const answer = await daemon.handle({ session: guest ? "editor-1" : "agent", files: [file], kind: "edit", edited_at: Date.now(), ...(waitMs === undefined ? {} : { wait_ms: waitMs }), ...(guest ? { guest: true as const } : {}) });
     assert.equal(answer.state, "ready");
     return answer.lines;
   };
-  return { root, compiler, guest: (text: string) => ask(true, text), hook: (text: string) => ask(false, text), real: path.join(root, A) };
+  return { root, compiler, guest: (text: string) => ask(true, text), hook: (text: string, waitMs?: number) => ask(false, text, waitMs), real: path.join(root, A) };
 }
 
 test("a guest's answer carries the line that caused the break, on the real file and the plain text; the clean text goes back", async (t) => {
@@ -209,6 +212,26 @@ test("carrick#5281: a hook's ask that outlasts the 250 ms budget gives no cause 
   assert.equal(line?.label, "GET /a", "the break is still stated");
   assert.equal(line?.cause, undefined);
   assert.ok(Date.now() - began < 3_000, "gave up near the budget");
+});
+
+test("carrick#5281: a lookup never outlasts the asker's wait: a slow one gives no cause, the break is still stated", async (t) => {
+  const r = await rig(t);
+  // 150 ms is inside the 250 ms budget, and past what a 120 ms wait leaves.
+  r.compiler.delayMs = 150;
+  const [line] = await r.hook(BROKEN_A, 120);
+  assert.equal(line?.label, "GET /a", "the break is still stated");
+  assert.equal(line?.cause, undefined, "the lookup was cut at the asker's wait");
+  const [unbounded] = await r.hook(BROKEN_A + "// again\n");
+  assert.notEqual(unbounded?.cause, undefined, "an ask that states no wait keeps the whole budget");
+});
+
+test("carrick#5281: an ask with no wait left makes no lookup and sets no probe text", async (t) => {
+  const r = await rig(t);
+  const [line] = await r.hook(BROKEN_A, 1);
+  assert.equal(line?.label, "GET /a", "the break is still stated");
+  assert.equal(line?.cause, undefined);
+  assert.equal(r.compiler.asked.length, 0, "no lookup");
+  assert.equal(r.compiler.sets.filter((s) => s.text.includes("(v) =>")).length, 0, "no probe text");
 });
 
 test("carrick#5281: the lookup cap of 10 holds", async () => {
