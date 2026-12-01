@@ -842,7 +842,8 @@ test("carrick#4721: a socket emit whose stated type differs on one property is a
 
 // carrick#5284: the request form on the real compiler. A route reads its body through a zod schema; each caller's sent
 // type is held fixed and must be accepted by what the route reads from the schema. The schema library is the compiler
-// engine's own dependency (zod 3), copied into the fixture's `node_modules` before the engine starts.
+// engine's own dependency (zod 3.25, which carries zod 4 as `zod/v4`: the fixture imports that, one case imports zod 3),
+// copied into the fixture's `node_modules` before the engine starts.
 const REQ = "src/request-schemas.ts";
 const REQ_SOURCE = fs.readFileSync(path.join(testDir, "fixtures", "held", "request-schemas.ts"), "utf8");
 const SCHEMA = "z.object({ a: z.string(), n: z.number().optional() })";
@@ -864,8 +865,8 @@ const reqRows =
 const withZod = (root: string): void => {
   fs.cpSync(path.join(SIDECAR, "node_modules", "zod"), path.join(root, "node_modules", "zod"), { recursive: true, dereference: true });
 };
-const reqRig = (t: Parameters<typeof rig>[0], groups: Array<Record<string, unknown>> = [reqGroup(CALLER)]): Promise<Rig> =>
-  rig(t, reqRows(groups), withZod, undefined, undefined, { [REQ]: REQ_SOURCE });
+const reqRig = (t: Parameters<typeof rig>[0], groups: Array<Record<string, unknown>> = [reqGroup(CALLER)], source: string = REQ_SOURCE): Promise<Rig> =>
+  rig(t, reqRows(groups), withZod, undefined, undefined, { [REQ]: source });
 const withSchema = (text: string, schema: string): string => text.replace(SCHEMA, schema);
 
 test("carrick#5284: a route's body schema arms its callers' request check; the placed file marks it; a binding name is not wrapped", { timeout: 300_000 }, async (t) => {
@@ -887,6 +888,10 @@ test("carrick#5284: a route's body schema arms its callers' request check; the p
   assert.match(line.row_key, /^contract::shop::src\/request-schemas\.ts::producer::POST \/items::0$/, "the response key is today's");
   assert.equal(line.line, lineAt(original.replace("{ ok: true }", "{ ok: 1 }"), "{ ok: 1 }"));
   assert.deepEqual((await r.edit(REQ, original)).lines, []);
+  // The two rows of one route keep their own places: the request row (the schema) still speaks after the reply was edited.
+  const required = await r.edit(REQ, withSchema(original, "z.object({ a: z.string(), m: z.string() })"));
+  assert.deepEqual(required.lines.map((l) => l.direction ?? "response"), ["request"], JSON.stringify(required.lines));
+  assert.match(heldDetail(required.lines[0]!) ?? required.lines[0]!.message, /^'m' is missing\. The caller sends /);
 });
 
 test("carrick#5284: a field the route starts requiring is one line in the caller's voice; harmless schema edits are none", { timeout: 300_000 }, async (t) => {
@@ -951,6 +956,16 @@ test("carrick#5284: two caller groups are two checks; a field made required is a
   assert.equal(answer.lines.length, 1, JSON.stringify(answer.lines));
   assert.equal(answer.lines[0]!.group, 1);
   assert.equal(answer.lines[0]!.expected, "{ a: string; }");
+});
+
+test("carrick#5284: the same checks on zod 3 (its input type is read from `_input`)", { timeout: 300_000 }, async (t) => {
+  const r = await reqRig(t, undefined, REQ_SOURCE.replace('"zod/v4"', '"zod"'));
+  assert.deepEqual(r.placed().armed.map((a) => `${a.label}:${a.direction ?? "response"}`).sort(), ["POST /items:request", "POST /items:response"]);
+  const original = r.text(REQ);
+  assert.deepEqual((await r.edit(REQ, withSchema(original, "z.object({ a: z.string(), n: z.number().optional(), m: z.string().optional() })"))).lines, []);
+  const answer = await r.edit(REQ, withSchema(original, "z.object({ a: z.string(), n: z.number().optional(), m: z.string() })"));
+  assert.equal(answer.lines.length, 1, JSON.stringify(answer.lines));
+  assert.match(heldDetail(answer.lines[0]!) ?? "", /^'m' is missing\. The caller sends /);
 });
 
 test("carrick#5284: a request line reaches the editor's diagnostic through the same earlyResult", { timeout: 300_000 }, async (t) => {
