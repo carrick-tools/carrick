@@ -228,10 +228,11 @@ export function engineOfRun(run: string): string {
  * this edit's, and the copy of the other side the check read (T2): main's commit
  * and the files that hold it.
  */
-const marks = (line: HeldLine): { run?: string; standing?: boolean; narrowed?: string[]; main_commit: string | null; named_files: string[] } => ({
+const marks = (line: HeldLine): { run?: string; standing?: boolean; narrowed?: string[]; cause?: HeldLine["cause"]; main_commit: string | null; named_files: string[] } => ({
   ...(line.run === undefined ? {} : { run: line.run }),
   ...(line.standing ? { standing: true } : {}),
   ...(line.narrowed === undefined ? {} : { narrowed: [...line.narrowed] }),
+  ...(line.cause === undefined ? {} : { cause: { ...line.cause } }),
   main_commit: line.main_commit,
   named_files: [...line.named_files],
 });
@@ -317,6 +318,8 @@ export function earlyResult(entry: EarlyFor, lines: readonly HeldLine[]): CheckR
   return {
     schema: "carrick.check/0",
     file: path.relative(realPath(entry.root), edited),
+    // The edited file's repo, so the renderer can tell whether a break's cause is in another file (carrick#5281).
+    repo: realPath(entry.root),
     items: [...items.values()],
     ...(moved.size > 0 ? { recheck: { ran: "extraction+types", elapsed_ms: 0, moved: [...moved.values()] } } : {}),
   };

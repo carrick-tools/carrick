@@ -22,6 +22,7 @@ import {
   type StatusService,
 } from "./contract.ts";
 import type { FactsProject, GenerationGap, SyncRecord, SyncedRepo } from "./hosted-snapshot.ts";
+import path from "node:path";
 
 /** How many item lines one hook message carries before it says how many are left. */
 export const MAX_ITEM_LINES = 12;
@@ -338,13 +339,33 @@ export function movedLines(result: CheckResult): string[] {
       : row.narrowed !== undefined && row.narrowed.length > 0
         ? `now reads ${row.after}, with ${propertyList(row.narrowed)} left out because ${row.narrowed.length === 1 ? "it" : "they"} already differed from the caller's type`
         : `${agreed} ${row.after}`;
-    return [cutLine(`- ${at}: this ${what}${other} ${verdict}.`), ...heldCopyLines(row, row.role === "route")];
+    return [cutLine(`- ${at}: this ${what}${other} ${verdict}.`), ...causeLines(row, result), ...heldCopyLines(row, row.role === "route")];
   });
   if (moved.length > MAX_MOVED_ROWS) {
     lines.push(`- and ${moved.length - MAX_MOVED_ROWS} more rows outside this file moved: \`carrick check --changed\` lists them.`);
   }
   return lines;
 }
+/**
+ * An early row's cause line (carrick#5281): where the break's field is written, only when that is a file other than the
+ * edited one (the row's own line already points into the edited file). The edited file is `result.repo` + `result.file`
+ * (both real, `earlyResult`); the cause's path is printed relative to the repo, as a row's own file is. Nothing without
+ * a cause or a repo, so every row part 2 or the CLI states reads as before.
+ */
+function causeLines(row: Pick<CheckItem, "cause">, result: Pick<CheckResult, "repo" | "file">): string[] {
+  const { cause } = row;
+  if (cause === undefined || result.repo === undefined || result.file === undefined) return [];
+  if (path.resolve(result.repo, result.file) === cause.path) return [];
+  const at = `${path.relative(result.repo, cause.path)}:${cause.line}`;
+  const text =
+    cause.kind === "field"
+      ? `The value's '${cause.field}' is set at ${at}.`
+      : cause.kind === "variable"
+        ? `The value is the variable set at ${at}.`
+        : `The value is the object at ${at}, which has no '${cause.field}'.`;
+  return [cutLine(`  ${text}`)];
+}
+
 /**
  * An early row's copy line (T2, R3): which copy of the other side the compiler
  * read. A row whose other side this session edited never reaches here
@@ -627,7 +648,7 @@ export function renderPostToolUse(
       const head = headline(result, where, problems.length, options.late === true, options.early === true);
       if (head !== null) lines.push(head);
     }
-    for (const item of problems.slice(0, MAX_EDIT_PROBLEMS)) lines.push(cutLine(itemLine(item, where)), ...heldCopyLines(item, item.kind === "route"));
+    for (const item of problems.slice(0, MAX_EDIT_PROBLEMS)) lines.push(cutLine(itemLine(item, where)), ...causeLines(item, result), ...heldCopyLines(item, item.kind === "route"));
     const hidden = problems.length - Math.min(problems.length, MAX_EDIT_PROBLEMS);
     if (hidden > 0) lines.push(`- and ${hidden} more: \`carrick check ${where}\` lists them.`);
     lines.push(...movedLines(result));
