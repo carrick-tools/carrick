@@ -1446,7 +1446,7 @@ test("carrick#4721: an early moved row from a narrowed check says what it did no
   const lines = movedLines(earlyResultOf([earlyMoved({ narrowed: ["id", "name"] })]));
   assert.equal(
     lines[0],
-    "- api/src/widgets.ts:9: this route GET /api/widgets/:id against web web/src/client.ts:20 now reads type_mismatch; id, name already differ from the caller's type and are not checked.",
+    "- api/src/widgets.ts:9: this route GET /api/widgets/:id against web web/src/client.ts:20 now reads type_mismatch, with id, name left out because they already differed from the caller's type.",
   );
   assert.doesNotMatch(lines[0]!, /agreed/);
 });

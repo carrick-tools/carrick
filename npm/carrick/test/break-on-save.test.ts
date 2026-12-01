@@ -312,7 +312,7 @@ test("carrick#4721: a narrowed armed route counts as checked, and its entry in t
   const notice = breakNotice(root, path.join(root, "orders/src/routes.ts"), "orders", { state: "ready" }, home)!;
   assert.equal(notice.checked, 2);
   assert.deepEqual(notice.routes, [
-    { label: "GET /a", checked: true, why: "except the properties that already differ from the caller's type (id, name)" },
+    { label: "GET /a", checked: true, why: "without id, name, which already differ from the caller's type" },
     { label: "GET /b", checked: true },
   ]);
   assert.match(notice.line, /2 of 2 routes checked\./);

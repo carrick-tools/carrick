@@ -891,5 +891,5 @@ test("carrick#4721: the doctor adds one clause when armed rows leave properties 
   placed.armed[0]!.narrowed = ["id"];
   placed.armed[1]!.narrowed = ["name"];
   fs.writeFileSync(file, JSON.stringify(placed));
-  assert.match(api(), /4 of 8 rows are checked after an edit\. 2 of them are checked except the properties that already differ from the caller's type\. Not checked: /, api());
+  assert.match(api(), /4 of 8 rows are checked after an edit\. 2 of them are checked without the properties that already differ from the caller's type\. Not checked: /, api());
 });
