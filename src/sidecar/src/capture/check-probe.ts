@@ -332,6 +332,23 @@ export function absentBodyApplies(protocol: ProbeProtocol, typeKind: ProbeTypeKi
 }
 
 /**
+ * The form-body test the probe's `sent:form` gate reads (carrick#1162), as a
+ * declaration; `buildProbe` writes it with no prefix, a held check with
+ * `__carrick_`. One writer, so the two answer "is this a form body" alike.
+ */
+export function formBodyDeclaration(prefix: string): string {
+  return `type ${prefix}IsFormBody<T> = 0 extends 1 & T ? false : [T] extends [never] ? false : [T] extends [FormData | URLSearchParams] ? true : false;`;
+}
+
+/**
+ * The byte-body test the probe's `sent:bytes` and `expected:bytes` gates read
+ * (carrick#1793), as a declaration; same prefix rule as `formBodyDeclaration`.
+ */
+export function byteBodyDeclaration(prefix: string): string {
+  return `type ${prefix}IsByteBody<T> = 0 extends 1 & T ? false : [NonNullable<T>] extends [never] ? false : [NonNullable<T>] extends [Blob | ArrayBuffer | SharedArrayBuffer | ArrayBufferView | ReadableStream<any>] ? true : false;`;
+}
+
+/**
  * The judge's three tolerances, as the texts the probe is built from: the
  * literal-widened reading (`unwidened_alias_suffix`, the export suffix a stub
  * ships its unwidened response under, `unwidenedAliasOf`), and the other two
@@ -650,9 +667,7 @@ export function buildProbe(
   // records, so a field-by-field comparison against a declared shape reads
   // every such body as missing all of its fields.
   if (spec.protocol === 'http' && spec.type_kind === 'request') {
-    push(
-      `type IsFormBody<T> = 0 extends 1 & T ? false : [T] extends [never] ? false : [T] extends [FormData | URLSearchParams] ? true : false;`
-    );
+    push(formBodyDeclaration(''));
     gateLines.set(push(`type _G_sent_form = Assert<Not<IsFormBody<Sent>>>;`), 'sent:form');
   }
   // carrick#1793: a body of bytes (a blob, a buffer, a typed array, a stream)
@@ -665,9 +680,7 @@ export function buildProbe(
   // dropped first, so `Blob | null` still gates, while a bare `null`,
   // `undefined` or `never` leaves nothing to test.
   if (spec.protocol === 'http') {
-    push(
-      `type IsByteBody<T> = 0 extends 1 & T ? false : [NonNullable<T>] extends [never] ? false : [NonNullable<T>] extends [Blob | ArrayBuffer | SharedArrayBuffer | ArrayBufferView | ReadableStream<any>] ? true : false;`
-    );
+    push(byteBodyDeclaration(''));
     gateLines.set(push(`type _G_sent_bytes = Assert<Not<IsByteBody<Sent>>>;`), 'sent:bytes');
     gateLines.set(
       push(`type _G_expected_bytes = Assert<Not<IsByteBody<Expected>>>;`),

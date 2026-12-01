@@ -37,6 +37,8 @@ import {
   graphqlExpectedRule,
   graphqlDeclaredDeclarations,
   graphqlDeclaredRule,
+  byteBodyDeclaration,
+  formBodyDeclaration,
   graphqlGenericDeclarations,
   graphqlLeafWalkDeclarations,
   graphqlReachableFields,
@@ -82,6 +84,8 @@ export interface ShadowResult {
   wire: string[];
   /** The judge's message rules for a socket payload, as declarations to append beside `tolerances` (`heldMessageWire`). */
   message: string[];
+  /** The judge's request-body rules for an HTTP route's body schema, as declarations to append after `message` (`heldRequestWire`). */
+  request: string[];
   /** The judge's three tolerances, read from its own code (`judgeTolerances('__carrick_')`): declarations to append beside `wire`. */
   tolerances: JudgeTolerances;
   /**
@@ -304,6 +308,7 @@ export function writeShadow(
     ...(graphql === undefined ? {} : { graphql: heldGraphql(graphql.types, graphql.roots) }),
     tolerances: judgeTolerances('__carrick_'),
     message: heldMessageWire(),
+    request: heldRequestWire(),
     options: { service: fitOptionsOf(compilerOptions), judge: judgeFitOptions() },
     native_tsc: nativeTscPath(),
   };
@@ -419,6 +424,49 @@ export function heldMessageWire(): string[] {
     ...topTypeDeclarations(p),
     `type ${p}MsgSilent<T> = ${top('T')};`,
     `type ${p}MsgSent<S, E> = ${p}MsgSilent<E> extends true ? E : ${p}MsgSilent<S> extends true ? E : ${body};`,
+  ];
+}
+
+/**
+ * What an HTTP route ACCEPTS, as declarations a held check appends after
+ * `wire`, `tolerances` and `message` (prefix `__carrick_`; it reads
+ * `__carrick_Wire`, `__carrick_AbsentBodyByHandler` and `__carrick_MsgSilent`
+ * and must not redeclare them). Each caller's sent type is held fixed and must
+ * be accepted by `__carrick_ReqRead<V>`, the type the route reads from the
+ * schema value `V` at its stored position:
+ *
+ *  - the schema's input, the rule the engine uses to publish a route's request
+ *    type (`schemaInputType`, `schemaOutputType`, `standardSchemaType`,
+ *    type-inferrer.ts:12528-12612): Standard Schema `types.input`, else
+ *    `_input`, else the output (`parse` return, `_output`, Standard Schema
+ *    `types.output`). A value with none of those members reads `unknown`
+ *    (silent), as the engine abstains on it.
+ *  - Wider than the engine in one place: a member the schema coerces (input
+ *    `unknown`, concrete output) reads its input, `unknown`, where the engine
+ *    publishes the output. The held check speaks less there, never more.
+ *  - an object schema with no keys reads `{}`, not `Record<string, never>`
+ *    (a stripping schema ignores unknown keys);
+ *  - the read side is never weak (`__carrick_NotWeakR`): a caller sharing no
+ *    name with an all-optional read is not a break;
+ *  - a form body, a byte body and an absent body are not compared, as the
+ *    judge's `sent:form` and `sent:bytes` gates and its absent-body tolerance
+ *    (the tolerant form, because the handler's mark is not stored).
+ */
+export function heldRequestWire(): string[] {
+  const p = '__carrick_';
+  if (wireFormFor('http', 'request', 'consumer') !== 'json') throw new Error('an HTTP request body no longer travels as JSON');
+  return [
+    formBodyDeclaration(p),
+    byteBodyDeclaration(p),
+    `type ${p}SchemaOut<V> = V extends { parse(...a: any[]): infer O } ? O : V extends { readonly _output: infer O } ? O : V extends { readonly "~standard": { readonly types?: infer T } } ? (NonNullable<T> extends { readonly output: infer O } ? O : never) : never;`,
+    `type ${p}IsSchema<V> = V extends { readonly "~standard": object } ? true : V extends { readonly _input: unknown } ? true : V extends { readonly _output: unknown } ? true : false;`,
+    `type ${p}SchemaIn<V> = V extends { readonly "~standard": { readonly types?: infer T } } ? ([NonNullable<T>] extends [{ readonly input: infer I }] ? I : ${p}SchemaOut<V>) : V extends { readonly _input: infer I } ? I : ${p}SchemaOut<V>;`,
+    `type ${p}NoKeys<R> = [R] extends [Record<string, never>] ? ([Record<string, never>] extends [R] ? {} : R) : R;`,
+    `type ${p}NotWeakR<R> = R extends readonly unknown[] ? R : R extends (...a: any[]) => any ? R : R extends object ? R & { [${p}k: string]: any } : R;`,
+    `type ${p}ReqRead<V> = 0 extends 1 & V ? V : ${p}IsSchema<V> extends true ? ${p}NotWeakR<${p}NoKeys<${p}SchemaIn<V>>> : unknown;`,
+    `type ${p}ReqSilent<R> = ${p}MsgSilent<R> extends true ? true : ${p}IsByteBody<R>;`,
+    `type ${p}ReqExpected<V, T> = ${p}ReqSilent<${p}ReqRead<V>> extends true ? ${p}ReqRead<V> : ${p}ReqRead<V> & T;`,
+    `type ${p}ReqSent<S, E> = ${p}MsgSilent<S> extends true ? E : ${p}IsFormBody<S> extends true ? E : ${p}IsByteBody<S> extends true ? E : ${p}AbsentBodyByHandler<${p}Wire<S, E>, E>;`,
   ];
 }
 
