@@ -433,7 +433,8 @@ function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RE
 function heldBreaks(absFile: string): number {
   const key = engineOfFile.get(absFile);
   const rows = key === undefined ? undefined : engineRows.get(key);
-  return rows === undefined ? 0 : [...rows.values()].reduce((n, list) => n + list.length, 0);
+  // Counted as a save counts them: a cause row is the same break shown where it was written.
+  return rows === undefined ? 0 : [...rows.values()].reduce((n, list) => n + list.filter((row) => row.data?.cause !== true).length, 0);
 }
 
 /** Files a break notice was sent for and not taken back. */
