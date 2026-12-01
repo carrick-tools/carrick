@@ -3607,3 +3607,230 @@ test("the no-claude-command line is said only where Claude Code is used here or 
     }
   }
 });
+
+// carrick#5035: `carrick init` in a folder below the git root of a repository
+// that holds the folder's files would set the folder up as a project of its
+// own. The run stops before it reads, signs in or writes, and names the root.
+
+/** The word as a shell takes it: single-quoted, each quote of its own spelled out. */
+const shellQuoted = (word: string): string => `'${word.replaceAll("'", `'\\''`)}'`;
+
+/**
+ * One git repository at `<base>/<name>` that tracks a `package.json` at its
+ * root and one in each of `services`. Nothing is committed: the index says
+ * what it tracks. Its origin is `acme/<origin>` where given.
+ */
+function monorepo(base: string, name: string, services: string[], origin?: string): string {
+  fs.mkdirSync(path.join(base, name), { recursive: true });
+  const top = fs.realpathSync(path.join(base, name));
+  execFileSync("git", ["init", "-q", top]);
+  if (origin !== undefined) execFileSync("git", ["-C", top, "remote", "add", "origin", `git@github.com:acme/${origin}.git`]);
+  for (const service of ["", ...services]) {
+    fs.mkdirSync(path.join(top, service), { recursive: true });
+    fs.writeFileSync(path.join(top, service, "package.json"), "{}\n");
+  }
+  execFileSync("git", ["-C", top, "add", "-A"]);
+  return top;
+}
+
+/** Every file under `dir`, `.git` included, with its bytes: what a run changed shows as a different string. */
+function listing(dir: string): string {
+  const lines: string[] = [];
+  const walk = (current: string): void => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else lines.push(`${path.relative(dir, full)} ${fs.readFileSync(full).toString("base64")}`);
+    }
+  };
+  walk(dir);
+  return lines.join("\n");
+}
+
+/** One `initWith` run, with what it wrote to stderr. */
+async function initCaptured(argv: string[]): Promise<{ code: number; stderr: string; out: ReturnType<typeof silentTerminal> }> {
+  const out = silentTerminal();
+  const written: string[] = [];
+  const stderr = process.stderr.write;
+  process.stderr.write = ((chunk: unknown) => {
+    written.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    const code = await initWith(argv, out, true, CLAUDE_HERE);
+    return { code, stderr: written.join(""), out };
+  } finally {
+    process.stderr.write = stderr;
+  }
+}
+
+const shellWord = (word: string): string => (/^[\w.@%+=:,/-]+$/.test(word) ? word : shellQuoted(word));
+const partOf = (workspace: string, top: string): string =>
+  `carrick init: ${workspace} is inside the repository at ${top}, and setup belongs at the repository root. Nothing was written. Run carrick init ${shellWord(top)} instead.\n`;
+
+test("init two levels below the git root refuses, writes nothing, asks nothing, and needs no sign-in (carrick#5035)", posixNativeFixture, async () => {
+  const fixture = cloudWorkspace({ repos: {} });
+  const restoreToken = withEnv({ CARRICK_TOKEN: undefined });
+  try {
+    const mono = monorepo(fixture.root, "mono", ["services/orders", "services/billing"]);
+    const before = listing(mono);
+    const { code, stderr, out } = await initCaptured([path.join(mono, "services", "orders")]);
+    assert.equal(code, 1, stderr);
+    assert.equal(stderr, partOf(path.join(mono, "services", "orders"), mono));
+    assert.equal(listing(mono), before);
+    assert.deepEqual(fixture.asked, []);
+    assert.deepEqual(fixture.commands().filter((command) => command !== "derive"), []);
+    assert.deepEqual(out.questions, []);
+  } finally {
+    restoreToken();
+    fixture.restore();
+  }
+});
+
+test("init below the git root refuses from one level, from a folder of services, by --workspace and with --repo (carrick#5035)", posixNativeFixture, async () => {
+  const fixture = cloudWorkspace({ repos: {} });
+  try {
+    const mono = monorepo(fixture.root, "mono", ["orders", "services/orders", "services/billing"]);
+    const before = listing(mono);
+    const cases: Array<[string[], string]> = [
+      [[path.join(mono, "orders")], path.join(mono, "orders")],
+      [[path.join(mono, "services")], path.join(mono, "services")],
+      [["--workspace", path.join(mono, "services", "orders")], path.join(mono, "services", "orders")],
+      [["--repo", "acme/orders", path.join(mono, "orders")], path.join(mono, "orders")],
+      [["--repo", "acme/orders", "--workspace", path.join(mono, "services")], path.join(mono, "services")],
+    ];
+    for (const [argv, workspace] of cases) {
+      const { code, stderr } = await initCaptured(argv);
+      assert.equal(code, 1, `${argv.join(" ")}: ${stderr}`);
+      assert.equal(stderr, partOf(workspace, mono), argv.join(" "));
+    }
+    assert.equal(listing(mono), before);
+    assert.deepEqual(fixture.asked, []);
+  } finally {
+    fixture.restore();
+  }
+});
+
+test("init is not refused at the git root, in a clone, a gitlink, a linked worktree, or a folder the repository does not track (carrick#5035)", posixNativeFixture, async () => {
+  const refused = /is inside the repository at/;
+  const ran = async (fixture: ReturnType<typeof cloudWorkspace>, argv: string[], label: string): Promise<void> => {
+    const { code, stderr } = await initCaptured(argv);
+    assert.doesNotMatch(stderr, refused, label);
+    assert.equal(code, 0, `${label}: ${stderr}`);
+    assert.ok(fixture.asked.length > 0, label);
+  };
+  // The git root.
+  {
+    const fixture = cloudWorkspace({ repos: {} });
+    try {
+      const mono = monorepo(fixture.root, "mono", ["services/orders"], "mono");
+      fixture.repos = { mono: "indexed" };
+      await ran(fixture, [mono], "root");
+    } finally {
+      fixture.restore();
+    }
+  }
+  // A run at the root over a folder of its own services: they sit below the root, which is the workspace.
+  {
+    const fixture = cloudWorkspace({ repos: {} });
+    try {
+      const mono = monorepo(fixture.root, "mono", ["orders"], "orders");
+      fixture.repos = { orders: "indexed" };
+      await ran(fixture, [mono], "root over its services");
+    } finally {
+      fixture.restore();
+    }
+  }
+  // A clone with its own `.git` directory inside another repository, tracked or not.
+  for (const tracked of [false, true]) {
+    const fixture = cloudWorkspace({ repos: {} });
+    try {
+      const mono = monorepo(fixture.root, "mono", [], "mono");
+      const clone = path.join(mono, "vendor", "api");
+      fs.mkdirSync(clone, { recursive: true });
+      execFileSync("git", ["init", "-q", clone]);
+      execFileSync("git", ["-C", clone, "remote", "add", "origin", "git@github.com:acme/api.git"]);
+      fs.writeFileSync(path.join(clone, "package.json"), "{}\n");
+      if (tracked) execFileSync("git", ["-C", mono, "update-index", "--add", "--cacheinfo", `160000,${"a".repeat(40)},vendor/api`]);
+      fixture.repos = { api: "indexed" };
+      await ran(fixture, [clone], tracked ? "gitlink" : "clone");
+    } finally {
+      fixture.restore();
+    }
+  }
+  // A linked worktree: its `.git` is a file.
+  {
+    const fixture = cloudWorkspace({ repos: {} });
+    try {
+      const mono = monorepo(fixture.root, "mono", [], "mono");
+      execFileSync("git", ["-C", mono, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "x"]);
+      const linked = path.join(fixture.root, "linked");
+      execFileSync("git", ["-C", mono, "worktree", "add", "-q", linked, "-b", "side"]);
+      assert.ok(fs.statSync(path.join(linked, ".git")).isFile());
+      fixture.repos = { mono: "indexed" };
+      await ran(fixture, [linked], "linked worktree");
+    } finally {
+      fixture.restore();
+    }
+  }
+  // A folder the outer repository tracks nothing of.
+  {
+    const fixture = cloudWorkspace({ repos: {} });
+    try {
+      const mono = monorepo(fixture.root, "mono", [], "orders");
+      fs.mkdirSync(path.join(mono, "scratch"));
+      fs.writeFileSync(path.join(mono, "scratch", "package.json"), "{}\n");
+      fixture.repos = { orders: "indexed" };
+      await ran(fixture, [path.join(mono, "scratch")], "untracked folder");
+    } finally {
+      fixture.restore();
+    }
+  }
+});
+
+test("init is not refused when any one repo of the folder is a repository of its own, or in no repository (carrick#5035)", posixNativeFixture, async () => {
+  const fixture = cloudWorkspace({ repos: {} });
+  try {
+    // `mix/a` is tracked by mono; `mix/b` is a clone of its own.
+    const mono = monorepo(fixture.root, "mono", ["mix/a"], "a");
+    const b = path.join(mono, "mix", "b");
+    fs.mkdirSync(b, { recursive: true });
+    execFileSync("git", ["init", "-q", b]);
+    execFileSync("git", ["-C", b, "remote", "add", "origin", "git@github.com:acme/b.git"]);
+    fs.writeFileSync(path.join(b, "package.json"), "{}\n");
+    fixture.repos = { a: "indexed", b: "indexed" };
+    const { code, stderr } = await initCaptured([path.join(mono, "mix")]);
+    assert.doesNotMatch(stderr, /is inside the repository at/);
+    assert.equal(code, 0, stderr);
+  } finally {
+    fixture.restore();
+  }
+  // A folder in no repository stops where it always did, not here.
+  const loose = cloudWorkspace({ repos: {} });
+  try {
+    fs.mkdirSync(path.join(loose.root, "loose"));
+    fs.writeFileSync(path.join(loose.root, "loose", "package.json"), "{}\n");
+    const { code, stderr } = await initCaptured([path.join(loose.root, "loose")]);
+    assert.equal(code, 1);
+    assert.equal(stderr, "");
+  } finally {
+    loose.restore();
+  }
+});
+
+test("init below the git root names a root reached through a symlink, and quotes a root with a space and a quote (carrick#5035)", posixNativeFixture, async () => {
+  const fixture = cloudWorkspace({ repos: {} });
+  try {
+    const mono = monorepo(fixture.root, "it's a mono", ["services/orders"]);
+    const link = path.join(fixture.root, "link");
+    fs.symlinkSync(path.join(mono, "services", "orders"), link);
+    for (const workspace of [link, path.join(mono, "services", "orders")]) {
+      const { code, stderr } = await initCaptured([workspace]);
+      assert.equal(code, 1, stderr);
+      assert.ok(stderr.endsWith(` is inside the repository at ${mono}, and setup belongs at the repository root. Nothing was written. Run carrick init ${shellQuoted(mono)} instead.\n`), stderr);
+    }
+    assert.match(shellQuoted(mono), /\/it'\\''s a mono'$/);
+  } finally {
+    fixture.restore();
+  }
+});
