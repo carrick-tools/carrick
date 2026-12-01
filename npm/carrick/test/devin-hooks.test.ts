@@ -14,7 +14,8 @@ import os from "node:os";
 import path from "node:path";
 import { isWriteTool } from "../src/hook/tool-names.ts";
 import { updateHooks } from "../src/init/self-update.ts";
-import { expectedCarrickHooks, installedCarrickHooks, carrickHooks } from "../src/init/settings.ts";
+import { LOCAL_SETTINGS } from "../src/init/repo-copies.ts";
+import { expectedCarrickHooks, installedCarrickHooks, carrickHooks, launcherCallFor } from "../src/init/settings.ts";
 import { expectedCodexHooks } from "../src/init/codex.ts";
 import { fakeEnv, fixturePath, makeWorkspace, runHook } from "./helpers.ts";
 
@@ -68,7 +69,7 @@ test("an install with the old matchers upgrades to one group per hook, and docto
   const body = fs.readFileSync(target, "utf8");
   const installed = installedCarrickHooks(body);
   // What `doctor` and `outdated` compare against.
-  assert.deepEqual(installed, expectedCarrickHooks());
+  assert.deepEqual(installed, expectedCarrickHooks(launcherCallFor(base, LOCAL_SETTINGS)));
   for (const hook of ["post-edit", "post-read", "post-bash", "post-search"]) {
     assert.equal(installed.filter((e) => e.command.endsWith(`hook ${hook}`)).length, 1, hook);
   }
