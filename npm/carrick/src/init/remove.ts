@@ -51,6 +51,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { removeCredential, credentialPath } from "../auth/credentials.ts";
+import { singleQuoted } from "../fs-util.ts";
 import { installIdPath, removeInstallId } from "./install-id.ts";
 import { telemetryPath } from "../hook/usage.ts";
 import { removeSessions, sessionRecords, sessionsDir } from "../hook/reuse.ts";
@@ -289,7 +290,7 @@ export function folderName(workspace: string): string {
 
 /** A word as it would be typed in a shell, quoted only where it has to be. */
 function typed(word: string): string {
-  return /^[\w.@%+=:,/-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
+  return /^[\w.@%+=:,/-]+$/.test(word) ? word : singleQuoted(word);
 }
 
 /**

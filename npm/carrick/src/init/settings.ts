@@ -15,7 +15,7 @@
 import path from "node:path";
 
 import { sameText } from "./files.ts";
-import { CLAUDE_LAUNCHER_CALL, LAUNCHER_FILE } from "./launcher.ts";
+import { CLAUDE_LAUNCHER_CALL, LAUNCHER_FILE, localLauncherCall } from "./launcher.ts";
 import { STOP_TIMEOUT_S } from "../hook/rechecks.ts";
 
 /**
@@ -27,6 +27,17 @@ import { STOP_TIMEOUT_S } from "../hook/rechecks.ts";
  */
 export const SHARED_SETTINGS = path.join(".claude", "settings.json");
 export const SETTINGS_FILES = [SHARED_SETTINGS, path.join(".claude", "settings.local.json")];
+
+/**
+ * The launcher call a settings file holds, whichever file it is: the one source
+ * for the writer and every reader (carrick#5035). `root` is the folder holding
+ * the file's `.claude`, `relative` the file's path under it. The shared file is
+ * committed, so its call has no machine path in it; the local one is per machine,
+ * unless git tracks it (`tracked`): then it is committed too and keeps the shared call.
+ */
+export function launcherCallFor(root: string, relative: string, tracked = false): string {
+  return tracked || relative === SHARED_SETTINGS ? CLAUDE_LAUNCHER_CALL : localLauncherCall(root);
+}
 
 export type HookEntry = {
   type: "command";
@@ -107,7 +118,9 @@ export function carrickHooks(command = CLAUDE_LAUNCHER_CALL): Record<string, Hoo
  * prefix: otherwise re-running init on such a machine would leave the old entry
  * behind and add a second one.
  */
-const HOOK_CALL = /^"?(.*?)"?\s+hook\s/;
+// Split at the LAST ` hook <event>`, greedy, since a folder may be named `x hook y`.
+// What the greedy capture ends with is the launcher's own closing quote, dropped below.
+const HOOK_CALL = /^"?(.*)\s+hook\s+[\w-]+(?:\s.*)?$/;
 
 export function isOurs(entry: unknown): boolean {
   if (typeof entry !== "object" || entry === null) return false;
@@ -115,7 +128,7 @@ export function isOurs(entry: unknown): boolean {
   if (typeof command !== "string") return false;
   const match = HOOK_CALL.exec(command.trim());
   if (!match?.[1]) return false;
-  const name = path.basename(match[1]);
+  const name = path.basename(match[1].replace(/"$/, ""));
   // `carrick` and `carrick.mjs` are the bare and absolute-path entries older
   // versions wrote: still ours to replace and to remove.
   return name === "carrick" || name === "carrick.mjs" || name === LAUNCHER_FILE;

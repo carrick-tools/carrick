@@ -64,10 +64,12 @@ import { LAUNCHER_FILE, installNode, launcherDiffers, launcherWhere } from "./la
 import { findCarrick, globalCommand, installedVersion, type GlobalCarrick } from "../global-install.ts";
 import { recordedCliVersion } from "./outdated.ts";
 import { repoRoots } from "./repos.ts";
+import { trackedPaths } from "./repo-copies.ts";
 import { excludedRepos } from "./workspace-file.ts";
 import {
   expectedCarrickHooks,
   installedCarrickHooks,
+  launcherCallFor,
   SETTINGS_FILES,
   type InstalledHook,
 } from "./settings.ts";
@@ -415,6 +417,9 @@ export function realMachine(): HookMachine {
 export function checkHooks(workspace: string, machine: HookMachine, claudeCode = true): Line[] {
   const lines: Line[] = [];
   const installed: InstalledHook[] = [];
+  // What each file holds, with the call that file is expected to hold (carrick#5035).
+  const perFile: { installed: InstalledHook[]; call: string }[] = [];
+  const tracked = trackedPaths(workspace, SETTINGS_FILES) ?? new Set<string>();
   let files = 0;
   for (const relative of SETTINGS_FILES) {
     const file = path.join(workspace, relative);
@@ -426,7 +431,9 @@ export function checkHooks(workspace: string, machine: HookMachine, claudeCode =
     }
     files += 1;
     try {
-      installed.push(...installedCarrickHooks(body));
+      const here = installedCarrickHooks(body);
+      installed.push(...here);
+      if (here.length > 0) perFile.push({ installed: here, call: launcherCallFor(workspace, relative, tracked.has(relative)) });
     } catch (error) {
       lines.push(refuse(`${relative} is not valid JSON (${(error as Error).message}), so no hook in it runs.`));
     }
@@ -444,16 +451,17 @@ export function checkHooks(workspace: string, machine: HookMachine, claudeCode =
     return lines;
   }
 
-  const expected = expectedCarrickHooks();
-  const missing = expected.filter(
-    (want) =>
-      !installed.some(
-        (have) =>
-          have.event === want.event &&
-          have.command === want.command &&
-          have.matcher === want.matcher &&
-          have.timeout === want.timeout,
-      ),
+  const missing = perFile.flatMap((file) =>
+    expectedCarrickHooks(file.call).filter(
+      (want) =>
+        !file.installed.some(
+          (have) =>
+            have.event === want.event &&
+            have.command === want.command &&
+            have.matcher === want.matcher &&
+            have.timeout === want.timeout,
+        ),
+    ),
   );
   if (missing.length > 0) {
     lines.push(
