@@ -88,19 +88,33 @@ function wholeDetail(v: Voice, sent: string, expected: string): string {
  * the message is none of those.
  */
 function leafDetail(message: string, v: Voice): string | null {
+  const leaf = leafOf(message);
+  if (leaf === null) return null;
+  const [sent, expected] = [shortSide(leaf.sent), shortSide(leaf.expected)];
+  if (leaf.missing) return missingDetail(v, leaf.path.join("."), sent, expected);
+  return leaf.path.length > 0 ? differsDetail(v, leaf.path.join("."), sent, expected) : wholeDetail(v, sent, expected);
+}
+
+/** What the compiler's chain names: the property path (a missing property is its last segment), and the two types at the leaf. */
+function leafOf(message: string): { path: string[]; missing: boolean; sent: string; expected: string } | null {
   const lines = message.split("\n").map((l) => l.replace(/\s+/g, " ").trim()).filter((l) => l !== "");
   const last = lines[lines.length - 1];
   if (last === undefined) return null;
-  const missing = PROP_MISSING.exec(last);
-  if (missing) {
-    const path = lines.slice(0, -1).flatMap((l) => PROP_PATH.exec(l)?.[1] ?? []);
-    return missingDetail(v, [...path, missing[1]!].join("."), shortSide(missing[2]!), shortSide(missing[3]!));
-  }
   const path = lines.slice(0, -1).flatMap((l) => PROP_PATH.exec(l)?.[1] ?? []);
+  const missing = PROP_MISSING.exec(last);
+  if (missing) return { path: [...path, missing[1]!], missing: true, sent: missing[2]!, expected: missing[3]! };
   const pair = NOT_ASSIGNABLE.exec(last);
-  if (pair === null) return null;
-  const [sent, expected] = [shortSide(pair[1]!), shortSide(pair[2]!)];
-  return path.length > 0 ? differsDetail(v, path.join("."), sent, expected) : wholeDetail(v, sent, expected);
+  return pair === null ? null : { path, missing: false, sent: pair[1]!, expected: pair[2]! };
+}
+
+/**
+ * The property path of a break, from the lines `leafDetail` reads: a missing
+ * property is the path's last segment (`missing`); a whole-type mismatch has an
+ * empty path; a message that is none of those is null (carrick#5246).
+ */
+export function fieldPath(message: string): { path: string[]; missing: boolean } | null {
+  const leaf = leafOf(message);
+  return leaf === null ? null : { path: leaf.path, missing: leaf.missing };
 }
 
 /** The compiler's message for one break, in words an agent may read, or null when it still shows the check's machinery. */

@@ -107,7 +107,7 @@ export type Diagnostic = {
    * Which half of the operation a verdict row judged (`request` or `response`), when the payload says.
    * The server reads it to let the compiler engine's break replace only a response finding (carrick#878).
    */
-  data?: { direction: string };
+  data?: { direction?: string; cause?: true };
 };
 
 /** A one-character range at a 1-based line and column, or at 1:1 without them. */

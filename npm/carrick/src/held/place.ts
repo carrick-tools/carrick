@@ -77,6 +77,8 @@ export type Overlay = {
   unplaced: Array<{ n: number; reason: UnplacedReason }>;
   /** Offset where the appended namespace starts. */
   bodyEnd: number;
+  /** Where this overlay put text of its own into the file's body: `[offset in text, length]`, in order, never overlapping. */
+  inserts: Array<[at: number, length: number]>;
 };
 
 const BOM = 0xfeff;
@@ -321,9 +323,11 @@ export function overlay(file: string, text: string, checks: CheckInput[], wire: 
   let out = "";
   let last = 0;
   const pos = new Map<string, number>();
+  const inserts: Overlay["inserts"] = [];
   for (const o of ops) {
     out += text.slice(last, o.at);
     pos.set(`${o.seq}:${o.side}`, out.length);
+    inserts.push([out.length, o.s.length]);
     out += o.s;
     last = o.at;
   }
@@ -336,7 +340,90 @@ export function overlay(file: string, text: string, checks: CheckInput[], wire: 
     const declAt = out.indexOf(`  type O${c.k} = `, bodyEnd);
     c.declSpan = [declAt, out.indexOf("\n", out.indexOf(`function send${c.k}<`, declAt))];
   });
-  return { text: out, checks: made, unplaced, bodyEnd };
+  return { text: out, checks: made, unplaced, bodyEnd, inserts };
+}
+
+/**
+ * carrick#5246. The offset in the text `overlay` was given that `at` (an offset in the overlay's text) stands for,
+ * or null when `at` lies inside text the overlay added, or past the end of the file's body (the appended namespace).
+ */
+export function plainOffset(ov: Pick<Overlay, "bodyEnd" | "inserts">, at: number): number | null {
+  if (at < 0 || at >= ov.bodyEnd) return null;
+  let shift = 0;
+  for (const [start, length] of ov.inserts) {
+    if (at >= start + length) shift += length;
+    else if (at >= start) return null;
+    else break;
+  }
+  return at - shift;
+}
+
+/** One check's probe: the expression its extra callback returns. */
+export type Probe = { k: string; expr: string };
+/** An overlay with probes in: each probe's expression starts at its offset in `text`. */
+export type ProbeOverlay = Overlay & { probes: Map<string, number> };
+
+const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+/** The helpers a probe reads, appended inside the check namespace. */
+const PROBE_HELPERS = [
+  "  type __P<T> = T extends readonly (infer E)[] ? NonNullable<E> : NonNullable<T>;",
+  "  type __Has<T, K> = T extends unknown ? (K extends keyof T ? T : never) : never;",
+  "  function at<T, K extends PropertyKey>(x: T, k: K): __Has<__P<Awaited<T>>, K>;",
+].join("\n");
+const PROBE_PARAM = ", p?: (v: Awaited<V>) => unknown";
+const PROBE_CALLBACK = ", (v) => ";
+
+/**
+ * The expression that reads a property path off the reply value `v`, one `__C.at` step per segment (an array
+ * steps to its element, a union to the members that have the name), or null when a segment is no plain name.
+ */
+export function probeExpr(path: string[]): string | null {
+  if (!path.every((segment) => IDENTIFIER.test(segment))) return null;
+  return path.reduce((acc, p) => `__C.at(${acc}, "${p}").${p}`, "v");
+}
+
+/**
+ * The overlay with a probe callback added to each named check and a third parameter to its `send`, so the
+ * compiler can be asked where a property in the reply is written. Only inserts: the plain text and its
+ * positions are as the overlay's. Spans and declaration spans are those of `ov`, not moved.
+ */
+export function probeOverlay(ov: Overlay, probes: Probe[]): ProbeOverlay {
+  type Add = { at: number; s: string; probe?: string };
+  const adds: Add[] = [];
+  for (const p of probes) {
+    const check = ov.checks.find((c) => c.k === p.k);
+    if (check === undefined) continue;
+    adds.push({ at: check.span[1] - 1, s: `${PROBE_CALLBACK}${p.expr}`, probe: p.k });
+    adds.push({ at: check.declSpan[1] - "): V;".length, s: PROBE_PARAM });
+  }
+  adds.push({ at: ov.text.length - "}\n".length, s: `${PROBE_HELPERS}\n` });
+  adds.sort((a, b) => a.at - b.at);
+  let text = "";
+  let last = 0;
+  const starts = new Map<string, number>();
+  const added: Array<[number, number]> = [];
+  for (const a of adds) {
+    text += ov.text.slice(last, a.at);
+    if (a.probe !== undefined) starts.set(a.probe, text.length + PROBE_CALLBACK.length);
+    added.push([a.at, a.s.length]);
+    text += a.s;
+    last = a.at;
+  }
+  text += ov.text.slice(last);
+  // The old inserts move by what was added before them, and grow by what was added inside them; an add outside every old insert is an insert of its own.
+  const total = (keep: (from: number) => boolean): number => added.filter(([from]) => keep(from)).reduce((sum, [, length]) => sum + length, 0);
+  const inserts: Overlay["inserts"] = ov.inserts.map(([start, length]) => [
+    start + total((from) => from <= start),
+    length + total((from) => from > start && from < start + length),
+  ]);
+  let before = 0;
+  for (const [from, length] of added) {
+    if (from < ov.bodyEnd && !ov.inserts.some(([start, n]) => from > start && from < start + n)) inserts.push([from + before, length]);
+    before += length;
+  }
+  inserts.sort((a, b) => a[0] - b[0]);
+  const bodyEnd = ov.bodyEnd + added.filter(([from]) => from < ov.bodyEnd).reduce((sum, [, length]) => sum + length, 0);
+  return { ...ov, text, bodyEnd, inserts, probes: starts };
 }
 
 const inside = (p: number, s: [number, number]): boolean => p >= s[0] && p <= s[1];

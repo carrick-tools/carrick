@@ -7,7 +7,7 @@
 
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Framer, frame, type LspMessage } from "../lsp-frame.ts";
 
 export type Diag = {
@@ -20,7 +20,19 @@ export type Diag = {
   message: string;
 };
 
+/** One place the compiler names: the file (absolute) and the range in that file's text as it was set. */
+export type Place = {
+  file: string;
+  range: { start: { line: number; character: number }; end: { line: number; character: number } };
+};
+
 export interface Engine {
+  /**
+   * Where the compiler says the symbol at `position` of `file` is declared (`definition`) or its type is
+   * (`typeDefinition`), against the texts as they were last set (carrick#5246). Optional: an engine without it
+   * states no cause line.
+   */
+  locate?(file: string, position: { line: number; character: number }, kind: "definition" | "typeDefinition"): Promise<Place[]>;
   /** The file's whole text, as it is now. The first call opens it, later ones replace it. */
   set(file: string, text: string): void;
   /** Diagnostics for each file, asked together. Rejects when the compiler cannot answer in full. */
@@ -155,6 +167,8 @@ export class Ts7Lsp implements Engine {
       capabilities: {
         textDocument: {
           diagnostic: { dynamicRegistration: false },
+          definition: { linkSupport: false },
+          typeDefinition: { linkSupport: false },
           synchronization: { didSave: true },
         },
         workspace: { configuration: true, workspaceFolders: true },
@@ -221,6 +235,17 @@ export class Ts7Lsp implements Engine {
       });
     }
     return out;
+  }
+
+  async locate(file: string, position: { line: number; character: number }, kind: "definition" | "typeDefinition"): Promise<Place[]> {
+    await this.ready;
+    const answer = await this.request(`textDocument/${kind}`, { textDocument: { uri: pathToFileURL(file).toString() }, position });
+    if (answer.error) throw new Error(`${kind} request failed: ${answer.error.message}`);
+    const result = answer.result as unknown;
+    const found = result === null || result === undefined ? [] : Array.isArray(result) ? result : [result];
+    return found.flatMap((one: { uri?: string; range?: Place["range"] }) =>
+      typeof one.uri === "string" && one.range !== undefined ? [{ file: fileURLToPath(one.uri), range: one.range }] : [],
+    );
   }
 
   rss(): number | null {
