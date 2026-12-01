@@ -690,7 +690,8 @@ class HeldService implements ServiceEngine {
     const said = new Set<string>();
     const run = runOf(this.engineId, ++this.answers);
     const spoke = new Map<string, { message: string; run: string }>();
-    const deadline = Date.now() + CAUSE_BUDGET_MS;
+    // The lookups' budget starts at the first lookup, so a slow pull before it does not spend it.
+    let deadline: number | null = null;
     for (const rel of rels) {
       const view = this.views.get(rel)!;
       const at = lineMap(view.ov.text);
@@ -706,7 +707,7 @@ class HeldService implements ServiceEngine {
       // One line per (row, group), at the first position that broke.
       const broken = [...own.lines].map(([k, diags]) => ({ check: view.ov.checks.find((c) => c.k === k)!, diags })).sort((a, b) => a.diags[0]!.start - b.diags[0]!.start);
       // G19: the cause lookup is for an editor's (guest) ask only; an agent's answer keeps its bytes and its latency.
-      const causes = guest ? await this.timer.run("cause", () => this.causesIn(rel, view, broken, said, deadline)) : new Map<string, Cause>();
+      const causes = guest ? await this.timer.run("cause", () => this.causesIn(rel, view, broken, said, (deadline ??= Date.now() + CAUSE_BUDGET_MS))) : new Map<string, Cause>();
       for (const { check, diags } of broken) {
         const entry = view.entries[check.n]!;
         const g = entry.groups[check.group]!;

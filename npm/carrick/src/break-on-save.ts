@@ -83,19 +83,18 @@ export function placeTarget(line: Pick<HeldLine, "named_files">, file: string): 
 }
 
 /**
- * The words of a cause row (carrick#5246). PLACEHOLDERS until the wording pass: kept in this one block, so replacing
- * them touches nothing else. `detail` is the compiler's sentence for the break, the one the route row carries too.
+ * The words of a cause row (carrick#5246), kept in this one block. `detail` is the compiler's sentence for the break, the one the route row carries too.
  */
 export const CAUSE_WORDS = {
   message: (c: Pick<CauseRow, "kind" | "route" | "field" | "detail">): string =>
     c.kind === "field"
-      ? `${c.route} sends the value set here. ${c.detail}`
+      ? `${c.route} replies with the value set here. ${c.detail}`
       : c.kind === "variable"
-        ? `${c.route} sends this value as '${c.field}'. ${c.detail}`
-        : `${c.route} sends this object. ${c.detail}`,
+        ? `${c.route} replies with this value as '${c.field}'. ${c.detail}`
+        : `${c.route} replies with this object. ${c.detail}`,
   more: (n: number): string => ` (and ${n} more ${n === 1 ? "route" : "routes"})`,
-  routeLink: "the route that sends it",
-  causeLink: (field: string): string => `where '${field}' is set`,
+  routeLink: "the route",
+  causeLink: (field: string, kind: CauseRow["kind"] = "field"): string => (kind === "object" ? `the object missing '${field}'` : `where '${field}' is set`),
 };
 
 /** One cause row before it is a diagnostic. */
@@ -162,7 +161,7 @@ export function breakDiagnostics(lines: readonly HeldLine[], options: BreakOptio
           cause.kind === "object"
             ? lineSpan(causeFile, cause.line, 1, options.lineText)
             : { start: { line: cause.line - 1, character: cause.start }, end: { line: cause.line - 1, character: cause.end } };
-        links.push({ location: { uri: pathToFileURL(causeFile).toString(), range }, message: CAUSE_WORDS.causeLink(cause.field) });
+        links.push({ location: { uri: pathToFileURL(causeFile).toString(), range }, message: CAUSE_WORDS.causeLink(cause.field, cause.kind) });
         const key = `${causeFile}\0${cause.line}\0${cause.start}`;
         const shared = causeRows.get(key);
         if (shared !== undefined) {

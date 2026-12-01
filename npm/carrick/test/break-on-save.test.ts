@@ -192,11 +192,13 @@ test("a cause is its own Error under the field, after the route's row, linked bo
 test("a variable cause names the field it is sent as, and an object cause underlines its line", (t) => {
   const { root } = tree(t);
   const variable = breakDiagnostics([line(root, { message: CHANGED, cause: cause(root, { kind: "variable" }) })], { root }).get(ROUTES(root))![1]!;
-  assert.match(variable.message, /sends this value as 'total'\./);
+  assert.match(variable.message, /replies with this value as 'total'\./);
   const lineText = (file: string, n: number): string | null => fs.readFileSync(file, "utf8").split("\n")[n - 1] ?? null;
   const object = breakDiagnostics([line(root, { message: CHANGED, cause: cause(root, { kind: "object", start: 4, end: 5 }) })], { root, lineText }).get(ROUTES(root))![1]!;
-  assert.match(object.message, /sends this object\./);
+  assert.match(object.message, /replies with this object\./);
   assert.deepEqual([object.range.start.character, object.range.end.character], [2, 9], "the line's text, not the object's columns");
+  const route = breakDiagnostics([line(root, { message: CHANGED, cause: cause(root, { kind: "object", start: 4, end: 5 }) })], { root, lineText }).get(ROUTES(root))![0]!;
+  assert.equal(route.relatedInformation?.at(-1)?.message, "the object missing 'total'", "the link to an object says the field is missing there, not set");
 });
 
 test("a cause in another file is a row of that file", (t) => {
