@@ -791,7 +791,9 @@ fn each_key_of_a_loop_registered_table_is_its_own_route() {
 /// only, never under every caller's path: directly, and behind a router the
 /// helper makes per call. A caller whose path is not read leaves its own
 /// router with no path and no row. A router the helper names itself is
-/// served under every path it is called with.
+/// served under every path it is called with. A router one caller hands in
+/// directly and another through a function of its own is not narrowed, and
+/// each of its paths is written once, as before.
 #[test]
 fn a_mount_helper_serves_each_callers_router_under_that_callers_path() {
     let blobs = scan_fixture("receiver-mount-pairs");
@@ -806,6 +808,8 @@ fn a_mount_helper_serves_each_callers_router_under_that_callers_path() {
             "src/orders.ts:4 GET /orders/list-orders library_claim orderRouter",
             "src/payments.ts:4 POST /payments/pay library_claim paymentRouter",
             "src/refunds.ts:4 GET /refunds/list-refunds library_claim refundRouter",
+            "src/shared.ts:6 GET /a/items library_claim sharedRouter",
+            "src/shared.ts:6 GET /b/items library_claim sharedRouter",
         ]
     );
     assert_eq!(

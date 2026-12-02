@@ -1,0 +1,20 @@
+import make, { type App } from 'fixture-server';
+
+const api = make();
+
+export const sharedRouter = make();
+sharedRouter.get('/items', (_q, r) => r.send([]));
+
+// One caller hands the router in directly, the other through a function
+// of its own: the trace cannot pair the second, so neither is narrowed,
+// and each path is written once.
+function mountShared(path: string, router: App) {
+  api.route(path, router);
+}
+
+function mountSharedVia(path: string, router: App) {
+  mountShared(path, router);
+}
+
+mountShared('/a', sharedRouter);
+mountSharedVia('/b', sharedRouter);

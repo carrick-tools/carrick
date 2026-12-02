@@ -468,12 +468,26 @@ fn verified_edges<'a>(
             } else {
                 Vec::new()
             };
+            // Paired only where each instance handed in is one caller's and
+            // each caller hands one in, as a scope's parents are
+            // (carrick#2635): an instance that came from further up (a
+            // caller's caller) could stand for several calls, and narrowing
+            // some instances but not others would write one path twice.
+            let ends = walk().of_arg(placed, *arg, key.as_deref());
+            let paired = !handers.is_empty()
+                && ends
+                    .iter()
+                    .filter(|end| maker_at(&end.end).is_some())
+                    .all(|end| handers.contains(&end.at))
+                && handers
+                    .iter()
+                    .all(|hander| ends.iter().any(|end| end.at == *hander));
             let mut children: Vec<(MakerAt, Option<String>)> = Vec::new();
-            for end in walk().of_arg(placed, *arg, key.as_deref()) {
+            for end in ends {
                 let Some(child) = maker_at(&end.end) else {
                     continue;
                 };
-                let origin = handers.contains(&end.at).then_some(end.at);
+                let origin = paired.then_some(end.at);
                 if !children.contains(&(child.clone(), origin.clone())) {
                     children.push((child, origin));
                 }
@@ -593,13 +607,15 @@ impl Budget {
 /// taking one of `budget`. `origin` is the call (`file:line`) that handed
 /// in an instance below `end`, where a mount read it from a caller
 /// ([`MountEdge::origin`]): a mount above in the same function takes the
-/// prefix that call fills (carrick#5309).
+/// prefix that call fills (carrick#5309). With `pair` false every mount
+/// keeps its whole reading, as boundary records hold it.
 fn chains(
     end: &InstanceEnd,
     mounts: &Mounts,
     seen: &mut Vec<MakerAt>,
     budget: &mut Budget,
     origin: Option<&str>,
+    pair: bool,
 ) -> Vec<Chain> {
     if budget.left == 0 {
         budget.trimmed = true;
@@ -660,10 +676,10 @@ fn chains(
                 Vec::new()
             };
             for edge in served {
-                let origin = edge.origin.as_deref().or(origin);
+                let origin = pair.then(|| edge.origin.as_deref().or(origin)).flatten();
                 let (prefix, value) = edge.prefix_for(origin);
                 for parent in &edge.parents {
-                    for mut chain in chains(parent, mounts, seen, budget, origin) {
+                    for mut chain in chains(parent, mounts, seen, budget, origin, pair) {
                         chain.prefixes.push(prefix.clone());
                         chain.edges.push(edge_text(&edge.at, &edge.member, prefix));
                         chain.parts.push(part(
@@ -691,7 +707,7 @@ fn chains(
             let at = format!("{file}:{line}");
             let mut out = Vec::new();
             for parent in parents {
-                for mut chain in chains(parent, mounts, seen, budget, origin) {
+                for mut chain in chains(parent, mounts, seen, budget, origin, pair) {
                     chain.prefixes.push(prefix.clone());
                     chain.edges.push(edge_text(&at, member, prefix));
                     chain
@@ -720,7 +736,7 @@ pub(super) fn aboves(ends: &[InstanceEnd], mounts: &Mounts) -> Vec<Above> {
     let mut budget = Budget::full();
     let mut out: Vec<Above> = Vec::new();
     for end in ends {
-        for chain in chains(end, mounts, &mut Vec::new(), &mut budget, None) {
+        for chain in chains(end, mounts, &mut Vec::new(), &mut budget, None, false) {
             let parts = chain
                 .edges
                 .into_iter()
@@ -757,7 +773,14 @@ pub(super) fn compose(
     let mut budget = Budget::full();
     let mut all: Vec<Chain> = Vec::new();
     for end in ends {
-        all.extend(chains(end, mounts, &mut Vec::new(), &mut budget, None));
+        all.extend(chains(
+            end,
+            mounts,
+            &mut Vec::new(),
+            &mut budget,
+            None,
+            true,
+        ));
     }
     for chain in all {
         // Every stated value, one path each.
