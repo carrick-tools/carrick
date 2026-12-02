@@ -609,12 +609,39 @@ function takeJob(root: string, job: Job): "taken" | "none" | "stuck" {
 }
 
 /**
- * The longest one rebuild may run under the lock: `carrick refresh` is a
- * download, a read-in and a join, bounded like `check --changed`.
+ * The longest one rebuild may run under the lock: `carrick refresh` over a
+ * copy it moves is one metadata request, the moved repos' download and a
+ * join, bounded like `check --changed`.
  */
 const JOB_LIMIT_MS: Record<Job, number> = {
   forward: CHANGED_BUDGET_MS,
 };
+
+/**
+ * The longest a FIRST hosted read may run: with no copy here, `carrick
+ * refresh` downloads every repo's hosted index and joins them all
+ * (carrick#5321). The old local build had three hours; this is a download,
+ * not a scan. 30 minutes is a judgement, unmeasured on a large workspace:
+ * a refresh killed at its limit starts again from nothing, so the limit is
+ * set well above any download we expect rather than near it.
+ */
+export const FIRST_READ_LIMIT_MS = 30 * 60_000;
+
+/** How often the runner looks for a new edit while a first read runs. */
+const FIRST_READ_POLL_MS = 1_000;
+
+/**
+ * Whether `carrick refresh` here is a first read: no read model, or no hosted
+ * snapshot beside it to move (the binary's own test, `needs_hosted_read`,
+ * also reads the index's repo list; a first read is the case that matters for
+ * how long it runs).
+ */
+export function isFirstRead(root: string): boolean {
+  return (
+    !fs.existsSync(path.join(root, ".carrick", "index.json")) ||
+    !fs.existsSync(path.join(root, ".carrick", "hosted", "snapshot.json"))
+  );
+}
 
 // --- the runner ------------------------------------------------------------
 
@@ -801,6 +828,12 @@ export async function runQueue(root: string, options: RunOptions = {}): Promise<
   // An edit returned to the queue because the read model was being rebuilt:
   // this runner stops once the lock goes, rather than take it again at once.
   let requeued = false;
+  // A first hosted read in flight (`isFirstRead`): it runs beside the queue,
+  // not ahead of it. With no read model here an edit's re-check has nothing to
+  // wait for, so it is answered at once rather than held behind a download
+  // that may take many minutes (carrick#5321). The lock stays held until it
+  // ends, so no second runner starts another.
+  let firstRead: Promise<void> | null = null;
   const jobWaiting = () => JOBS.some((job) => !stuck.has(job) && fs.existsSync(requestPath(root, job)));
   for (;;) {
     recoverTaken(root, pid, clock(), options.home);
@@ -892,20 +925,34 @@ export async function runQueue(root: string, options: RunOptions = {}): Promise<
         log("a rebuild request could not be taken", requestPath(root, job));
       }
       if (asked !== "taken") continue;
-      const limit = JOB_LIMIT_MS[job] + CALL_SLACK_MS;
+      const first = isFirstRead(root);
+      const limit = (first ? FIRST_READ_LIMIT_MS : JOB_LIMIT_MS[job]) + CALL_SLACK_MS;
       const keep = setInterval(() => touchLock(lockPath(root), pid, clock()), LOCK_TOUCH_MS);
-      const done = await refresh({
+      const running = refresh({
         cwd: root,
         workspace: root,
         limitMs: limit,
         env: { ...base, CARRICK_NO_KEEP_AWAKE: "1", CARRICK_TIMEOUT_MS: String(limit) },
         bin,
+      }).then((done) => {
+        clearInterval(keep);
+        if (done.failure) log(`the background ${job} failed`, done.failure);
       });
-      clearInterval(keep);
-      if (done.failure) log(`the background ${job} failed`, done.failure);
+      if (first) firstRead = running;
+      else await running;
       ran = true;
     }
     if (ran) continue;
+    // The queue is empty and a first read is still going: wait for it, or for
+    // the next edit, whichever comes first, and go round again.
+    if (firstRead !== null) {
+      const ended = await Promise.race([
+        firstRead.then(() => true),
+        new Promise<false>((resolve) => setTimeout(() => resolve(false), FIRST_READ_POLL_MS)),
+      ]);
+      if (ended) firstRead = null;
+      continue;
+    }
     releaseLock(lockPath(root), pid);
     await options.afterRelease?.();
     // Anything queued between the last look and the release would otherwise

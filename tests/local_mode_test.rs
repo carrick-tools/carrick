@@ -5173,8 +5173,10 @@ fn check_named_files_exits_two_when_none_was_covered() {
     );
     assert!(
         text.contains("not checked: /not/in/the/workspace/x.ts: not in a repo of this workspace")
-            && text.contains("carrick refresh"),
-        "the file, the reason and the fix are named:\n{text}"
+            // `carrick refresh` cannot add a file outside the workspace, so
+            // it is no longer offered as the fix (carrick#5321).
+            && !text.contains("carrick refresh"),
+        "the file and the reason are named, with no remedy that does nothing:\n{text}"
     );
     assert_eq!(code, Some(2), "nothing covered is not a pass:\n{text}");
 }

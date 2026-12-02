@@ -792,8 +792,26 @@ fn status(root: Option<&Path>, json: bool) -> i32 {
             // already running: the refusal is rewritten here rather than in
             // `ReadError`, whose sentence belongs to `touch` and `check`
             // (carrick#1023 item 1).
+            // A hosted read that could read nothing in recorded why, repo by
+            // repo: that is the answer, not "run refresh" (carrick#5321).
+            let kept_back = if error.error == ReadError::NotIndexed {
+                super::hosted::kept_repos(&index_dir)
+            } else {
+                Vec::new()
+            };
             let error = if error.error == ReadError::NotIndexed {
-                ReadFailure::detailed(ReadError::NotIndexed, no_index_here(Some(&root), &scans))
+                let here = if kept_back.is_empty() {
+                    no_index_here(Some(&root), &scans)
+                } else {
+                    let lines: Vec<&str> =
+                        kept_back.iter().map(|kept| kept.line.as_str()).collect();
+                    format!(
+                        "no index in {} yet. {}",
+                        index_dir.display(),
+                        lines.join(" ")
+                    )
+                };
+                ReadFailure::detailed(ReadError::NotIndexed, here)
             } else {
                 error
             };
@@ -804,6 +822,7 @@ fn status(root: Option<&Path>, json: bool) -> i32 {
                 scans,
                 last_scan,
                 analysing,
+                kept_back,
             )
         }
     }
@@ -896,7 +915,7 @@ fn refresh(root: Option<&Path>) -> i32 {
 
 /// Whether `refresh` reads the hosted index in whole rather than moving this
 /// machine's copy forward: there is no copy to move (no local index, or no
-/// hosted snapshot beside it), the copy was not built from a hosted index, or
+/// hosted snapshot beside it that this credential and build can read), the copy was not built from a hosted index, or
 /// it lists other repos than the workspace does. A repo the copy holds
 /// nothing of is not a reason: the move reads it in once its hosted index is
 /// there and HEAD holds it, so a workspace waiting on one repo still moves
@@ -905,7 +924,7 @@ fn needs_hosted_read(workspace: &Workspace) -> bool {
     let Ok(index) = super::read_model::LocalIndex::read(&workspace.index_file()) else {
         return true;
     };
-    !workspace.index_dir().join("hosted/snapshot.json").is_file()
+    !super::hosted::holds_movable_snapshot(workspace)
         || index.hosted_source_key.is_none()
         || index
             .repos
@@ -2157,7 +2176,15 @@ fn error_body(failure: &ReadFailure) -> serde_json::Value {
 /// A caller that has decided a refusal of its own is worth an exit code says
 /// so itself; see [`read`].
 fn report(failure: ReadFailure, json: bool, schema: &str) -> i32 {
-    report_with_scans(failure, json, schema, Vec::new(), None, Vec::new())
+    report_with_scans(
+        failure,
+        json,
+        schema,
+        Vec::new(),
+        None,
+        Vec::new(),
+        Vec::new(),
+    )
 }
 
 /// The same, carrying any scan that is building the thing the caller asked
@@ -2170,6 +2197,7 @@ fn report_with_scans(
     scans: Vec<super::scan_state::ScanState>,
     last_scan: Option<crate::scan_spend::RunSpend>,
     analysing: Vec<String>,
+    kept_back: Vec<super::hosted::KeptRepo>,
 ) -> i32 {
     // One sentence, on stderr and on the wire: the surfaces that read the JSON
     // body could not say what the terminal says until this carried it
@@ -2180,6 +2208,7 @@ fn report_with_scans(
             .with_scans(scans)
             .with_last_scan(last_scan);
         body.analysing = analysing;
+        body.kept_back = kept_back;
         if let Ok(text) = serde_json::to_string(&body) {
             crate::outln!("{text}");
         }
@@ -2267,7 +2296,7 @@ USAGE:
                base set at run time is counted on the summary line ("plus N
                unconfirmed") and exits 0. A check that covered none of the
                files it was asked about, or could not run, exits 2 and says
-               what to run (`carrick init` or `carrick refresh`).
+               why, and what to do.
                --all lists the unconfirmed ones too. Five minutes at most
                (CARRICK_CHECK_BUDGET_MS). While it works it says what it is
                doing on stderr, at least every ten seconds; stdout carries

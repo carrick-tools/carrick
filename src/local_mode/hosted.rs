@@ -747,7 +747,7 @@ impl Reader {
             // Nothing held and nothing hosted: the repo waits for its first
             // hosted index, and says so where the kept repos are read.
             if now.is_empty() && held.is_empty() {
-                kept.push((path.clone(), format!("{name}: no hosted index yet")));
+                kept.push((path.clone(), no_hosted_index_yet(name)));
                 continue;
             }
             // A repo this copy holds nothing of, whose hosted index has
@@ -755,16 +755,7 @@ impl Reader {
             // move applies. Nothing else brings it in short of reading the
             // whole hosted index again (carrick#5321).
             if held.is_empty() {
-                let repo = path.to_string_lossy();
-                match newest_commit(&repo, &now)
-                    .ok_or_else(|| {
-                        format!(
-                            "{name}: its hosted index spans commits that are not one line of \
-                             history"
-                        )
-                    })
-                    .and_then(|to| held_by_head(&repo, name, &to).map(|()| to))
-                {
+                match may_read_in_at(path, name, &now) {
                     Err(reason) => kept.push((path.clone(), reason)),
                     Ok(to) => {
                         approved.insert(path.clone(), now);
@@ -873,28 +864,54 @@ fn carried_as_is(blobs: &[CloudRepoData]) -> bool {
 /// already applies, and nothing of its own. The blobs are this build's format
 /// from a clean tree ([`carried_as_is`]), and HEAD holds their commit
 /// ([`held_by_head`]), so an edit-time check diffs the checkout against a
-/// commit it descends from. `Err` with the sentence that says why not, which
-/// names the repo.
+/// commit it descends from. `Err` with the sentence that says why not and
+/// what to do, which names the repo: `refresh` prints it, and the record
+/// (`last-sync.json`) carries it to `carrick status` and the session start
+/// (carrick#5321).
 pub(super) fn may_read_in(repo: &Path, blobs: &[CloudRepoData]) -> Result<(), String> {
     let name = super::index::repo_label(repo);
     if blobs.is_empty() {
-        return Err(format!("{name}: no hosted index yet"));
+        return Err(no_hosted_index_yet(&name));
     }
     if !carried_as_is(blobs) {
         return Err(format!(
-            "{name}: its hosted index was built from uncommitted changes or in another \
-             Carrick format, so it cannot be read as it is"
+            "{name}'s hosted index was built from uncommitted changes or by another Carrick \
+             version, so it cannot be read here. Run `carrick refresh` once Carrick indexes \
+             {name} again."
         ));
     }
-    let path = repo.to_string_lossy();
     let commits: std::collections::BTreeSet<String> =
         blobs.iter().map(|blob| blob.commit_hash.clone()).collect();
-    let Some(to) = newest_commit(&path, &commits) else {
+    may_read_in_at(repo, &name, &commits).map(|_| ())
+}
+
+/// The sentence for a repo Carrick has not indexed yet.
+fn no_hosted_index_yet(name: &str) -> String {
+    format!("{name} has no hosted index yet. Run `carrick refresh` once Carrick indexes it.")
+}
+
+/// [`may_read_in`]'s test of the commits alone, for a move that has only the
+/// cloud's answer and no blobs yet ([`Reader::forward_from`]): one line of
+/// history, whose newest commit HEAD holds. `Ok` with that commit.
+fn may_read_in_at(
+    repo: &Path,
+    name: &str,
+    commits: &std::collections::BTreeSet<String>,
+) -> Result<String, String> {
+    let path = repo.to_string_lossy();
+    let Some(to) = newest_commit(&path, commits) else {
         return Err(format!(
-            "{name}: its hosted index spans commits that are not one line of history"
+            "{name}'s hosted index spans non-linear history. Run `git pull` on main, then \
+             `carrick refresh`."
         ));
     };
-    held_by_head(&path, &name, &to)
+    held_by_head(&path, name, &to).map_err(|reason| {
+        format!(
+            "{reason}. Run `git pull` on main, or merge main into this branch, then `carrick \
+             refresh`."
+        )
+    })?;
+    Ok(to)
 }
 
 /// Whether one repo's copy may move from the commits it holds (`held`) to
@@ -1111,6 +1128,15 @@ fn stamp_kept(
 /// the background forward already holds, so no hook asks git.
 fn kept_sentence(row: &SyncedRepo) -> (String, String) {
     let name = &row.repo;
+    // A repo this machine holds nothing of: why it was not read in is the
+    // whole sentence. [`may_read_in`] wrote it with what to do, which names
+    // `carrick refresh`; no reason [`may_move`] gives does.
+    if row.copy_commit.is_empty()
+        && let Some(reason) = &row.kept_reason
+        && reason.contains("`carrick refresh`")
+    {
+        return (reason.clone(), "not read in yet".into());
+    }
     if row.hosted_commit.is_empty() {
         return (
             format!(
@@ -1910,6 +1936,15 @@ pub(super) fn cached(workspace: &Workspace) -> HostedInput {
     input
 }
 
+/// Whether the move ([`forward`]) has a snapshot to start from: one on disk
+/// that belongs to this machine's credential and that this build can parse.
+/// A sign-in to another account or a snapshot of an older shape is not one,
+/// and `refresh` then reads the hosted index in whole instead of keeping
+/// "no hosted index to move" for good (carrick#5321).
+pub(super) fn holds_movable_snapshot(workspace: &Workspace) -> bool {
+    matches!(Credential::load(), Ok(Some(credential)) if read_snapshot(workspace, &credential).is_some())
+}
+
 /// Read only at explicit index/refresh time. A separate thread owns its Tokio
 /// runtime because the CLI dispatcher itself already runs inside Tokio.
 pub(super) fn refresh(workspace: &Workspace) -> HostedInput {
@@ -2075,46 +2110,58 @@ impl HostedInput {
     /// `owner/repo`, and a machine that read no hosted index at all, are
     /// stated as such: "no hosted index yet" would send the reader to wait
     /// for one that is not coming.
-    /// A hosted read ([`super::index::Pass::Hosted`]) that leaves `not_read`
-    /// out: the snapshot it wrote holds each of them back to what `before`
-    /// held (the snapshot on disk before the download), or to nothing, and
-    /// is written again. The snapshot then says what the read model holds,
-    /// so the move ([`forward`]) starts from that and reads each one in, or
-    /// moves its kept copy, once HEAD holds its hosted commit. The same
-    /// hold every move applies to a repo it keeps ([`hold_back`]).
+    /// After a hosted read ([`super::index::Pass::Hosted`]) decided which
+    /// repos it reads in: the snapshot it wrote holds each repo in `not_read`
+    /// back to what `before` held (the snapshot on disk before the download),
+    /// or to nothing, and is written again; and the record
+    /// (`last-sync.json`) is written with each of them kept, with its
+    /// sentence. The snapshot then says what the read model holds, so the move
+    /// ([`forward`]) starts from that and reads each one in, or moves its kept
+    /// copy, once HEAD holds its hosted commit; and `carrick status` and the
+    /// session start say why each is missing, from the record, as they do for
+    /// a move (carrick#5321). The hold is the one every move applies to a repo
+    /// it keeps ([`hold_back`]).
     pub(super) fn hold_out(
         &mut self,
         workspace: &Workspace,
         before: Option<&HostedInput>,
-        not_read: &[PathBuf],
+        not_read: &[(PathBuf, String)],
     ) -> Result<(), String> {
         let names: Vec<String> = not_read
             .iter()
-            .filter_map(|path| self.remotes.get(path).cloned())
+            .filter_map(|(path, _)| self.remotes.get(path).cloned())
             .collect();
-        let Some(snapshot) = self.snapshot.as_mut() else {
-            return Ok(());
-        };
-        if names.is_empty() {
-            return Ok(());
+        let mut synced = Vec::new();
+        if let Some(snapshot) = self.snapshot.as_mut() {
+            let fresh = snapshot.resolution.clone();
+            if !names.is_empty() {
+                let nothing = {
+                    let mut nothing = snapshot.clone();
+                    nothing.resolution.repos.clear();
+                    nothing.projects.clear();
+                    nothing.stored_rows.clear();
+                    nothing
+                };
+                let old = before
+                    .and_then(|input| input.snapshot.as_ref())
+                    .filter(|old| old.identity == snapshot.identity)
+                    .unwrap_or(&nothing);
+                hold_back(snapshot, old, &fresh, &names);
+                persist(
+                    &workspace.index_dir().join("hosted/snapshot.json"),
+                    snapshot,
+                )?;
+            }
+            synced = synced_repos(&fresh, self);
         }
-        let fresh = snapshot.resolution.clone();
-        let nothing = {
-            let mut nothing = snapshot.clone();
-            nothing.resolution.repos.clear();
-            nothing.projects.clear();
-            nothing.stored_rows.clear();
-            nothing
+        stamp_kept(&mut synced, &self.remotes, not_read);
+        let outcome = if not_read.is_empty() {
+            Forward::Current
+        } else {
+            Forward::Kept(joined_reasons(not_read))
         };
-        let old = before
-            .and_then(|input| input.snapshot.as_ref())
-            .filter(|old| old.identity == snapshot.identity)
-            .unwrap_or(&nothing);
-        hold_back(snapshot, old, &fresh, &names);
-        persist(
-            &workspace.index_dir().join("hosted/snapshot.json"),
-            snapshot,
-        )
+        SyncRecord::of(&outcome, synced, chrono::Utc::now().to_rfc3339())
+            .write(&workspace.index_dir().join(SYNC_RECORD))
     }
 
     pub(super) fn left_out_line(&self, repo: &Path, reason: &str) -> String {

@@ -13,6 +13,7 @@ import {
   answerInHand,
   askJob,
   CHANGED_BUDGET_MS,
+  FIRST_READ_LIMIT_MS,
   claimDelivery,
   enqueue,
   enqueueChanged,
@@ -127,6 +128,59 @@ test("the hosted refresh is run by the runner under its lock, after the queued r
     assert.equal(rebuildsBeforeRelease, 1);
     assert.equal(fs.existsSync(requestPath(s.root, "forward")), false);
     assert.equal(fs.existsSync(lockPath(s.root)), false);
+  } finally {
+    s.cleanup();
+  }
+});
+
+function timeouts(envLog: string): number[] {
+  return fs
+    .readFileSync(envLog, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => Number((JSON.parse(line) as { timeout: string }).timeout));
+}
+
+// carrick#5321 review finding 1: a refresh with no copy here downloads every
+// repo's hosted index, which the move's 300 s budget was never sized for. A
+// first read gets its own limit; a move keeps the move's.
+test("a first hosted read gets the first-read limit, and a move keeps the move's", async () => {
+  const s = scratch();
+  try {
+    askJob(s.root, "forward", { now: Date.now(), start: () => {} });
+    await runQueue(s.root, { env: env(s), home: s.home, spawner: process.pid });
+    assert.deepEqual(timeouts(s.envLog), [FIRST_READ_LIMIT_MS + 15_000]);
+
+    fs.mkdirSync(path.join(s.root, ".carrick", "hosted"), { recursive: true });
+    fs.writeFileSync(path.join(s.root, ".carrick", "index.json"), "{}");
+    fs.writeFileSync(path.join(s.root, ".carrick", "hosted", "snapshot.json"), "{}");
+    fs.rmSync(s.envLog);
+    askJob(s.root, "forward", { now: Date.now() + 60 * 60_000, start: () => {} });
+    await runQueue(s.root, { env: env(s), home: s.home, spawner: process.pid });
+    assert.deepEqual(timeouts(s.envLog), [CHANGED_BUDGET_MS + 15_000]);
+  } finally {
+    s.cleanup();
+  }
+});
+
+// carrick#5321 review finding 1: an edit made while a first read downloads is
+// re-checked at once, not held behind the download under the runner's lock.
+test("an edit queued during a first hosted read is re-checked before the read ends", async () => {
+  const s = scratch();
+  try {
+    askJob(s.root, "forward", { now: Date.now(), start: () => {} });
+    const running = runQueue(s.root, {
+      env: env(s, { CARRICK_FAKE_REFRESH_DELAY_MS: "4000" }),
+      home: s.home,
+      spawner: process.pid,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    enqueue(s.root, "s1", [s.file("a.ts")], Date.now(), { home: s.home });
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    const during = argvs(s.log).map((argv) => argv[0] === "refresh" ? "refresh" : argv[1]);
+    assert.deepEqual(during, ["refresh", "a.ts"], "the edit ran while the read was still downloading");
+    await running;
+    assert.equal(fs.existsSync(lockPath(s.root)), false, "the lock goes once the read has ended");
   } finally {
     s.cleanup();
   }
