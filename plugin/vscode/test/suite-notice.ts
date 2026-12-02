@@ -58,7 +58,7 @@ function pure(): void {
   assert.deepEqual(broke, [{ label: "$(error) GET /b", detail: "without mode" }, { label: "$(check) GET /a" }]);
   // A route listed twice with the same label and reason is one row with a count.
   const twice = notice.routeRows(at({ routes: [{ label: "GET /a", checked: false, why: "r" }, { label: "GET /a", checked: false, why: "r" }, { label: "GET /a", checked: false, why: "other" }] }), "tip");
-  assert.deepEqual(twice, [{ label: "$(circle-slash) GET /a", description: "2 places", detail: "r" }, { label: "$(circle-slash) GET /a", detail: "other" }]);
+  assert.deepEqual(twice, [{ label: "$(circle-slash) GET /a", description: "×2", detail: "r" }, { label: "$(circle-slash) GET /a", detail: "other" }]);
   assert.deepEqual(notice.routeRows(at({}), "the sentence"), [{ label: "the sentence" }]);
   // At most 64 files are kept, the oldest going first.
   const map = new Map<string, Notice>();

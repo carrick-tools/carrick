@@ -61,7 +61,7 @@ export function routeRows(
 ): Array<{ label: string; description?: string; detail?: string }> {
   const routes = notice?.routes ?? [];
   if (routes.length === 0) return [{ label: sentence }];
-  // Routes with the same label, mark and reason are one row with a count.
+  // Routes with the same label, mark and reason are one row with a count (a number only: no new words).
   const seen = new Map<string, { label: string; detail?: string; count: number }>();
   for (const route of routes) {
     const mark = route.broken ? "$(error)" : route.checked ? "$(check)" : "$(circle-slash)";
@@ -70,5 +70,5 @@ export function routeRows(
     if (row) row.count += 1;
     else seen.set(key, { label: `${mark} ${route.label}`, ...(route.why ? { detail: route.why } : {}), count: 1 });
   }
-  return [...seen.values()].map(({ count, label, detail }) => ({ label, ...(count > 1 ? { description: `${count} places` } : {}), ...(detail ? { detail } : {}) }));
+  return [...seen.values()].map(({ count, label, detail }) => ({ label, ...(count > 1 ? { description: `×${count}` } : {}), ...(detail ? { detail } : {}) }));
 }

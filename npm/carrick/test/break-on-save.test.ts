@@ -285,7 +285,7 @@ test("a cause is its own Error under the field, after the route's row, linked bo
     ["consumer in web", 6],
     [CAUSE_WORDS.causeLink("total"), 4],
   ]);
-  assert.equal(route.data?.cause, undefined,"the route's row is not a cause");
+  assert.equal(route.data?.cause, undefined, "the route's row is not a cause");
 });
 
 test("a variable cause names the field it is sent as, and an object cause underlines its line", (t) => {
@@ -392,5 +392,21 @@ test("the engine's rows name their route, and the notice marks and sorts the bro
   assert.deepEqual(notice.routes, [
     { label: "GET /orders/:id", checked: true, broken: true },
     { label: "GET /a", checked: true },
+  ]);
+});
+
+test("a request break marks the route's request entry, never its reply entry (carrick#5293)", (t) => {
+  const { root, home } = tree(t);
+  const request = line(root, { direction: "request", message: "Property 'm' is missing in type 'O2_0' but required in type '{ m: string; }'.", expected: "{ a: string; }" });
+  const rows = breakDiagnostics([request], { root }).get(path.join(root, "orders/src/routes.ts")) ?? [];
+  assert.deepEqual(rows.map((row) => row.data), [{ direction: "request", route: "GET /orders/:id (request body)" }]);
+  const file = placedPath(root, "orders", home);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ service: "orders", armed: [{ file: "src/routes.ts", label: "GET /orders/:id" }, { file: "src/routes.ts", label: "GET /orders/:id", direction: "request" }], unarmed: [] }));
+  const broken = new Set(rows.flatMap((row) => (row.data?.route === undefined ? [] : [row.data.route])));
+  const notice = breakNotice(root, path.join(root, "orders/src/routes.ts"), "orders", { state: "ready" }, home, 1, "edit", broken)!;
+  assert.deepEqual(notice.routes, [
+    { label: "GET /orders/:id (request body)", checked: true, broken: true },
+    { label: "GET /orders/:id", checked: true },
   ]);
 });
