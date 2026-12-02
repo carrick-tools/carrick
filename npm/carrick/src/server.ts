@@ -406,7 +406,7 @@ function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RE
       // An open keeps the count of the breaks its last save left in Problems, so reopening a file does not hide them.
       const mismatches = kind === "read" ? heldBreaks(path.resolve(absFile)) : takeEngineAnswer(path.resolve(absFile), answer);
       const told = { state, ...(answer.not_checked ? { not_checked: answer.not_checked } : {}) };
-      const first = breakNotice(root, absFile, service, told, undefined, mismatches, kind);
+      const first = breakNotice(root, absFile, service, told, undefined, mismatches, kind, brokenRoutes(absFile));
       if (first !== null) publishBreakNotice(result, first);
       // Nothing to say now: a notice said earlier for this file (a break since fixed) is taken back, not left standing.
       else clearBreakNotice(absFile);
@@ -415,7 +415,7 @@ function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RE
       if (state === "ready" && kind === "edit") {
         setTimeout(() => {
           if (!engineWanted()) return;
-          const again = breakNotice(root, absFile, service, told, undefined, mismatches, kind);
+          const again = breakNotice(root, absFile, service, told, undefined, mismatches, kind, brokenRoutes(absFile));
           if (again !== null && again.line !== first?.line) publishBreakNotice(result, again);
         }, RECOUNT_MS);
       }
@@ -434,10 +434,19 @@ function askHeldEngine(absFile: string, kind: "read" | "edit", retries = COLD_RE
  */
 /** The breaks the last save of `absFile` left in Problems: the rows of the services that answered it. */
 function heldBreaks(absFile: string): number {
+  return brokenRows(absFile).length;
+}
+
+/** The break rows of `heldBreaks`: a cause row is the same break shown where it was written, so it is left out. */
+function brokenRows(absFile: string): Diagnostic[] {
   const key = engineOfFile.get(absFile);
   const rows = key === undefined ? undefined : engineRows.get(key);
-  // Counted as a save counts them: a cause row is the same break shown where it was written.
-  return rows === undefined ? 0 : [...rows.values()].reduce((n, list) => n + list.filter((row) => row.data?.cause !== true).length, 0);
+  return rows === undefined ? [] : [...rows.values()].flat().filter((row) => row.data?.cause !== true);
+}
+
+/** The routes those rows sit on: what the last-check list marks (carrick#5293). */
+function brokenRoutes(absFile: string): Set<string> {
+  return new Set(brokenRows(path.resolve(absFile)).flatMap((row) => (row.data?.route === undefined ? [] : [row.data.route])));
 }
 
 /** Files a break notice was sent for and not taken back. */

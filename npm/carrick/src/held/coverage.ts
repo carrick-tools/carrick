@@ -99,6 +99,11 @@ function engineText(state: ServiceState): string {
   }
 }
 
+/** A route's name in the last-check list: its request entry says so, since it shares the reply entry's label (carrick#5284). */
+export function listLabel(label: string, direction: string | undefined): string {
+  return direction === "request" ? `${label} (request body)` : label;
+}
+
 /**
  * One file's rows in one service's placed file, for the editor's break line (carrick#878, T-G): how many
  * are checked after an edit, how many there are, and the first reason for the rest in the doctor's words
@@ -119,7 +124,7 @@ export function fileCoverage(
   // A route is counted once (carrick#5284): a request entry is the same route as its reply, so it adds no second one. A route is
   // checked when any of its entries is; a route with a request entry only counts once, however many caller groups it has.
   const isRequest = (row: { direction?: string }): boolean => row.direction === "request";
-  const labelOf = (row: { label?: string; direction?: string }): string => (isRequest(row) ? `${row.label ?? ""} (request body)` : (row.label ?? ""));
+  const labelOf = (row: { label?: string; direction?: string }): string => listLabel(row.label ?? "", row.direction);
   const replyLabels = new Set([...mine, ...rest].filter((row) => !isRequest(row)).map((row) => row.label ?? ""));
   const requestArmed = new Set(mine.filter(isRequest).map((row) => row.label ?? ""));
   const replyArmed = new Set(mine.filter((row) => !isRequest(row)).map((row) => row.label ?? ""));

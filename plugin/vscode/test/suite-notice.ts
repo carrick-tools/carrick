@@ -12,10 +12,10 @@ import * as assert from "node:assert";
 import * as path from "node:path";
 import * as vscode from "vscode";
 
-type Notice = { file: string; state: string; line: string; breaks?: number; checked?: number; total?: number; routes?: Array<{ label: string; checked: boolean; why?: string }> };
+type Notice = { file: string; state: string; line: string; breaks?: number; checked?: number; total?: number; routes?: Array<{ label: string; checked: boolean; why?: string; broken?: boolean }> };
 type NoticeModule = {
   suffixOf(notice: Notice | undefined): string;
-  routeRows(notice: Notice | undefined, sentence: string): Array<{ label: string; description?: string }>;
+  routeRows(notice: Notice | undefined, sentence: string): Array<{ label: string; description?: string; detail?: string }>;
   remember(map: Map<string, Notice>, notice: Notice): void;
   noticeFor(map: Map<string, Notice>, relative: string): Notice | undefined;
   MAX_NOTICE_FILES: number;
@@ -52,7 +52,13 @@ function pure(): void {
   assert.equal(notice.suffixOf({ file: "a.ts", state: "ready", line: "x" }), "");
   // The click lists routes with reasons; with none it lists the sentence.
   const rows = notice.routeRows(at({ routes: [{ label: "GET /a", checked: true }, { label: "GET /b", checked: false, why: "with no stored send position" }] }), "tip");
-  assert.deepEqual(rows, [{ label: "$(check) GET /a" }, { label: "$(circle-slash) GET /b", description: "with no stored send position" }]);
+  assert.deepEqual(rows, [{ label: "$(check) GET /a" }, { label: "$(circle-slash) GET /b", detail: "with no stored send position" }]);
+  // A broken route has its own mark and sorts first (carrick#5293).
+  const broke = notice.routeRows(at({ routes: [{ label: "GET /a", checked: true }, { label: "GET /b", checked: true, broken: true, why: "without mode" }] }), "tip");
+  assert.deepEqual(broke, [{ label: "$(error) GET /b", detail: "without mode" }, { label: "$(check) GET /a" }]);
+  // A route listed twice with the same label and reason is one row with a count.
+  const twice = notice.routeRows(at({ routes: [{ label: "GET /a", checked: false, why: "r" }, { label: "GET /a", checked: false, why: "r" }, { label: "GET /a", checked: false, why: "other" }] }), "tip");
+  assert.deepEqual(twice, [{ label: "$(circle-slash) GET /a", description: "2 places", detail: "r" }, { label: "$(circle-slash) GET /a", detail: "other" }]);
   assert.deepEqual(notice.routeRows(at({}), "the sentence"), [{ label: "the sentence" }]);
   // At most 64 files are kept, the oldest going first.
   const map = new Map<string, Notice>();

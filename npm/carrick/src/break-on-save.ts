@@ -31,7 +31,7 @@ import {
 } from "./diagnostics.ts";
 import { realPath } from "./fs-util.ts";
 import type { AskAnswer, AskOptions } from "./held/client.ts";
-import { fileCoverage } from "./held/coverage.ts";
+import { fileCoverage, listLabel } from "./held/coverage.ts";
 import type { HeldLine } from "./held/daemon.ts";
 import { earlyResult, heldDetail } from "./held/early.ts";
 import { why } from "./hook/not-checked.ts";
@@ -148,8 +148,9 @@ export function breakDiagnostics(lines: readonly HeldLine[], options: BreakOptio
         code: BREAK_CODE,
         source: SOURCE,
         message: messageOf(item),
-        // A request break says so (carrick#5284): it hides no stored reply row of its route (server.ts). A reply break keeps its bytes.
-        ...(item.direction === "request" ? { data: { direction: "request" } } : {}),
+        // A request break says so (carrick#5284): it hides no stored reply row of its route (server.ts).
+        // The route is named as the last-check list names it, so the list marks the entry this row breaks (carrick#5293).
+        data: { ...(item.direction === "request" ? { direction: "request" } : {}), route: listLabel(operationLabel(item), item.direction) },
       };
       // The line that caused the break, when the engine located one (carrick#5246): its own row, and a link from the route's.
       const links: NonNullable<Diagnostic["relatedInformation"]> = [];
@@ -227,7 +228,7 @@ export type BreakNotice = {
   checked?: number;
   total?: number;
   /** At most MAX_NOTICE_ROUTES, `why` in the words the sentence uses. */
-  routes?: Array<{ label: string; checked: boolean; why?: string }>;
+  routes?: Array<{ label: string; checked: boolean; why?: string; broken?: true }>;
 };
 
 // Every sentence this notice opens with, in one place so the wording can be replaced in one edit.
@@ -254,6 +255,8 @@ export function breakNotice(
   /** The engine's mismatches this save put in Problems, in whatever file their route is. */
   mismatches = 0,
   kind: "read" | "edit" = "edit",
+  /** The routes those mismatches sit on, so the list can mark them. */
+  broken: ReadonlySet<string> = new Set(),
 ): BreakNotice | null {
   const rel = path.relative(root, absFile);
   const head = kind === "read" ? NOTICE_HEAD.opened(rel) : NOTICE_HEAD.saved(rel);
@@ -275,7 +278,10 @@ export function breakNotice(
       breaks: mismatches,
       checked: counted.checked,
       total: counted.total,
-      routes: counted.routes.slice(0, MAX_NOTICE_ROUTES),
+      routes: counted.routes
+        .map((route) => (broken.has(route.label) ? { ...route, broken: true as const } : route))
+        .sort((a, b) => Number(b.broken === true) - Number(a.broken === true))
+        .slice(0, MAX_NOTICE_ROUTES),
     });
   }
   if (note !== undefined) return notice(`not checked because ${why(note)}.`);
