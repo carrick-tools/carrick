@@ -441,10 +441,13 @@ pub fn printed_schema_server(placed: &[usize], eligible: &[bool], total: usize) 
 /// the fields of the schemas it already serves by its own walk or
 /// declaration. A stored index whose GraphQL rows among `asked` are not
 /// exactly `served` was written under another reading, so it cannot be
-/// carried (`change_scope`).
+/// carried (`change_scope`). `served_elsewhere`, the printed schemas its own
+/// walk reads that another service was found to serve (a frontend's codegen
+/// copy of its server's schema): it states none of their fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrintedSchemas {
     pub files: Vec<String>,
+    pub served_elsewhere: Vec<String>,
     pub served: BTreeSet<String>,
     pub asked: BTreeSet<String>,
 }

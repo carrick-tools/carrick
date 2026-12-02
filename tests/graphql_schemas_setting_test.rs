@@ -515,6 +515,185 @@ fn a_declaring_service_reads_an_object_with_an_unprinted_key_as_before() {
     );
 }
 
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@t")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@t")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("git failed to spawn");
+    assert!(output.status.success(), "git {args:?} failed");
+}
+
+fn commit(dir: &Path, message: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", message]);
+}
+
+/// A scan that reads and writes `storage` as an incremental run does
+/// (`tests/changed_only_test.rs`): types on, nothing isolated. Returns the
+/// scan's blobs and its combined output.
+fn scan_stored(repo: &Path, storage: &Path, home: &Path, flags: &[&str]) -> (Scan, String) {
+    let mut cmd = Command::new(PathBuf::from(env!("CARGO_BIN_EXE_carrick")));
+    cmd.arg(repo)
+        .args(["--repo", "fixture/widgets"])
+        .args(flags)
+        .env("HOME", home)
+        .env("CARRICK_LOCAL_STORAGE_DIR", storage)
+        .env("CARRICK_MOCK_ALL", "1")
+        .env(
+            "CARRICK_MOCK_FIXTURE_DIR",
+            format!("{}/", fixture_dir().join("__llm__").display()),
+        )
+        .env("CARRICK_SKIP_INTENTS", "1")
+        .env("CARRICK_ALLOW_UNPREPARED", "1")
+        .env("CARRICK_NO_UPDATE_CHECK", "1");
+    for var in [
+        "GITHUB_REPOSITORY",
+        "GITHUB_REF",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_SHA",
+        "GITHUB_RUN_ID",
+        "GITHUB_ACTIONS",
+        "GITHUB_WORKSPACE",
+        "CI",
+        "CARRICK_OUTPUT_JSON",
+        "CARRICK_LOCAL_STORAGE_ISOLATE",
+        "CARRICK_ALLOW_MISSING_TYPES",
+        "ACTIONS_ID_TOKEN_REQUEST_URL",
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    ] {
+        cmd.env_remove(var);
+    }
+    let output = cmd.output().expect("failed to spawn carrick");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "scan exited non-zero:\n{said}");
+    let mut blobs = Vec::new();
+    for entry in std::fs::read_dir(storage)
+        .expect("storage dir")
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+    {
+        let blob: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry.path()).expect("read blob"))
+                .expect("parse blob");
+        let service = blob["service_name"]
+            .as_str()
+            .expect("blob names its service")
+            .to_string();
+        blobs.push((service, blob));
+    }
+    (
+        Scan {
+            blobs,
+            stdout: said.clone(),
+        },
+        said,
+    )
+}
+
+/// The scope line a `--changed-only` run printed for `service`.
+fn scope(said: &str, service: &str) -> String {
+    let prefix = format!("scope: {service} ");
+    said.lines()
+        .find_map(|line| Some(line[line.find(&prefix)? + prefix.len()..].to_string()))
+        .unwrap_or_else(|| panic!("no scope line for {service}:\n{said}"))
+}
+
+/// carrick#5307 review: which printed schema a service serves is read from
+/// every service's code, not from its own inputs. With nothing it reads
+/// changed, the server is carried with its found schema's rows; once a
+/// sibling's code defines one of the print's fields, the print is no
+/// longer the server's alone, so the server is analysed again though none
+/// of its inputs changed, and the rows go.
+#[test]
+fn a_found_schema_is_carried_until_a_sibling_defines_one_of_its_fields() {
+    let repo = variant(None);
+    let storage = tempfile::tempdir().expect("temp storage dir");
+    let home = tempfile::tempdir().expect("temp home dir");
+    git(repo.path(), &["init", "-q", "-b", "main"]);
+    commit(repo.path(), "A");
+    let (first, _) = scan_stored(repo.path(), storage.path(), home.path(), &[]);
+    assert_eq!(
+        first.graphql_rows("widgets-api", "endpoints"),
+        widget_producers()
+    );
+
+    write(
+        repo.path(),
+        "apps/web/src/notes.ts",
+        "export const note = 'n';\n",
+    );
+    commit(repo.path(), "B");
+    let (_, said) = scan_stored(
+        repo.path(),
+        storage.path(),
+        home.path(),
+        &["--changed-only"],
+    );
+    assert!(
+        scope(&said, "widgets-api").starts_with("carried"),
+        "nothing the server reads changed: {said}"
+    );
+
+    write(
+        repo.path(),
+        "apps/web/src/preview.ts",
+        "import { kit } from 'preview-kit';\n\n\
+         kit.queryFields((t) => ({\n  widgets: t.field({ resolve: () => [] }),\n}));\n",
+    );
+    commit(repo.path(), "C");
+    let (scan, said) = scan_stored(
+        repo.path(),
+        storage.path(),
+        home.path(),
+        &["--changed-only"],
+    );
+    assert!(
+        scope(&said, "widgets-api").starts_with("analysed"),
+        "{said}"
+    );
+    assert!(scan.graphql_rows("widgets-api", "endpoints").is_empty());
+}
+
+/// carrick#5307 review: a frontend keeps its codegen copy of the printed
+/// schema in its own source folder, which its SDL walk reads. The server
+/// whose code defines it still serves it, the frontend serves none of it,
+/// and its document is a call to the server.
+#[test]
+fn a_print_inside_a_frontends_walked_folder_is_served_by_the_server() {
+    let repo = variant(None);
+    std::fs::rename(
+        repo.path().join("apps/web/dist/graphql/schema.graphql"),
+        repo.path().join("apps/web/src/schema.graphql"),
+    )
+    .expect("move the print into the frontend's source");
+    let scan = scan(repo.path());
+
+    assert_eq!(
+        scan.graphql_rows("widgets-api", "endpoints"),
+        widget_producers()
+    );
+    assert!(
+        scan.graphql_rows("widgets-web", "endpoints").is_empty(),
+        "the frontend's copy is not a second server"
+    );
+    assert_eq!(
+        scan.graphql_rows("widgets-web", "calls"),
+        rows(&[("query|widgets", "apps/web/src/catalogue.ts")])
+    );
+}
+
 /// carrick#5307 review: a service that declares a schema still counts as a
 /// definer. A second printed schema that both the declaring server and an
 /// undeclared sibling define is served by neither.
