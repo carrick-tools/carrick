@@ -37,7 +37,7 @@ fn spawn(root: &Path, args: &[&str], token: Option<&str>, local_index: bool) -> 
         .args(args)
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
-        .env_remove("CARRICK_TEST_LOCAL_INDEX")
+        .env_remove("CARRICK_INTERNAL_SCAN")
         .env("XDG_CONFIG_HOME", root.join("empty-config"))
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("https_proxy", "http://127.0.0.1:1")
@@ -51,7 +51,7 @@ fn spawn(root: &Path, args: &[&str], token: Option<&str>, local_index: bool) -> 
         command.env("CARRICK_TOKEN", token);
     }
     if local_index {
-        command.env("CARRICK_TEST_LOCAL_INDEX", "1");
+        command.env("CARRICK_INTERNAL_SCAN", "1");
     }
     command.output().unwrap()
 }
@@ -258,9 +258,10 @@ fn a_repo_waiting_for_its_hosted_index_is_read_in_once_it_lands() {
         .unwrap()
         .modified()
         .unwrap();
+    // The copy is moved, not read again in whole: one repo waiting is no
+    // reason to rebuild the rest (carrick#5321).
     let again = refresh(root, Some(TOKEN));
-    assert!(again.contains("is current"), "{again}");
-    assert!(again.contains("not read: billing"), "{again}");
+    assert!(!again.contains("reading the hosted index"), "{again}");
     assert_eq!(
         std::fs::metadata(root.join(".carrick/index.json"))
             .unwrap()
@@ -274,7 +275,111 @@ fn a_repo_waiting_for_its_hosted_index_is_read_in_once_it_lands() {
     let landed = refresh(root, Some(TOKEN));
     assert_eq!(services_of(root, "orders"), 1);
     assert_eq!(services_of(root, "billing"), 1, "{landed}");
-    assert!(!landed.contains("not read"), "{landed}");
+    assert!(
+        landed.contains("billing now compares against the hosted index"),
+        "read in by the move, not by a whole read: {landed}"
+    );
+    assert!(!landed.contains("reading the hosted index"), "{landed}");
+}
+
+/// carrick#5321 review finding 2: a workspace with one repo still waiting
+/// for its hosted index used to be read in whole on every `refresh`, so the
+/// move never ran for the others. Main moves for `orders`: the copy moves
+/// (one repo, at its new commit), and nothing is read in whole.
+#[test]
+fn a_waiting_repo_does_not_keep_the_workspace_off_the_move() {
+    let temp = workspace(&["orders", "billing"]);
+    let root = temp.path();
+    let hosted = hosted_blobs(root);
+    let mut orders: Vec<Value> = hosted
+        .iter()
+        .filter(|b| b["repo_name"] == "orders")
+        .cloned()
+        .collect();
+    save_snapshot(root, &["orders", "billing"], &orders);
+    refresh(root, Some(TOKEN));
+    assert_eq!(services_of(root, "billing"), 0);
+
+    // Main moves on for orders, and this checkout pulls it.
+    let repo = root.join("orders");
+    std::fs::write(repo.join("README.md"), "moved\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "moved"]);
+    let moved_to = git(&repo, &["rev-parse", "HEAD"]);
+    orders[0]["commit_hash"] = json!(moved_to);
+    save_snapshot(root, &["orders", "billing"], &orders);
+
+    let said = refresh(root, Some(TOKEN));
+    assert!(!said.contains("reading the hosted index"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "orders now compares against the hosted index at {}",
+            &moved_to[..7]
+        )),
+        "{said}"
+    );
+    assert_eq!(services_of(root, "orders"), 1);
+    assert_eq!(services_of(root, "billing"), 0);
+}
+
+/// carrick#5321 review finding 3: a whole read (here, a repo joined the
+/// workspace) that cannot read one repo this time, because main moved past
+/// this checkout, keeps that repo's last copy rather than dropping it.
+/// (Offline the old snapshot and the cloud are one file, so the hold-back of
+/// the snapshot itself is not observable here.)
+#[test]
+fn a_whole_read_keeps_the_last_copy_of_a_repo_it_cannot_read() {
+    let temp = workspace(&["orders", "billing"]);
+    let root = temp.path();
+    let hosted = hosted_blobs(root);
+    save_snapshot(root, &["orders", "billing"], &hosted);
+    refresh(root, Some(TOKEN));
+    assert_eq!(services_of(root, "billing"), 1);
+
+    // Main moved billing past this checkout, and a repo joins the workspace.
+    let mut moved = hosted.clone();
+    for blob in moved.iter_mut().filter(|b| b["repo_name"] == "billing") {
+        blob["commit_hash"] = json!("0123456789abcdef0123456789abcdef01234567");
+    }
+    save_snapshot(root, &["orders", "billing"], &moved);
+    repo(root, "audit");
+    std::fs::write(
+        root.join("carrick-workspace.json"),
+        json!({ "repos": ["orders", "billing", "audit"] }).to_string(),
+    )
+    .unwrap();
+
+    let said = refresh(root, Some(TOKEN));
+    assert!(said.contains("reading the hosted index"), "{said}");
+    assert!(said.contains("HEAD does not hold"), "{said}");
+    assert_eq!(services_of(root, "orders"), 1);
+    assert_eq!(
+        services_of(root, "billing"),
+        1,
+        "the last copy is kept: {said}"
+    );
+    assert_eq!(services_of(root, "audit"), 0);
+}
+
+/// A copy this machine holds that was not read from the hosted index (one an
+/// older Carrick built here) cannot be moved: `refresh` falls back to reading
+/// the hosted index in whole, and the scanned copy is replaced, never kept.
+#[test]
+fn a_copy_the_move_cannot_carry_falls_back_to_a_whole_read() {
+    let temp = workspace(&["orders"]);
+    let root = temp.path();
+    let mut hosted = hosted_blobs(root);
+    let built = spawn(root, &["__local-index", "--workspace", "."], None, true);
+    assert!(built.status.success(), "{}", stderr(&built));
+    hosted[0]["cached_detection"]["notes"] = json!("hosted detection marker");
+    save_snapshot(root, &["orders"], &hosted);
+
+    let said = refresh(root, Some(TOKEN));
+    assert!(said.contains("reading the hosted index"), "{said}");
+    assert_eq!(
+        local_blobs(root)[0]["cached_detection"]["notes"],
+        "hosted detection marker"
+    );
 }
 
 /// A hosted index at a commit this checkout's HEAD does not hold is not read
@@ -294,14 +399,22 @@ fn a_hosted_index_head_does_not_hold_is_left_out_with_its_reason() {
     assert!(local_blobs(root).is_empty());
 }
 
-/// The facts-only build is for the offline tests: without its variable it
-/// builds nothing and points at `refresh`.
+/// The facts-only build is for the machines that build the index: without
+/// the internal variable it refuses with the gate's own line (not the
+/// unknown-command line a binary without it would give) and leaves no
+/// `.carrick` at all. With it, the same command builds: `hosted_blobs` above
+/// is the control, run in every other test here.
 #[test]
 fn the_local_index_build_is_refused_outside_the_tests() {
     let temp = workspace(&["orders"]);
     let root = temp.path();
     let output = spawn(root, &["__local-index", "--workspace", "."], None, false);
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert!(stderr(&output).contains("carrick refresh"));
-    assert!(!root.join(".carrick/index.json").exists());
+    assert_eq!(
+        stderr(&output).trim_end(),
+        "carrick __local-index: Carrick builds your index in the cloud and does not scan this \
+         machine. Run `carrick refresh` to download it."
+    );
+    assert!(!root.join(".carrick").exists(), "nothing written");
+    assert!(!hosted_blobs(root).is_empty(), "the control builds");
 }

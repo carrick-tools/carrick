@@ -48,6 +48,8 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 fixture="$repo_root/tests/fixtures/llm-mocked-api"
 carrick=${CARRICK_BIN:-$repo_root/target/release/carrick}
+# The scanner refuses to scan without this (src/internal_scan.rs, carrick#5321).
+export CARRICK_INTERNAL_SCAN=1
 api=${CARRICK_API_ENDPOINT:-https://api.carrick.tools}
 timeout=${CARRICK_SMOKE_TIMEOUT:-900}
 # How often the driver is asked. A six-file job finishes in about a minute, so

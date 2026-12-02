@@ -1,0 +1,6 @@
+# Every process cargo runs here (tests, `cargo run`) may scan a repository:
+# the gate in src/internal_scan.rs refuses a scan without this, and this repo
+# is one of the places the index is built and tested (carrick#5321). A test
+# of the refusal removes it from its own command.
+[env]
+CARRICK_INTERNAL_SCAN = "1"

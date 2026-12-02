@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 /// customer runs can start (carrick#5321).
 fn carrick_command() -> std::process::Command {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
-    command.env("CARRICK_TEST_LOCAL_INDEX", "1");
+    command.env("CARRICK_INTERNAL_SCAN", "1");
     command
 }
 

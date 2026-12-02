@@ -121,7 +121,7 @@ pub enum LocalCommand {
     /// or the copy is missing a repo ([`needs_hosted_read`]).
     Refresh { workspace: Option<PathBuf> },
     /// The whole index from a facts-only scan of the working tree. Hidden and
-    /// refused unless [`LOCAL_INDEX_ENV`] is set: the offline tests build the
+    /// refused unless [`crate::internal_scan::ENV`] is set: the offline tests build the
     /// read model their checks run against with it. No customer command
     /// builds an index on this machine (carrick#5321).
     LocalIndex { workspace: Option<PathBuf> },
@@ -148,6 +148,20 @@ impl LocalCommand {
                 | LocalCommand::LocalIndex { .. }
         )
     }
+
+    /// The name this command is refused under when it scans a repository and
+    /// [`crate::internal_scan::allowed`] says no, or None when it scans
+    /// nothing. `index` (with or without `--dispatch`), `resume` and the
+    /// hidden `__local-index` scan; `refresh` downloads, and `check` and
+    /// `touch` are edit-time checks, which stay (carrick#5321).
+    pub fn scan_name(&self) -> Option<&'static str> {
+        match self {
+            LocalCommand::Index { .. } => Some("index"),
+            LocalCommand::Resume { .. } => Some("resume"),
+            LocalCommand::LocalIndex { .. } => Some(LOCAL_INDEX),
+            _ => None,
+        }
+    }
 }
 
 /// Every subcommand the binary answers. `carrick --help` names each one with a
@@ -167,10 +181,6 @@ const HELD_PROGRAMS: &str = "held-programs";
 /// The hidden subcommand that builds a facts-only index from the working tree
 /// ([`LocalCommand::LocalIndex`]). Named nowhere a person reads.
 pub const LOCAL_INDEX: &str = "__local-index";
-
-/// What [`LOCAL_INDEX`] must find set to `1` before it builds anything: the
-/// offline tests set it, and nothing a customer runs does.
-pub const LOCAL_INDEX_ENV: &str = "CARRICK_TEST_LOCAL_INDEX";
 
 fn parse_local_index(rest: &[String]) -> Result<LocalCommand, String> {
     let mut workspace: Option<PathBuf> = None;
@@ -267,6 +277,11 @@ fn parse_command(name: &str, rest: &[String]) -> Result<LocalCommand, String> {
             }
             "--json" => json = true,
             "--candidates" => candidates = true,
+            // What `refresh` is now, by its old name: docs and onboarding
+            // told people to type it, so it is accepted and does nothing.
+            // Left out of `--help` (carrick#5321; a ruled exception to "no
+            // backwards compatibility", owner, 2026-12-02).
+            "--hosted-only" if name == "refresh" => {}
             "--recheck" => recheck = true,
             "--no-rescan" => no_rescan = true,
             "--changed" => changed = true,
@@ -558,13 +573,6 @@ pub fn run(command: LocalCommand) -> i32 {
         },
         LocalCommand::Refresh { workspace } => refresh(workspace.as_deref()),
         LocalCommand::LocalIndex { workspace } => {
-            if std::env::var(LOCAL_INDEX_ENV).as_deref() != Ok("1") {
-                crate::errln!(
-                    "carrick {LOCAL_INDEX}: Carrick builds your index in the cloud. Run `carrick \
-                     refresh` to put it on this machine."
-                );
-                return 2;
-            }
             match build(workspace.as_deref(), &super::index::Pass::Facts) {
                 Ok(()) => 0,
                 Err(message) => {
@@ -888,11 +896,11 @@ fn refresh(root: Option<&Path>) -> i32 {
 
 /// Whether `refresh` reads the hosted index in whole rather than moving this
 /// machine's copy forward: there is no copy to move (no local index, or no
-/// hosted snapshot beside it), the copy was not built from a hosted index, it
-/// lists other repos than the workspace does, or a repo in it has no services.
-/// The move can only carry a repo the copy already holds, so a repo still
-/// waiting for its first hosted index is brought in by this read and by
-/// nothing else.
+/// hosted snapshot beside it), the copy was not built from a hosted index, or
+/// it lists other repos than the workspace does. A repo the copy holds
+/// nothing of is not a reason: the move reads it in once its hosted index is
+/// there and HEAD holds it, so a workspace waiting on one repo still moves
+/// the others and records where each stands (carrick#5321).
 fn needs_hosted_read(workspace: &Workspace) -> bool {
     let Ok(index) = super::read_model::LocalIndex::read(&workspace.index_file()) else {
         return true;
@@ -905,7 +913,6 @@ fn needs_hosted_read(workspace: &Workspace) -> bool {
             .map(|repo| PathBuf::from(&repo.path))
             .collect::<Vec<_>>()
             != workspace.repos
-        || index.repos.iter().any(|repo| repo.services.is_empty())
 }
 
 /// `carrick refresh` over a copy it can move: a line on stderr per repo saying
@@ -1507,13 +1514,6 @@ fn build_workspace(workspace: &Workspace, pass: &super::index::Pass) -> Result<(
     }
     let outcome = match super::index::run(workspace, pass)? {
         super::index::Built::Indexed(outcome) => outcome,
-        super::index::Built::Unchanged(left_out) => {
-            crate::errln!("carrick refresh: the hosted index on this machine is current");
-            for line in &left_out {
-                crate::errln!("carrick refresh: not read: {line}");
-            }
-            return Ok(());
-        }
         // Nothing to write, and nothing failed: the hosted index for these
         // repos is not there yet, or this checkout cannot read it yet.
         super::index::Built::NothingToRead(left_out) => {
@@ -3113,12 +3113,29 @@ mod tests {
         );
     }
 
-    /// `refresh` reads the hosted index and scans nothing, so the two options
-    /// that shaped a scan of this tree are gone: `--service` named the one
-    /// service to re-scan, and `--hosted-only` asked for the read that is now
-    /// the whole command (carrick#5321).
+    /// `refresh` reads the hosted index and scans nothing, so `--service`,
+    /// which named the one service to re-scan, is gone. `--hosted-only` asked
+    /// for the read that is now the whole command, and customers were told to
+    /// type it: it parses to plain `refresh` and nothing else takes it
+    /// (carrick#5321).
     #[test]
     fn refresh_takes_no_scan_options() {
+        assert_eq!(
+            parse(&args(&["refresh", "--hosted-only", "--workspace", "/w"]))
+                .unwrap()
+                .unwrap(),
+            LocalCommand::Refresh {
+                workspace: Some(PathBuf::from("/w"))
+            }
+        );
+        for name in ["index", "status", "resume"] {
+            assert_eq!(
+                parse(&args(&[name, "--hosted-only"])).unwrap(),
+                Err(format!(
+                    "unknown option for `carrick {name}`: --hosted-only"
+                ))
+            );
+        }
         assert_eq!(
             parse(&args(&["refresh"])).unwrap().unwrap(),
             LocalCommand::Refresh { workspace: None }
@@ -3131,15 +3148,11 @@ mod tests {
                 workspace: Some(PathBuf::from("/w"))
             }
         );
-        for (rejected, option) in [
-            (&["refresh", "--service", "api"][..], "--service"),
-            (&["refresh", "--hosted-only"][..], "--hosted-only"),
-        ] {
-            assert_eq!(
-                parse(&args(rejected)).unwrap(),
-                Err(format!("unknown option for `carrick refresh`: {option}"))
-            );
-        }
+        assert_eq!(
+            parse(&args(&["refresh", "--service", "api"])).unwrap(),
+            Err("unknown option for `carrick refresh`: --service".to_string())
+        );
+        assert!(!HELP.contains("--hosted-only"));
     }
 
     /// The facts-only build the offline tests use is a hidden name, never in
