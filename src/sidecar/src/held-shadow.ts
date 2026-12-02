@@ -441,13 +441,30 @@ export function heldMessageWire(): string[] {
  *    `_input`, else the output (`parse` return, `_output`, Standard Schema
  *    `types.output`). A value with none of those members reads `unknown`
  *    (silent), as the engine abstains on it.
- *  - Wider than the engine in one place: a member the schema coerces (input
- *    `unknown`, concrete output) reads its input, `unknown`, where the engine
- *    publishes the output. The held check speaks less there, never more.
- *  - an object schema with no keys reads `{}`, not `Record<string, never>`
- *    (a stripping schema ignores unknown keys);
- *  - the read side is never weak (`__carrick_NotWeakR`): a caller sharing no
- *    name with an all-optional read is not a break;
+ *  - Wider than the engine in three places, where the held check speaks less,
+ *    never more: a member the schema coerces (input `unknown`, concrete
+ *    output) reads its input, `unknown`, where the engine publishes the
+ *    output; the `never` member below reads `unknown`; and a zod 4 schema
+ *    that catches reads `unknown`.
+ *  - at every level of the input (`__carrick_ReqDeep`: object properties,
+ *    union and intersection members, array and tuple elements, optional and
+ *    readonly kept; functions, primitives and objects with methods such as
+ *    Date, Map, Set and the byte types left as they are; past 10 levels the
+ *    type is left as it is):
+ *    - an object schema with no keys reads `{}`, not `Record<string, never>`
+ *      (a stripping schema ignores unknown keys);
+ *    - a member typed `never` reads `unknown`: zod 4's empty object joined by
+ *      `.and()` adds a `never` index that would reject every other key;
+ *    - the read is never weak (`__carrick_NotWeakR`): a caller sharing no
+ *      name with an all-optional object is not a break;
+ *  - a zod 4 schema holding a member that catches (a fallback value on
+ *    failure) anywhere reads `unknown` (silent, `__carrick_ZodCatch`): zod 4.6
+ *    types a catching member's input as its inner input, required, so the
+ *    input type cannot say the member may be missing or wrong; only the
+ *    schema's definition (`_zod.def.type`) says it catches. The walk follows
+ *    the definition's schema slots; a node whose kind its type does not name
+ *    (a `ZodType<...>` annotation) or a schema deeper than 10 nodes also reads
+ *    silent. zod 3 types a catching member's input `unknown`, already optional.
  *  - a form body, a byte body and an absent body are not compared, as the
  *    judge's `sent:form` and `sent:bytes` gates and its absent-body tolerance
  *    (the tolerant form, because the handler's mark is not stored).
@@ -463,7 +480,12 @@ export function heldRequestWire(): string[] {
     `type ${p}SchemaIn<V> = V extends { readonly "~standard": { readonly types?: infer T } } ? ([NonNullable<T>] extends [{ readonly input: infer I }] ? I : ${p}SchemaOut<V>) : V extends { readonly _input: infer I } ? I : ${p}SchemaOut<V>;`,
     `type ${p}NoKeys<R> = [R] extends [Record<string, never>] ? ([Record<string, never>] extends [R] ? {} : R) : R;`,
     `type ${p}NotWeakR<R> = R extends readonly unknown[] ? R : R extends (...a: any[]) => any ? R : R extends object ? R & { [${p}k: string]: any } : R;`,
-    `type ${p}ReqRead<V> = 0 extends 1 & V ? V : ${p}IsSchema<V> extends true ? ${p}NotWeakR<${p}NoKeys<${p}SchemaIn<V>>> : unknown;`,
+    `type ${p}ReqDepth = [never, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];`,
+    `type ${p}HasMethod<R> = [{ [K in keyof R]-?: 0 extends 1 & R[K] ? never : [R[K]] extends [never] ? never : R[K] extends (...a: any[]) => any ? K : never }[keyof R]] extends [never] ? false : true;`,
+    `type ${p}ReqDeep<R, D extends number = 9> = [D] extends [never] ? R : 0 extends 1 & R ? R : [R] extends [never] ? unknown : R extends string | number | boolean | bigint | symbol | null | undefined ? R : R extends readonly unknown[] ? { [K in keyof R]: ${p}ReqDeep<R[K], ${p}ReqDepth[D]> } : R extends (...a: any[]) => any ? R : R extends object ? (${p}HasMethod<R> extends true ? R : [keyof ${p}NoKeys<R>] extends [never] ? ${p}NoKeys<R> : ${p}NotWeakR<{ [K in keyof ${p}NoKeys<R>]: ${p}ReqDeep<${p}NoKeys<R>[K], ${p}ReqDepth[D]> }>) : R;`,
+    `type ${p}ZodKids<F> = (F extends { readonly shape: infer S } ? S[keyof S] : never) | (F extends { readonly options: readonly (infer O)[] } ? O : never) | (F extends { readonly items: readonly (infer I)[] } ? I : never) | (F extends { readonly getter: () => infer G } ? G : never) | F[Extract<keyof F, "element" | "left" | "right" | "rest" | "keyType" | "valueType" | "innerType" | "in" | "out">];`,
+    `type ${p}ZodCatch<X, D extends number = 9> = [D] extends [never] ? true : X extends { readonly _zod: { readonly def: infer F } } ? (F extends { readonly type: infer T } ? ("catch" extends T ? true : true extends ${p}ZodCatch<${p}ZodKids<F>, ${p}ReqDepth[D]> ? true : false) : true) : false;`,
+    `type ${p}ReqRead<V> = 0 extends 1 & V ? V : ${p}IsSchema<V> extends true ? (${p}ZodCatch<V> extends true ? unknown : ${p}ReqDeep<${p}SchemaIn<V>>) : unknown;`,
     `type ${p}ReqSilent<R> = ${p}MsgSilent<R> extends true ? true : ${p}IsByteBody<R>;`,
     `type ${p}ReqExpected<V, T> = ${p}ReqSilent<${p}ReqRead<V>> extends true ? ${p}ReqRead<V> : ${p}ReqRead<V> & T;`,
     `type ${p}ReqSent<S, E> = ${p}MsgSilent<S> extends true ? E : ${p}IsFormBody<S> extends true ? E : ${p}IsByteBody<S> extends true ? E : ${p}AbsentBodyByHandler<${p}Wire<S, E>, E>;`,

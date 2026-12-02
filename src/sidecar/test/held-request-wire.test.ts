@@ -61,6 +61,24 @@ export declare function obj<S extends Record<string, Schema<any, any>>>(shape: S
 >;
 `;
 
+/**
+ * A library shaped like zod 4.6's catch: the node's def says `type: "catch"`
+ * and its input is the inner schema's input, so nothing in the input type
+ * marks that the member may be left out (zod 3.25's `zod/v4` entry adds a
+ * `Whatever` member there; zod 4.6 does not).
+ */
+const FALLBACK_LIB = `
+export interface Node<I, O, D> { readonly _zod: { readonly def: D; readonly input: I; readonly output: O }; readonly '~standard': { readonly version: 1; readonly vendor: string; readonly types?: { readonly input: I; readonly output: O } | undefined } }
+type Flat<T> = { [K in keyof T]: T[K] };
+export declare function str(): Node<string, string, { type: 'string' }>;
+export declare function fallback<I, O, D>(s: Node<I, O, D>, v: O): Node<I, O, { type: 'catch'; innerType: Node<I, O, D> }>;
+export declare function obj<S extends Record<string, Node<any, any, any>>>(shape: S): Node<
+  Flat<{ [K in keyof S]: S[K] extends Node<infer I, any, any> ? I : never }>,
+  Flat<{ [K in keyof S]: S[K] extends Node<any, infer O, any> ? O : never }>,
+  { type: 'object'; shape: S }
+>;
+`;
+
 /** `[name, expression]`; every expression is a route's body schema. */
 const CASES: Array<[string, string]> = [
   ['z3_plain', `z3.object({ name: z3.string(), qty: z3.number().optional() })`],
@@ -77,6 +95,25 @@ const CASES: Array<[string, string]> = [
   ['z4_extend', `z4.object({ id: z4.string() }).extend({ note: z4.string().optional() })`],
   ['legacy_default', `legacy.obj({ name: legacy.str(), qty: legacy.withDefault(legacy.num(), 1) })`],
   ['std_default', `std.obj({ name: std.str(), note: std.opt(std.str()), qty: std.fallback(std.num(), 1) })`],
+  ['z3_nested', `z3.object({ meta: z3.object({ w: z3.boolean().optional(), at: z3.date() }), items: z3.array(z3.object({ id: z3.string(), qty: z3.number().default(1) })), pair: z3.tuple([z3.string(), z3.object({ q: z3.number().optional() })]) })`],
+  ['z4_nested', `z4.object({ meta: z4.object({ w: z4.boolean().optional(), at: z4.date() }), items: z4.array(z4.object({ id: z4.string(), qty: z4.number().default(1) })), pair: z4.tuple([z4.string(), z4.object({ q: z4.number().optional() })]), tags: z4.array(z4.string()).readonly(), alt: z4.union([z4.object({ k: z4.literal('a') }), z4.null()]) })`],
+];
+
+/**
+ * Schemas where the held read is WIDER than the engine's published type, on
+ * purpose: the published type is assignable to the read, not the reverse.
+ *  - an intersection with an empty object: zod 4 types the empty side as
+ *    `Record<string, never>`, so every other key reads `never` there; the read
+ *    takes that index as `unknown` (the stripping schema ignores other keys).
+ *  - a member that catches: the read is `unknown` (silent), because zod 4
+ *    types a catching member's input as its inner input, required, though the
+ *    schema accepts the member missing or wrong (the zod 4.6 shape; the engine
+ *    prints zod 3.25's `zod/v4` catch input with a name the probe cannot
+ *    resolve, so the published text is read from the library shaped like 4.6).
+ */
+const WIDER_CASES: Array<[string, string]> = [
+  ['z4_and_empty', `z4.object({ a: z4.string() }).and(z4.object({}))`],
+  ['fb_catch', `fb.obj({ a: fb.str(), m: fb.fallback(fb.str(), 'x') })`],
 ];
 
 function write(file: string, text: string): void {
@@ -91,9 +128,10 @@ function routesSource(): string {
     `import * as z4 from 'zod/v4';`,
     `import * as legacy from 'legacy-lib';`,
     `import * as std from 'standard-lib';`,
+    `import * as fb from 'fallback-lib';`,
     `export const router = new Router();`,
   ];
-  for (const [name, expr] of CASES) {
+  for (const [name, expr] of [...CASES, ...WIDER_CASES]) {
     lines.push(`export const S_${name} = ${expr};`);
     lines.push(`router.post('/${name}', validator('json', S_${name}), async (c) => {`);
     lines.push(`  const body = c.req.valid('json');`);
@@ -131,7 +169,7 @@ describe('the held request rules agree with the compiler engine', () => {
     fs.mkdirSync(nm, { recursive: true });
     fs.symlinkSync(path.join(SIDECAR_ROOT, 'node_modules', 'zod'), path.join(nm, 'zod'), 'dir');
     write(path.join(nm, 'context-framework', 'index.d.ts'), fs.readFileSync(FRAMEWORK, 'utf8'));
-    for (const [name, text] of [['legacy-lib', LEGACY_LIB], ['standard-lib', STANDARD_LIB]]) {
+    for (const [name, text] of [['legacy-lib', LEGACY_LIB], ['standard-lib', STANDARD_LIB], ['fallback-lib', FALLBACK_LIB]]) {
       write(path.join(nm, name, 'package.json'), JSON.stringify({ name, version: '1.0.0', types: 'index.d.ts' }));
       write(path.join(nm, name, 'index.d.ts'), text);
     }
@@ -141,7 +179,7 @@ describe('the held request rules agree with the compiler engine', () => {
     await client.send({ action: 'init', request_id: 'init', repo_root: root });
     const file = path.join(root, 'src', 'routes.ts');
     const source = fs.readFileSync(file, 'utf8');
-    for (const [name] of CASES) {
+    for (const [name] of [...CASES, ...WIDER_CASES]) {
       const start = source.indexOf(`router.post('/${name}'`);
       let depth = 0;
       let end = start;
@@ -183,6 +221,112 @@ describe('the held request rules agree with the compiler engine', () => {
     assert.deepEqual(tscErrors(root), []);
   });
 
+  it('where the held read is wider than the published type, the published type is assignable to it, and not the reverse', () => {
+    const probe = [
+      `import { ${WIDER_CASES.map(([n]) => `S_${n}`).join(', ')} } from './src/routes';`,
+      `declare namespace __C {\n${allDeclarations()}\n}`,
+      `type Wider<A, B> = [A] extends [B] ? ([B] extends [A] ? false : true) : false;`,
+      `type Assert<T extends true> = T;`,
+      ...WIDER_CASES.flatMap(([name]) => [
+        `type E_${name} = ${published.get(name)};`,
+        `export type A_${name} = Assert<Wider<E_${name}, __C.__carrick_ReqRead<typeof S_${name}>>>;`,
+      ]),
+    ].join('\n');
+    write(path.join(root, 'probe.ts'), probe + '\n');
+    assert.deepEqual(tscErrors(root), []);
+  });
+
+  it('the read is never narrower than the first rules (carrick#5286): each first read is assignable to the read', () => {
+    // The first rules' read, frozen: the empty-object and never-weak rules at the top level only, no catch rule.
+    const first = `type FirstRead<V> = 0 extends 1 & V ? V : __C.__carrick_IsSchema<V> extends true ? __C.__carrick_NotWeakR<__C.__carrick_NoKeys<__C.__carrick_SchemaIn<V>>> : unknown;`;
+    const extra: Array<[string, string]> = [
+      ['empty', `z4.object({})`],
+      ['date_map_set', `z4.object({ d: z4.date(), m: z4.map(z4.string(), z4.number()), s: z4.set(z4.string()) })`],
+      ['opt_tuple', `z4.tuple([z4.string(), z4.number().optional()])`],
+      ['ro_array', `z4.array(z4.object({ a: z4.string() })).readonly()`],
+      ['nullable_union', `z4.object({ a: z4.string() }).nullable().or(z4.string())`],
+      ['record', `z4.object({ r: z4.record(z4.string(), z4.object({ v: z4.number() })) })`],
+      ['unknown_any', `z4.object({ u: z4.unknown(), a: z4.any() })`],
+      ['z3_empty_nested', `z3.object({ meta: z3.object({}), a: z3.array(z3.string()) })`],
+    ];
+    const probe = [
+      `import * as z3 from 'zod';`,
+      `import * as z4 from 'zod/v4';`,
+      `import { ${[...CASES, ...WIDER_CASES].map(([n]) => `S_${n}`).join(', ')} } from './src/routes';`,
+      `declare namespace __C {\n${allDeclarations()}\n}`,
+      first,
+      `type Assert<T extends true> = T;`,
+      ...extra.map(([n, e]) => `const S_${n} = ${e};`),
+      ...[...CASES, ...WIDER_CASES, ...extra].map(([n]) => `export type W_${n} = Assert<[FirstRead<typeof S_${n}>] extends [__C.__carrick_ReqRead<typeof S_${n}>] ? true : false>;`),
+    ].join('\n');
+    write(path.join(root, 'probe.ts'), probe + '\n');
+    assert.deepEqual(tscErrors(root), []);
+  });
+
+  // The check a held overlay writes for a request (place.ts): the caller's type is held fixed, the
+  // schema value passes through, and a diagnostic on the line is a stated break.
+  const checkLine = (k: string, schema: string, caller: string): string[] => [
+    `type O_${k} = (${caller});`,
+    `declare function send_${k}<V>(v: V, c: (o: __C.__carrick_ReqSent<O_${k}, __C.__carrick_ReqExpected<V, unknown>>) => __C.__carrick_ReqExpected<V, unknown>): V;`,
+    `send_${k}(${schema}, (o) => o); // check ${k}`,
+  ];
+
+  /** The names of the checks the native compiler reports a diagnostic on. */
+  function spoke(lines: string[]): string[] {
+    write(path.join(root, 'probe.ts'), lines.join('\n') + '\n');
+    const text = fs.readFileSync(path.join(root, 'probe.ts'), 'utf8').split('\n');
+    const errors = tscErrors(root);
+    const other = errors.filter((l) => !l.startsWith('probe.ts('));
+    assert.deepEqual(other, []);
+    const names = new Set<string>();
+    for (const l of errors) {
+      const line = Number(/^probe\.ts\((\d+),/.exec(l)?.[1]);
+      const name = /\/\/ check (\w+)/.exec(text[line - 1] ?? '')?.[1];
+      assert.ok(name, `a diagnostic outside the checks: ${l}`);
+      names.add(name);
+    }
+    return [...names].sort();
+  }
+
+  /** Four bodies the schema accepts at run time (silent) and four it rejects (speak), on one library entry. */
+  function eightCases(z: string): Array<[string, string, string, boolean]> {
+    return [
+      ['nested_empty', `${z}.object({ a: ${z}.string(), meta: ${z}.object({}) })`, `{ a: string; meta: { v: boolean } }`, false],
+      ['nested_renamed_optional', `${z}.object({ a: ${z}.string(), meta: ${z}.object({ w: ${z}.boolean().optional() }) })`, `{ a: string; meta: { v: boolean } }`, false],
+      ['and_empty', `${z}.object({ a: ${z}.string() }).and(${z}.object({}))`, `{ a: string }`, false],
+      ['new_catch_field', `${z}.object({ a: ${z}.string(), m: ${z}.string().catch('x') })`, `{ a: string }`, false],
+      ['new_required_top', `${z}.object({ a: ${z}.string(), m: ${z}.string() })`, `{ a: string }`, true],
+      ['new_required_nested', `${z}.object({ a: ${z}.string(), meta: ${z}.object({ v: ${z}.boolean(), w: ${z}.string() }) })`, `{ a: string; meta: { v: boolean } }`, true],
+      ['nested_enum_violated', `${z}.object({ meta: ${z}.object({ k: ${z}.enum(['x', 'y']) }) })`, `{ meta: { k: 'z' } }`, true],
+      ['array_element_required', `${z}.object({ items: ${z}.array(${z}.object({ id: ${z}.string(), qty: ${z}.number() })) })`, `{ items: { id: string }[] }`, true],
+    ];
+  }
+
+  for (const [entry, z] of [['zod/v4', 'z4'], ['zod', 'z3']]) {
+    it(`${entry}: a body the schema accepts is silent below the top level, and a break speaks`, () => {
+      const cases = eightCases(z);
+      const lines = [`import * as z3 from 'zod';`, `import * as z4 from 'zod/v4';`, `declare namespace __C {\n${allDeclarations()}\n}`];
+      for (const [k, schema, caller] of cases) lines.push(...checkLine(k, schema, caller));
+      assert.deepEqual(spoke(lines), cases.filter((c) => c[3]).map((c) => c[0]).sort());
+    });
+  }
+
+  it('a catching member reads silent where its input marks nothing (zod 4.6 shape), and a schema without one still speaks', () => {
+    const lines = [
+      `import * as fb from 'fallback-lib';`,
+      `import * as z4 from 'zod/v4';`,
+      `declare namespace __C {\n${allDeclarations()}\n}`,
+      ...checkLine('fb_catch', `fb.obj({ a: fb.str(), m: fb.fallback(fb.str(), 'x') })`, `{ a: string }`),
+      ...checkLine('fb_required', `fb.obj({ a: fb.str(), m: fb.str() })`, `{ a: string }`),
+      ...checkLine('fb_nested_catch', `fb.obj({ a: fb.str(), meta: fb.obj({ m: fb.fallback(fb.str(), 'x') }) })`, `{ a: string; meta: {} }`),
+      // A node whose kind the type does not name may hold a catch: silent.
+      ...checkLine('wide_node', `z4.object({ a: z4.string(), m: z4.string() as z4.ZodType<string, string> })`, `{}`),
+      // Deeper than the walk reaches: silent.
+      ...checkLine('too_deep', `z4.object({ a: z4.string(), m: z4.string()${'.nullable()'.repeat(12)} })`, `{}`),
+    ];
+    assert.deepEqual(spoke(lines), ['fb_required']);
+  });
+
   it('a value with none of the schema members reads unknown, and a schema with no keys reads {}', () => {
     const probe = [
       `import * as z4 from 'zod/v4';`,
@@ -209,7 +353,7 @@ describe('the held request rules agree with the compiler engine', () => {
 describe('heldRequestWire', () => {
   it('names only prefixed declarations and does not redeclare the other rules', () => {
     const text = heldRequestWire().join('\n');
-    assert.deepEqual(text.match(/(?<!__carrick_)\b(IsFormBody|IsByteBody|SchemaOut|SchemaIn|IsSchema|NoKeys|NotWeakR|ReqRead|ReqSilent|ReqExpected|ReqSent)\b/g), null);
+    assert.deepEqual(text.match(/(?<!__carrick_)\b(IsFormBody|IsByteBody|SchemaOut|SchemaIn|IsSchema|NoKeys|NotWeakR|ReqDepth|HasMethod|ReqDeep|ZodKids|ZodCatch|ReqRead|ReqSilent|ReqExpected|ReqSent)\b/g), null);
     const declared = heldRequestWire().map((l) => /^type (\w+)/.exec(l)?.[1]);
     const others = [...heldMessageWire(), ...heldWire(), ...judgeTolerances('__carrick_').declarations];
     for (const line of others) {
