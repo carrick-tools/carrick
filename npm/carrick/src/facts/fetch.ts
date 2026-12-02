@@ -278,7 +278,7 @@ async function startHostedMove(root: string, options: FactsRefreshOptions): Prom
       ? await options.forward.status()
       : (await readStatus({ cwd: root, workspace: root, env: options.env })).result ?? null;
     if (!result || result.error) return;
-    const started = forwardInBackground(root, result, { env: options.env, now: options.now, start: options.forward?.start });
+    const started = forwardInBackground(root, { env: options.env, now: options.now, start: options.forward?.start });
     log(`hosted move after a new fact file: ${started ? "started" : "not started"}`);
   } catch (error) {
     log("hosted move not started", String(error));

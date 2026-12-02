@@ -1,8 +1,8 @@
 // The session start states the age of the hosted index the agent's MCP
 // answers come from, apart from this machine's copy and its own scan
 // (carrick#3432), and says once a day when the copy cannot move because HEAD
-// lacks the hosted commit (carrick#3433). Both read the record `carrick
-// refresh --hosted-only` writes, `.carrick/hosted/last-sync.json`.
+// lacks the hosted commit (carrick#3433). Both read the record the move of
+// `carrick refresh` writes, `.carrick/hosted/last-sync.json`.
 
 import test from "node:test";
 import assert from "node:assert/strict";

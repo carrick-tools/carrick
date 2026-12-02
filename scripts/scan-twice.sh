@@ -43,6 +43,8 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 repo_root="$(cd "$script_dir/.." && pwd)"
 
 bin="${CARRICK_BIN:-$repo_root/target/debug/carrick}"
+# The scanner refuses to scan without this (src/internal_scan.rs, carrick#5321).
+export CARRICK_INTERNAL_SCAN=1
 if [ ! -x "$bin" ]; then
   echo "no scanner binary at $bin (cargo build first, or set CARRICK_BIN)" >&2
   exit 2

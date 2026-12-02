@@ -892,6 +892,16 @@ export function renderSessionStart(status: StatusResult): string {
         ...scans,
       ].join("\n");
     }
+    // A hosted read that could read no repo in recorded why, repo by repo,
+    // with what to do: that is the line, since `carrick refresh` alone would
+    // do the same again (carrick#5321).
+    const kept = (status.kept_back ?? []).flatMap((repo) => (repo.line ? [repo.line] : []));
+    if (kept.length) {
+      return [
+        "Carrick has no index for this workspace yet, so nothing in this session is checked against the other services.",
+        ...kept,
+      ].join("\n");
+    }
     // Carrick builds the index in the cloud; what this machine can do is read
     // it in (carrick#3361).
     return "Carrick has no index for this workspace, so nothing in this session is checked against the other services. `carrick refresh --workspace <dir>` downloads the index.";

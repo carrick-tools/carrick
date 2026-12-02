@@ -27,6 +27,8 @@ set -uo pipefail
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 repo_root="$(cd "$script_dir/.." && pwd)"
 bin="${CARRICK_BIN:-$repo_root/target/debug/carrick}"
+# The scanner refuses to scan without this (src/internal_scan.rs, carrick#5321).
+export CARRICK_INTERNAL_SCAN=1
 target="${1:?usage: scripts/fact-coverage.sh <checkout>}"
 
 if [ ! -x "$bin" ]; then

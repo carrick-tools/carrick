@@ -14,6 +14,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// The binary, with the variable the hidden facts-only build needs: these
+/// tests build their read model with `__local-index`, which nothing a
+/// customer runs can start (carrick#5321).
+fn carrick_command() -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
+    command.env("CARRICK_INTERNAL_SCAN", "1");
+    command
+}
+
 /// Far past what any of these runs needs, and short enough that a run which
 /// ignores its signal fails the test rather than holding CI.
 const DEADLINE: Duration = Duration::from_secs(120);
@@ -28,7 +37,7 @@ fn repo_root() -> PathBuf {
 /// A mocked scan of `target`, with a home of its own so its log file and
 /// credential lookups cannot touch the developer's.
 fn scan(target: &Path, home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_carrick"));
+    let mut command = carrick_command();
     command
         .arg(target)
         .arg("--allow-unprepared")
@@ -428,8 +437,8 @@ fn a_signal_to_a_build_reaches_the_scan_it_is_waiting_on() {
     )
     .expect("write the workspace file");
 
-    let mut build = Command::new(env!("CARGO_BIN_EXE_carrick"))
-        .args(["refresh", "--workspace", "."])
+    let mut build = carrick_command()
+        .args(["__local-index", "--workspace", "."])
         .current_dir(workspace.path())
         .env("HOME", home.path())
         .env("XDG_CONFIG_HOME", workspace.path().join(".credentials"))
