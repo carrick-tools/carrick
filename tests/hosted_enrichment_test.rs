@@ -1171,7 +1171,7 @@ fn split_at_a_new_commit(
     b
 }
 
-/// `refresh --hosted-only` over an index left behind its snapshot rebuilds the
+/// `refresh` over an index left behind its snapshot rebuilds the
 /// read model from the snapshot, with no network, so every reader takes one
 /// generation: `index.json`, `.carrick/repos` and the Read line's commit.
 #[test]

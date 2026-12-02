@@ -861,7 +861,7 @@ fn analysing_lines(index_dir: &Path) -> Vec<String> {
 /// model comes from the run that produced it (carrick#956 §8.3). `index`
 /// always infers; `refresh` never does, which is the whole difference between
 /// them.
-/// `carrick refresh --hosted-only`: a line on stderr per repo saying whether
+/// `carrick refresh` over an existing copy: a line on stderr per repo saying whether
 /// this machine's copy of its hosted index moved or was kept, or one line when
 /// nothing moved. Exit 0 unless there is no
 /// workspace: a move that did not happen leaves the index as it was, which is
