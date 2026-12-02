@@ -53,8 +53,8 @@ function pure(): void {
   // The click lists routes with reasons; with none it lists the sentence.
   const rows = notice.routeRows(at({ routes: [{ label: "GET /a", checked: true }, { label: "GET /b", checked: false, why: "with no stored send position" }] }), "tip");
   assert.deepEqual(rows, [{ label: "$(check) GET /a" }, { label: "$(circle-slash) GET /b", detail: "with no stored send position" }]);
-  // A broken route has its own mark and sorts first (carrick#5293).
-  const broke = notice.routeRows(at({ routes: [{ label: "GET /a", checked: true }, { label: "GET /b", checked: true, broken: true, why: "without mode" }] }), "tip");
+  // A broken route has its own mark; the server sends it first (carrick#5293).
+  const broke = notice.routeRows(at({ routes: [{ label: "GET /b", checked: true, broken: true, why: "without mode" }, { label: "GET /a", checked: true }] }), "tip");
   assert.deepEqual(broke, [{ label: "$(error) GET /b", detail: "without mode" }, { label: "$(check) GET /a" }]);
   // A route listed twice with the same label and reason is one row with a count.
   const twice = notice.routeRows(at({ routes: [{ label: "GET /a", checked: false, why: "r" }, { label: "GET /a", checked: false, why: "r" }, { label: "GET /a", checked: false, why: "other" }] }), "tip");
