@@ -1715,6 +1715,36 @@ enum ResolvedRow {
     Endpoint(Box<EndpointResult>),
 }
 
+impl Resolved {
+    /// Which statement holds a call site when two claim it: the source's
+    /// [`ResolutionSource::precedence`], except that a request summary row
+    /// for a literal origin ([`yields_to_every_row`]) ranks below every
+    /// source that states a target. It takes a site only from a statement
+    /// of the verb alone (precedence 0, such as an inline literal's verb),
+    /// which keeps whatever target the model writes there.
+    fn rank(&self) -> i16 {
+        match &self.row {
+            ResolvedRow::Call(call) if yields_to_every_row(call) => 1,
+            _ => i16::from(self.source.precedence()),
+        }
+    }
+}
+
+/// Whether a row is a request summary's row for a URL written from a literal
+/// origin (`https://host/api/${id}`, carrick#5312). Such a row states only a
+/// site no other source and no model row states (carrick#5318 review): where
+/// the model or another pass wrote a row, that row stands as it did before
+/// summaries read literal origins. The row's key keeps a host
+/// `UrlNormalizer::consumer_call_path` reads as outside whole, and the
+/// summary can keep a callee's path parameter where its caller passed a
+/// literal (carrick#5327), so overruling either row could lose a pair or
+/// widen one. The summaries render an origin only for `http(s)`, so the
+/// target's scheme names these rows.
+fn yields_to_every_row(call: &DataCallResult) -> bool {
+    call.resolution_source == Some(ResolutionSource::RequestSummary)
+        && (call.target.starts_with("https://") || call.target.starts_with("http://"))
+}
+
 impl ResolutionSource {
     /// Which source wins when two claim one call site. Higher wins; the loser
     /// is logged, never merged. The order is the one the pass sequence had
@@ -8977,8 +9007,10 @@ impl FileOrchestrator {
             };
             if let Some(held) = by_span.get(&start) {
                 let held_end = held.span.map(|(_, end)| end).unwrap_or(u32::MAX);
-                let outranked = resolved.source.precedence() > held.source.precedence();
-                let inner = resolved.source == held.source && end < held_end;
+                let outranked = resolved.rank() > held.rank();
+                let inner = resolved.source == held.source
+                    && resolved.rank() == held.rank()
+                    && end < held_end;
                 if !outranked && !inner {
                     debug!(
                         "Two sources state the call at span {start}: keeping {:?} {} {}, dropping {:?} {} {}",
@@ -10446,6 +10478,26 @@ impl FileOrchestrator {
         // has joined, and is kept as its own row only when none is left: a
         // reading of a site the source already states in full is not a second
         // request.
+        // A literal origin's summary row yields to the model's row at its
+        // site ([`yields_to_every_row`]): the model's row stands as its own
+        // row, exactly as it did before the summaries read literal origins.
+        result.data_calls.retain(|row| {
+            let yields = yields_to_every_row(row)
+                && calls
+                    .iter()
+                    .flatten()
+                    .any(|call| Self::model_call_at_site(row, call));
+            if yields {
+                debug!(
+                    "Keeping the model's row at {}:{} over the literal-origin summary row {} {}",
+                    file_path,
+                    row.line_number,
+                    row.method.as_deref().unwrap_or("<unstated>"),
+                    row.target
+                );
+            }
+            !yields
+        });
         let n_deterministic = result.data_calls.len();
         let mut folded = vec![false; n_deterministic];
         for agreeing_only in [true, false] {

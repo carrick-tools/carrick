@@ -270,6 +270,13 @@ pub struct SiteRows {
     /// The sites a scope check the trace's ask got no answer for could
     /// have decided ([`Decided::scopes_unanswered`], carrick#4155).
     pub scopes_unanswered: std::collections::BTreeSet<(String, u32, u32)>,
+    /// The places (file, line) of the call rows whose name is written from a
+    /// literal origin before a path with a value in it
+    /// (`https://host/api/${id}`, [`DecidedSite::names_a_literal_origin`],
+    /// carrick#5312). Such a row replaces no row at its line ([`fold_rows`],
+    /// carrick#5318 review): it fills only a line nothing else states. A
+    /// name written whole in literal text is not one of them.
+    pub literal_origin_rows: std::collections::BTreeSet<(String, u32)>,
 }
 
 /// A request line whose every deciding call the summaries or the site pass
@@ -1281,6 +1288,7 @@ pub fn of(
         maker_names: decided.maker_names.clone(),
         held_open: Vec::new(),
         scopes_unanswered: decided.scopes_unanswered.clone(),
+        literal_origin_rows: Default::default(),
     };
     for record in records {
         if record.bucket == Bucket::Lead {
@@ -1402,6 +1410,10 @@ pub fn of(
                 (true, _) => ResolutionSource::LibraryClaim,
                 (false, _) => ResolutionSource::Model,
             };
+            if source == ResolutionSource::RequestSummary && site.names_a_literal_origin() {
+                out.literal_origin_rows
+                    .insert((site.file.clone(), site.line));
+            }
             out.rows.push(SiteRow {
                 file: site.file.clone(),
                 line: site.line,
@@ -1940,26 +1952,34 @@ pub fn fold_rows(
         // fact reached a labelled send, and the spec is a reading of the
         // call's spelling alone.
         let another_key_here = here.iter().any(|&index| rows[index].key != row.key);
+        // A literal origin's row gives way to every row at its line
+        // ([`SiteRows::literal_origin_rows`]).
+        let yields = row.side == RowSide::Call
+            && row.source == ResolutionSource::RequestSummary
+            && site
+                .literal_origin_rows
+                .contains(&(row.file.clone(), row.line));
         let gives_way = |existing: &ApiEndpointDetails| {
-            is_reader(existing)
-                || (row.fact()
-                    && existing.resolution_source == Some(ResolutionSource::RequestSpec)
-                    && existing.key == row.key)
-                || (row.fact()
-                    && is_old_path(existing)
-                    && (existing.key != row.key || !another_key_here))
-                || (row.fact()
-                    && existing.resolution_source.is_some_and(is_base_path_source)
-                    && existing.key == row.key
-                    && !another_key_here)
-                || (row.fact()
-                    && existing.resolution_source == Some(ResolutionSource::SocketCall)
-                    && existing.key == row.key
-                    && matches!(
-                        &row.key,
-                        OperationKey::Socket { direction, .. }
-                            if *direction != SocketDirection::Unknown
-                    ))
+            !yields
+                && (is_reader(existing)
+                    || (row.fact()
+                        && existing.resolution_source == Some(ResolutionSource::RequestSpec)
+                        && existing.key == row.key)
+                    || (row.fact()
+                        && is_old_path(existing)
+                        && (existing.key != row.key || !another_key_here))
+                    || (row.fact()
+                        && existing.resolution_source.is_some_and(is_base_path_source)
+                        && existing.key == row.key
+                        && !another_key_here)
+                    || (row.fact()
+                        && existing.resolution_source == Some(ResolutionSource::SocketCall)
+                        && existing.key == row.key
+                        && matches!(
+                            &row.key,
+                            OperationKey::Socket { direction, .. }
+                                if *direction != SocketDirection::Unknown
+                        )))
         };
         if let Some(&kept) = here.iter().find(|&&index| !gives_way(&rows[index])) {
             if row.fact() {
