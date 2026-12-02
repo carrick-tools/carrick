@@ -2483,7 +2483,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     };
     // Each analysed service's type-reach record, for its store to keep beside
     // the payload above (carrick#3101).
-    let type_reach = type_reach_objects(&runs);
+    let mut type_reach = type_reach_objects(&runs);
 
     // On a PR run, read what this repo's last uploaded index (main) says
     // before it is removed below, so the delta can surface what this change
@@ -3023,9 +3023,15 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 payload.boundary = Some(boundary.clone());
             }
         }
-        // A carried service is written only when what this run's join says
-        // of it differs from its stored blob, stamped as this run's.
+        // A carried service is written when what this run's join says of it
+        // differs from its stored blob, and on a run that writes the hosted
+        // index whenever its stored blob is at another commit
+        // (carrick-cloud#4182), stamped as this run's.
         let carried = payloads.split_off(carried_from);
+        let hosted = uploads_to_hosted_index();
+        // The stored blob of each carried service this run writes to the
+        // hosted index, for its type-reach record to go with the write.
+        let mut written_carried: Vec<CloudRepoData> = Vec::new();
         for (payload, run) in carried
             .into_iter()
             .zip(runs.iter().filter(|run| run.carried))
@@ -3053,9 +3059,13 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                      boundary, manifest projection or its outcomes' build changed",
                     run.label
                 );
+                if hosted && run.data.type_reach.is_some() {
+                    written_carried.push(run.data.clone());
+                }
                 payloads.push(refreshed);
             }
         }
+        carry_type_reach_records(storage, &written_carried, &mut type_reach).await;
         // The size guard already ran once inside strip_ast_nodes, but the
         // verdicts were appended after it — re-apply so a payload that was
         // near the cap can't be re-inflated past it and 413 the upload
@@ -4508,6 +4518,48 @@ fn drop_unheld_type_names(
     // `data.boundary` after this.
     if let Some(boundary) = data.boundary.as_mut() {
         boundary.declarations_unparsed = Some(crate::boundary::Counted::from_reasons(unparsed));
+    }
+}
+
+/// The stored type-reach record of each carried service a hosted upload
+/// writes, re-sent with its write (carrick-cloud#4182).
+///
+/// The cloud stamps a blob's `type_reach` only from a record sent with that
+/// write, and keys the object by the written commit, so a carried service
+/// rewritten at HEAD without its record loses it: a pull request scan then
+/// re-types it whole, and the cloud's type users answer `no_record`. A full
+/// scan at HEAD would write the same record, since the carried service's
+/// inputs are unchanged. `stored` are the blobs as stored (at their stored
+/// commit), which is where the record is read from. Best-effort: a record
+/// that cannot be read or encoded is named in the log and the service is
+/// written without one, as a write without a record is today.
+async fn carry_type_reach_records<T: CloudStorage + Sync>(
+    storage: &T,
+    stored: &[CloudRepoData],
+    type_reach: &mut TypeReachObjects,
+) {
+    if stored.is_empty() {
+        return;
+    }
+    let records = storage.type_reach_records(stored).await;
+    for data in stored {
+        let id = crate::cloud_storage::type_reach_service_id(data);
+        let object = records
+            .get(id)
+            .ok_or_else(|| "not read".to_string())
+            .and_then(|record| {
+                let value = serde_json::to_value(record).map_err(|e| e.to_string())?;
+                crate::cloud_storage::TypeReachObject::encode(&value)
+            });
+        match object {
+            Ok(object) => {
+                type_reach.insert((data.repo_name.clone(), data.service_name.clone()), object);
+            }
+            Err(reason) => warn!(
+                "scope: {id} written without its stored type-reach record ({reason}); \
+                 a pull request scan re-types it whole until its next analysis"
+            ),
+        }
     }
 }
 
@@ -19568,6 +19620,71 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             type_reach: None,
             pair_outcomes: None,
         }
+    }
+
+    /// carrick-cloud#4182: a carried service a hosted upload rewrites at HEAD
+    /// takes its stored type-reach record with it. The store keys the object
+    /// by commit, so without it the rewritten blob names a record the store
+    /// does not hold at HEAD, and a pull request scan re-types it whole.
+    #[tokio::test]
+    async fn a_restamped_carried_service_keeps_its_type_reach_record() {
+        use crate::cloud_storage::{TypeReachObject, TypeReachRecord};
+        let storage = crate::cloud_storage::MockStorage::new();
+        let record = TypeReachRecord {
+            version: crate::cloud_storage::TYPE_REACH_RECORD_VERSION,
+            scanner_build: None,
+            graph: serde_json::json!({"version": 1, "files": ["src/a.ts"]}),
+            aliases: std::collections::BTreeMap::from([(
+                "Endpoint_1_Response".to_string(),
+                vec!["src/a.ts".to_string()],
+            )]),
+        };
+        let object = TypeReachObject::encode(&serde_json::to_value(&record).unwrap()).unwrap();
+        let mut stored = service_data("mono", Some("api"));
+        stored.commit_hash = "a".repeat(40);
+        storage
+            .upload_repo_data_with_reach(&stored, Some(&object), true)
+            .await
+            .unwrap();
+        stored.type_reach = Some(object.reference().clone());
+
+        let mut restamped = stored.clone();
+        crate::change_scope::stamp_carried(&mut restamped, &"b".repeat(40), false);
+        let read_at_head =
+            |blob: CloudRepoData| async { storage.type_reach_records(&[blob]).await.remove("api") };
+
+        // Written without the record, the blob at HEAD names nothing held.
+        let mut reach = TypeReachObjects::new();
+        storage
+            .upload_repo_data_with_reach(&restamped, reach.get(&key_of(&restamped)), true)
+            .await
+            .unwrap();
+        assert_eq!(read_at_head(restamped.clone()).await, None);
+
+        carry_type_reach_records(&storage, std::slice::from_ref(&stored), &mut reach).await;
+        let carried = reach
+            .get(&key_of(&restamped))
+            .expect("the stored record is carried");
+        storage
+            .upload_repo_data_with_reach(&restamped, Some(carried), true)
+            .await
+            .unwrap();
+        let mut at_head = restamped.clone();
+        at_head.type_reach = Some(carried.reference().clone());
+        assert_eq!(read_at_head(at_head).await, Some(record));
+    }
+
+    fn key_of(data: &CloudRepoData) -> (String, Option<String>) {
+        (data.repo_name.clone(), data.service_name.clone())
+    }
+
+    /// No carried blob names a record: nothing is read.
+    #[tokio::test]
+    async fn no_carried_record_reads_nothing() {
+        let storage = crate::cloud_storage::MockStorage::new();
+        let mut reach = TypeReachObjects::new();
+        carry_type_reach_records(&storage, &[service_data("mono", Some("api"))], &mut reach).await;
+        assert!(reach.is_empty());
     }
 
     /// carrick-cloud#909: the run states every service its config resolution
