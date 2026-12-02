@@ -490,3 +490,146 @@ fn a_declared_entry_that_matches_nothing_is_reported() {
         warnings[0]
     );
 }
+
+/// carrick#5307 review: a service that declares its schema reads it exactly
+/// as before printed schemas could be found. A module-scope package call
+/// whose object holds two printed root fields and one key the print lacks
+/// is no fields object for it, so each field stays placed where its builder
+/// call defines it, not made ambiguous by a second place.
+#[test]
+fn a_declaring_service_reads_an_object_with_an_unprinted_key_as_before() {
+    let repo = variant(Some(&["apps/web/dist/**/*.graphql"]));
+    write(
+        repo.path(),
+        "apps/api/src/graphql/registry.ts",
+        "import { register } from 'registry-kit';\n\
+         import { findWidget, listWidgets } from './widgets/store';\n\n\
+         register({\n  widgets: () => listWidgets(),\n  \
+         widget: (id: string) => findWidget(id),\n  widgetCount: () => 0,\n});\n",
+    );
+    let scan = scan(repo.path());
+
+    assert_eq!(
+        scan.graphql_rows("widgets-api", "endpoints"),
+        widget_producers()
+    );
+}
+
+/// carrick#5307 review: a service that declares a schema still counts as a
+/// definer. A second printed schema that both the declaring server and an
+/// undeclared sibling define is served by neither.
+#[test]
+fn a_printed_schema_a_declaring_sibling_also_defines_is_served_by_neither() {
+    let repo = variant(Some(&["apps/web/dist/**/*.graphql"]));
+    let printed =
+        std::fs::read_to_string(fixture_dir().join("apps/web/dist/graphql/schema.graphql"))
+            .expect("read printed schema");
+    write(repo.path(), "tools/print/schema.graphql", &printed);
+    copy_tree(
+        &fixture_dir().join("apps/api/src/graphql"),
+        &repo.path().join("apps/web/src/graphql"),
+    );
+    let scan = scan(repo.path());
+
+    assert_eq!(
+        scan.graphql_rows("widgets-api", "endpoints"),
+        widget_producers()
+    );
+    assert!(
+        scan.graphql_rows("widgets-web", "endpoints").is_empty(),
+        "widgets-web must not serve a schema the declaring api also defines"
+    );
+}
+
+/// carrick#5307 review: a frontend's operation-keyed client wrapper whose
+/// keys are every root field of a small vendor schema defines none of them,
+/// so the vendor copy is not served by the frontend.
+#[test]
+fn a_client_wrapper_keyed_on_a_vendor_schema_serves_nothing() {
+    let repo = variant(None);
+    write(
+        repo.path(),
+        "tools/vendor/rates.graphql",
+        "type Query {\n  rates: [Rate!]!\n  currencies: [String!]!\n  convert(amount: Float!): Float!\n}\n\n\
+         type Rate {\n  code: String!\n  value: Float!\n}\n",
+    );
+    write(
+        repo.path(),
+        "apps/web/src/rates.ts",
+        "import { createApi } from 'fetch-kit';\n\n\
+         export const ratesApi = createApi({\n  endpoints: (build) => ({\n    \
+         rates: build.query({ query: () => '/rates' }),\n    \
+         currencies: build.query({ query: () => '/currencies' }),\n    \
+         convert: build.query({ query: (amount: number) => `/convert?amount=${amount}` }),\n  \
+         }),\n});\n",
+    );
+    let scan = scan(repo.path());
+
+    assert!(
+        scan.graphql_rows("widgets-web", "endpoints").is_empty(),
+        "a client wrapper serves no schema"
+    );
+    assert_eq!(
+        scan.graphql_rows("widgets-api", "endpoints"),
+        widget_producers()
+    );
+}
+
+/// carrick#5307 review: a one-field vendor schema whose one field the server
+/// happens to define says too little to be the server's: under the floor it
+/// stays another API's, and only the server's own print is served.
+#[test]
+fn a_one_field_schema_is_not_found_whatever_defines_it() {
+    let repo = variant(None);
+    write(
+        repo.path(),
+        "tools/vendor/status.graphql",
+        "type Query {\n  uptime: Int!\n}\n",
+    );
+    write(
+        repo.path(),
+        "apps/api/src/graphql/status.ts",
+        "import { builder } from './builder';\n\n\
+         builder.queryFields((t) => ({\n  uptime: t.int({ resolve: () => 0 }),\n}));\n",
+    );
+    let scan = scan(repo.path());
+
+    assert_eq!(
+        scan.graphql_rows("widgets-api", "endpoints"),
+        widget_producers()
+    );
+}
+
+/// carrick#5307 review: a permissions map keyed by root type names a field
+/// the code no longer resolves. Its values come out of a package, so it
+/// defines no field, and the removed field is not served.
+#[test]
+fn a_permissions_map_does_not_keep_a_removed_field_served() {
+    let repo = variant(None);
+    add_extra_fields(repo.path());
+    let mut printed: Vec<String> = EXTRA_FIELDS
+        .iter()
+        .map(|name| format!("{name}: String!"))
+        .collect();
+    printed.push("retiredWidget: Widget".to_string());
+    print_query_fields(
+        repo.path(),
+        &printed.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    write(
+        repo.path(),
+        "apps/api/src/graphql/permissions.ts",
+        "import { allow, shield } from 'guard-kit';\n\n\
+         export const permissions = shield({\n  Query: { retiredWidget: allow, widgets: allow },\n});\n",
+    );
+    let scan = scan(repo.path());
+
+    let mut wanted = widget_producers();
+    for name in EXTRA_FIELDS {
+        wanted.insert((
+            format!("query|{name}"),
+            "apps/api/src/graphql/widgets/extra.ts".to_string(),
+        ));
+    }
+    assert_eq!(scan.graphql_rows("widgets-api", "endpoints"), wanted);
+}

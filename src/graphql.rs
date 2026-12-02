@@ -405,21 +405,48 @@ impl SdlTypeFields {
 /// only touches is not.
 pub const PRINTED_SCHEMA_SHARE_PERCENT: usize = 90;
 
+/// The fewest root fields a service's code must define for it to serve a
+/// printed schema it does not declare (carrick#5307). One or two field names
+/// (`health`, `version`) say too little: a vendor copy that small shares
+/// them with any server by chance. A smaller schema is served only by
+/// declaring it in `graphqlSchemas`.
+pub const PRINTED_SCHEMA_MIN_FIELDS: usize = 3;
+
 /// Which service serves a committed printed schema, from how many of its
 /// `total` root fields each service's code defines (`placed`, one entry per
-/// service): the one service that defines at least
-/// [`PRINTED_SCHEMA_SHARE_PERCENT`] of them while no other service defines any. The one rule for
-/// carrick#5307; only the fields that service defines are served.
-pub fn printed_schema_server(placed: &[usize], total: usize) -> Option<usize> {
+/// service) and which services may serve a schema they do not declare
+/// (`eligible`, one entry per service: those that declare none). The one
+/// eligible service that defines at least [`PRINTED_SCHEMA_SHARE_PERCENT`]
+/// of them, and at least [`PRINTED_SCHEMA_MIN_FIELDS`], while no other
+/// service, eligible or not, defines any. The one rule for carrick#5307;
+/// only the fields that service defines are served.
+pub fn printed_schema_server(placed: &[usize], eligible: &[bool], total: usize) -> Option<usize> {
     if total == 0 {
         return None;
     }
     let mut definers = placed.iter().enumerate().filter(|(_, count)| **count > 0);
-    let (index, count) = definers.next()?;
-    if definers.next().is_some() {
+    let (index, &count) = definers.next()?;
+    if definers.next().is_some() || !eligible.get(index).copied().unwrap_or(false) {
         return None;
     }
-    (count * 100 >= PRINTED_SCHEMA_SHARE_PERCENT * total).then_some(index)
+    (count >= PRINTED_SCHEMA_MIN_FIELDS && count * 100 >= PRINTED_SCHEMA_SHARE_PERCENT * total)
+        .then_some(index)
+}
+
+/// What one scan read of the committed printed schemas for one service
+/// (carrick#5307): `files`, the repository-relative printed schemas it
+/// serves; `served`, the canonical operation keys of the root fields its
+/// code defines in them, the ones it serves; `asked`, the canonical keys of
+/// every root field of every printed schema its code was asked about, less
+/// the fields of the schemas it already serves by its own walk or
+/// declaration. A stored index whose GraphQL rows among `asked` are not
+/// exactly `served` was written under another reading, so it cannot be
+/// carried (`change_scope`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrintedSchemas {
+    pub files: Vec<String>,
+    pub served: BTreeSet<String>,
+    pub asked: BTreeSet<String>,
 }
 
 /// Repo-global GraphQL producer context for the file-analyzer (Stage B2).
@@ -3306,19 +3333,42 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
-    /// carrick#5307: the share edge, and a second definer.
+    /// carrick#5307: the share edge, a second definer, a declaring definer,
+    /// and the floor for a small schema.
     #[test]
     fn a_printed_schema_is_served_from_ninety_percent_by_one_service() {
-        assert_eq!(printed_schema_server(&[0, 90, 0], 100), Some(1));
-        assert_eq!(printed_schema_server(&[0, 89, 0], 100), None);
-        assert_eq!(printed_schema_server(&[5, 5], 5), None, "two definers");
+        let all = [true; 3];
+        assert_eq!(printed_schema_server(&[0, 90, 0], &all, 100), Some(1));
+        assert_eq!(printed_schema_server(&[0, 89, 0], &all, 100), None);
         assert_eq!(
-            printed_schema_server(&[100, 1], 100),
+            printed_schema_server(&[5, 5], &all, 5),
+            None,
+            "two definers"
+        );
+        assert_eq!(
+            printed_schema_server(&[100, 1], &all, 100),
             None,
             "another holds one"
         );
-        assert_eq!(printed_schema_server(&[0, 0], 4), None);
-        assert_eq!(printed_schema_server(&[], 0), None);
+        assert_eq!(
+            printed_schema_server(&[100, 1], &[true, false], 100),
+            None,
+            "a declaring service that defines one blocks too"
+        );
+        assert_eq!(
+            printed_schema_server(&[0, 100], &[true, false], 100),
+            None,
+            "a declaring service never serves a schema it does not declare"
+        );
+        assert_eq!(printed_schema_server(&[0, 0], &all, 4), None);
+        assert_eq!(printed_schema_server(&[], &[], 0), None);
+        assert_eq!(printed_schema_server(&[3], &all, 3), Some(0), "the floor");
+        assert_eq!(
+            printed_schema_server(&[2], &all, 2),
+            None,
+            "under the floor"
+        );
+        assert_eq!(printed_schema_server(&[1], &all, 1), None, "one field");
     }
 
     fn producer_lines(sdl: &str, base_line: u32) -> Vec<u32> {

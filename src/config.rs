@@ -95,14 +95,15 @@ pub struct Config {
     /// repository declared.
     #[serde(skip)]
     pub nested_directories: Vec<String>,
-    /// Committed printed GraphQL schemas this service's own code defines,
-    /// found by the scan rather than declared (carrick#5307,
-    /// `engine::find_printed_graphql_schemas`): repository-relative paths,
-    /// read exactly as `graphql_schemas` entries are
-    /// ([`Config::served_graphql_schemas`]). Never serialized, so
-    /// `config_json` keeps what the repository declared.
+    /// What the scan read of the committed printed GraphQL schemas for this
+    /// service (carrick#5307, `engine::find_printed_graphql_schemas`): the
+    /// ones its own code defines, read exactly as `graphql_schemas` entries
+    /// are ([`Config::served_graphql_schemas`]), and the root fields that
+    /// reading served and asked about, which decide whether its stored index
+    /// can be carried. Never serialized, so `config_json` keeps what the
+    /// repository declared.
     #[serde(skip)]
-    pub printed_graphql_schemas: Vec<String>,
+    pub printed_graphql: crate::graphql::PrintedSchemas,
 }
 
 /// A service directory as the path segments it names, so `workers/edge`,
@@ -359,7 +360,7 @@ impl Config {
     pub fn served_graphql_schemas(&self) -> Vec<String> {
         self.graphql_schemas
             .iter()
-            .chain(&self.printed_graphql_schemas)
+            .chain(&self.printed_graphql.files)
             .cloned()
             .collect()
     }

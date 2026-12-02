@@ -705,6 +705,39 @@ pub fn decide(
     )
 }
 
+/// Why a service whose inputs did not change is still analysed: the printed
+/// GraphQL schemas this run finds it serves (carrick#5307,
+/// [`crate::graphql::PrintedSchemas`]) are not the ones its stored index
+/// serves. Which printed schema a service serves is read from every
+/// service's code and every committed schema, not from its own inputs or its
+/// `config_json`, so a change outside them (a sibling that now defines one
+/// of the fields, a print that moved below the share) would otherwise carry
+/// rows the run no longer states. The stored side is its GraphQL rows among
+/// the root fields this run asked about; they must be exactly the ones it
+/// serves now. A service that declares a schema finds none, and is judged
+/// as before. A change to a schema file itself is already a
+/// `repo_input_changed` for every service. Documented in
+/// `docs/reference/runner.md` (the `config_changed` row).
+fn printed_schemas_moved(service: &Config, stored: &CloudRepoData) -> Option<Scope> {
+    let printed = &service.printed_graphql;
+    if printed.asked.is_empty() && printed.served.is_empty() {
+        return None;
+    }
+    let stored_served: BTreeSet<String> = stored
+        .endpoints
+        .iter()
+        .filter(|endpoint| endpoint.key.protocol() == crate::operation::Protocol::Graphql)
+        .map(|endpoint| endpoint.key.canonical())
+        .filter(|key| printed.asked.contains(key))
+        .collect();
+    (stored_served != printed.served).then(|| {
+        Scope::analysed(
+            Reason::ConfigChanged,
+            "the printed GraphQL schema it serves is not the one its stored index serves",
+        )
+    })
+}
+
 /// The part of [`decide`] that reads the stored blob alone: `Err` with why
 /// the service is analysed whatever changed (no blob, another scanner or
 /// cache, read from uncommitted changes, owed work, another config), else
@@ -1387,17 +1420,23 @@ impl<'r> Walks<'r> {
             inputs
         };
         match against {
-            Against::Stored(stored, this_run) => decide(
-                stored,
-                this_run,
-                serde_json::to_string(service).ok().as_deref(),
-                changed,
-                version_only,
-                gitignore_edit_moves,
-                keeps_imports,
-                dependencies,
-                inputs,
-            ),
+            Against::Stored(stored, this_run) => {
+                let scope = decide(
+                    stored,
+                    this_run,
+                    serde_json::to_string(service).ok().as_deref(),
+                    changed,
+                    version_only,
+                    gitignore_edit_moves,
+                    keeps_imports,
+                    dependencies,
+                    inputs,
+                );
+                match (scope.is_carried(), stored) {
+                    (true, Some(stored)) => printed_schemas_moved(service, stored).unwrap_or(scope),
+                    _ => scope,
+                }
+            }
             Against::Base(commit) | Against::Inputs(commit) | Against::Packages(commit) => {
                 decide_change(
                     commit,
@@ -2494,6 +2533,58 @@ mod tests {
             Scope::Analysed { reason, .. } => Some(*reason),
             Scope::Carried { .. } => None,
         }
+    }
+
+    /// carrick#5307 review: a sibling whose code now defines a field of the
+    /// printed schema the server was found to serve takes it away though no
+    /// input of the server changed; its stored rows are not carried.
+    #[test]
+    fn a_service_whose_found_printed_schema_moved_is_not_carried() {
+        use crate::operation::{GraphqlOperationKind, OperationKey};
+        let key = |field: &str| OperationKey::graphql(GraphqlOperationKind::Query, field);
+        let mut blob = stored("abcdef1234");
+        blob.endpoints = ["widgets", "widget", "health"]
+            .iter()
+            .map(|field| crate::analyzer::ApiEndpointDetails {
+                key: key(field),
+                ..Default::default()
+            })
+            .collect();
+        let asked: BTreeSet<String> = ["widgets", "widget", "health", "rates"]
+            .iter()
+            .map(|field| key(field).canonical())
+            .collect();
+        let served: BTreeSet<String> = ["widgets", "widget", "health"]
+            .iter()
+            .map(|field| key(field).canonical())
+            .collect();
+        let mut service = Config::default();
+        service.printed_graphql.asked = asked.clone();
+        service.printed_graphql.served = served.clone();
+        assert_eq!(printed_schemas_moved(&service, &blob), None, "same reading");
+
+        service.printed_graphql.served.clear();
+        service.printed_graphql.files.clear();
+        assert_eq!(
+            printed_schemas_moved(&service, &blob)
+                .as_ref()
+                .and_then(reason),
+            Some(Reason::ConfigChanged),
+            "the print was taken away"
+        );
+
+        blob.endpoints.clear();
+        service.printed_graphql.served = served;
+        assert_eq!(
+            printed_schemas_moved(&service, &blob)
+                .as_ref()
+                .and_then(reason),
+            Some(Reason::ConfigChanged),
+            "the print was gained"
+        );
+
+        // A service that declares its schema asks about none: as before.
+        assert_eq!(printed_schemas_moved(&Config::default(), &blob), None);
     }
 
     #[test]

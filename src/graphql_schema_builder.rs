@@ -187,6 +187,36 @@ impl PackageValueReader {
     }
 
     /// Whether the binding `importer` imports as `imported` from `specifier`
+    /// is a function a module of this repo declares (carrick#5307): one
+    /// import hop, followed as the file-analyzer's resolver anchor follows it
+    /// ([`crate::graphql_resolver_anchor::named_resolver`]). A value out of a
+    /// package (`import { allow } from 'some-guard'`) is no function the
+    /// service defines, whatever the package wrote.
+    pub fn imports_a_declared_function(
+        &mut self,
+        importer: &Path,
+        specifier: &str,
+        imported: &str,
+    ) -> bool {
+        if self.admits(importer, specifier, Packages::Any) {
+            return false;
+        }
+        let Some(binding) = self.resolver.resolve(importer, specifier, imported) else {
+            return false;
+        };
+        let local = binding
+            .local_name
+            .unwrap_or_else(|| crate::import_bindings::DEFAULT_EXPORT.to_string());
+        let Ok(content) = std::fs::read_to_string(&binding.file) else {
+            return false;
+        };
+        matches!(
+            crate::graphql_resolver_anchor::named_resolver(&binding.file, &content, &local),
+            Some(crate::graphql_resolver_anchor::NamedResolver::Declared { .. })
+        )
+    }
+
+    /// Whether the binding `importer` imports as `imported` from `specifier`
     /// is bound, where it is declared, to a value from a listed package. A
     /// module that imports the value and exports it again (`import { kit }
     /// from "./kit"; export { kit }`) declares nothing itself, so its import is
