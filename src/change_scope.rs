@@ -667,10 +667,11 @@ fn is_package_input(path: &str) -> bool {
 /// version-only manifest.
 ///
 /// A service carried under that rule, or under the dependency-only rule,
-/// keeps a stored manifest projection (`packages`, `package_json`,
-/// `package_json_hash`) older than HEAD's (under the dependency rule, older
-/// dependency versions); `refreshed_carried` writes it with HEAD's
-/// projection, so an uploading push rescan leaves what a full scan would.
+/// keeps a stored manifest projection (`packages`, `package_json`) older
+/// than HEAD's (under the dependency rule, older dependency versions);
+/// `refreshed_carried` writes it with HEAD's projection, so an uploading
+/// push rescan leaves what a full scan would. It keeps the stored setup hash
+/// ([`ManifestProjection`] says why).
 ///
 /// A run that asks no model carries a blob another scanner release wrote in
 /// this cache format, the test `current_hosted_blobs` reads a hosted blob in
@@ -2440,13 +2441,18 @@ pub fn refreshed_carried(
     Some(payload)
 }
 
-/// What a scan writes of a service's manifests: `packages`, its serialized
-/// `package_json` and the setup gate's `package_json_hash`, read at HEAD.
+/// What a scan writes of a service's manifests, read at HEAD: `packages` and
+/// its serialized `package_json`.
+///
+/// The setup gate's `package_json_hash` is not part of it. It says which
+/// manifests the stored detection, guidance and extraction config were made
+/// from, and a carry makes none of them again: a carried blob keeps the
+/// stored hash, so the next analysis of the service sees the manifests moved
+/// and asks its setup again, as a full scan would have now.
 #[derive(Debug, Clone)]
 pub struct ManifestProjection {
     pub packages: crate::packages::Packages,
     pub package_json: Option<String>,
-    pub package_json_hash: String,
 }
 
 impl ManifestProjection {
@@ -2454,13 +2460,11 @@ impl ManifestProjection {
     /// holds. `package_json` is the sorted serialization of `packages`.
     fn differs_from(&self, stored: &CloudRepoData) -> bool {
         self.package_json != stored.package_json
-            || stored.package_json_hash.as_deref() != Some(self.package_json_hash.as_str())
     }
 
     fn apply(&self, payload: &mut CloudRepoData) {
         payload.packages = Some(self.packages.clone());
         payload.package_json = self.package_json.clone();
-        payload.package_json_hash = Some(self.package_json_hash.clone());
     }
 }
 
@@ -3863,7 +3867,6 @@ mod tests {
         let head = ManifestProjection {
             package_json: serde_json::to_string(&packages).ok(),
             packages,
-            package_json_hash: "hash-at-head".to_string(),
         };
         (stored, head)
     }
@@ -3893,10 +3896,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(written.package_json, head.package_json);
-        assert_eq!(
-            written.package_json_hash.as_deref(),
-            Some(head.package_json_hash.as_str())
-        );
+        // The setup gate's hash stays the stored one, so the next analysis
+        // asks its setup again from HEAD's manifests.
+        assert_eq!(written.package_json_hash, stored.package_json_hash);
         assert_eq!(
             serde_json::to_string(&written.packages).unwrap(),
             serde_json::to_string(&Some(&head.packages)).unwrap()
@@ -3930,7 +3932,6 @@ mod tests {
         let same = ManifestProjection {
             packages: stored.packages.clone().unwrap(),
             package_json: stored.package_json.clone(),
-            package_json_hash: stored.package_json_hash.clone().unwrap(),
         };
         for head in [Some(&same), None] {
             assert!(
