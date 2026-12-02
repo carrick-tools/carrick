@@ -786,6 +786,55 @@ fn each_key_of_a_loop_registered_table_is_its_own_route() {
     assert_eq!(at("show", "/t/list"), 0, "{on:#?}");
 }
 
+/// carrick#5309: a helper that mounts the router it is handed under the
+/// path it is handed serves each caller's router under that caller's path
+/// only, never under every caller's path: directly, and behind a router the
+/// helper makes per call. A caller whose path is not read leaves its own
+/// router with no path and no row. A router the helper names itself is
+/// served under every path it is called with. Where one caller reaches the
+/// helper through a function of its own, no router is narrowed, as on
+/// main (carrick#5322), and each path is written once.
+#[test]
+fn a_mount_helper_serves_each_callers_router_under_that_callers_path() {
+    let blobs = scan_fixture("receiver-mount-pairs");
+    let (graph, flat) = endpoint_rows(&blobs);
+    assert_eq!(
+        graph,
+        vec![
+            "src/audit.ts:4 GET /v1/audit/entries library_claim auditRouter",
+            "src/audit.ts:4 GET /v2/audit/entries library_claim auditRouter",
+            "src/invoices.ts:4 GET /invoices/list-invoices library_claim invoiceRouter",
+            "src/invoices.ts:7 GET /credits/list-credits library_claim creditRouter",
+            "src/orders.ts:4 GET /orders/list-orders library_claim orderRouter",
+            "src/payments.ts:4 POST /payments/pay library_claim paymentRouter",
+            "src/refunds.ts:4 GET /refunds/list-refunds library_claim refundRouter",
+            // Not narrowed, as on main (carrick#5322): each path once.
+            "src/shared.ts:6 GET /a/items library_claim sharedRouter",
+            "src/shared.ts:6 GET /b/items library_claim sharedRouter",
+            "src/shared.ts:6 GET /c/items library_claim sharedRouter",
+            "src/shared.ts:9 GET /a/others library_claim otherRouter",
+            "src/shared.ts:9 GET /b/others library_claim otherRouter",
+            "src/shared.ts:9 GET /c/others library_claim otherRouter",
+        ]
+    );
+    assert_eq!(
+        flat,
+        graph
+            .iter()
+            .map(|row| row.rsplit_once(' ').unwrap().0.to_string())
+            .collect::<Vec<_>>()
+    );
+    // The router whose path no reader states is a site with a reason, not a
+    // row under the other callers' paths.
+    assert_eq!(
+        unread_reasons(&blobs),
+        BTreeMap::from([(
+            "src/invoices.ts:10".to_string(),
+            "owner_unknown".to_string()
+        )])
+    );
+}
+
 /// Every HTTP producer manifest entry of the blobs, as `file:line METHOD
 /// path kind alias`.
 fn producer_manifest(blobs: &Blobs) -> Vec<String> {

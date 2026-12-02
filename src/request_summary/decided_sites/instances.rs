@@ -2473,7 +2473,7 @@ impl<'w, 'a> InstanceWalk<'w, 'a> {
 
     /// Every call (`file:line`) that is a caller of the function `placed`
     /// is written in, or a member that runs it.
-    fn handers(&self, placed: &Placed<'a>) -> Vec<String> {
+    pub(super) fn handers(&self, placed: &Placed<'a>) -> Vec<String> {
         let Some(key) = placed.key else {
             return Vec::new();
         };
