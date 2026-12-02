@@ -39,7 +39,7 @@ pub use pair_outcomes::{
 mod type_reach;
 pub use type_reach::{
     TYPE_REACH_CAP_BYTES, TYPE_REACH_RECORD_VERSION, TypeReachObject, TypeReachRecord,
-    TypeReachRef, decode_type_reach,
+    TypeReachRef, decode_type_reach, service_id as type_reach_service_id,
 };
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]

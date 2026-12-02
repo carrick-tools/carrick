@@ -2404,6 +2404,16 @@ pub fn join_fields_changed(payload: &CloudRepoData, stored: &CloudRepoData) -> b
 /// (carrick#3884): the join reads a record only of its own build. A run that
 /// writes the hosted index does not, so a CI scan writes what it did before.
 ///
+/// A run that writes the hosted index writes every carried service whose
+/// stored blob is at another commit than `head`, stamped at `head`
+/// (carrick-cloud#4182): its inputs are unchanged since, so the blob is what
+/// a full scan at `head` would write, and every row of the repo then names
+/// one commit. Readers that need one commit per repo (the Matched store, the
+/// fact file's peer proof, the model-only rescan) take a repo whose services
+/// name several as unindexed or stale. A blob already at `head` with nothing
+/// moved is left unwritten, so a retry at the same commit still closes
+/// `no_change`.
+///
 /// `head_manifest` is the service's manifest projection read at HEAD. A
 /// service carried under the version-only or the dependency-only rule keeps
 /// its rows, but a full scan would write HEAD's projection (carrick#2566), so
@@ -2431,9 +2441,11 @@ pub fn refreshed_carried(
     if let Some(head) = manifest_moved {
         head.apply(&mut payload);
     }
+    let restamp = !writes_locally && stored.commit_hash != head;
     if !join_fields_changed(&payload, stored)
         && !(writes_locally && record_of_another_build)
         && manifest_moved.is_none()
+        && !restamp
     {
         return None;
     }
@@ -2468,7 +2480,7 @@ impl ManifestProjection {
     }
 }
 
-/// Stamp a carried payload whose join fields changed as this run's: its
+/// Stamp a carried payload this run writes as this run's: its
 /// inputs are unchanged since its stored commit, so its answers describe
 /// `head` too, and a new commit keeps the cloud's (commit, scanner) write
 /// dedupe from discarding it. It sent no file to the analyzer.
@@ -3925,7 +3937,9 @@ mod tests {
         assert_eq!(written.package_json, head.package_json);
     }
 
-    /// The same projection at HEAD, or none read, writes nothing.
+    /// The same projection at HEAD, or none read, writes nothing on a run
+    /// that writes a local folder, and nothing on an uploading run whose
+    /// stored blob is already at HEAD.
     #[test]
     fn an_unchanged_projection_writes_nothing() {
         let (stored, _) = projections();
@@ -3941,6 +3955,19 @@ mod tests {
                     &[],
                     "1234567fff",
                     false,
+                    true,
+                    head
+                )
+                .is_none(),
+                "{head:?}"
+            );
+            assert!(
+                refreshed_carried(
+                    stored.clone(),
+                    &stored,
+                    &[],
+                    &stored.commit_hash,
+                    false,
                     false,
                     head
                 )
@@ -3948,6 +3975,60 @@ mod tests {
                 "{head:?}"
             );
         }
+    }
+
+    /// carrick-cloud#4182: a run that writes the hosted index writes every
+    /// carried service whose stored blob is at another commit, stamped at
+    /// HEAD, so all of a repo's rows name one commit. Seven readers take a
+    /// repo whose services name several commits as unindexed or stale.
+    #[test]
+    fn an_uploading_run_restamps_a_carried_service_at_another_commit() {
+        let stored = stored("abcdef1234");
+        let written = refreshed_carried(
+            stored.clone(),
+            &stored,
+            &[],
+            "1234567fff",
+            false,
+            false,
+            None,
+        )
+        .expect("an uploading run writes a carried service stored at another commit");
+        assert_eq!(written.commit_hash, "1234567fff");
+        assert_eq!(
+            written.scanner_build,
+            crate::cloud_storage::ScannerBuild::current()
+        );
+        // Everything else is the stored blob's.
+        let mut unstamped = written.clone();
+        unstamped.commit_hash = stored.commit_hash.clone();
+        unstamped.last_updated = stored.last_updated;
+        unstamped.scanner_build = stored.scanner_build.clone();
+        unstamped.dirty = stored.dirty;
+        assert_eq!(
+            serde_json::to_value(&unstamped).unwrap(),
+            serde_json::to_value(&stored).unwrap()
+        );
+    }
+
+    /// The restamp is the uploading run's alone: a run that writes a local
+    /// folder (the PR-accuracy harness, a laptop copy) still leaves an
+    /// unmoved carried service unwritten.
+    #[test]
+    fn a_local_run_does_not_restamp_an_unmoved_carried_service() {
+        let stored = stored("abcdef1234");
+        assert!(
+            refreshed_carried(
+                stored.clone(),
+                &stored,
+                &[],
+                "1234567fff",
+                false,
+                true,
+                None
+            )
+            .is_none()
+        );
     }
 
     /// carrick#3884 R11: a carried consumer whose stored outcomes another
@@ -3988,13 +4069,13 @@ mod tests {
                 payload.clone(),
                 &stored,
                 &[],
-                "1234567fff",
+                "abcdef1234",
                 true,
                 false,
                 None
             )
             .is_none(),
-            "a run that writes the hosted index does not"
+            "a run that writes the hosted index does not, at the stored commit"
         );
 
         stored.pair_outcomes = Some(record(crate::cloud_storage::ScannerBuild::current()));
