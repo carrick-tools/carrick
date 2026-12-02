@@ -13822,14 +13822,13 @@ fn render_target(url: &[Piece]) -> Option<String> {
 /// fragment follows the host (no route follows it).
 ///
 /// Only a third party's origin (carrick#5318 review). Every other origin is
-/// read as before, and states no route. A row stated here overrules the
-/// model's row at the call (the request summary's precedence in
-/// `file_orchestrator`), and the row's key keeps a host that is not loopback
-/// whole (`UrlNormalizer::consumer_call_path`): a service-name host
-/// (`http://users:3001`) the model wrote as a bare `/users/:id` would stop
-/// pairing. A loopback host's key is stripped to a bare path, where a row
-/// that holds a parameter its caller's literal does not fill pairs more
-/// widely than the model's row did.
+/// read as before, and states no route. A row stated here never replaces a
+/// row the model or another pass wrote at its site
+/// (`file_orchestrator::yields_to_every_row`), so it only fills a site
+/// nothing else states. The host's form decides what such a site states: a
+/// service-name host would be stated as a third party, and a loopback key is
+/// stripped to a bare path, where a row that keeps a callee's parameter
+/// (carrick#5327) would pair with every route beside it.
 fn literal_origin(text: &str) -> Option<&str> {
     let after_scheme = if text.starts_with("https://") {
         "https://".len()

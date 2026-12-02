@@ -12,12 +12,15 @@
 //! (`https://h/${id}`) still states no route. `env-base.ts` is the control: an
 //! env base renders as before.
 //!
-//! Only a third party's origin states a route this way (carrick#5318
-//! review). `user-client.ts` writes a service-name origin, and the cassette
-//! holds the model's bare path there: that row stays, and pairs as it did.
-//! `collection-client.ts` reads a loopback origin through two helpers, and its
-//! caller passes a literal for a path parameter: the caller's row keeps that
-//! literal, and pairs with one route, not with every route under `/api/:shop`.
+//! A literal origin's row fills only a site nothing else states (carrick#5318
+//! review). `user-client.ts` (a service-name host) and `prod-client.ts` (a
+//! dotted host only its own network resolves) hold the model's bare path in
+//! the cassette: that row stays, and pairs as it did. `collection-client.ts`
+//! reads a loopback origin through two helpers, and its caller passes a
+//! literal for a path parameter: the caller's row keeps that literal, and
+//! pairs with one route, not with every route under `/api/:shop`.
+//! `records-client.ts` is the same chain from a dotted internal host: the
+//! same-file wrapper's rows stand.
 //!
 //! Drives the real scanner binary on `.`, as the Action runs it, over a
 //! committed copy of `tests/fixtures/literal-origin-requests/repo` (one root
@@ -264,27 +267,62 @@ fn paired<const N: usize>(items: [(u64, &[&str]); N]) -> BTreeMap<u64, BTreeSet<
 }
 
 #[test]
-fn a_service_name_origin_keeps_the_models_row_and_its_pair() {
+fn the_models_row_at_a_literal_origin_stands_and_keeps_its_pair() {
     let scan = scan();
-    assert_eq!(
-        scan.rows
-            .get("src/user-client.ts")
-            .cloned()
-            .unwrap_or_default(),
-        set([(2, "POST", "/users/:id")]),
-        "the model's bare path is the row, not `http://user-service:3001/...`"
-    );
-    assert_eq!(
-        scan.sources
-            .get(&("src/user-client.ts".to_string(), 2))
-            .cloned()
-            .unwrap_or_default(),
-        BTreeSet::from(["model".to_string()]),
-    );
-    assert_eq!(
-        pairs_in(&scan, "src/user-client.ts"),
-        paired([(2, &["/users/:id"])]),
-    );
+    // A service-name host, and a dotted host only its own network resolves:
+    // the second reads as a third party by its form, so it is the model's
+    // row standing, not the host, that keeps the pair.
+    for file in ["src/user-client.ts", "src/prod-client.ts"] {
+        assert_eq!(
+            scan.rows.get(file).cloned().unwrap_or_default(),
+            set([(2, "POST", "/users/:id")]),
+            "{file}: the model's bare path is the row, not the literal origin"
+        );
+        assert_eq!(
+            scan.sources
+                .get(&(file.to_string(), 2))
+                .cloned()
+                .unwrap_or_default(),
+            BTreeSet::from(["model".to_string()]),
+            "{file}"
+        );
+        assert_eq!(
+            pairs_in(&scan, file),
+            paired([(2, &["/users/:id"])]),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn a_literal_origin_row_never_replaces_another_passs_row() {
+    let scan = scan();
+    // The collection chain again, from a dotted host only its own network
+    // resolves: the same-file wrapper's rows stand, and the caller keeps
+    // its literal segment rather than the callee's parameter.
+    let rows = scan
+        .rows
+        .get("src/records-client.ts")
+        .cloned()
+        .unwrap_or_default();
+    let at = |line: u64| -> Vec<String> {
+        rows.iter()
+            .filter(|(at, _, _)| *at == line)
+            .map(|(_, _, path)| path.clone())
+            .collect()
+    };
+    assert_eq!(at(26).len(), 1, "{rows:?}");
+    assert!(at(26)[0].contains("/order-lines"), "{rows:?}");
+    for line in [19, 24, 26] {
+        assert_eq!(
+            scan.sources
+                .get(&("src/records-client.ts".to_string(), line))
+                .cloned()
+                .unwrap_or_default(),
+            BTreeSet::from(["same_file_wrapper".to_string()]),
+            "line {line}"
+        );
+    }
 }
 
 #[test]
