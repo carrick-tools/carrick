@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.195](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.194...carrick-v0.3.195) (2026-12-02)
+
+
+### Bug Fixes
+
+* **change_scope:** a carried service takes HEAD's manifest projection ([#5335](https://github.com/carrick-tools/carrick/issues/5335)) ([ece0a91](https://github.com/carrick-tools/carrick/commit/ece0a91286ff55fb3d25067e0545c220f125fdfa))
+
 ## [0.3.194](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.193...carrick-v0.3.194) (2026-12-02)
 
 
