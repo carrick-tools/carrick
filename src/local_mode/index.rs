@@ -197,14 +197,14 @@ pub enum Built {
 
 /// Why each repo of the workspace is left out of a [`Pass::Hosted`] build, one
 /// sentence each, in workspace order. Empty when every repo is read in.
-fn left_out(workspace: &Workspace, hosted: &super::hosted::HostedInput) -> Vec<String> {
+fn left_out(workspace: &Workspace, hosted: &super::hosted::HostedInput) -> Vec<(PathBuf, String)> {
     workspace
         .repos
         .iter()
         .filter_map(|repo| {
             super::hosted::may_read_in(repo, &hosted.local_blobs(repo))
                 .err()
-                .map(|reason| hosted.left_out_line(repo, &reason))
+                .map(|reason| (repo.clone(), hosted.left_out_line(repo, &reason)))
         })
         .collect()
 }
@@ -236,6 +236,8 @@ pub fn run(workspace: &Workspace, pass: &Pass) -> Result<Built, String> {
         _ => super::hosted::refresh(workspace),
     };
     let previous = LocalIndex::read(&workspace.index_file()).ok();
+    // The repos a hosted read leaves out, one sentence each.
+    let mut not_read_lines: Vec<String> = Vec::new();
     let targets = match pass {
         // A resume scans what the caller listed and nothing else: the repos
         // whose answers are in hand, and the repos that were never handed
@@ -295,22 +297,18 @@ pub fn run(workspace: &Workspace, pass: &Pass) -> Result<Built, String> {
         // later starts from what this machine really holds and brings each
         // one forward once it can (carrick#5321).
         Pass::Hosted => {
+            let not_read = left_out(workspace, &hosted);
+            hosted.hold_out(workspace, before.as_ref(), &not_read)?;
+            not_read_lines = not_read.iter().map(|(_, line)| line.clone()).collect();
             let readable: Vec<PathBuf> = workspace
                 .repos
                 .iter()
-                .filter(|repo| super::hosted::may_read_in(repo, &hosted.local_blobs(repo)).is_ok())
+                .filter(|repo| !not_read.iter().any(|(path, _)| path == *repo))
                 .cloned()
                 .collect();
             if readable.is_empty() {
-                return Ok(Built::NothingToRead(left_out(workspace, &hosted)));
+                return Ok(Built::NothingToRead(not_read_lines));
             }
-            let not_read: Vec<PathBuf> = workspace
-                .repos
-                .iter()
-                .filter(|repo| !readable.contains(repo))
-                .cloned()
-                .collect();
-            hosted.hold_out(workspace, before.as_ref(), &not_read)?;
             readable
         }
         _ => workspace.repos.clone(),
@@ -367,7 +365,7 @@ pub fn run(workspace: &Workspace, pass: &Pass) -> Result<Built, String> {
     let _ = std::fs::remove_dir_all(&generation);
     match result {
         Ok(Built::Indexed(mut outcome)) if matches!(pass, Pass::Hosted) => {
-            outcome.left_out = left_out(workspace, &hosted);
+            outcome.left_out = not_read_lines;
             Ok(Built::Indexed(outcome))
         }
         other => other,

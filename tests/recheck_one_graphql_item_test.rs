@@ -136,6 +136,12 @@ fn resolver_workspace() -> tempfile::TempDir {
 
 fn command(root: &Path, args: &[&str]) -> Command {
     let mut command = carrick_command();
+    // Every command but the fixture's own build runs as a customer's machine
+    // does, without the internal variable: the edit-time checks (and the
+    // re-scans and joins they start) must work there (carrick#5321).
+    if args.first() != Some(&"__local-index") {
+        command.env_remove("CARRICK_INTERNAL_SCAN");
+    }
     command
         .args(args)
         .arg("--workspace")

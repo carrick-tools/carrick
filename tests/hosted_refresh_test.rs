@@ -249,7 +249,7 @@ fn a_repo_waiting_for_its_hosted_index_is_read_in_once_it_lands() {
     assert_eq!(services_of(root, "orders"), 1);
     assert_eq!(services_of(root, "billing"), 0);
     assert!(
-        said.contains("not read: billing: no hosted index yet"),
+        said.contains("not read: billing has no hosted index yet"),
         "{said}"
     );
 
@@ -382,6 +382,30 @@ fn a_copy_the_move_cannot_carry_falls_back_to_a_whole_read() {
     );
 }
 
+/// carrick#5321 audit (a): after a sign-in to another account (or a snapshot
+/// this build cannot parse) the snapshot on disk is not one the move can
+/// start from. `refresh` used to answer "holds no hosted index to move" on
+/// every run; it now reads the hosted index in whole.
+#[test]
+fn a_snapshot_of_another_sign_in_falls_back_to_a_whole_read() {
+    let temp = workspace(&["orders"]);
+    let root = temp.path();
+    let hosted = hosted_blobs(root);
+    save_snapshot(root, &["orders"], &hosted);
+    refresh(root, Some(TOKEN));
+    assert!(root.join(".carrick/index.json").exists());
+
+    let output = spawn(
+        root,
+        &["refresh", "--workspace", "."],
+        Some("another-account-token"),
+        false,
+    );
+    let said = stderr(&output);
+    assert!(!said.contains("no hosted index to move"), "{said}");
+    assert!(said.contains("reading the hosted index"), "{said}");
+}
+
 /// A hosted index at a commit this checkout's HEAD does not hold is not read
 /// in: an edit-time check would diff the tree against a commit it does not
 /// descend from. The repo is left out with the reason, never scanned.
@@ -397,6 +421,43 @@ fn a_hosted_index_head_does_not_hold_is_left_out_with_its_reason() {
     assert!(said.contains("HEAD does not hold"), "{said}");
     assert!(!root.join(".carrick/index.json").exists());
     assert!(local_blobs(root).is_empty());
+}
+
+/// carrick#5321 review finding 4: a refresh that could read nothing in used
+/// to leave `carrick status` (and the session start, which renders its JSON)
+/// saying "run `carrick refresh`", which does the same again. Status now
+/// carries each repo's reason and what to do instead.
+#[test]
+fn status_says_why_nothing_was_read_in_and_what_to_do() {
+    let temp = workspace(&["orders"]);
+    let root = temp.path();
+    let mut hosted = hosted_blobs(root);
+    hosted[0]["commit_hash"] = json!("0123456789abcdef0123456789abcdef01234567");
+    save_snapshot(root, &["orders"], &hosted);
+    refresh(root, Some(TOKEN));
+
+    let output = spawn(
+        root,
+        &["status", "--workspace", ".", "--json"],
+        Some(TOKEN),
+        false,
+    );
+    let body: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stdout)));
+    assert_eq!(body["error"], "not_indexed", "{body:#}");
+    let kept = body["kept_back"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{body:#}"));
+    assert_eq!(kept.len(), 1, "{body:#}");
+    let line = kept[0]["line"].as_str().unwrap();
+    // Offline the old snapshot and the cloud are one file, so the line is the
+    // kept-copy sentence (main's commit not fetched here); on a first read
+    // with no old snapshot it is `may_read_in`'s HEAD sentence. Both say why
+    // and name `git pull`, never `carrick refresh` alone.
+    assert!(line.contains("`git pull`"), "{line}");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("`git pull`"), "{message}");
+    assert!(!message.contains("carrick init"), "{message}");
 }
 
 /// The facts-only build is for the machines that build the index: without

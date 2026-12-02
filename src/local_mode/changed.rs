@@ -789,8 +789,8 @@ fn changed_files(
             // The files the work changed here are ones the caller asked
             // about, so count them: a repo the index does not hold is a
             // check that covered none of them.
-            let mut reason = "not in the index, or the index is not bound to this folder; run \
-                 `carrick init` or `carrick refresh`"
+            let mut reason = "not in the index, or the index is not bound to this folder; \
+                 `carrick status` says why, and `carrick init` sets up a folder with no index"
                 .to_string();
             match crate::git_state::main_base(&text) {
                 Ok((_, base)) => {
@@ -856,8 +856,7 @@ fn changed_files(
         if files.len() < sources.len() {
             entry.unchecked = sources.len() - files.len();
             entry.skipped = Some(format!(
-                "{} changed file(s) are in no indexed service; run `carrick init` or \
-                 `carrick refresh`",
+                "{} changed file(s) are in no indexed service and were not checked",
                 entry.unchecked
             ));
         }
@@ -885,7 +884,7 @@ fn named_files(root: &Path, index: &LocalIndex, files: &[PathBuf]) -> (Vec<Chang
             main_branch: None,
             base: None,
             files: Vec::new(),
-            skipped: Some(format!("{reason}; run `carrick init` or `carrick refresh`")),
+            skipped: Some(format!("{reason}, so it was not checked")),
             unchecked: 1,
             no_base: false,
             rescan: None,
