@@ -1,0 +1,3 @@
+{
+  "services": [{ "name": "callback-runners", "directory": ".", "tsconfig": "tsconfig.json" }]
+}

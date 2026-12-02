@@ -1,0 +1,212 @@
+{
+  "rows": {
+    "src/x-two-named.ts": [
+      [
+        5,
+        "/p/x-a"
+      ],
+      [
+        6,
+        "/p/x-c/b"
+      ]
+    ],
+    "src/x-two-socket.ts": [
+      [
+        6,
+        "ts.a"
+      ],
+      [
+        7,
+        "ts.c.b"
+      ]
+    ],
+    "src/x-member.ts": [
+      [
+        6,
+        "/p/nm-a"
+      ],
+      [
+        7,
+        "/p/nm-c/b"
+      ]
+    ],
+    "src/x-object.ts": [
+      [
+        5,
+        "/p/ob-a"
+      ],
+      [
+        6,
+        "/p/ob-c/b"
+      ]
+    ],
+    "src/x-pass-two.ts": [
+      [
+        6,
+        "/p/pt-a"
+      ],
+      [
+        7,
+        "/p/pt-c/b"
+      ]
+    ],
+    "src/x-imported.ts": [
+      [
+        3,
+        "/p/im-a"
+      ],
+      [
+        4,
+        "/p/im-c/b"
+      ]
+    ],
+    "src/x-const-arrow.ts": [
+      [
+        5,
+        "/p/ca-a"
+      ],
+      [
+        6,
+        "/p/ca-c/b"
+      ]
+    ],
+    "src/x-method.ts": [
+      [
+        7,
+        "/p/me-a"
+      ],
+      [
+        8,
+        "/p/me-c/b"
+      ]
+    ],
+    "src/x-pass-one.ts": [
+      [
+        5,
+        "/p/po-a"
+      ]
+    ],
+    "src/x-named-same.ts": [
+      [
+        4,
+        "/p/ns-1"
+      ],
+      [
+        5,
+        "/p/ns-2"
+      ]
+    ],
+    "src/x-named-runparam.ts": [
+      [
+        4,
+        "/p/nr-1"
+      ]
+    ],
+    "src/x-named-lit.ts": [
+      [
+        3,
+        "/p/nl"
+      ]
+    ],
+    "src/x-named-socket.ts": [
+      [
+        5,
+        "ns.lit"
+      ]
+    ],
+    "src/x-outer.ts": [
+      [
+        4,
+        "/p/outer"
+      ]
+    ],
+    "src/cb-literal.ts": [
+      [
+        7,
+        "/p/cl"
+      ]
+    ]
+  },
+  "leads": {
+    "src/lead-obj.ts": [
+      [
+        7,
+        "path",
+        "callback_parameter"
+      ]
+    ],
+    "src/lead-cond.ts": [
+      [
+        6,
+        "path",
+        "callback_parameter"
+      ],
+      [
+        7,
+        "path",
+        "callback_parameter"
+      ]
+    ],
+    "src/lead-stored.ts": [
+      [
+        8,
+        "path",
+        "callback_parameter"
+      ]
+    ],
+    "src/lead-deep.ts": [
+      [
+        7,
+        "path",
+        "callback_parameter"
+      ]
+    ],
+    "src/lead-spread.ts": [
+      [
+        8,
+        "path",
+        "callback_parameter"
+      ]
+    ],
+    "src/lead-lib.ts": [
+      [
+        4,
+        "path",
+        "callback_parameter"
+      ]
+    ],
+    "src/lead-passcb.ts": [
+      [
+        8,
+        "path",
+        "callback_parameter"
+      ]
+    ],
+    "src/lead-mixed.ts": [
+      [
+        7,
+        "path",
+        "callback_parameter"
+      ]
+    ]
+  },
+  "leads_unchecked": [
+    "src/x-two-named.ts",
+    "src/x-two-socket.ts",
+    "src/x-member.ts",
+    "src/x-object.ts",
+    "src/x-pass-two.ts",
+    "src/x-pass-one.ts",
+    "src/x-named-same.ts",
+    "src/x-named-runparam.ts",
+    "src/x-imp-lib.ts",
+    "src/x-imported.ts",
+    "src/x-const-arrow.ts",
+    "src/x-method.ts",
+    "src/x-named-lit.ts",
+    "src/x-named-socket.ts"
+  ],
+  "rows_unchecked": [
+    "src/lead-mixed.ts"
+  ]
+}
