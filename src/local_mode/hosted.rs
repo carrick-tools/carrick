@@ -2154,6 +2154,29 @@ impl HostedInput {
             }
             synced = synced_repos(&fresh, self);
         }
+        // A left-out repo the local index holds nothing of has no copy here,
+        // whatever the old snapshot held: its line is why it was not read in,
+        // never "its local index is from ..." (carrick#5321).
+        let indexed: Vec<String> = super::read_model::LocalIndex::read(&workspace.index_file())
+            .map(|index| {
+                index
+                    .repos
+                    .into_iter()
+                    .filter(|repo| !repo.services.is_empty())
+                    .map(|repo| repo.path)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (path, _) in not_read {
+            let held = indexed.iter().any(|p| Path::new(p) == path.as_path());
+            let Some(name) = self.remotes.get(path) else {
+                continue;
+            };
+            for row in synced.iter_mut().filter(|row| !held && row.repo == *name) {
+                row.copy_commit.clear();
+                row.copy_scanned_at = None;
+            }
+        }
         stamp_kept(&mut synced, &self.remotes, not_read);
         let outcome = if not_read.is_empty() {
             Forward::Current
