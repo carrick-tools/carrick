@@ -595,8 +595,8 @@ impl ClaimWalk<'_> {
     /// The root kind `keyed` is the fields object of: every key is a field of
     /// that one root type, or (a schema printed before the code gained a
     /// field, carrick#5307) the keys the schema declares anywhere are all
-    /// fields of that one root type and every other key's value reads as a
-    /// field definition.
+    /// fields of that one root type, outnumber the other keys, and every
+    /// other key's value reads as a field definition.
     fn root_fields_object(&mut self, keyed: &[(String, &Prop)]) -> Option<GraphqlOperationKind> {
         let schema = self.schema;
         if let Some(kind) = schema.sole_root_holding(keyed.iter().map(|(key, _)| key.as_str())) {
@@ -604,7 +604,10 @@ impl ClaimWalk<'_> {
         }
         let (known, unprinted): (Vec<_>, Vec<_>) =
             keyed.iter().partition(|(key, _)| schema.declares(key));
-        if known.is_empty() || unprinted.is_empty() {
+        // Printed keys must be the larger part: an object of other things that
+        // shares one name with a root field (an RPC router's `health`
+        // procedure) is not a fields object.
+        if unprinted.is_empty() || unprinted.len() >= known.len() {
             return None;
         }
         let kind = schema.sole_root_holding(known.iter().map(|(key, _)| key.as_str()))?;
@@ -1062,6 +1065,40 @@ kit.queryFields((t) => ({
             claims(content),
             at_lines(&[("Query crate", 5), ("Query crates", 9)])
         );
+    }
+
+    /// carrick#5307: a field the code gained since the schema was printed
+    /// does not hide the printed fields beside it, and is not claimed.
+    #[test]
+    fn a_fields_object_with_one_unprinted_key_claims_its_printed_fields() {
+        let content = "\
+import { kit } from '@example/kit';
+
+kit.queryFields((t) => ({
+  crates: t.field({ resolve: () => [] }),
+  health: t.string({ resolve: () => 'ok' }),
+  crateCount: t.int({ resolve: () => 0 }),
+}));
+";
+        assert_eq!(
+            claims(content),
+            at_lines(&[("Query crates", 4), ("Query health", 5)])
+        );
+    }
+
+    /// carrick#5307: an object of other things that shares one name with a
+    /// root field (an RPC router's `health` procedure) is no fields object.
+    #[test]
+    fn an_object_mostly_of_unprinted_keys_claims_nothing() {
+        let content = "\
+import { kit } from '@example/kit';
+
+export const appRouter = kit.router({
+  health: kit.procedure.query(() => 'ok'),
+  processDocument: kit.procedure.mutation(() => 'done'),
+});
+";
+        assert_eq!(claims(content), Vec::new());
     }
 
     /// (b) A fields callback inside a config object is reached too.
