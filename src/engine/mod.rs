@@ -3027,45 +3027,41 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         // differs from its stored blob, and on a run that writes the hosted
         // index whenever its stored blob is at another commit
         // (carrick-cloud#4182), stamped as this run's.
-        let carried = payloads.split_off(carried_from);
-        let hosted = uploads_to_hosted_index();
-        // The stored blob of each carried service this run writes to the
-        // hosted index, for its type-reach record to go with the write.
-        let mut written_carried: Vec<CloudRepoData> = Vec::new();
-        for (payload, run) in carried
+        let carried: Vec<CarriedWrite> = payloads
+            .split_off(carried_from)
             .into_iter()
             .zip(runs.iter().filter(|run| run.carried))
-        {
-            let id = run
-                .data
-                .service_name
-                .clone()
-                .unwrap_or_else(|| run.data.repo_name.clone());
-            let head_manifest = services
-                .iter()
-                .find(|service| service.service_name.as_deref().unwrap_or("(root)") == run.label)
-                .and_then(|service| head_manifest_projection(repo_path, service));
-            if let Some(refreshed) = crate::change_scope::refreshed_carried(
-                payload,
-                &run.data,
-                &sdk_join.unresolved_for(&id),
+            .map(|(payload, run)| {
+                let id = run
+                    .data
+                    .service_name
+                    .clone()
+                    .unwrap_or_else(|| run.data.repo_name.clone());
+                CarriedWrite {
+                    payload,
+                    stored: &run.data,
+                    label: &run.label,
+                    sdk_unresolved: sdk_join.unresolved_for(&id),
+                    head_manifest: services
+                        .iter()
+                        .find(|service| {
+                            service.service_name.as_deref().unwrap_or("(root)") == run.label
+                        })
+                        .and_then(|service| head_manifest_projection(repo_path, service)),
+                }
+            })
+            .collect();
+        payloads.extend(
+            written_carried(
+                storage,
+                carried,
                 &git_state.commit,
                 git_state.dirty,
-                !uploads_to_hosted_index(),
-                head_manifest.as_ref(),
-            ) {
-                info!(
-                    "scope: {} carried and written at this commit: its verdicts, SDK edges, \
-                     boundary, manifest projection or its outcomes' build changed",
-                    run.label
-                );
-                if hosted && run.data.type_reach.is_some() {
-                    written_carried.push(run.data.clone());
-                }
-                payloads.push(refreshed);
-            }
-        }
-        carry_type_reach_records(storage, &written_carried, &mut type_reach).await;
+                uploads_to_hosted_index(),
+                &mut type_reach,
+            )
+            .await,
+        );
         // The size guard already ran once inside strip_ast_nodes, but the
         // verdicts were appended after it — re-apply so a payload that was
         // near the cap can't be re-inflated past it and 413 the upload
@@ -4519,6 +4515,66 @@ fn drop_unheld_type_names(
     if let Some(boundary) = data.boundary.as_mut() {
         boundary.declarations_unparsed = Some(crate::boundary::Counted::from_reasons(unparsed));
     }
+}
+
+/// One carried service as the upload stage sees it: its payload with this
+/// run's join attached, its blob as stored, and what HEAD says of its
+/// manifests.
+struct CarriedWrite<'a> {
+    payload: CloudRepoData,
+    stored: &'a CloudRepoData,
+    label: &'a str,
+    sdk_unresolved: Vec<crate::cloud_storage::SdkUnresolved>,
+    head_manifest: Option<crate::change_scope::ManifestProjection>,
+}
+
+/// The carried services this run writes, each stamped at `head`
+/// ([`crate::change_scope::refreshed_carried`]). On a run that writes the
+/// hosted index (`hosted`), each one's stored type-reach record goes into
+/// `type_reach` to ride with its write ([`carry_type_reach_records`]).
+async fn written_carried<T: CloudStorage + Sync>(
+    storage: &T,
+    carried: Vec<CarriedWrite<'_>>,
+    head: &str,
+    dirty: bool,
+    hosted: bool,
+    type_reach: &mut TypeReachObjects,
+) -> Vec<CloudRepoData> {
+    let mut written = Vec::new();
+    // The stored blob of each carried service written to the hosted index.
+    let mut with_record: Vec<CloudRepoData> = Vec::new();
+    for carry in carried {
+        let restamp = hosted && carry.stored.commit_hash != head;
+        let Some(refreshed) = crate::change_scope::refreshed_carried(
+            carry.payload,
+            carry.stored,
+            &carry.sdk_unresolved,
+            head,
+            dirty,
+            !hosted,
+            carry.head_manifest.as_ref(),
+        ) else {
+            continue;
+        };
+        if restamp {
+            info!(
+                "scope: {} carried and written at this commit: its stored blob is at {}",
+                carry.label, carry.stored.commit_hash
+            );
+        } else {
+            info!(
+                "scope: {} carried and written at this commit: its verdicts, SDK edges, \
+                 boundary, manifest projection or its outcomes' build changed",
+                carry.label
+            );
+        }
+        if hosted && carry.stored.type_reach.is_some() {
+            with_record.push(carry.stored.clone());
+        }
+        written.push(refreshed);
+    }
+    carry_type_reach_records(storage, &with_record, type_reach).await;
+    written
 }
 
 /// The stored type-reach record of each carried service a hosted upload
@@ -19672,6 +19728,77 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         let mut at_head = restamped.clone();
         at_head.type_reach = Some(carried.reference().clone());
         assert_eq!(read_at_head(at_head).await, Some(record));
+    }
+
+    /// carrick-cloud#4182, one service of three changed: the two carried
+    /// ones are written at HEAD with their stored type-reach records on a
+    /// run that writes the hosted index, so every row of the repo names
+    /// HEAD and every carried service keeps its record. A run that writes a
+    /// local folder writes neither.
+    #[tokio::test]
+    async fn an_uploading_run_writes_every_carried_service_at_head_with_its_record() {
+        use crate::cloud_storage::{TypeReachObject, TypeReachRecord};
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let storage = crate::cloud_storage::MockStorage::new();
+        let mut stored = Vec::new();
+        for service in ["web", "worker"] {
+            let record = TypeReachRecord {
+                version: crate::cloud_storage::TYPE_REACH_RECORD_VERSION,
+                scanner_build: None,
+                graph: serde_json::json!({ "files": [format!("{service}/a.ts")] }),
+                aliases: Default::default(),
+            };
+            let object = TypeReachObject::encode(&serde_json::to_value(&record).unwrap()).unwrap();
+            let mut blob = service_data("mono", Some(service));
+            blob.commit_hash = a.clone();
+            storage
+                .upload_repo_data_with_reach(&blob, Some(&object), false)
+                .await
+                .unwrap();
+            blob.type_reach = Some(object.reference().clone());
+            stored.push((blob, record));
+        }
+        let carried = || -> Vec<CarriedWrite<'_>> {
+            stored
+                .iter()
+                .map(|(blob, _)| CarriedWrite {
+                    payload: blob.clone(),
+                    stored: blob,
+                    label: blob.service_name.as_deref().unwrap(),
+                    sdk_unresolved: Vec::new(),
+                    head_manifest: None,
+                })
+                .collect()
+        };
+
+        let mut local_reach = TypeReachObjects::new();
+        let local = written_carried(&storage, carried(), &b, false, false, &mut local_reach).await;
+        assert!(
+            local.is_empty(),
+            "a local run leaves unmoved carried services"
+        );
+        assert!(local_reach.is_empty());
+
+        let mut reach = TypeReachObjects::new();
+        let written = written_carried(&storage, carried(), &b, false, true, &mut reach).await;
+        assert_eq!(written.len(), 2);
+        for (blob, (_, record)) in written.iter().zip(&stored) {
+            assert_eq!(blob.commit_hash, b);
+            let object = reach
+                .get(&key_of(blob))
+                .expect("its record rides with the write");
+            storage
+                .upload_repo_data_with_reach(blob, Some(object), false)
+                .await
+                .unwrap();
+            let mut at_head = blob.clone();
+            at_head.type_reach = Some(object.reference().clone());
+            let id = blob.service_name.clone().unwrap();
+            assert_eq!(
+                storage.type_reach_records(&[at_head]).await.remove(&id),
+                Some(record.clone())
+            );
+        }
     }
 
     fn key_of(data: &CloudRepoData) -> (String, Option<String>) {
