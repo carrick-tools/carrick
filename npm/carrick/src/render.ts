@@ -339,7 +339,9 @@ export function movedLines(result: CheckResult): string[] {
       : row.narrowed !== undefined && row.narrowed.length > 0
         ? `now reads ${row.after}, with ${propertyList(row.narrowed)} left out because ${row.narrowed.length === 1 ? "it" : "they"} already differed from the caller's type`
         : `${agreed} ${row.after}`;
-    return [cutLine(`- ${at}: this ${what}${other} ${verdict}.`), ...causeLines(row, result), ...heldCopyLines(row, row.role === "route")];
+    // A request row (carrick#5284) is the route's body read against its callers' sent bodies.
+    const subject = row.direction === "request" ? `this ${what} against the request body ${row.counterparts.length > 0 ? `sent from ${row.counterparts.join(", ")}` : "its callers send"}` : `this ${what}${other}`;
+    return [cutLine(`- ${at}: ${subject} ${verdict}.`), ...causeLines(row, result), ...heldCopyLines(row, row.role === "route")];
   });
   if (moved.length > MAX_MOVED_ROWS) {
     lines.push(`- and ${moved.length - MAX_MOVED_ROWS} more rows outside this file moved: \`carrick check --changed\` lists them.`);

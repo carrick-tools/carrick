@@ -13,8 +13,8 @@ import type { ServiceState } from "./state.ts";
 type Fit = { strictNullChecks?: boolean; strictFunctionTypes?: boolean; exactOptionalPropertyTypes?: boolean };
 type Placed = {
   service?: string;
-  armed?: Array<{ file?: string; label?: string; narrowed?: string[] }>;
-  unarmed?: Array<{ reason?: string; file?: string; label?: string }>;
+  armed?: Array<{ file?: string; label?: string; narrowed?: string[]; direction?: string }>;
+  unarmed?: Array<{ reason?: string; file?: string; label?: string; direction?: string }>;
   /** Written with `options_differ`: both sides' values and the tsconfig the service's came from. */
   options?: { service?: Fit; judge?: Fit };
   tsconfig?: string;
@@ -56,6 +56,13 @@ function reasonText(reason: string, placed: Placed): string {
       return "needing a GraphQL type table that could not be used";
     case "message_rules_missing":
       return "needing message rules this service does not have";
+    // The three reasons a request row stays unarmed (carrick#5284).
+    case "value_not_an_expression":
+      return "whose request position is a variable, not the schema";
+    case "request_rules_missing":
+      return "with no request rules from the compiler engine, usually an older version";
+    case "unwidened_unread":
+      return "where the scan ran out of time reading a caller's literal value";
     case "index_commit_not_fetched":
       return "waiting for you to run git fetch, as this clone lacks the commit the index was built from";
     case "index_text_unavailable":
@@ -107,15 +114,38 @@ export function fileCoverage(
 ): { checked: number; total: number; firstReason: string | null; routes: Array<{ label: string; checked: boolean; why?: string }> } | null {
   const placed = readJson<Placed>(placedPath(root, service, home));
   if (placed === null) return null;
-  const checked = (placed.armed ?? []).filter((row) => typeof row.file === "string" && isFile(row.file)).length;
-  const rest = (placed.unarmed ?? []).filter((row) => typeof row.file === "string" && isFile(row.file));
-  const first = rest[0]?.reason;
   const mine = (placed.armed ?? []).filter((row) => typeof row.file === "string" && isFile(row.file));
+  const rest = (placed.unarmed ?? []).filter((row) => typeof row.file === "string" && isFile(row.file));
+  // A route is counted once (carrick#5284): a request entry is the same route as its reply, so it adds no second one. A route is
+  // checked when any of its entries is; a route with a request entry only counts once, however many caller groups it has.
+  const isRequest = (row: { direction?: string }): boolean => row.direction === "request";
+  const labelOf = (row: { label?: string; direction?: string }): string => (isRequest(row) ? `${row.label ?? ""} (request body)` : (row.label ?? ""));
+  const replyLabels = new Set([...mine, ...rest].filter((row) => !isRequest(row)).map((row) => row.label ?? ""));
+  const requestArmed = new Set(mine.filter(isRequest).map((row) => row.label ?? ""));
+  const replyArmed = new Set(mine.filter((row) => !isRequest(row)).map((row) => row.label ?? ""));
+  // A reply entry left unarmed is the route's entry too when its request entry is armed: that one entry reads as checked.
+  const flipped = new Set([...requestArmed].filter((label) => replyLabels.has(label) && !replyArmed.has(label)));
+  const requestOnly = new Set([...[...mine, ...rest].filter(isRequest).map((row) => row.label ?? "")].filter((label) => !replyLabels.has(label)));
+  const unchecked: typeof rest = [];
+  const seen = new Set<string>();
+  for (const row of rest) {
+    const label = row.label ?? "";
+    if (isRequest(row)) {
+      if (!requestOnly.has(label) || requestArmed.has(label) || seen.has(label)) continue;
+      seen.add(label);
+    } else if (flipped.has(label) && !seen.has(label)) {
+      seen.add(label);
+      continue;
+    }
+    unchecked.push(row);
+  }
+  const checked = mine.filter((row) => !isRequest(row)).length + [...requestArmed].filter((label) => requestOnly.has(label)).length + flipped.size;
+  const first = unchecked[0]?.reason;
   const routes = [
-    ...mine.map((row) => ({ label: row.label ?? "", checked: true, ...(row.narrowed !== undefined && row.narrowed.length > 0 ? { why: exceptText(row.narrowed) } : {}) })),
-    ...rest.map((row) => ({ label: row.label ?? "", checked: false, why: reasonText(row.reason ?? "unknown", placed) })),
+    ...mine.map((row) => ({ label: labelOf(row), checked: true, ...(row.narrowed !== undefined && row.narrowed.length > 0 ? { why: exceptText(row.narrowed) } : {}) })),
+    ...rest.map((row) => ({ label: labelOf(row), checked: false, why: reasonText(row.reason ?? "unknown", placed) })),
   ];
-  return { checked, total: checked + rest.length, firstReason: first === undefined ? null : reasonText(first, placed), routes };
+  return { checked, total: checked + unchecked.length, firstReason: first === undefined ? null : reasonText(first, placed), routes };
 }
 
 /** More services than this with no typed route are one line with a count. */

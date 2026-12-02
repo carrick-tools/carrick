@@ -383,6 +383,8 @@ export type MovedRow = {
   file: string;
   line?: number;
   role: "route" | "call";
+  /** The compiler engine's early answer (carrick#5284): `request` when the row is the route's body read against its callers. Absent is the response side. */
+  direction?: "request";
   method: string;
   path: string;
   /** `compatible`, `matched` (a call that had a route) or `not_judged`. */

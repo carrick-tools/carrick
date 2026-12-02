@@ -43,6 +43,8 @@ export type ShadowAnswer = {
   graphql?: { lines: string[]; types_decl: string | null; leaves: Record<string, unknown> };
   /** The judge's message rules a socket check appends beside `tolerances` (`__carrick_MsgSent<S, E>`); absent from an engine built before them. */
   message?: string[];
+  /** The judge's request-body rules an HTTP request check appends after `message` (`heldRequestWire`); absent from an engine built before them. */
+  request?: string[];
 };
 
 /** What `write_shadow` is told of the service's GraphQL: its SDL table and the roots its rows answer. */

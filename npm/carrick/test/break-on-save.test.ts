@@ -63,6 +63,27 @@ test("a break is one Error on the route's line, naming the consumer, with the co
   ]);
 });
 
+// carrick#5284 C8b: a route's request line and its response line are two items on the route's line; each line attaches to
+// the item of its own direction, so each break names only its own callers.
+test("a request line and a response line of one route attach to their own items", (t) => {
+  const { root } = tree(t);
+  fs.writeFileSync(path.join(root, "web/src/form.ts"), "export const form = 1;\n");
+  const request = line(root, {
+    direction: "request",
+    message: "Property 'm' is missing in type 'O2_0' but required in type '{ m: string; }'.",
+    expected: "{ a: string; }",
+    places: [{ service: "form", file: "src/form.ts", line: 3 }],
+    named_files: [path.join(root, "web/src/form.ts")],
+  });
+  const rows = breakDiagnostics([line(root), request], { root }).get(path.join(root, "orders/src/routes.ts")) ?? [];
+  assert.equal(rows.length, 2, "one diagnostic per direction");
+  const byText = (re: RegExp): Diagnostic => rows.find((r) => re.test(r.message))!;
+  const bodyRow = byText(/'m' is missing\. The caller sends/);
+  const replyRow = byText(/the caller expects '\{ total: number \}'/);
+  assert.deepEqual(bodyRow.relatedInformation?.map((r) => r.message), ["consumer in form"], "the request item names only its own callers");
+  assert.deepEqual(replyRow.relatedInformation?.map((r) => r.message), ["consumer in web"], "the response item names only its own callers");
+});
+
 test("a consumer-side line lands on its call line and names the producer", (t) => {
   const { root } = tree(t);
   const consumer = line(root, {
@@ -135,6 +156,39 @@ test("a file with no route the engine holds gets no notice (carrick#5247, a cons
   const told = breakNotice(root, other, "orders", { state: "ready" }, home, 1)!;
   assert.equal(told.line, "Break check at the last save of web/src/api.ts: 1 mismatch listed in Problems (possibly in another file).");
   assert.equal(told.breaks, 1);
+});
+
+// carrick#5284: a route's request entry is the same route as its reply; the route list keeps both entries.
+test("the notice counts a route once, though it has a reply entry and a request entry; the route list keeps both", (t) => {
+  const { root, home } = tree(t);
+  const file = path.join(root, "orders/src/routes.ts");
+  const placed = placedPath(root, "orders", home);
+  fs.mkdirSync(path.dirname(placed), { recursive: true });
+  const request = { direction: "request" };
+  fs.writeFileSync(placed, JSON.stringify({
+    service: "orders",
+    // POST /a: reply and request both armed. POST /b: reply unarmed, request armed. POST /c: request only, two caller groups, one armed.
+    // POST /d: reply armed, request unarmed. POST /e: request only, unarmed.
+    armed: [
+      { file: "src/routes.ts", label: "POST /a" }, { file: "src/routes.ts", label: "POST /a", ...request },
+      { file: "src/routes.ts", label: "POST /b", ...request },
+      { file: "src/routes.ts", label: "POST /c", group: 0, ...request },
+      { file: "src/routes.ts", label: "POST /d" },
+    ],
+    unarmed: [
+      { file: "src/routes.ts", label: "POST /b", reason: "top_type" },
+      { file: "src/routes.ts", label: "POST /c", group: 1, reason: "unwidened_unread", ...request },
+      { file: "src/routes.ts", label: "POST /d", reason: "value_not_an_expression", ...request },
+      { file: "src/routes.ts", label: "POST /e", reason: "request_rules_missing", ...request },
+    ],
+  }));
+  const notice = breakNotice(root, file, "orders", { state: "ready" }, home)!;
+  assert.deepEqual([notice.checked, notice.total], [4, 5], "five routes, four of them checked");
+  assert.equal(notice.line, "Break check at the last save of orders/src/routes.ts: 4 of 5 routes checked. 1 route not checked: with no request rules from the compiler engine, usually an older version.");
+  assert.deepEqual(notice.routes?.map((r) => `${r.label}:${r.checked}`), [
+    "POST /a:true", "POST /a (request body):true", "POST /b (request body):true", "POST /c (request body):true", "POST /d:true",
+    "POST /b:false", "POST /c (request body):false", "POST /d (request body):false", "POST /e (request body):false",
+  ]);
 });
 
 test("the notice carries the numbers: a break, partly checked, fully checked", (t) => {

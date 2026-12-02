@@ -96,6 +96,13 @@ export type ContractGroup = {
   more: string | null;
   tail: string | null;
   shortened: boolean;
+  /**
+   * A producer REQUEST row's group (carrick#5284): the callers' type as written, before the index widened a literal, or
+   * null when nothing was widened. Absent on a row an older writer wrote.
+   */
+  unwidened?: string | null;
+  /** A request group whose callers' unwidened type was out of the scan's budget: its check stays unarmed. Absent on an older row. */
+  unwidened_unread?: boolean;
 };
 
 /** The root field a GraphQL resolver row answers: `{ type: "Query", field: "order" }`. */
@@ -138,6 +145,14 @@ export type ContractRow = {
    */
   read?: { lead: string; said: string; why: string };
 };
+
+/**
+ * A producer HTTP request row the held compiler may load (carrick#5284): it has at least one group and every group carries the `unwidened` key. A fact
+ * file written before the field has none, so no request row of it is loaded and every output keeps its bytes. The one
+ * answer: the store's reader and the held runtime's row filters both ask it.
+ */
+export const heldRequestRow = (row: Pick<ContractRow, "side" | "protocol" | "direction" | "groups">): boolean =>
+  row.side === "producer" && row.protocol === "http" && row.direction === "request" && row.groups.length > 0 && row.groups.every((group) => "unwidened" in group);
 
 /**
  * One route a chain row reaches (`k: "chain"`, `routes[]`): its producer
@@ -269,6 +284,11 @@ export type FactStore = {
    */
   producerResponses: () => ContractRow[];
   /**
+   * Every producer HTTP request row the held compiler may check (`heldRequestRow`: each group carries the writer's
+   * `unwidened` key), in wire order. `[]` for a file built without the `contracts` table or before the field.
+   */
+  producerRequests: () => ContractRow[];
+  /**
    * Every GraphQL producer response row, in wire order: the send form's rows
    * (a resolver edit). A sibling of `producerResponses`, which stays HTTP-only.
    * `[]` for a file built without the `contracts` table.
@@ -358,6 +378,7 @@ export async function openFacts(root: string): Promise<FactStore | null> {
     let chains: ReturnType<typeof open.prepare> | null | undefined;
     let matched: ReturnType<typeof open.prepare> | null | undefined;
     let producerResponses: ReturnType<typeof open.prepare> | null | undefined;
+    let producerRequestRows: ReturnType<typeof open.prepare> | null | undefined;
     let graphqlResponses: ReturnType<typeof open.prepare> | null | undefined;
     let messageResponses: ReturnType<typeof open.prepare> | null | undefined;
     let graphqlTable: ReturnType<typeof open.prepare> | null | undefined;
@@ -421,6 +442,23 @@ export async function openFacts(root: string): Promise<FactStore | null> {
         }
         if (producerResponses === null) return [];
         return producerResponses.all().map((raw) => JSON.parse(String(raw["row"])) as ContractRow);
+      },
+      producerRequests: () => {
+        if (producerRequestRows === undefined) {
+          try {
+            producerRequestRows = open.prepare(
+              "SELECT row FROM contracts WHERE side = 'producer' AND direction = 'request' AND protocol = 'http' ORDER BY id",
+            );
+          } catch {
+            // No table: a file an older package built.
+            producerRequestRows = null;
+          }
+        }
+        if (producerRequestRows === null) return [];
+        return producerRequestRows
+          .all()
+          .map((raw) => JSON.parse(String(raw["row"])) as ContractRow)
+          .filter(heldRequestRow);
       },
       graphqlProducerResponses: () => {
         if (graphqlResponses === undefined) {
@@ -671,6 +709,9 @@ function wholeRow(raw: Record<string, unknown>): boolean {
         allOf(raw["groups"], (group) => {
           if (!isText(group["type"]) || !Number.isInteger(group["total"]) || !Number.isInteger(group["shown"])) return false;
           if (!allOf(group["places"], (place) => isText(place["repo"]) && isText(place["file"]) && isText(place["loc"]) && isLine(place["line"]))) return false;
+          // A request group's unwidened keys (carrick#5284): present, they are a text or null and a flag.
+          if (group["unwidened"] !== undefined && typeof group["unwidened"] !== "string" && group["unwidened"] !== null) return false;
+          if (group["unwidened_unread"] !== undefined && typeof group["unwidened_unread"] !== "boolean") return false;
           const places = (group["places"] as unknown[]).length;
           const shown = Number(group["shown"]);
           if (shown < 0 || shown > places) return false;

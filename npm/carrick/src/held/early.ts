@@ -61,9 +61,12 @@ type Voice = { sender: string; reader: string };
 const PRODUCER_VOICE: Voice = { sender: "This code", reader: "the caller" };
 const SOCKET_EMIT_VOICE: Voice = { sender: "This code", reader: "the listener" };
 const HTTP_CALL_VOICE: Voice = { sender: "The route", reader: "this code" };
+/** A route's request body (carrick#5284): the callers send it, this code reads it. */
+const REQUEST_VOICE: Voice = { sender: "The caller", reader: "this code" };
 
 /** The voice of one line, or null for a consumer combination with no row yet. */
-function voiceOf(line: Pick<HeldLine, "side" | "reads" | "protocol">): Voice | null {
+function voiceOf(line: Pick<HeldLine, "side" | "reads" | "protocol" | "direction">): Voice | null {
+  if (line.direction === "request") return REQUEST_VOICE;
   if (line.side !== "consumer") return PRODUCER_VOICE;
   if (line.reads !== true && line.protocol === "socket") return SOCKET_EMIT_VOICE;
   if (line.reads === true && line.protocol === "http") return HTTP_CALL_VOICE;
@@ -119,7 +122,7 @@ export function fieldPath(message: string): { path: string[]; missing: boolean }
 
 /** The compiler's message for one break, in words an agent may read, or null when it still shows the check's machinery. */
 export function heldDetail(
-  line: Pick<HeldLine, "message" | "symbol"> & Partial<Pick<HeldLine, "side" | "reads" | "protocol">> & { expected?: string },
+  line: Pick<HeldLine, "message" | "symbol"> & Partial<Pick<HeldLine, "side" | "reads" | "protocol" | "direction">> & { expected?: string },
 ): string | null {
   const voice = voiceOf(line);
   if (voice === null) return null;
@@ -265,6 +268,8 @@ export function earlyResult(entry: EarlyFor, lines: readonly HeldLine[]): CheckR
       consumerRow(entry, edited, line as HeldLine & { call_line: number }, detail, parts, items, moved);
       continue;
     }
+    // A request line (a route's body against its callers) is its own item and moved row, beside the same route's response ones.
+    const request = line.direction === "request";
     if (realPath(line.row_path) === edited) {
       const counterparts: Counterpart[] = line.places.map((p) => ({
         role: "consumer",
@@ -272,19 +277,21 @@ export function earlyResult(entry: EarlyFor, lines: readonly HeldLine[]): CheckR
         file: p.file,
         ...(p.line === null ? {} : { line: p.line }),
       }));
-      const held = items.get(line.label);
+      const itemKey = request ? `${line.label}\0request` : line.label;
+      const held = items.get(itemKey);
       if (held) {
         held.counterparts = [...(held.counterparts ?? []), ...counterparts];
         absorbNamed(held, line);
         continue;
       }
-      items.set(line.label, {
+      items.set(itemKey, {
         kind: "route",
         ...parts,
         ...(line.row_line === null ? {} : { line: line.row_line }),
-        direction: "response",
+        direction: request ? "request" : "response",
         verdict: { state: "resolved", result: "type_mismatch", detail },
-        expected_type: cutType(line.expected),
+        // A request line's `expected` is the CALLER's type: no expected type is stated (nothing prints it, and it must not read wrong).
+        ...(request ? {} : { expected_type: cutType(line.expected) }),
         counterparts,
         stated: true,
         ...marks(line),
@@ -293,7 +300,7 @@ export function earlyResult(entry: EarlyFor, lines: readonly HeldLine[]): CheckR
     }
     const file = path.relative(realPath(entry.root), realPath(line.row_path));
     const places = line.places.map((p) => `${p.service} ${p.file}${p.line === null ? "" : `:${p.line}`}`);
-    const key = `${file}\0${line.label}`;
+    const key = request ? `${file}\0${line.label}\0request` : `${file}\0${line.label}`;
     const held = moved.get(key);
     if (held) {
       held.counterparts.push(...places);
@@ -304,6 +311,7 @@ export function earlyResult(entry: EarlyFor, lines: readonly HeldLine[]): CheckR
       file,
       ...(line.row_line === null ? {} : { line: line.row_line }),
       role: "route",
+      ...(request ? { direction: "request" as const } : {}),
       method: parts.method,
       path: parts.path + (parts.dispatch_label ?? ""),
       before: "compatible",

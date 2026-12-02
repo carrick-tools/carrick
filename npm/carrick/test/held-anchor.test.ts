@@ -3,7 +3,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { reanchor, type Refused } from "../src/held/anchor.ts";
+import { reanchor, valueIsExpression, type Refused } from "../src/held/anchor.ts";
 import { regionsBetween, type Value } from "../src/held/place.ts";
 
 const FILE = "src/sends.ts";
@@ -121,4 +121,28 @@ test("slot_not_an_expression: an arrow body that becomes a comma expression is r
 test("an arrow's type parameters are held outside the slot", () => {
   const before = "export const read = <T,>(x: T) => wrap(x);\n";
   assert.equal(moved(before, "wrap(x)", before.replace("<T,>", "<T extends object>").replace("wrap(x)", "wrap2(x)")), "holder_changed_outside_slot");
+});
+
+// carrick#5284 M5: a stored request position must be an expression, not the name of a declaration. A name wrapped in
+// a check turns the declaration into a call, and that failed a neighbouring check of the same file clean.
+test("valueIsExpression: an argument is an expression; the name of a variable, parameter, binding or property is not", () => {
+  const text = [
+    "const schema = build();",
+    "validator(\"json\", schema);",
+    "const body = await read();",
+    "const { part } = await read();",
+    "export const handler = (input: string) => input;",
+    "const obj = { key: 1, short };",
+    "",
+  ].join("\n");
+  const isExpression = valueIsExpression(FILE, text);
+  assert.equal(isExpression(valueOf(text, "schema", 1)), true, "the argument of a call");
+  assert.equal(isExpression(valueOf(text, "schema", 0)), false, "a variable's name");
+  assert.equal(isExpression(valueOf(text, "body")), false, "a variable's name");
+  assert.equal(isExpression(valueOf(text, "part")), false, "a binding element's name");
+  assert.equal(isExpression(valueOf(text, "input")), false, "a parameter's name");
+  assert.equal(isExpression(valueOf(text, "key")), false, "a property assignment's name");
+  assert.equal(isExpression(valueOf(text, "short")), false, "a shorthand property's name");
+  assert.equal(isExpression(valueOf(text, "input", 1)), true, "the identifier a body returns");
+  assert.equal(isExpression({ file: FILE, start: 1, end: 3 }), false, "a span that is no node");
 });

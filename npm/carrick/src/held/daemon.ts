@@ -92,6 +92,11 @@ export type HeldLine = {
   side?: "consumer";
   /** True when the check form wraps this code's expectation (a receiver form); absent when it wraps what this code sends. */
   reads?: true;
+  /**
+   * A producer HTTP request line (carrick#5284): this code's body schema read against what its callers send, so the
+   * callers are the senders and `expected` is the callers' type. Absent on a response line, so response lines keep their bytes.
+   */
+  direction?: "request";
   /** The row's protocol (`http`, `socket`, ...): names the other side in the sentence. */
   protocol?: string;
   /** A consumer line's call line on the current text, for joining part 2's call row. */
