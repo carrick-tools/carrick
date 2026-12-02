@@ -290,7 +290,7 @@ export class DenoProject {
     guard.writeFile(entry, roots.map(s => `import ${JSON.stringify(s)};`).join('\n'));
     let graph: Graph;
     try {
-      graph = JSON.parse(runDeno(['info', '--json', denoLockFlag(config.workspaceRoot, repoRoot), '--node-modules-dir=none', '--config', config.configPath, entry], repoRoot)) as Graph;
+      graph = JSON.parse(runDeno(['info', '--json', denoLockFlag(config.workspaceRoot, repoRoot), '--allow-import', '--node-modules-dir=none', '--config', config.configPath, entry], repoRoot)) as Graph;
     } finally { guard.remove(entry); }
     if (!Array.isArray(graph.modules)) throw new Error('Unsupported deno info JSON: missing modules array');
     this.redirects = graph.redirects ?? {};
@@ -307,7 +307,7 @@ export class DenoProject {
       if (!module.local) continue;
       let local = module.local;
       if (!module.specifier.startsWith('file:')) {
-        const extensions: Record<string, string> = { TypeScript: '.ts', Tsx: '.tsx', JavaScript: '.js', Jsx: '.jsx', Dts: '.d.ts', Json: '.json', Mts: '.mts', Cts: '.cts' };
+        const extensions: Record<string, string> = { TypeScript: '.ts', Tsx: '.tsx', JavaScript: '.js', Mjs: '.js', Jsx: '.jsx', Dts: '.d.ts', Json: '.json', Mts: '.mts', Cts: '.cts' };
         const extension = extensions[module.mediaType ?? ''];
         if (!extension) { this.diagnostics.push(`${module.specifier}: unsupported media type ${module.mediaType}`); continue; }
         local = path.join(cache, 'remote', createHash('sha256').update(module.specifier).digest('hex') + extension);
