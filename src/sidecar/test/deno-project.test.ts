@@ -93,6 +93,26 @@ describe('Deno project resolution', { skip: !hasDeno }, () => {
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
+  it('reads a module imported from a host outside Deno\'s default import list (carrick#5300)', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-deno-import-host-'));
+    try {
+      // cdn.sheetjs.com is not on Deno's default --allow-import list, so
+      // `deno info` without the flag marks the module "Requires import access".
+      fs.writeFileSync(path.join(root, 'deno.json'), JSON.stringify({
+        imports: { xlsx: 'https://cdn.sheetjs.com/xlsx-0.20.3/package/xlsx.mjs' },
+      }));
+      fs.writeFileSync(path.join(root, 'main.ts'), 'import * as XLSX from "xlsx"; export const version: string = XLSX.version;');
+      const installed = spawnSync('deno', ['install', '--no-lock', '--allow-import', '--node-modules-dir=none'], { cwd: root, encoding: 'utf8' });
+      assert.equal(installed.status, 0, installed.stderr);
+      const deno = new DenoProject(findDenoConfig(root)!, root);
+      assert.deepEqual(deno.diagnostics.filter(d => d.includes('Requires import access')), []);
+      const resolved = deno.resolve('xlsx', path.join(root, 'main.ts'), deno.parsed.options);
+      assert.ok(resolved?.resolvedFileName, 'the remote module resolves to a local copy');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('keeps missing modules unresolved and preserves explicit npm tsconfigs', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-deno-missing-'));
     try {

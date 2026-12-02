@@ -417,7 +417,10 @@ fn a_deno_repo_with_no_lockfile_installs_without_frozen_and_writes_nothing() {
     );
     assert_eq!(result.status, 0, "{}", result.text());
     let recorded = fs::read_to_string(&calls).expect("deno was called");
-    assert_eq!(recorded.trim(), "install --no-lock --node-modules-dir=none");
+    assert_eq!(
+        recorded.trim(),
+        "install --no-lock --allow-import --node-modules-dir=none"
+    );
     assert_eq!(
         before,
         tree_listing(&repo),
@@ -426,7 +429,7 @@ fn a_deno_repo_with_no_lockfile_installs_without_frozen_and_writes_nothing() {
     assert!(
         result
             .text()
-            .contains("deno install --no-lock --node-modules-dir=none"),
+            .contains("deno install --no-lock --allow-import --node-modules-dir=none"),
         "the log names the form that ran: {}",
         result.text()
     );
@@ -443,11 +446,14 @@ fn a_deno_repo_with_a_lockfile_still_installs_frozen() {
         let result = run_deno_install(&root, &calls, &bin);
         assert_eq!(result.status, 0, "{}", result.text());
         let recorded = fs::read_to_string(&calls).expect("deno was called");
-        assert_eq!(recorded.trim(), "install --frozen --node-modules-dir=none");
+        assert_eq!(
+            recorded.trim(),
+            "install --frozen --allow-import --node-modules-dir=none"
+        );
         assert!(
             result
                 .text()
-                .contains("deno install --frozen --node-modules-dir=none"),
+                .contains("deno install --frozen --allow-import --node-modules-dir=none"),
             "{}",
             result.text()
         );

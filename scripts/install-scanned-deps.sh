@@ -539,6 +539,8 @@ cmd_install_one() {
       # out of date"), so the install runs `--no-lock`: no lockfile is read or
       # written, and the packages land in Deno's own cache. The sidecar's
       # `deno info` makes the same choice (deno-project.ts, denoLockFlag).
+      # `--allow-import` lets Deno fetch remote modules from hosts outside its
+      # default list; it only fetches, nothing runs (carrick#5300).
       if deno_has_lockfile "$root"; then
         strict_cmd="deno install --frozen"
         deno_lock_flag="--frozen"
@@ -546,8 +548,8 @@ cmd_install_one() {
         strict_cmd="deno install --no-lock"
         deno_lock_flag="--no-lock"
       fi
-      deno_form="$strict_cmd --node-modules-dir=none"
-      run_install "$root" "$log" deno install "$deno_lock_flag" --node-modules-dir=none
+      deno_form="$strict_cmd --allow-import --node-modules-dir=none"
+      run_install "$root" "$log" deno install "$deno_lock_flag" --allow-import --node-modules-dir=none
       status=$?
       ;;
     npm)
