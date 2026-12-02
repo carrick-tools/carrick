@@ -450,11 +450,11 @@ fn status_says_why_nothing_was_read_in_and_what_to_do() {
         .unwrap_or_else(|| panic!("{body:#}"));
     assert_eq!(kept.len(), 1, "{body:#}");
     let line = kept[0]["line"].as_str().unwrap();
-    // Offline the old snapshot and the cloud are one file, so the line is the
-    // kept-copy sentence (main's commit not fetched here); on a first read
-    // with no old snapshot it is `may_read_in`'s HEAD sentence. Both say why
-    // and name `git pull`, never `carrick refresh` alone.
+    // Nothing was read in, so the line is why, never a local index that is
+    // not there.
+    assert!(line.contains("HEAD does not hold"), "{line}");
     assert!(line.contains("`git pull`"), "{line}");
+    assert!(!line.contains("local index is from"), "{line}");
     let message = body["message"].as_str().unwrap();
     assert!(message.contains("`git pull`"), "{message}");
     assert!(!message.contains("carrick init"), "{message}");

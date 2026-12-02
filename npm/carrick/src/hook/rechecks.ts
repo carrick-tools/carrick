@@ -609,38 +609,30 @@ function takeJob(root: string, job: Job): "taken" | "none" | "stuck" {
 }
 
 /**
- * The longest one rebuild may run under the lock: `carrick refresh` over a
- * copy it moves is one metadata request, the moved repos' download and a
- * join, bounded like `check --changed`.
+ * The longest one `carrick refresh` may run under the lock. The binary alone
+ * decides whether it moves the copy here or reads the hosted index in whole
+ * (`needs_hosted_read`), and a whole read downloads and joins every repo
+ * (carrick#5321), so every refresh gets the whole read's limit; a move ends
+ * long before it. The old local build had three hours; this is a download,
+ * not a scan. 30 minutes is a judgement, unmeasured on a large workspace: a
+ * refresh killed at its limit starts again from nothing, so the limit sits
+ * well above any download we expect rather than near it.
  */
+export const REFRESH_LIMIT_MS = 30 * 60_000;
 const JOB_LIMIT_MS: Record<Job, number> = {
-  forward: CHANGED_BUDGET_MS,
+  forward: REFRESH_LIMIT_MS,
 };
-
-/**
- * The longest a FIRST hosted read may run: with no copy here, `carrick
- * refresh` downloads every repo's hosted index and joins them all
- * (carrick#5321). The old local build had three hours; this is a download,
- * not a scan. 30 minutes is a judgement, unmeasured on a large workspace:
- * a refresh killed at its limit starts again from nothing, so the limit is
- * set well above any download we expect rather than near it.
- */
-export const FIRST_READ_LIMIT_MS = 30 * 60_000;
 
 /** How often the runner looks for a new edit while a first read runs. */
 const FIRST_READ_POLL_MS = 1_000;
 
 /**
- * Whether `carrick refresh` here is a first read: no read model, or no hosted
- * snapshot beside it to move (the binary's own test, `needs_hosted_read`,
- * also reads the index's repo list; a first read is the case that matters for
- * how long it runs).
+ * Whether this checkout has no read model yet. A refresh here then runs
+ * beside the edit queue: no re-check can read or rewrite an index that is not
+ * there, so neither can race the refresh's write.
  */
-export function isFirstRead(root: string): boolean {
-  return (
-    !fs.existsSync(path.join(root, ".carrick", "index.json")) ||
-    !fs.existsSync(path.join(root, ".carrick", "hosted", "snapshot.json"))
-  );
+export function hasNoReadModel(root: string): boolean {
+  return !fs.existsSync(path.join(root, ".carrick", "index.json"));
 }
 
 // --- the runner ------------------------------------------------------------
@@ -828,7 +820,7 @@ export async function runQueue(root: string, options: RunOptions = {}): Promise<
   // An edit returned to the queue because the read model was being rebuilt:
   // this runner stops once the lock goes, rather than take it again at once.
   let requeued = false;
-  // A first hosted read in flight (`isFirstRead`): it runs beside the queue,
+  // A first hosted read in flight (`hasNoReadModel`): it runs beside the queue,
   // not ahead of it. With no read model here an edit's re-check has nothing to
   // wait for, so it is answered at once rather than held behind a download
   // that may take many minutes (carrick#5321). The lock stays held until it
@@ -919,14 +911,15 @@ export async function runQueue(root: string, options: RunOptions = {}): Promise<
     // lock goes.
     let ran = false;
     for (const job of JOBS) {
-      const asked = stuck.has(job) ? "none" : takeJob(root, job);
+      // While a first read runs, a second ask waits for it to end.
+      const asked = stuck.has(job) || firstRead !== null ? "none" : takeJob(root, job);
       if (asked === "stuck") {
         stuck.add(job);
         log("a rebuild request could not be taken", requestPath(root, job));
       }
       if (asked !== "taken") continue;
-      const first = isFirstRead(root);
-      const limit = (first ? FIRST_READ_LIMIT_MS : JOB_LIMIT_MS[job]) + CALL_SLACK_MS;
+      const first = hasNoReadModel(root);
+      const limit = JOB_LIMIT_MS[job] + CALL_SLACK_MS;
       const keep = setInterval(() => touchLock(lockPath(root), pid, clock()), LOCK_TOUCH_MS);
       const running = refresh({
         cwd: root,
