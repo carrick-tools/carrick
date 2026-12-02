@@ -307,6 +307,21 @@ fn a_vendor_schema_the_code_only_touches_stays_another_apis() {
     );
 }
 
+/// Two services whose code each defines every root field of the printed
+/// schema: which one serves it is not read, so neither does.
+#[test]
+fn a_printed_schema_two_services_define_is_served_by_neither() {
+    let repo = variant(None);
+    copy_tree(
+        &fixture_dir().join("apps/api/src/graphql"),
+        &repo.path().join("apps/web/src/graphql"),
+    );
+    let scan = scan(repo.path());
+
+    assert!(scan.graphql_rows("widgets-api", "endpoints").is_empty());
+    assert!(scan.graphql_rows("widgets-web", "endpoints").is_empty());
+}
+
 /// A printed copy that holds a field the code no longer defines is not
 /// read as served (precision first): the report hints at the setting, as
 /// before the scan could find printed schemas.

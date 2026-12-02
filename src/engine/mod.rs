@@ -7411,12 +7411,24 @@ fn find_printed_graphql_schemas(repo_path: &str, services: &mut [Config]) {
                 .into_iter()
                 .map(|claim| claim.key.canonical())
                 .collect();
-            if schema
+            let unplaced: Vec<String> = schema
                 .producers
                 .iter()
-                .all(|op| placed.contains(&op.key.canonical()))
-            {
+                .map(|op| op.key.canonical())
+                .filter(|key| !placed.contains(key))
+                .collect();
+            if unplaced.is_empty() {
                 definers.entry(file.clone()).or_default().push(index);
+            } else if !placed.is_empty() {
+                // A service that defines some of a printed schema's fields
+                // and not others: the one line that says why it is not served.
+                debug!(
+                    file = %file.display(),
+                    service = service.service_name.as_deref().unwrap_or("(root)"),
+                    placed = placed.len(),
+                    unplaced = ?unplaced,
+                    "printed GraphQL schema not served: root fields the service's code does not define"
+                );
             }
         }
     }
@@ -7429,11 +7441,10 @@ fn find_printed_graphql_schemas(repo_path: &str, services: &mut [Config]) {
             );
             continue;
         };
-        info!(
-            "GraphQL schema '{}' is printed from the code of service '{}': its root fields are \
-             that service's operations",
-            file.display(),
-            services[index].service_name.as_deref().unwrap_or("(root)")
+        debug!(
+            file = %file.display(),
+            service = services[index].service_name.as_deref().unwrap_or("(root)"),
+            "printed GraphQL schema served: the service's code defines every root field"
         );
         services[index]
             .printed_graphql_schemas
