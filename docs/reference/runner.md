@@ -151,7 +151,8 @@ What a service reads, computed on the tree being scanned:
   `tsconfig.json` at or above its directory), every config its `extends`
   chain reads, and each directory or file that config's `include` or
   `files` names;
-- its manifest and its declared `graphqlSchemas`.
+- its manifest, its declared `graphqlSchemas`, and any committed printed
+  GraphQL schema the scan found its code defines.
 
 A service is analysed, and the run logs why, when:
 
@@ -161,7 +162,7 @@ A service is analysed, and the run logs why, when:
 | `other_scanner` | The stored blob's cache version is not this run's, or (on a run that asks the model) its scanner version is not. |
 | `stored_dirty` | The stored blob was read from uncommitted changes. |
 | `stored_incomplete` | The stored blob records degraded types, or (on a run that asks the model) files the model never answered or candidates no model was asked about. |
-| `config_changed` | Its `carrick.json` entry differs from the stored one. |
+| `config_changed` | Its `carrick.json` entry differs from the stored one, or, for a service that declares no `graphqlSchemas`, the root fields of committed printed schemas its code is found to serve differ from the GraphQL rows its stored index serves among them (another service's code now defines one of them, for example). |
 | `commit_missing` | git cannot compare the stored commit, for example because the clone lacks it. |
 | `unresolved_import` | An import in it or in its closure resolves to nothing, is neither a declared dependency nor a runtime builtin, and could name a changed path: for a relative specifier, that path with any extension or a directory index under it; for an alias whose target is missing, anything under the target; for any other bare specifier, a file whose path without its extension ends with the specifier. An unresolved import that could name no changed path is not a reason (carrick#2826): a package that changed shows as a `repo_input_changed`, or as an `inputs_changed` when a dependency-only move moved it. |
 | `extends_unfollowed` | A tsconfig `extends` it reads could not be followed. |

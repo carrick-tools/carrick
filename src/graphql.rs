@@ -13,8 +13,10 @@
 //! manifests (no document in source). A code-first schema (root fields built
 //! by calls, e.g. Pothos/TypeGraphQL/Nexus) states no SDL in source; its
 //! printed schema is read when the service names it in `graphqlSchemas`
-//! (carrick#1099, [`resolve_declared_schemas`]), and the scan report hints at
-//! that setting when a GraphQL-using server indexes no schema fields
+//! (carrick#1099, [`resolve_declared_schemas`]) or when the scan finds a
+//! committed schema file whose root fields the service's code defines
+//! ([`printed_schema_server`], carrick#5307), and the scan report
+//! hints at that setting when a GraphQL-using server indexes no schema fields
 //! ([`service_notices`]).
 //!
 //! A document is a call only when the schema it is written against is served
@@ -382,6 +384,72 @@ impl SdlTypeFields {
         }
         self.roots.get(name).copied()
     }
+
+    /// Whether any type declares a field named `key`.
+    pub fn declares(&self, key: &str) -> bool {
+        self.fields.values().any(|fields| fields.contains(key))
+    }
+
+    /// Whether the root type of `kind` declares a field named `key`.
+    pub fn root_declares(&self, kind: GraphqlOperationKind, key: &str) -> bool {
+        self.roots
+            .iter()
+            .filter(|(_, root)| **root == kind)
+            .any(|(name, _)| self.fields.get(name).is_some_and(|f| f.contains(key)))
+    }
+}
+
+/// The share of a printed schema's root fields a service's code must define
+/// for the service to serve that file (carrick#5307): a print one or two
+/// fields behind the code is still the service's, and a vendor copy the code
+/// only touches is not.
+pub const PRINTED_SCHEMA_SHARE_PERCENT: usize = 90;
+
+/// The fewest root fields a service's code must define for it to serve a
+/// printed schema it does not declare (carrick#5307). One or two field names
+/// (`health`, `version`) say too little: a vendor copy that small shares
+/// them with any server by chance. A smaller schema is served only by
+/// declaring it in `graphqlSchemas`.
+pub const PRINTED_SCHEMA_MIN_FIELDS: usize = 3;
+
+/// Which service serves a committed printed schema, from how many of its
+/// `total` root fields each service's code defines (`placed`, one entry per
+/// service) and which services may serve a schema they do not declare
+/// (`eligible`, one entry per service: those that declare none). The one
+/// eligible service that defines at least [`PRINTED_SCHEMA_SHARE_PERCENT`]
+/// of them, and at least [`PRINTED_SCHEMA_MIN_FIELDS`], while no other
+/// service, eligible or not, defines any. The one rule for carrick#5307;
+/// only the fields that service defines are served.
+pub fn printed_schema_server(placed: &[usize], eligible: &[bool], total: usize) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    let mut definers = placed.iter().enumerate().filter(|(_, count)| **count > 0);
+    let (index, &count) = definers.next()?;
+    if definers.next().is_some() || !eligible.get(index).copied().unwrap_or(false) {
+        return None;
+    }
+    (count >= PRINTED_SCHEMA_MIN_FIELDS && count * 100 >= PRINTED_SCHEMA_SHARE_PERCENT * total)
+        .then_some(index)
+}
+
+/// What one scan read of the committed printed schemas for one service
+/// (carrick#5307): `files`, the repository-relative printed schemas it
+/// serves; `served`, the canonical operation keys of the root fields its
+/// code defines in them, the ones it serves; `asked`, the canonical keys of
+/// every root field of every printed schema its code was asked about, less
+/// the fields of the schemas it already serves by its own walk or
+/// declaration. A stored index whose GraphQL rows among `asked` are not
+/// exactly `served` was written under another reading, so it cannot be
+/// carried (`change_scope`). `served_elsewhere`, the printed schemas its own
+/// walk reads that another service was found to serve (a frontend's codegen
+/// copy of its server's schema): it states none of their fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrintedSchemas {
+    pub files: Vec<String>,
+    pub served_elsewhere: Vec<String>,
+    pub served: BTreeSet<String>,
+    pub asked: BTreeSet<String>,
 }
 
 /// Repo-global GraphQL producer context for the file-analyzer (Stage B2).
@@ -606,7 +674,7 @@ fn is_graphql_file(path: &Path) -> bool {
 /// [`SchemaCatalogue::build`] reads the repository's other schema files
 /// through the same test-folder filter: a schema this walk leaves out must not
 /// come back as another API's.
-fn graphql_files_under(roots: &[WalkRoot]) -> Vec<PathBuf> {
+pub(crate) fn graphql_files_under(roots: &[WalkRoot]) -> Vec<PathBuf> {
     graphql_files_under_within(roots, crate::file_finder::untrusted_bound)
 }
 
@@ -1340,9 +1408,41 @@ fn files_on_disk(repo_root: &Path, keep: fn(&Path) -> bool) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Every schema file the repository holds, repository-relative: the files
+/// git tracks, or every schema file on disk when git cannot answer.
+///
+/// A schema under a test folder is no schema at all, as it is to every
+/// service's own walk (carrick#1626): a fixture copy of a served schema read
+/// as another API's would make every document against it unresolved.
+pub fn tracked_schema_files(repo_root: &Path) -> BTreeSet<PathBuf> {
+    let tracked: BTreeSet<PathBuf> = match crate::git_state::tracked_paths(
+        repo_root,
+        &["*.graphql", "*.gql"],
+    ) {
+        Ok(paths) => paths
+            .iter()
+            .map(|path| repo_relative(repo_root, Path::new(path)))
+            .collect(),
+        Err(reason) => {
+            debug!(
+                "GraphQL schema catalogue: git cannot list tracked files ({reason}); reading every schema file on disk"
+            );
+            graphql_files_on_disk(repo_root)
+                .iter()
+                .map(|path| repo_relative(repo_root, path))
+                .collect()
+        }
+    };
+    tracked
+        .into_iter()
+        .filter(|file| !crate::file_finder::is_under_test_dir(file, Path::new("")))
+        .collect()
+}
+
 impl SchemaCatalogue {
     /// Read every schema file the repository holds and mark each one served
-    /// or external. `services` are this scan's services.
+    /// or external. `services` are this scan's services. One the repo
+    /// declares is served whatever folder it is in.
     pub fn build(repo_root: &Path, services: &[ServedSchemaSources]) -> Self {
         let mut served: BTreeSet<PathBuf> = BTreeSet::new();
         let mut declared: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1361,32 +1461,7 @@ impl SchemaCatalogue {
             }
         }
         served.extend(declared.iter().cloned());
-        // A schema under a test folder is no schema at all, as it is to every
-        // service's own walk (carrick#1626): a fixture copy of a served schema
-        // read here as another API's would make every document against it
-        // unresolved. One the repo declares is served whatever folder it is in.
-        let tracked: BTreeSet<PathBuf> = match crate::git_state::tracked_paths(
-            repo_root,
-            &["*.graphql", "*.gql"],
-        ) {
-            Ok(paths) => paths
-                .iter()
-                .map(|path| repo_relative(repo_root, Path::new(path)))
-                .collect(),
-            Err(reason) => {
-                debug!(
-                    "GraphQL schema catalogue: git cannot list tracked files ({reason}); reading every schema file on disk"
-                );
-                graphql_files_on_disk(repo_root)
-                    .iter()
-                    .map(|path| repo_relative(repo_root, path))
-                    .collect()
-            }
-        };
-        let tracked: BTreeSet<PathBuf> = tracked
-            .into_iter()
-            .filter(|file| !crate::file_finder::is_under_test_dir(file, Path::new("")))
-            .collect();
+        let tracked = tracked_schema_files(repo_root);
         let mut served_schemas = Vec::new();
         let schemas: Vec<KnownSchema> = served
             .iter()
@@ -3260,6 +3335,44 @@ fn is_builtin_type(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    /// carrick#5307: the share edge, a second definer, a declaring definer,
+    /// and the floor for a small schema.
+    #[test]
+    fn a_printed_schema_is_served_from_ninety_percent_by_one_service() {
+        let all = [true; 3];
+        assert_eq!(printed_schema_server(&[0, 90, 0], &all, 100), Some(1));
+        assert_eq!(printed_schema_server(&[0, 89, 0], &all, 100), None);
+        assert_eq!(
+            printed_schema_server(&[5, 5], &all, 5),
+            None,
+            "two definers"
+        );
+        assert_eq!(
+            printed_schema_server(&[100, 1], &all, 100),
+            None,
+            "another holds one"
+        );
+        assert_eq!(
+            printed_schema_server(&[100, 1], &[true, false], 100),
+            None,
+            "a declaring service that defines one blocks too"
+        );
+        assert_eq!(
+            printed_schema_server(&[0, 100], &[true, false], 100),
+            None,
+            "a declaring service never serves a schema it does not declare"
+        );
+        assert_eq!(printed_schema_server(&[0, 0], &all, 4), None);
+        assert_eq!(printed_schema_server(&[], &[], 0), None);
+        assert_eq!(printed_schema_server(&[3], &all, 3), Some(0), "the floor");
+        assert_eq!(
+            printed_schema_server(&[2], &all, 2),
+            None,
+            "under the floor"
+        );
+        assert_eq!(printed_schema_server(&[1], &all, 1), None, "one field");
+    }
 
     fn producer_lines(sdl: &str, base_line: u32) -> Vec<u32> {
         extract_from_document_text(sdl, Path::new("schema.graphql"), base_line)

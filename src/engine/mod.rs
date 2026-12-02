@@ -1469,10 +1469,13 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     //    single-service case; one per directory for a monorepo carrick.json).
     let repo_name = get_repository_name(repo_path);
     let crate::service_derivation::ScanServices {
-        services,
+        mut services,
         declared,
         without_source: members_without_source,
     } = resolve_services(repo_path)?;
+    // Before anything reads a service's served schemas: the schema catalogue
+    // below, the prompt inputs, the change scope (carrick#5307).
+    find_printed_graphql_schemas(repo_path, &mut services);
     let multi_service = services.len() > 1;
     if multi_service {
         info!("Resolved {} services in {}", services.len(), repo_name);
@@ -1512,7 +1515,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 roots: service_graphql_roots(repo_path, service),
                 declared: crate::graphql::resolve_declared_schemas(
                     Path::new(repo_path),
-                    &service.graphql_schemas,
+                    &service.served_graphql_schemas(),
                 )
                 .files,
             })
@@ -3504,7 +3507,7 @@ fn settle_held_graphql_documents(
 /// resolver served). With none it does not vote, and what its vote decides
 /// stays `Served` (`SchemaCatalogue::settle_held`, carrick#3888).
 fn carried_serves_schema(service: &Config, stored: &CloudRepoData) -> bool {
-    !service.graphql_schemas.is_empty() || !stored.endpoints.is_empty()
+    !service.served_graphql_schemas().is_empty() || !stored.endpoints.is_empty()
 }
 
 /// Register a carried service as a local consumer, as its capture would
@@ -4610,7 +4613,7 @@ fn graphql_schema_notices(
     for (service, data) in services.iter().zip(data) {
         let declared = crate::graphql::resolve_declared_schemas(
             Path::new(repo_path),
-            &service.graphql_schemas,
+            &service.served_graphql_schemas(),
         );
         let protocol_count = |protocol: crate::operation::Protocol| {
             data.endpoints
@@ -4639,7 +4642,7 @@ fn graphql_schema_notices(
         let service_notices =
             crate::graphql::service_notices(crate::graphql::GraphqlServiceFacts {
                 service: label,
-                declares_schemas: !service.graphql_schemas.is_empty(),
+                declares_schemas: !service.served_graphql_schemas().is_empty(),
                 declared: &declared,
                 producers: protocol_count(crate::operation::Protocol::Graphql),
                 serves_http: protocol_count(crate::operation::Protocol::Http) > 0,
@@ -5791,7 +5794,7 @@ fn prompt_inputs(
             &service_graphql_roots(repo_path, service),
             &crate::graphql::resolve_declared_schemas(
                 Path::new(repo_path),
-                &service.graphql_schemas,
+                &service.served_graphql_schemas(),
             )
             .files,
             files,
@@ -7257,12 +7260,53 @@ fn schema_keyed_root_fields(
     graphql: &crate::graphql::GraphqlExtraction,
     service_modules: &crate::workspace_resolver::WorkspaceIndex,
 ) -> Vec<SchemaKeyedClaim> {
-    if graphql.producers.is_empty() || graphql.schema_types.roots.is_empty() {
-        return Vec::new();
+    // A service serving a printed schema the scan found reads it as it was
+    // found (carrick#5307); any other reads as before.
+    let reading = if service.printed_graphql.files.is_empty() {
+        crate::graphql_resolver_anchor::ClaimReading::Declared
+    } else {
+        crate::graphql_resolver_anchor::ClaimReading::Printed
+    };
+    schema_keyed_root_fields_per_schema(
+        repo_path,
+        service,
+        files,
+        &[graphql],
+        reading,
+        service_modules,
+    )
+    .pop()
+    .unwrap_or_default()
+}
+
+/// [`schema_keyed_root_fields`] keyed on each of `schemas` in turn, each
+/// file read and parsed once: one list of claims per schema, in order.
+fn schema_keyed_root_fields_per_schema(
+    repo_path: &str,
+    service: &Config,
+    files: &[PathBuf],
+    schemas: &[&crate::graphql::GraphqlExtraction],
+    reading: crate::graphql_resolver_anchor::ClaimReading,
+    service_modules: &crate::workspace_resolver::WorkspaceIndex,
+) -> Vec<Vec<SchemaKeyedClaim>> {
+    let mut per_schema: Vec<Vec<SchemaKeyedClaim>> = vec![Vec::new(); schemas.len()];
+    // A schema with no field to place keys nothing.
+    let empty = crate::graphql::SdlTypeFields::default();
+    let keys: Vec<&crate::graphql::SdlTypeFields> = schemas
+        .iter()
+        .map(|graphql| {
+            if graphql.producers.is_empty() {
+                &empty
+            } else {
+                &graphql.schema_types
+            }
+        })
+        .collect();
+    if keys.iter().all(|schema| schema.roots.is_empty()) {
+        return per_schema;
     }
     let mut reader =
         crate::graphql_schema_builder::PackageValueReader::new(Some(service_modules.clone()));
-    let mut claims = Vec::new();
     for file in files {
         if protocol_producer_provenance(file, repo_path, service).is_mock() {
             continue;
@@ -7270,24 +7314,239 @@ fn schema_keyed_root_fields(
         let Ok(content) = std::fs::read_to_string(file) else {
             continue;
         };
-        for claim in crate::graphql_resolver_anchor::root_field_claims(
+        let found = crate::graphql_resolver_anchor::root_field_claims_per_schema(
             file,
             &content,
-            &graphql.schema_types,
+            &keys,
+            reading,
             &mut reader,
-        ) {
-            claims.push(SchemaKeyedClaim {
+        );
+        for (claims, found) in per_schema.iter_mut().zip(found) {
+            claims.extend(found.into_iter().map(|claim| SchemaKeyedClaim {
                 key: OperationKey::graphql(claim.kind, claim.field),
                 file: file.to_string_lossy().into_owned(),
                 line: claim.line,
-            });
+            }));
         }
     }
     debug!(
-        claims = claims.len(),
+        claims = per_schema.iter().map(Vec::len).sum::<usize>(),
         "graphql root fields placed by the schema-keyed reader"
     );
-    claims
+    per_schema
+}
+
+/// The committed printed schemas each service's own code defines, found
+/// rather than declared (carrick#5307), written to each service's
+/// `printed_graphql`.
+///
+/// A code-first server states its schema only as builder calls, and the
+/// printed SDL its frontends' codegen reads is committed somewhere else in
+/// the repository (a build folder, a client app's scripts). Unless
+/// `graphqlSchemas` names that file, the server serves no GraphQL operation
+/// and every document written against the file is read as a call to another
+/// team's API. A generated config never names it.
+///
+/// A service that declares no schema serves a committed schema file no
+/// service declares, outside its own SDL walk, when the schema-keyed
+/// reader, keyed on that file and counting only a server's definition of a
+/// field ([`crate::graphql_resolver_anchor::ClaimReading::Printed`]), places
+/// enough of the file's root fields in that service's code and none in any
+/// other service's, a declaring one included
+/// ([`crate::graphql::printed_schema_server`], the one rule, its share and
+/// its floor). That is the printed schema's own statement checked against
+/// the code, field by field, with no library named. A vendor schema copied
+/// in for codegen is not defined by the code that calls it, so it stays
+/// another API's. Only the fields the code defines are served: a field the
+/// print still holds and the code dropped is not stated
+/// ([`drop_unplaced_printed_fields`]).
+///
+/// Read once per scan from the tree alone, before any service is scanned,
+/// so the order services are scanned in cannot change the answer.
+fn find_printed_graphql_schemas(repo_path: &str, services: &mut [Config]) {
+    let root = Path::new(repo_path);
+    let relative = |file: PathBuf| -> PathBuf {
+        file.strip_prefix(root)
+            .map(Path::to_path_buf)
+            .unwrap_or(file)
+    };
+    // What each service already serves: the schemas it declares and the
+    // ones its own SDL walk reads. Neither is a printed schema to find.
+    let declared: Vec<HashSet<PathBuf>> = services
+        .iter()
+        .map(|service| {
+            crate::graphql::resolve_declared_schemas(root, &service.graphql_schemas)
+                .files
+                .into_iter()
+                .map(relative)
+                .collect()
+        })
+        .collect();
+    let walked: Vec<HashSet<PathBuf>> = services
+        .iter()
+        .map(|service| {
+            crate::graphql::graphql_files_under(&service_graphql_roots(repo_path, service))
+                .into_iter()
+                .map(relative)
+                .collect()
+        })
+        .collect();
+    let schemas: Vec<(PathBuf, crate::graphql::GraphqlExtraction)> =
+        crate::graphql::tracked_schema_files(root)
+            .into_iter()
+            .filter_map(|file| {
+                let path = root.join(&file);
+                let content = std::fs::read_to_string(&path).ok()?;
+                let schema = crate::graphql::extract_from_document_text(&content, &path, 1);
+                (!schema.producers.is_empty() && !schema.schema_types.roots.is_empty())
+                    .then_some((file, schema))
+            })
+            .collect();
+    // A schema a service declares is that service's. One a service's walk
+    // reads stays a candidate: a frontend's codegen copy sits in its own
+    // folder, and a walk that reads a schema serves it only when its service
+    // resolves it.
+    let candidates: Vec<&(PathBuf, crate::graphql::GraphqlExtraction)> = schemas
+        .iter()
+        .filter(|(file, _)| !declared.iter().any(|files| files.contains(file)))
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let keys = |schema: &crate::graphql::GraphqlExtraction| -> BTreeSet<String> {
+        schema
+            .producers
+            .iter()
+            .map(|op| op.key.canonical())
+            .collect()
+    };
+    // Candidate -> the root fields each service's code defines, every service
+    // read, a declaring one included: a field any service defines is one no
+    // other service serves alone.
+    let mut placed: Vec<Vec<BTreeSet<String>>> =
+        vec![vec![BTreeSet::new(); services.len()]; candidates.len()];
+    let asked: Vec<&crate::graphql::GraphqlExtraction> =
+        candidates.iter().map(|(_, schema)| schema).collect();
+    for (index, service) in services.iter().enumerate() {
+        let files = crate::file_finder::walk_service_quietly(
+            repo_path,
+            service,
+            &service_ignore_patterns(service),
+        )
+        .files;
+        let per_schema = schema_keyed_root_fields_per_schema(
+            repo_path,
+            service,
+            &files,
+            &asked,
+            crate::graphql_resolver_anchor::ClaimReading::Printed,
+            &service_module_index(repo_path, service),
+        );
+        for ((slot, (_, schema)), claims) in placed.iter_mut().zip(&candidates).zip(per_schema) {
+            let found: HashSet<String> = claims
+                .into_iter()
+                .map(|claim| claim.key.canonical())
+                .collect();
+            slot[index] = keys(schema)
+                .into_iter()
+                .filter(|key| found.contains(key))
+                .collect();
+        }
+    }
+    // Only a service that declares no schema finds one: a declaring service
+    // reads exactly what it declares. A service whose own walk reads the
+    // file already reads it as its own SDL, so it does not find it again.
+    let declares_none: Vec<bool> = services
+        .iter()
+        .map(|service| service.graphql_schemas.is_empty())
+        .collect();
+    for (slot, (file, schema)) in placed.iter_mut().zip(&candidates) {
+        let total = schema.producers.len();
+        let counts: Vec<usize> = slot.iter().map(BTreeSet::len).collect();
+        let eligible: Vec<bool> = declares_none
+            .iter()
+            .zip(&walked)
+            .map(|(&none, walked)| none && !walked.contains(file))
+            .collect();
+        let Some(index) = crate::graphql::printed_schema_server(&counts, &eligible, total) else {
+            if counts.iter().any(|count| *count > 0) {
+                debug!(
+                    file = %file.display(),
+                    total,
+                    placed = ?counts,
+                    "printed GraphQL schema not served: no one service that declares no schema defines enough of its root fields alone"
+                );
+            }
+            continue;
+        };
+        debug!(
+            file = %file.display(),
+            service = services[index].service_name.as_deref().unwrap_or("(root)"),
+            placed = counts[index],
+            total,
+            "printed GraphQL schema served"
+        );
+        let file_name = file.to_string_lossy().into_owned();
+        let printed = &mut services[index].printed_graphql;
+        printed.files.push(file_name.clone());
+        printed.served.append(&mut slot[index]);
+        // Another service whose walk reads the file (a frontend's codegen
+        // copy) does not serve it as well.
+        for (other, service) in services.iter_mut().enumerate() {
+            if other != index && walked[other].contains(file) {
+                service
+                    .printed_graphql
+                    .served_elsewhere
+                    .push(file_name.clone());
+            }
+        }
+    }
+    // What each finding service was asked, for the carry check: every
+    // candidate's root fields, less those of a schema it reads by its walk.
+    for (index, service) in services.iter_mut().enumerate() {
+        if !declares_none[index] {
+            continue;
+        }
+        let own: BTreeSet<String> = schemas
+            .iter()
+            .filter(|(file, _)| walked[index].contains(file))
+            .flat_map(|(_, schema)| keys(schema))
+            .collect();
+        service.printed_graphql.asked = candidates
+            .iter()
+            .flat_map(|(_, schema)| keys(schema))
+            .filter(|key| !own.contains(key))
+            .collect();
+    }
+}
+
+/// A printed schema the scan found (carrick#5307) states only the root
+/// fields the service's code defines: a field the print holds and the
+/// schema-keyed reader placed nowhere in the code is one the code no longer
+/// has, so it is not served. A declared schema is read whole, as before. A
+/// printed schema the service's walk reads and another service was found to
+/// serve states nothing here.
+fn drop_unplaced_printed_fields(
+    repo_path: &str,
+    service: &Config,
+    graphql: &mut crate::graphql::GraphqlExtraction,
+) {
+    let printed = &service.printed_graphql;
+    if printed.files.is_empty() && printed.served_elsewhere.is_empty() {
+        return;
+    }
+    let resolve = |files: &[String]| -> HashSet<PathBuf> {
+        crate::graphql::resolve_declared_schemas(Path::new(repo_path), files)
+            .files
+            .into_iter()
+            .collect()
+    };
+    let served = resolve(&printed.files);
+    let elsewhere = resolve(&printed.served_elsewhere);
+    graphql.producers.retain(|op| {
+        !elsewhere.contains(&op.file_path)
+            && (!served.contains(&op.file_path) || op.schema_keyed_place.is_some())
+    });
 }
 
 /// Records where the schema-keyed reader placed each producer
@@ -7371,8 +7630,10 @@ fn scan_protocol_extractions(
     // The printed schemas the service declares it serves (carrick#1099). What
     // they failed to declare is reported once the run's rows are built
     // (`graphql_schema_notices`); here only the files matter.
-    let declared =
-        crate::graphql::resolve_declared_schemas(Path::new(repo_path), &service.graphql_schemas);
+    let declared = crate::graphql::resolve_declared_schemas(
+        Path::new(repo_path),
+        &service.served_graphql_schemas(),
+    );
     let mut graphql = crate::graphql::scan_walk_roots(&scan_roots, &declared.files, files);
     // A schema file the service excludes serves nothing (carrick#1990),
     // unless the service also names it in `graphqlSchemas`.
@@ -7382,6 +7643,7 @@ fn scan_protocol_extractions(
     });
     let structural = schema_keyed_root_fields(repo_path, service, files, &graphql, service_modules);
     apply_schema_keyed_claims(&mut graphql, &structural);
+    drop_unplaced_printed_fields(repo_path, service, &mut graphql);
     merge_graphql_resolver_locations(&mut graphql, file_results);
     // The detected socket clients gate the pass's unknown-direction half; its
     // Socket.IO rules are independent of them (carrick#1281).
@@ -9866,7 +10128,7 @@ fn settle_graphql_documents(
     // frontend with a vendor copy has one), but it keeps an SDL-first server's
     // own fields when its resolver join was dropped; carrick#1213 replaces it
     // with a detected GraphQL-server signal.
-    let serves_schema = !service.graphql_schemas.is_empty()
+    let serves_schema = !service.served_graphql_schemas().is_empty()
         || !mount_graph.endpoints.is_empty()
         || graphql.producers.iter().any(|producer| {
             producer.resolver_file.is_some()
@@ -16011,8 +16273,11 @@ async fn analyze_current_repo(
     // later for the operation index; the duplicate parse is acceptable.
     let graphql_producer_hints = crate::graphql::GraphqlProducerHints::collect(
         &service_graphql_roots(repo_path, service),
-        &crate::graphql::resolve_declared_schemas(Path::new(repo_path), &service.graphql_schemas)
-            .files,
+        &crate::graphql::resolve_declared_schemas(
+            Path::new(repo_path),
+            &service.served_graphql_schemas(),
+        )
+        .files,
         &files,
     );
     // #268: the consumer mirror — document consumers with no deterministic
