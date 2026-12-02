@@ -30,6 +30,7 @@
 //! (`fields_reading`, the returns cap) wrap that work exactly as they did
 //! inside discovery.
 
+use super::decided_sites::written_key;
 use super::row_calls::Reach;
 use super::stop::Stop;
 use super::*;
@@ -1380,9 +1381,13 @@ fn collect_written<'f>(ir: &'f FnIr, out: &mut Vec<&'f FnIr>) {
 /// every value reader of it would need to refuse it, and a parameter that
 /// shares a line and name with a local would mark that local unplaceable.
 ///
-/// `function` is the definition the parameter belongs to; a function written
-/// inside a body, handed to a call or held in a local, has none, and neither
-/// does a detached function: the caller index keys definitions only. A
+/// `function` is the definition the parameter belongs to. A function written
+/// as an argument of a call in a definition's, the module's or a keyed
+/// detached body is read under its [`written_key`], the key the caller index
+/// lists the calls that run it under (carrick#3814 slice 1). Any other
+/// function written inside a body, deeper in or held in a local, has none,
+/// and neither does a detached function: the caller index keys definitions
+/// and those written keys only. A
 /// function the module-level code writes outside any call keeps where it
 /// starts (`owner_start`), and [`FileIr::place_definitions`] keys it by the
 /// definition starting there, as the caller index does (carrick#2793). `written`
@@ -1396,32 +1401,48 @@ pub(super) fn param_bindings(
     bindings: &HashMap<(u32, String), ModuleBinding>,
     writes: &PlacedWrites,
 ) -> HashMap<(u32, String), ParamAt> {
-    type Found<'f> = Vec<(&'f ParamName, Option<&'f str>, Option<u32>)>;
+    type Found<'f> = Vec<(&'f ParamName, Option<String>, Option<u32>)>;
+    /// The [`written_key`] of the function `body.nested[index]`, where
+    /// `body` is one the caller index walks first (a definition's, the
+    /// module's, or a detached one keyed as its own) and the function is
+    /// written as an argument of one of its calls (carrick#3814 slice 1).
+    fn written_in_call(body: &FnIr, index: usize, inner: &FnIr) -> Option<String> {
+        let site = inner.site.as_ref()?;
+        body.calls
+            .iter()
+            .chain(&body.optional_calls)
+            .any(|call| {
+                call.args
+                    .iter()
+                    .any(|arg| matches!(arg, Value::Callback(at) if *at == index))
+            })
+            .then(|| written_key(site.lo))
+    }
     fn visit<'f>(
         ir: &'f FnIr,
-        function: Option<&'f str>,
+        function: Option<String>,
         owner_start: Option<u32>,
+        first: bool,
         out: &mut Found<'f>,
     ) {
         out.extend(
             ir.param_names
                 .iter()
-                .map(|name| (name, function, owner_start)),
+                .map(|name| (name, function.clone(), owner_start)),
         );
-        for inner in ir
-            .nested
-            .iter()
-            .chain(&ir.detached)
-            .chain(&ir.param_functions)
-        {
-            visit(inner, None, None, out);
+        for (index, inner) in ir.nested.iter().enumerate() {
+            let written = first.then(|| written_in_call(ir, index, inner)).flatten();
+            visit(inner, written, None, false, out);
+        }
+        for inner in ir.detached.iter().chain(&ir.param_functions) {
+            visit(inner, None, None, false, out);
         }
     }
     let mut found: Found<'_> = Vec::new();
     let mut keys: Vec<&String> = functions.keys().collect();
     keys.sort();
     for key in keys {
-        visit(&functions[key], Some(key.as_str()), None, &mut found);
+        visit(&functions[key], Some(key.clone()), None, true, &mut found);
     }
     // A function the module-level code writes outside any call keeps where
     // it starts, the caller index's key for it (carrick#2793): what a
@@ -1432,18 +1453,19 @@ pub(super) fn param_bindings(
             .iter()
             .map(|name| (name, None, None)),
     );
-    for inner in &module_level.nested {
-        visit(inner, None, None, &mut found);
+    for (index, inner) in module_level.nested.iter().enumerate() {
+        let written = written_in_call(module_level, index, inner);
+        visit(inner, written, None, false, &mut found);
     }
     for inner in &module_level.detached {
         let start = inner.site.as_ref().map(|site| site.lo);
-        visit(inner, None, start, &mut found);
+        visit(inner, None, start, start.is_some(), &mut found);
     }
     for inner in &module_level.param_functions {
-        visit(inner, None, None, &mut found);
+        visit(inner, None, None, false, &mut found);
     }
     for ir in constructor_defaults {
-        visit(ir, None, None, &mut found);
+        visit(ir, None, None, false, &mut found);
     }
     let mut shared: HashMap<(u32, &str), usize> = HashMap::new();
     for (name, _, _) in &found {
@@ -1452,18 +1474,19 @@ pub(super) fn param_bindings(
     let mut out: HashMap<(u32, String), ParamAt> = HashMap::new();
     for (name, function, owner_start) in found {
         let at = (name.line, name.key.0.clone());
-        let own = function.is_some_and(|function| {
+        let own = function.as_deref().is_some_and(|function| {
             bindings.get(&at).is_some_and(|binding| {
                 binding.declared.function() == Some(function)
                     && !binding.unplaceable
-                    && functions[function]
-                        .local_bindings
-                        .iter()
-                        .any(|local| local.key == name.key && local.line == name.line)
+                    && functions.get(function).is_some_and(|ir| {
+                        ir.local_bindings
+                            .iter()
+                            .any(|local| local.key == name.key && local.line == name.line)
+                    })
             })
         });
         let param = ParamAt {
-            function: function.map(str::to_string),
+            function,
             index: name.index,
             keys: name.keys.clone(),
             written: !matches!(writes.of(&name.key), Some([])),
@@ -2288,9 +2311,11 @@ pub(super) struct ParamName {
 pub(super) struct ParamAt {
     /// The definition the parameter belongs to, by its key in
     /// [`FileIr::functions`], or the definition a detached module-level
-    /// function is keyed as ([`Self::owner_start`]); `None` for a function
-    /// written inside a body (a callback, or a lambda held in a local),
-    /// which no caller index keys.
+    /// function is keyed as ([`Self::owner_start`]), or the [`written_key`]
+    /// of a function written as an argument of a call in a body the caller
+    /// index walks first (carrick#3814 slice 1); `None` for any other
+    /// function written inside a body (a callback deeper in, or a lambda held
+    /// in a local), which no caller index keys.
     pub(super) function: Option<String>,
     pub(super) index: usize,
     pub(super) keys: Vec<String>,

@@ -18,6 +18,7 @@
 use super::flow::WayFrom;
 use super::*;
 use crate::request_summary::alternatives::{Verdict, WayGuard};
+use crate::request_summary::decided_sites::is_written_key;
 
 /// One text a name may be, read by [`Resolver::text_values`] (carrick#3504
 /// S2). Never collapsed: the consumer applies its own policy.
@@ -1829,6 +1830,18 @@ impl<'a> Resolver<'a> {
         let file = at.0;
         let keys: Vec<String> = param.keys.iter().chain(more).cloned().collect();
         let callers = self.callers().callers_of(file, function).to_vec();
+        // A function written in place at a call of a runner is run by the
+        // runner's own calls of its parameter (carrick#3814 slice 1): with
+        // none, its parameter is a callback's, as before; with some, the
+        // runner's parameters hold what the call that handed it passes, and
+        // no other caller of the runner's.
+        let written = is_written_key(function);
+        if written && callers.is_empty() {
+            return hole(CallbackParameter);
+        }
+        let host = written
+            .then(|| self.callers().host_of(file, function))
+            .flatten();
         let mut out: Vec<TextValue> = Vec::new();
         if callers.is_empty() {
             out.push(TextValue::hole(NameNeverBound));
@@ -1872,7 +1885,20 @@ impl<'a> Resolver<'a> {
                     }
                 }
             };
-            for value in values {
+            // The run call's own runner read through its callers: only the
+            // call that handed this function fills it.
+            let runner = (caller.file, caller.key);
+            let handed_here = |value: &TextValue| match (value.callers().first(), &host) {
+                (Some(first), Some(host))
+                    if first.fills.0 == runner.0 && Some(first.fills.1.as_str()) == runner.1 =>
+                {
+                    first.file == host.file
+                        && first.lo == host.call.site.lo
+                        && first.hi == host.call.site.hi
+                }
+                _ => true,
+            };
+            for value in values.into_iter().filter(handed_here) {
                 let value = value.read_at(&call, read);
                 if !out.contains(&value) {
                     out.push(value);
@@ -3388,5 +3414,37 @@ mod tests {
                 "{callee}: {got:?}"
             );
         }
+    }
+
+    /// carrick#3814 slice 1: a callback written at a call of an in-repo
+    /// runner reads its own parameter at the call that runs it (`fn(path)`),
+    /// and the runner's parameter there only at the call that handed this
+    /// callback: each callback states its own host's path, never the other
+    /// host's.
+    #[test]
+    fn a_callback_parameter_reads_the_argument_of_the_call_that_runs_it() {
+        const SRC: &str = "export function sinkA(x: string) {}\n\
+             export function sinkB(x: string) {}\n\
+             function run(fn: (p: string) => unknown, path: string) { return fn(path); }\n\
+             export function f() { return run((p) => sinkA(p), '/r/a'); }\n\
+             export function g() { return run((p) => sinkB(p + '/b'), '/r/c'); }\n";
+        let Some(on) = walked(
+            "resolve-text",
+            "services/web",
+            "web",
+            &[("src/runs.ts", SRC)],
+            true,
+        ) else {
+            return;
+        };
+        let resolver = Resolver::new(&on.inputs, &[]);
+        assert_eq!(
+            through_callers_in(&resolver, &on, "src/runs.ts", "sinkA"),
+            rows(&[("/r/a", &["fn(_)", "run(_)"])])
+        );
+        assert_eq!(
+            through_callers_in(&resolver, &on, "src/runs.ts", "sinkB"),
+            rows(&[("/r/c/b", &["fn(_)", "run(_)"])])
+        );
     }
 }

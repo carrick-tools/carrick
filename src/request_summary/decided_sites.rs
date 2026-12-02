@@ -86,6 +86,21 @@ pub(super) const VALUE_HOP: &str = "<value>";
 /// call, which the callee runs ([`super::discovery`]).
 pub(super) const CALLBACK_HOP: &str = "<callback>";
 
+/// The key a function written in place as an argument of a call, in a
+/// definition's or the module's own body, is read under (carrick#3814
+/// slice 1): where it starts (`FnIr::site.lo`), which both the parameter
+/// table and the caller index read. Its callers are the calls of the
+/// runner's parameter that run it ([`Calls::host_of`] names the call that
+/// handed it). The `<` keeps it off every definition key and off the chain.
+pub(super) fn written_key(start: u32) -> String {
+    format!("<written:{start}>")
+}
+
+/// Whether `key` is a [`written_key`].
+pub(super) fn is_written_key(key: &str) -> bool {
+    key.starts_with("<written:")
+}
+
 /// The labelled call a discovery site reaches: the store key of the package
 /// (`lib:lib.dom.d.ts` for the language's own library), the export and member, the
 /// store role and op, and where the call is.
@@ -1371,6 +1386,34 @@ pub(super) struct HandedOn<'a> {
 /// key.
 type Target = Option<(PathBuf, String)>;
 
+/// A function written in place at a call of a runner, waiting for the
+/// runner's own calls to be placed ([`Calls::build`], carrick#3814 slice
+/// 1): its file and [`written_key`], the runner, and the runner's parameter
+/// it fills.
+type Pending<'a> = (&'a Path, String, (PathBuf, String), usize);
+
+/// Where the function `call.args[index]`'s callback `nested` sits: the
+/// argument the call writes it at (what its [`WrittenIn`] names) and the
+/// parameter of the function the call runs that receives it
+/// ([`CallIr::passed_arg`]). `None` where it is no argument of the call, a
+/// `bind` filled leading parameters, or no position receives it whole.
+///
+/// [`WrittenIn`]: super::guards::WrittenIn
+struct HandedInPlace {
+    arg: usize,
+    param: usize,
+}
+
+fn handed_in_place(call: &CallIr, nested: usize) -> Option<HandedInPlace> {
+    let is_it = |value: Option<&Value>| matches!(value, Some(Value::Callback(at)) if *at == nested);
+    if !call.bound.is_empty() {
+        return None;
+    }
+    let arg = (0..call.args.len()).find(|&arg| is_it(call.args.get(arg)))?;
+    let param = (0..call.args.len()).find(|&param| is_it(call.passed_arg(param)))?;
+    Some(HandedInPlace { arg, param })
+}
+
 /// Every call of the service, by file and span, by the function whose body
 /// holds it, and by the function of the service the call graph resolves it
 /// to.
@@ -1394,6 +1437,15 @@ pub(super) struct Calls<'a> {
     /// The definition of a sibling a call of this service reaches, by the
     /// call's file and span (carrick#2618).
     cross: HashMap<(&'a Path, u32, u32), (PathBuf, String)>,
+    /// The [`written_key`] of each function written as an argument of a
+    /// call of a function of the service, in a body read first (carrick
+    /// #3814 slice 1), by the call's file and span and the argument it
+    /// sits at: what a call written in that function reads as
+    /// [`Self::written_key_of`].
+    written: HashMap<(&'a Path, u32, u32, usize), String>,
+    /// The call that handed each such function, by its file and written
+    /// key ([`Self::host_of`]).
+    hosts: HashMap<(PathBuf, String), Placed<'a>>,
 }
 
 impl<'a> Calls<'a> {
@@ -1502,6 +1554,7 @@ impl<'a> Calls<'a> {
                         .flatten()
                 })
         }
+        #[allow(clippy::too_many_arguments)]
         fn walk<'a>(
             in_file: &InFile<'_, 'a>,
             key: Option<&'a str>,
@@ -1510,6 +1563,7 @@ impl<'a> Calls<'a> {
             host: Option<&'a CallIr>,
             in_constructor: bool,
             out: &mut Calls<'a>,
+            pending: &mut Vec<Pending<'a>>,
         ) {
             let (at, file) = (in_file.source, in_file.file);
             let written_in = if depth == 0 {
@@ -1580,6 +1634,29 @@ impl<'a> Calls<'a> {
                         .iter()
                         .any(|arg| matches!(arg, Value::Callback(at) if *at == index))
                 });
+                if depth == 0
+                    && let (Some(call), Some(site)) = (host, inner.site.as_ref())
+                    && let Some(handed) = handed_in_place(call, index)
+                    && ir.calls.iter().any(|plain| std::ptr::eq(plain, call))
+                    && let Some(target) = target_of(at, file, call, in_constructor)
+                {
+                    let written_key = written_key(site.lo);
+                    out.written.insert(
+                        (file, call.site.span_start, call.site.span_end, handed.arg),
+                        written_key.clone(),
+                    );
+                    let host = Placed {
+                        file,
+                        key,
+                        depth,
+                        call,
+                        host: None,
+                        written_in: None,
+                    };
+                    out.hosts
+                        .insert((file.to_path_buf(), written_key.clone()), host);
+                    pending.push((file, written_key, target, handed.param));
+                }
                 walk(
                     in_file,
                     key,
@@ -1588,6 +1665,7 @@ impl<'a> Calls<'a> {
                     host,
                     in_constructor,
                     out,
+                    pending,
                 );
             }
             for inner in &ir.detached {
@@ -1604,7 +1682,7 @@ impl<'a> Calls<'a> {
                     .flatten()
                     .and_then(|site| in_file.by_start.get(&site.lo).copied());
                 match own {
-                    Some(own) => walk(in_file, Some(own), 0, inner, None, false, out),
+                    Some(own) => walk(in_file, Some(own), 0, inner, None, false, out, pending),
                     None => walk(
                         in_file,
                         key,
@@ -1613,6 +1691,7 @@ impl<'a> Calls<'a> {
                         None,
                         in_constructor,
                         out,
+                        pending,
                     ),
                 }
             }
@@ -1626,7 +1705,10 @@ impl<'a> Calls<'a> {
             callers: HashMap::new(),
             handed_on: HashMap::new(),
             cross: HashMap::new(),
+            written: HashMap::new(),
+            hosts: HashMap::new(),
         };
+        let mut pending: Vec<Pending<'a>> = Vec::new();
         for (position, source) in std::iter::once(inputs)
             .chain(siblings.iter().copied())
             .enumerate()
@@ -1657,6 +1739,7 @@ impl<'a> Calls<'a> {
                         None,
                         file.functions[key].constructor,
                         &mut calls,
+                        &mut pending,
                     );
                 }
                 walk(
@@ -1667,7 +1750,29 @@ impl<'a> Calls<'a> {
                     None,
                     false,
                     &mut calls,
+                    &mut pending,
                 );
+            }
+        }
+        // A function written in place at a call of a runner is run by each
+        // call of the runner's parameter it sits at, in the runner's own
+        // body: those calls are its callers (carrick#3814 slice 1). The
+        // runner may be in a file read later.
+        for (file, key, (runner_file, runner), param) in pending {
+            let runs: Vec<Placed<'a>> = calls
+                .by_owner
+                .get(&(runner_file.as_path(), runner.as_str()))
+                .into_iter()
+                .flatten()
+                .filter(|run| run.depth == 0 && run.call.invokes_param == Some(param))
+                .copied()
+                .collect();
+            if !runs.is_empty() {
+                calls
+                    .callers
+                    .entry((file.to_path_buf(), key))
+                    .or_default()
+                    .extend(runs);
             }
         }
         calls
@@ -1731,6 +1836,36 @@ impl<'a> Calls<'a> {
         self.callers
             .get(&(file.to_path_buf(), key.to_string()))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// The [`written_key`] of the function `placed` is written in, where
+    /// that is a function written in place as an argument of a call of a
+    /// function of the service, one function into its body (carrick#3814
+    /// slice 1): what [`Self::callers_of`] lists the runner's calls of it
+    /// under.
+    pub(super) fn written_key_of(&self, placed: &Placed<'a>) -> Option<String> {
+        let written = placed
+            .written_in
+            .filter(|written| written.path.is_empty())?;
+        if placed.depth != 1 {
+            return None;
+        }
+        self.written
+            .get(&(
+                placed.file,
+                written.site.span_start,
+                written.site.span_end,
+                written.arg,
+            ))
+            .cloned()
+    }
+
+    /// The call that handed the function written in place keyed `key` in
+    /// `file` ([`Self::written_key_of`]): the call it is an argument of.
+    pub(super) fn host_of(&self, file: &Path, key: &str) -> Option<Placed<'a>> {
+        self.hosts
+            .get(&(file.to_path_buf(), key.to_string()))
+            .copied()
     }
 
     /// The caller [`Self::callers_of`] lists for the call the resolver read
@@ -3936,6 +4071,12 @@ impl<'a> Walk<'a, '_> {
             return;
         }
         let Some(own) = to_definition(pieces, placed.depth) else {
+            if let Some(written) = self.calls.written_key_of(&placed)
+                && !pieces.iter().any(|piece| matches!(piece, Piece::Outer(..)))
+            {
+                self.through_runs(down, level, values, pieces, end, path, &written);
+                return;
+            }
             let why = self.callback_stop(&placed);
             self.open_lead(&placed, end, why);
             return;
@@ -3997,6 +4138,137 @@ impl<'a> Walk<'a, '_> {
             }
         }
         path.pop();
+    }
+
+    /// [`Self::up_pieces_from`] for a call `down[0]` written in a function
+    /// written in place at a call of a runner, keyed `written` (carrick#3814
+    /// slice 1): each call that runs it in the runner (R, its callers) fills
+    /// its parameter. The site is R where the values read through R decide
+    /// the name there, else the call that handed the function (H, its host)
+    /// where they decide it there, else the walk goes on above H. No other
+    /// caller of the runner fills it. Whatever the read cannot place stays
+    /// the function's lead, as before; it never falls back to today's walk.
+    #[allow(clippy::too_many_arguments)]
+    fn through_runs(
+        &mut self,
+        down: &[Placed<'a>],
+        level: usize,
+        values: &[&PiecedText],
+        pieces: &[Piece],
+        end: &LabelledEnd,
+        path: &mut Vec<(PathBuf, String)>,
+        written: &str,
+    ) {
+        let placed = down[0];
+        let runs = self.calls.callers_of(placed.file, written).to_vec();
+        let host = self.calls.host_of(placed.file, written);
+        // Every value is read through one of those calls: a value the walk's
+        // index places at no run call is no site's.
+        let placed_all = values.iter().all(|value| {
+            value
+                .callers
+                .get(level)
+                .is_some_and(|at| runs.iter().any(|run| at_call(at, run)))
+        });
+        let here = (placed.file.to_path_buf(), written.to_string());
+        let Some(host) = host.filter(|_| !runs.is_empty() && placed_all) else {
+            let why = self.callback_stop(&placed);
+            self.open_lead(&placed, end, why);
+            return;
+        };
+        if path.contains(&here) {
+            self.stopped(&placed, end, Stop::Recursion);
+            return;
+        }
+        path.push(here);
+        for run in runs {
+            if !self.through_run(down, level, values, pieces, end, path, run, host) {
+                let why = self.callback_stop(&placed);
+                self.open_lead(&placed, end, why);
+            }
+        }
+        path.pop();
+    }
+
+    /// One run call `run` of [`Self::through_runs`], with the function's
+    /// host `host`: false where the values read through `run` give no one
+    /// name at `run`, or (where `run` does not decide it) at `host`.
+    #[allow(clippy::too_many_arguments)]
+    fn through_run(
+        &mut self,
+        down: &[Placed<'a>],
+        level: usize,
+        values: &[&PiecedText],
+        pieces: &[Piece],
+        end: &LabelledEnd,
+        path: &mut Vec<(PathBuf, String)>,
+        run: Placed<'a>,
+        host: Placed<'a>,
+    ) -> bool {
+        let through: Vec<&PiecedText> = values
+            .iter()
+            .copied()
+            .filter(|value| value.callers.get(level).is_some_and(|at| at_call(at, &run)))
+            .collect();
+        let Some(at_run) = self.one_render(&through, level + 1) else {
+            return false;
+        };
+        let mut longer = vec![run];
+        longer.extend_from_slice(down);
+        if self.calls.is_own(run.file) && self.settles(&run, &at_run, end) {
+            let args = parameter_positions(pieces);
+            self.site_filled(&longer, end, pieces, at_run, args);
+            return true;
+        }
+        let through_host: Vec<&PiecedText> = through
+            .iter()
+            .copied()
+            .filter(|value| {
+                value
+                    .callers
+                    .get(level + 1)
+                    .is_some_and(|at| at_call(at, &host))
+            })
+            .collect();
+        let Some(at_host) = self.one_render(&through_host, level + 2) else {
+            return false;
+        };
+        longer.insert(0, host);
+        if self.calls.is_own(host.file) && self.settles(&host, &at_host, end) {
+            let args = parameter_positions(&at_run);
+            self.site_filled(&longer, end, &at_run, at_host, args);
+        } else {
+            self.up_pieces(&longer, level + 2, &through_host, end, path);
+        }
+        true
+    }
+
+    /// The one name `values` render as at `level`, where none holds a
+    /// parameter no hop accounts for there ([`unaccounted`]) or was read
+    /// through a construction at that call; `None` for none or several.
+    fn one_render(&self, values: &[&PiecedText], level: usize) -> Option<Vec<Piece>> {
+        let mut renders: Vec<Vec<Piece>> = Vec::new();
+        for value in values {
+            let held = value
+                .parts
+                .iter()
+                .any(|part| unaccounted(&self.pieces, part, level).is_some())
+                || value
+                    .callers
+                    .get(level)
+                    .is_some_and(|at| self.calls.is_constructor(&at.fills.0, &at.fills.1));
+            if held {
+                return None;
+            }
+            let render = rendered(&self.pieces, value, level);
+            if !renders.contains(&render) {
+                renders.push(render);
+            }
+        }
+        match renders.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        }
     }
 
     /// The site of the labelled call `chain` ends at (`chain` runs from
@@ -9999,6 +10271,101 @@ pub(crate) mod tests {
                 .filter(|entry| entry.starts_with("site "))
                 .collect();
             assert_eq!(sites, want.to_vec(), "{file}");
+        }
+    }
+
+    /// carrick#3814 slice 1: a callback written at a call of an in-repo
+    /// runner that runs it through its parameter (`fn(path)`) is named at
+    /// that run call when the run call states the name, else at the call
+    /// that handed it, with only that call's own path. Each run call is a
+    /// site of its own. HTTP and a broker alike.
+    #[test]
+    fn a_callback_an_own_runner_runs_is_named_at_the_run_or_the_handing_call() {
+        let files = [
+            (
+                "src/w-lit.ts",
+                "import { send } from '@fixture/send';\n\
+                 function run(fn: (p: string) => unknown) {\n\
+                   return fn('/w/lit');\n\
+                 }\n\
+                 export function f() {\n\
+                   return run((p) =>\n\
+                     send(p));\n\
+                 }\n",
+            ),
+            (
+                "src/w-two.ts",
+                "import { send } from '@fixture/send';\n\
+                 function run(fn: (p: string) => unknown, path: string) {\n\
+                   return fn(path);\n\
+                 }\n\
+                 export function f() {\n\
+                   return run((p) =>\n\
+                     send(p), '/w/a');\n\
+                 }\n\
+                 export function g() {\n\
+                   return run((p) =>\n\
+                     send(p + '/b'), '/w/c');\n\
+                 }\n",
+            ),
+            (
+                "src/w-twice.ts",
+                "import { send } from '@fixture/send';\n\
+                 function run(fn: (p: string) => unknown) {\n\
+                   fn('/w/t1');\n\
+                   return fn('/w/t2');\n\
+                 }\n\
+                 export function f() {\n\
+                   return run((p) =>\n\
+                     send(p));\n\
+                 }\n",
+            ),
+            (
+                "src/w-pub.ts",
+                "import { publish } from '@fixture/pub';\n\
+                 function run(fn: (t: string) => unknown, topic: string) {\n\
+                   return fn(topic);\n\
+                 }\n\
+                 export function f() {\n\
+                   return run((t) =>\n\
+                     publish(t, {}), 'w.a');\n\
+                 }\n\
+                 export function g() {\n\
+                   return run((t) =>\n\
+                     publish(t + '.b', {}), 'w.c');\n\
+                 }\n",
+            ),
+            (
+                "src/w-called.ts",
+                "import { send } from '@fixture/send';\n\
+                 function run(fn: (p: string) => unknown, path: string) {\n\
+                   return fn(path);\n\
+                 }\n\
+                 function f(path: string) {\n\
+                   return run((p) =>\n\
+                     send(p), path);\n\
+                 }\n\
+                 export function top() { return f('/w/up'); }\n",
+            ),
+        ];
+        let decided = decided_with_rows(&files);
+        for (file, want) in [
+            ("src/w-lit.ts", vec!["site 3 Some(\"/w/lit\")"]),
+            (
+                "src/w-two.ts",
+                vec!["site 10 Some(\"/w/c/b\")", "site 6 Some(\"/w/a\")"],
+            ),
+            (
+                "src/w-twice.ts",
+                vec!["site 3 Some(\"/w/t1\")", "site 4 Some(\"/w/t2\")"],
+            ),
+            (
+                "src/w-pub.ts",
+                vec!["site 10 Some(\"w.c.b\")", "site 6 Some(\"w.a\")"],
+            ),
+            ("src/w-called.ts", vec!["site 9 Some(\"/w/up\")"]),
+        ] {
+            assert_eq!(in_file(&decided, file), want, "{file}");
         }
     }
 

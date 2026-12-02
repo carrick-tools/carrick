@@ -452,7 +452,7 @@
  "t-callback": {
   "feature": "function passed as an argument (callback)",
   "source": "ES5",
-  "status": "lead"
+  "status": "covered"
  },
  "t-class-expr": {
   "feature": "class expression",

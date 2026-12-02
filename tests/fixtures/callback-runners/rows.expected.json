@@ -125,6 +125,44 @@
         7,
         "/p/cl"
       ]
+    ],
+    "src/cb-inline.ts": [
+      [
+        3,
+        "/p/cb-inline"
+      ]
+    ],
+    "src/cb-runparam.ts": [
+      [
+        6,
+        "/p/cb-runparam"
+      ]
+    ],
+    "src/cb-two-callers.ts": [
+      [
+        6,
+        "/p/c2-a"
+      ],
+      [
+        10,
+        "/p/c2-c/b"
+      ]
+    ],
+    "src/cb-twice.ts": [
+      [
+        3,
+        "/p/tw-1"
+      ],
+      [
+        4,
+        "/p/tw-2"
+      ]
+    ],
+    "src/cb-socket.ts": [
+      [
+        4,
+        "cbs.lit"
+      ]
     ]
   },
   "leads": {
@@ -187,6 +225,13 @@
         7,
         "path",
         "callback_parameter"
+      ]
+    ],
+    "src/cb-topic.ts": [
+      [
+        3,
+        "kind",
+        "unanswered"
       ]
     ]
   },
