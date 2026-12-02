@@ -83,6 +83,8 @@ export type HeldLine = {
   /** The contract row's own file, repo-relative, and its line: where the route is, never the send. */
   row_file: string;
   row_line: number | null;
+  /** Set only when `row_line` moved off the index's line (carrick#5292): the index's line, which the stored rows sit at. */
+  row_index_line?: number;
   /** The row's file, absolute: what decides whether the row is in the edited file. */
   row_path: string;
   /** The group's places (the consumers that read the type) and the type they expect. */

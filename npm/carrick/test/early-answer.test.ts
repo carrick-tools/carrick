@@ -1160,3 +1160,10 @@ test("carrick#5284: a request line reads in the caller's voice and is its own it
   const moved = earlyResult({ file, root }, [line(other, { direction: "request", message: missing }), line(other)]);
   assert.deepEqual(moved.recheck?.moved?.map((m) => m.direction), ["request", undefined]);
 });
+
+test("2a-moved (carrick#5292): a route that moved since the index prints at its current line, the rest of the line unchanged", async (t) => {
+  const ws = await workspace(t);
+  await liveDaemon(t, ws, () => [broken(ws, { row_line: 3, row_index_line: 2 })]);
+  const first = context((await edit(ws, "e2am", part2(ws, []))).stdout);
+  assert.ok(first.includes(`- api/src/tasks.ts:3:1 route GET /tasks type_mismatch: ${DETAIL}`), first);
+});

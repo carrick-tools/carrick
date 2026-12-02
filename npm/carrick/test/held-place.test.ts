@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import ts from "typescript";
 import { hunksOf } from "../src/facts/diff.ts";
-import { arm, attribute, checkWire, mapValue, overlay, regionOfEdit, regionsBetween } from "../src/held/place.ts";
+import { arm, attribute, checkWire, lineAfter, mapValue, overlay, regionOfEdit, regionsBetween } from "../src/held/place.ts";
 import type { Diag, Region, Value } from "../src/held/place.ts";
 
 const dir = new URL("./fixtures/held/", import.meta.url);
@@ -408,4 +408,17 @@ test("carrick#4721: a byPosition check has a callback, and its own diagnostic is
   const got = attribute(ov, [elsewhere]);
   assert.equal(got.lines.size, 0);
   assert.deepEqual(got.outside, [elsewhere]);
+});
+
+// carrick#5292: a line moves by arithmetic through the regions before it, and stays where an edit reaches its start.
+test("lineAfter: lines added or removed above move a line; an edit below or inside it does not; one at its start keeps it", () => {
+  const old = "a\nb\nroute(x)\nc\n";
+  assert.equal(lineAfter(old, "new\na\nb\nroute(x)\nc\n", 3), 4, "added at the top");
+  assert.equal(lineAfter(old, "a\nb\nnew\nroute(x)\nc\n", 3), 4, "added right above");
+  assert.equal(lineAfter(old, "b\nroute(x)\nc\n", 3), 2, "removed above");
+  assert.equal(lineAfter(old, "a\nb\nroute(x)\nc\nd\n", 3), 3, "added below");
+  assert.equal(lineAfter(old, "a\nb\nroute(y)\nc\n", 3), 3, "edited inside the line");
+  assert.equal(lineAfter(old, "a\nb\nvoid 0; route(x)\nc\n", 3), 3, "the start of the line is edited: kept, never guessed");
+  assert.equal(lineAfter(old, "a\nb\nroute(x)\nc\n", 9), 9, "a line past the end stays");
+  assert.equal(lineAfter("﻿a\nroute\n", "﻿x\na\nroute\n", 2), 3, "a BOM does not shift the offsets");
 });

@@ -556,3 +556,25 @@ test("with the hooks installed the server asks the engine nothing: the hook spea
   await client.settle(700);
   assert.deepEqual(daemon.requests, []);
 });
+
+// carrick#5292: the route moved one line since the index; the stored verdict (at the index's line) still gives way to the engine's row.
+test("an engine row on a moved route replaces the stored verdict at the index's line: one row, not two", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv({ ...ON, CARRICK_FAKE_FIXTURE: fixtureWith(workspace.root) });
+  const moved = { ...routeLine(workspace.file, workspace.root), row_line: 43, row_index_line: 42 };
+  const daemon = await standIn(t, workspace.root, env, [{ state: "ready", lines: [moved], ms: 90 }]);
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).length > 0, "the check's rows");
+  const stored = lastRows(client, workspace.file);
+  assert.ok(stored.some((r) => r.code === "type_mismatch" && r.range.start.line === 41), "the stored verdict is at the index's line");
+  save(client, workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).some((r) => r.code === "break"), "the engine's break");
+  const rows = lastRows(client, workspace.file);
+  assert.equal(rows.filter((r) => r.code === "break")[0]!.range.start.line, 42, "the engine's row is on the moved line");
+  assert.equal(rows.filter((r) => r.code === "type_mismatch" && r.range.start.line === 41).length, 0, "the stored row gave way");
+  assert.equal(rows.length, stored.length, "one row replaced one row");
+});

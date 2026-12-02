@@ -150,7 +150,12 @@ export function breakDiagnostics(lines: readonly HeldLine[], options: BreakOptio
         message: messageOf(item),
         // A request break says so (carrick#5284): it hides no stored reply row of its route (server.ts).
         // The route is named as the last-check list names it, so the list marks the entry this row breaks (carrick#5293).
-        data: { ...(item.direction === "request" ? { direction: "request" } : {}), route: listLabel(operationLabel(item), item.direction) },
+        // A route that moved since the index carries the line the stored rows sit at (carrick#5292), so the stored reply row still gives way.
+        data: {
+          ...(item.direction === "request" ? { direction: "request" } : {}),
+          route: listLabel(operationLabel(item), item.direction),
+          ...(own[0]?.row_index_line === undefined ? {} : { indexLine: own[0].row_index_line - 1 }),
+        },
       };
       // The line that caused the break, when the engine located one (carrick#5246): its own row, and a link from the route's.
       const links: NonNullable<Diagnostic["relatedInformation"]> = [];

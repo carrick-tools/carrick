@@ -37,6 +37,7 @@ import {
   speaks,
   checkWire,
   isTopOrBytes,
+  lineAfter,
   mapValue,
   overlay,
   plainOffset,
@@ -787,6 +788,19 @@ class HeldService implements ServiceEngine {
     }
   }
 
+  /**
+   * carrick#5292: the row's line in its file as it reads now, moved from the index's line by the regions between the index
+   * commit's text (the cache the gate filled) and the disk. Null (the index's line stands) when the row has no line, the
+   * cache is gone or stale, or the file cannot be read: no git call, never a search.
+   */
+  private rowLineNow(row: { file: string; line: number | null }): number | null {
+    if (row.line === null) return null;
+    const cached = this.indexText.get(row.file);
+    if (cached === undefined || cached.stamp !== this.stampSeen || cached.commit !== indexedCommit(this.commits, this.init.repo)) return null;
+    const text = readText(this.real(row.file));
+    return text === null ? null : lineAfter(cached.text, text, row.line);
+  }
+
   /** The positions of `rel` with an armed check and no place: what `replace` looks for. */
   private lostIn(rel: string): Pos[] {
     return (this.byFile.get(rel) ?? []).filter((pos) => !this.values.has(pos.id) && pos.row.groups.some((_, g) => this.armed.has(checkKey(pos.row, g, pos.at))));
@@ -959,6 +973,7 @@ class HeldService implements ServiceEngine {
         const entry = view.entries[check.n]!;
         const g = entry.groups[check.group]!;
         const row = entry.pos.row;
+        const moved = this.rowLineNow(row);
         spokeKeys.add(checkKey(row, g, entry.pos.at));
         const key = `${heldKey(row, g)}\0${g}`;
         if (said.has(key)) continue;
@@ -978,7 +993,8 @@ class HeldService implements ServiceEngine {
           message: first.message,
           symbol: row.groups[g]!.symbol,
           row_file: row.file,
-          row_line: row.line,
+          row_line: moved ?? row.line,
+          ...(moved !== null && row.line !== null && moved !== row.line ? { row_index_line: row.line } : {}),
           row_path: path.join(this.init.repo_path, row.file),
           places: row.groups[g]!.places.map((p) => ({ service: p.service, file: p.file, line: p.line })),
           expected: statedType(row, g),

@@ -256,6 +256,31 @@ export function isTopOrBytes(type: string): boolean {
 export const delta = (r: Region): number => r.newEnd - r.newStart - (r.oldEnd - r.oldStart);
 
 /**
+ * carrick#5292: the 1-based `line` of `oldText` as it reads in `newText`, by the arithmetic `mapValue` uses: the start of the
+ * line moves by the regions that end before it. A region that reaches the start of the line (it replaces the start, or joins
+ * text to it) leaves `line` as it is: the line was edited, and no search guesses where it went. A line past the end stays.
+ */
+export function lineAfter(oldText: string, newText: string, line: number): number {
+  const a = stripBom(oldText);
+  const b = stripBom(newText);
+  const starts = lineStarts(a);
+  const at = starts[line - 1];
+  if (at === undefined) return line;
+  const regions = regionsBetween(a, b);
+  let shift = 0;
+  for (const r of regions) {
+    // A region that ends at the line's start has taken whole lines above it, unless its new text runs on into the line.
+    const whole = r.newEnd === r.newStart || b[r.newEnd - 1] === "\n";
+    if (r.oldEnd < at || (r.oldEnd === at && whole)) shift += delta(r);
+    else if (r.oldStart <= at) return line;
+  }
+  const to = at + shift;
+  let n = 1;
+  for (let i = b.indexOf("\n"); i >= 0 && i < to; i = b.indexOf("\n", i + 1)) n += 1;
+  return n;
+}
+
+/**
  * V5, the two arithmetic cases. A region meets the value when it touches
  * `[start, end]`. None does: the value shifts by the regions before it. Every
  * one that does lies strictly inside: the value keeps its bounds and grows or
