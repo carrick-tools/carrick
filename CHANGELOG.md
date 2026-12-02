@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.196](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.195...carrick-v0.3.196) (2026-12-02)
+
+
+### Bug Fixes
+
+* **change_scope:** an uploading run writes every carried service at HEAD ([#5338](https://github.com/carrick-tools/carrick/issues/5338)) ([5b2c745](https://github.com/carrick-tools/carrick/commit/5b2c7452a49cd4c6842b4b47ba5c4f36f8f28399))
+
 ## [0.3.195](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.194...carrick-v0.3.195) (2026-12-02)
 
 
