@@ -3156,6 +3156,55 @@ pub(super) fn written_in(factory: &FnIr, function: &FnIr) -> bool {
         .any(|inner| std::ptr::eq(inner, function))
 }
 
+/// Follows a value to the in-repo definition it is, and nothing else
+/// (carrick#5288): [`Resolver::hands`] compares that definition with the
+/// function a value hop runs.
+struct Which;
+
+impl<'a> Follow<'a> for Which {
+    type Reached = Option<(PathBuf, String)>;
+
+    fn export(
+        &mut self,
+        _file: &'a Path,
+        _lo: u32,
+        _hi: u32,
+        _kind: Kind,
+        _invoke: Invoke<'a>,
+    ) -> Option<Self::Reached> {
+        // No label here: the row is read as the definition it names.
+        None
+    }
+
+    fn definition(&mut self, target: PathBuf, key: String, _invoke: Invoke<'a>) -> Self::Reached {
+        Some((target, key))
+    }
+
+    fn written(
+        &mut self,
+        _file: &'a Path,
+        _function: &'a FnIr,
+        _invoke: Invoke<'a>,
+        _maker: Option<Maker<'a>>,
+    ) -> Self::Reached {
+        None
+    }
+}
+
+/// What a call of a runner hands the runner's parameter a value hop runs
+/// (carrick#5288).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Handing {
+    /// The function itself.
+    Hands,
+    /// A parameter of the body the call is written in: position and keys.
+    PassesOn(usize, Vec<String>),
+    /// A different function, or a callback.
+    Other,
+    /// Nothing the resolver reads.
+    Unread,
+}
+
 pub(super) fn defaults_of<'a>(callee: Option<(&'a Path, &'a FnIr)>) -> Option<Defaults<'a>> {
     callee.map(|(file, callee)| (file, callee.param_defaults.as_slice()))
 }
@@ -4149,6 +4198,89 @@ impl<'a> Resolver<'a> {
             }
         }
         self.settle(out)
+    }
+
+    /// The parameter, and the keys inside it, that the call `call` runs as
+    /// a function (carrick#5288): `fn(path)` runs parameter `fn`,
+    /// `deps.go(path)` runs the key `go` of parameter `deps`. `None` where
+    /// the callee is no parameter of the body it is written in, or holds
+    /// more than one thing.
+    pub(super) fn runs_param(
+        &self,
+        file: &'a Path,
+        call: &'a CallIr,
+    ) -> Option<(usize, Vec<String>)> {
+        if call.callee_values.is_empty() {
+            return call.invokes_param.map(|at| (at, Vec::new()));
+        }
+        let invoke = Invoke {
+            file,
+            call,
+            construction: false,
+            bound: 0,
+        };
+        let mut found: Option<(usize, Vec<String>)> = None;
+        for value in &call.callee_values {
+            for held in self.read_value(&mut Which, file, value, invoke, false) {
+                let Held::Param(0, at, keys) = held else {
+                    return None;
+                };
+                if found.as_ref().is_some_and(|f| *f != (at, keys.clone())) {
+                    return None;
+                }
+                found = Some((at, keys));
+            }
+        }
+        found
+    }
+
+    /// What the call `caller` of the runner `runner` hands its parameter
+    /// `at` (position and keys), measured against `function`, the function
+    /// a value hop runs through that parameter (carrick#5288). The value
+    /// reader's own read of the argument ([`Self::passed`]): a member read,
+    /// an object key and a parameter passed on are all read as the
+    /// discovery walk reads them.
+    pub(super) fn hands(
+        &self,
+        caller: Invoke<'a>,
+        runner: (&Path, &str),
+        at: (usize, &[String]),
+        function: (&Path, &str),
+    ) -> Handing {
+        let held = self.passed(
+            &mut Which,
+            Some(caller),
+            at.0,
+            at.1,
+            defaults_of(self.function(runner.0, runner.1)),
+            caller,
+        );
+        let mut reached = false;
+        for value in &held {
+            if let Held::Reached(Some((file, key))) = value
+                && file == function.0
+                && key == function.1
+            {
+                reached = true;
+            }
+        }
+        if reached {
+            return Handing::Hands;
+        }
+        if let Some((at, keys)) = held.iter().find_map(|value| match value {
+            Held::Param(0, at, keys) => Some((*at, keys.clone())),
+            _ => None,
+        }) {
+            return Handing::PassesOn(at, keys);
+        }
+        if !held.is_empty()
+            && held
+                .iter()
+                .all(|value| matches!(value, Held::Reached(_) | Held::Callback))
+        {
+            return Handing::Other;
+        }
+        Handing::Unread
     }
 
     /// The values the parameter `param` (how many functions out of the body

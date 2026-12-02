@@ -56,8 +56,8 @@ use swc_ecma_ast::*;
 use swc_ecma_visit::{Visit, VisitWith};
 
 use super::resolve::{
-    CallAt as ChainCall, Follow, Held, Hop, Invoke, Maker, PartValue, PiecedText, Resolver, SpanAt,
-    TextPart, TextValue,
+    CallAt as ChainCall, Follow, Handing, Held, Hop, Invoke, Maker, PartValue, PiecedText,
+    Resolver, SpanAt, TextPart, TextValue,
 };
 use super::row_calls::Reach;
 use super::stop::Stop;
@@ -2848,6 +2848,16 @@ pub(crate) fn relative(root: &Path, file: &Path) -> String {
         .join("/")
 }
 
+/// A function a value hop runs through a parameter of the runner it walks
+/// up from (carrick#5288): the body's parameter `arg` at `keys` holds
+/// `function`, so a caller that hands the parameter another function is not
+/// a caller of the request.
+struct HeldFunction {
+    function: (PathBuf, String),
+    arg: usize,
+    keys: Vec<String>,
+}
+
 struct Walk<'a, 'i> {
     calls: &'i Calls<'a>,
     inputs: &'i RequestSummaryInputs,
@@ -3348,7 +3358,7 @@ impl<'a> Walk<'a, '_> {
         if self.settles(last, &pieces, end) {
             self.site(&[*last], end, pieces, BTreeSet::new(), None);
         } else {
-            self.up(&[*last], &pieces, end, &mut Vec::new());
+            self.up(&[*last], &pieces, end, &mut Vec::new(), None);
         }
         self.scope_call = None;
     }
@@ -3601,12 +3611,13 @@ impl<'a> Walk<'a, '_> {
         pieces: &[Piece],
         end: &LabelledEnd,
         path: &mut Vec<(PathBuf, String)>,
+        holder: Option<&HeldFunction>,
     ) {
         let entered = self.template.is_none() && is_message_template(pieces, end);
         if entered {
             self.template = Some(down[0]);
         }
-        self.up_from(down, pieces, end, path);
+        self.up_from(down, pieces, end, path, holder);
         if entered {
             self.template = None;
         }
@@ -3649,6 +3660,7 @@ impl<'a> Walk<'a, '_> {
         pieces: &[Piece],
         end: &LabelledEnd,
         path: &mut Vec<(PathBuf, String)>,
+        holder: Option<&HeldFunction>,
     ) {
         let placed = down[0];
         let Some(own) = to_definition(pieces, placed.depth) else {
@@ -3676,6 +3688,33 @@ impl<'a> Walk<'a, '_> {
         }
         path.push(here);
         for caller in callers {
+            // A function a value hop runs through a runner's parameter is
+            // named only by the callers that hand it (carrick#5288).
+            let mut onward: Option<HeldFunction> = None;
+            if let Some(held) = holder {
+                let invoke = Invoke {
+                    file: caller.file,
+                    call: caller.call,
+                    construction: false,
+                    bound: 0,
+                };
+                match self.resolver.hands(
+                    invoke,
+                    (placed.file, key),
+                    (held.arg, &held.keys),
+                    (&held.function.0, &held.function.1),
+                ) {
+                    Handing::Other => continue,
+                    Handing::PassesOn(arg, keys) if caller.depth == 0 => {
+                        onward = Some(HeldFunction {
+                            function: held.function.clone(),
+                            arg,
+                            keys,
+                        });
+                    }
+                    Handing::Hands | Handing::Unread | Handing::PassesOn(..) => {}
+                }
+            }
             let value = self.fill(&own, caller.call, (placed.file, placed.key));
             let mut longer = vec![*caller];
             longer.extend_from_slice(down);
@@ -3685,7 +3724,7 @@ impl<'a> Walk<'a, '_> {
                 let args = parameter_positions(&own);
                 self.site_filled(&longer, end, &own, value, args);
             } else {
-                self.up(&longer, &value, end, path);
+                self.up(&longer, &value, end, path, onward.as_ref());
             }
         }
         path.pop();
@@ -3893,7 +3932,7 @@ impl<'a> Walk<'a, '_> {
                     .is_some_and(|at| self.calls.is_constructor(&at.fills.0, &at.fills.1))
         });
         if held {
-            self.up_from(down, pieces, end, path);
+            self.up_from(down, pieces, end, path, None);
             return;
         }
         let Some(own) = to_definition(pieces, placed.depth) else {
@@ -3954,7 +3993,7 @@ impl<'a> Walk<'a, '_> {
             } else if read.is_some() {
                 self.up_pieces(&longer, level + 1, &through, end, path);
             } else {
-                self.up(&longer, &value, end, path);
+                self.up(&longer, &value, end, path, None);
             }
         }
         path.pop();
@@ -5023,11 +5062,26 @@ fn decide(
                     })
                 })
                 .collect();
+            // The function the hop runs is handed through the runner's
+            // parameter: only the callers that hand it state the request
+            // (carrick#5288).
+            let holder = down
+                .get(1)
+                .filter(|inner| inner.depth == 0)
+                .and_then(|inner| {
+                    let key = inner.key?;
+                    let (arg, keys) = walk.resolver.runs_param(first.file, first.call)?;
+                    Some(HeldFunction {
+                        function: (inner.file.to_path_buf(), key.to_string()),
+                        arg,
+                        keys,
+                    })
+                });
             if walk.settles(&first, &value, end) {
                 walk.site_filled(&down, end, &at_end, value, positions);
             } else {
                 walked.push(format!("{}:{}", site.file, site.line));
-                walk.up(&down, &value, end, &mut Vec::new());
+                walk.up(&down, &value, end, &mut Vec::new(), holder.as_ref());
             }
             walk.value_hops.clear();
             continue;
@@ -5067,7 +5121,7 @@ fn decide(
                     walk.up_pieces(&[last], 0, &values, end, &mut Vec::new());
                 }
                 NameRead::Today(_) | NameRead::NamedAtCallers => {
-                    walk.up(&[last], &at_end, end, &mut Vec::new())
+                    walk.up(&[last], &at_end, end, &mut Vec::new(), None)
                 }
             }
             continue;
@@ -5160,7 +5214,7 @@ fn decide(
                     walk.up_pieces(&chain, level, &values, end, &mut Vec::new());
                 }
                 NameRead::Today(_) | NameRead::NamedAtCallers => {
-                    walk.up(&chain, &top, end, &mut Vec::new())
+                    walk.up(&chain, &top, end, &mut Vec::new(), None)
                 }
             }
             walk.template = None;
@@ -9863,6 +9917,89 @@ pub(crate) mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    /// carrick#5288: a function a runner runs through its parameter is named
+    /// only by the call of the runner that handed it, on an HTTP client and
+    /// a broker alike, handed by name, passed on through a wrapper, or held
+    /// in an object key. Another call of the runner hands another function
+    /// and states its own request.
+    #[test]
+    fn a_function_handed_to_a_runner_is_named_only_where_it_was_handed() {
+        const SEND: &str = "import { send } from '@fixture/send';\n\
+             function sendA(p: string) { return send(p); }\n\
+             function sendB(p: string) { return send(p + '/b'); }\n";
+        const PUB: &str = "import { publish } from '@fixture/pub';\n\
+             function pubA(t: string) { return publish(t, {}); }\n\
+             function pubB(t: string) { return publish(t + '.b', {}); }\n";
+        let run = |param: &str| {
+            format!(
+                "function run(fn: (p: string) => unknown, {param}: string) {{ return fn({param}); }}\n"
+            )
+        };
+        let files = [
+            (
+                "src/h-run-send.ts",
+                format!(
+                    "{SEND}{}export function f() {{ return run(sendA, '/h/a'); }}\n\
+                     export function g() {{ return run(sendB, '/h/c'); }}\n",
+                    run("path")
+                ),
+            ),
+            (
+                "src/h-run-pub.ts",
+                format!(
+                    "{PUB}{}export function f() {{ return run(pubA, 'h.a'); }}\n\
+                     export function g() {{ return run(pubB, 'h.c'); }}\n",
+                    run("topic")
+                ),
+            ),
+            (
+                "src/h-run-pass.ts",
+                format!(
+                    "{SEND}{}function outer(fn: (p: string) => unknown, p: string) {{ return run(fn, p); }}\n\
+                     export function f() {{ return outer(sendA, '/h/pa'); }}\n\
+                     export function g() {{ return outer(sendB, '/h/pc'); }}\n",
+                    run("path")
+                ),
+            ),
+            (
+                "src/h-run-object.ts",
+                format!(
+                    "{SEND}function run(deps: {{ go: (p: string) => unknown }}, path: string) {{ return deps.go(path); }}\n\
+                     export function f() {{ return run({{ go: sendA }}, '/h/oa'); }}\n\
+                     export function g() {{ return run({{ go: sendB }}, '/h/oc'); }}\n"
+                ),
+            ),
+        ];
+        let refs: Vec<(&str, &str)> = files.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        let decided = decided_with_rows(&refs);
+        for (file, want) in [
+            (
+                "src/h-run-send.ts",
+                ["site 5 Some(\"/h/a\")", "site 6 Some(\"/h/c/b\")"],
+            ),
+            (
+                "src/h-run-pub.ts",
+                ["site 5 Some(\"h.a\")", "site 6 Some(\"h.c.b\")"],
+            ),
+            (
+                "src/h-run-pass.ts",
+                ["site 6 Some(\"/h/pa\")", "site 7 Some(\"/h/pc/b\")"],
+            ),
+            (
+                "src/h-run-object.ts",
+                ["site 5 Some(\"/h/oa\")", "site 6 Some(\"/h/oc/b\")"],
+            ),
+        ] {
+            // A function handed by name keeps a lead at its own labelled
+            // call until carrick#3814 gives it its run calls as callers.
+            let sites: Vec<String> = in_file(&decided, file)
+                .into_iter()
+                .filter(|entry| entry.starts_with("site "))
+                .collect();
+            assert_eq!(sites, want.to_vec(), "{file}");
+        }
     }
 
     /// carrick#3504 B10-2b (M4): a key of an exported object a caller passes
