@@ -1719,10 +1719,12 @@ impl Resolved {
     /// Which statement holds a call site when two claim it: the source's
     /// [`ResolutionSource::precedence`], except that a request summary row
     /// for a literal origin ([`yields_to_every_row`]) ranks below every
-    /// other source. It fills only a site nothing else states.
+    /// source that states a target. It takes a site only from a statement
+    /// of the verb alone (precedence 0, such as an inline literal's verb),
+    /// which keeps whatever target the model writes there.
     fn rank(&self) -> i16 {
         match &self.row {
-            ResolvedRow::Call(call) if yields_to_every_row(call) => -1,
+            ResolvedRow::Call(call) if yields_to_every_row(call) => 1,
             _ => i16::from(self.source.precedence()),
         }
     }
@@ -9357,10 +9359,9 @@ impl FileOrchestrator {
         }
 
         for (start, rows) in summary_own_sites {
-            let rank = rows.first().map_or(i16::MIN, Resolved::rank);
             let vacant = by_span
                 .get(&start)
-                .is_none_or(|held| held.source.precedence() == 0 && rank > held.rank());
+                .is_none_or(|held| held.source.precedence() == 0);
             if !vacant {
                 continue;
             }

@@ -921,6 +921,17 @@ impl DecidedSite {
             _ => None,
         }
     }
+
+    /// Whether [`Self::name_text`] writes the name from a literal origin
+    /// before a path with a value in it (`https://host/api/${id}`,
+    /// carrick#5312): text that opens the name without a `/`, where not
+    /// every piece is text. A name written whole in text is not one.
+    pub fn names_a_literal_origin(&self) -> bool {
+        self.key.is_none()
+            && matches!(self.name.first(), Some(Piece::Lit(text)) if !text.starts_with('/'))
+            && !self.name.iter().all(|piece| matches!(piece, Piece::Lit(_)))
+            && self.name_text().is_some()
+    }
 }
 
 impl DecidedSite {

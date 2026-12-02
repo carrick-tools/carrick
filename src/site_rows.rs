@@ -270,11 +270,12 @@ pub struct SiteRows {
     /// The sites a scope check the trace's ask got no answer for could
     /// have decided ([`Decided::scopes_unanswered`], carrick#4155).
     pub scopes_unanswered: std::collections::BTreeSet<(String, u32, u32)>,
-    /// The places (file, line) of the request summaries' call rows written
-    /// from a literal origin (`https://host/api/${id}`, carrick#5312), read
-    /// before [`key_requests_canonically`] strips any host. Such a row
-    /// replaces no row at its line ([`fold_rows`], carrick#5318 review): it
-    /// fills only a line nothing else states.
+    /// The places (file, line) of the call rows whose name is written from a
+    /// literal origin before a path with a value in it
+    /// (`https://host/api/${id}`, [`DecidedSite::names_a_literal_origin`],
+    /// carrick#5312). Such a row replaces no row at its line ([`fold_rows`],
+    /// carrick#5318 review): it fills only a line nothing else states. A
+    /// name written whole in literal text is not one of them.
     pub literal_origin_rows: std::collections::BTreeSet<(String, u32)>,
 }
 
@@ -1101,12 +1102,6 @@ pub fn key_requests_canonically(
         if row.side == RowSide::Call
             && let OperationKey::Http { path, .. } = &mut row.key
         {
-            if row.source == ResolutionSource::RequestSummary
-                && (path.starts_with("https://") || path.starts_with("http://"))
-            {
-                rows.literal_origin_rows
-                    .insert((row.file.clone(), row.line));
-            }
             *path = normalizer.consumer_call_path(path, row.base.as_ref());
         }
     }
@@ -1415,6 +1410,10 @@ pub fn of(
                 (true, _) => ResolutionSource::LibraryClaim,
                 (false, _) => ResolutionSource::Model,
             };
+            if source == ResolutionSource::RequestSummary && site.names_a_literal_origin() {
+                out.literal_origin_rows
+                    .insert((site.file.clone(), site.line));
+            }
             out.rows.push(SiteRow {
                 file: site.file.clone(),
                 line: site.line,
