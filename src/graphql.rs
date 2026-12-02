@@ -13,8 +13,10 @@
 //! manifests (no document in source). A code-first schema (root fields built
 //! by calls, e.g. Pothos/TypeGraphQL/Nexus) states no SDL in source; its
 //! printed schema is read when the service names it in `graphqlSchemas`
-//! (carrick#1099, [`resolve_declared_schemas`]), and the scan report hints at
-//! that setting when a GraphQL-using server indexes no schema fields
+//! (carrick#1099, [`resolve_declared_schemas`]) or when the scan finds a
+//! committed schema file whose every root field the service's code defines
+//! (carrick#5307, `engine::find_printed_graphql_schemas`), and the scan report
+//! hints at that setting when a GraphQL-using server indexes no schema fields
 //! ([`service_notices`]).
 //!
 //! A document is a call only when the schema it is written against is served
@@ -606,7 +608,7 @@ fn is_graphql_file(path: &Path) -> bool {
 /// [`SchemaCatalogue::build`] reads the repository's other schema files
 /// through the same test-folder filter: a schema this walk leaves out must not
 /// come back as another API's.
-fn graphql_files_under(roots: &[WalkRoot]) -> Vec<PathBuf> {
+pub(crate) fn graphql_files_under(roots: &[WalkRoot]) -> Vec<PathBuf> {
     graphql_files_under_within(roots, crate::file_finder::untrusted_bound)
 }
 
@@ -1340,9 +1342,41 @@ fn files_on_disk(repo_root: &Path, keep: fn(&Path) -> bool) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Every schema file the repository holds, repository-relative: the files
+/// git tracks, or every schema file on disk when git cannot answer.
+///
+/// A schema under a test folder is no schema at all, as it is to every
+/// service's own walk (carrick#1626): a fixture copy of a served schema read
+/// as another API's would make every document against it unresolved.
+pub fn tracked_schema_files(repo_root: &Path) -> BTreeSet<PathBuf> {
+    let tracked: BTreeSet<PathBuf> = match crate::git_state::tracked_paths(
+        repo_root,
+        &["*.graphql", "*.gql"],
+    ) {
+        Ok(paths) => paths
+            .iter()
+            .map(|path| repo_relative(repo_root, Path::new(path)))
+            .collect(),
+        Err(reason) => {
+            debug!(
+                "GraphQL schema catalogue: git cannot list tracked files ({reason}); reading every schema file on disk"
+            );
+            graphql_files_on_disk(repo_root)
+                .iter()
+                .map(|path| repo_relative(repo_root, path))
+                .collect()
+        }
+    };
+    tracked
+        .into_iter()
+        .filter(|file| !crate::file_finder::is_under_test_dir(file, Path::new("")))
+        .collect()
+}
+
 impl SchemaCatalogue {
     /// Read every schema file the repository holds and mark each one served
-    /// or external. `services` are this scan's services.
+    /// or external. `services` are this scan's services. One the repo
+    /// declares is served whatever folder it is in.
     pub fn build(repo_root: &Path, services: &[ServedSchemaSources]) -> Self {
         let mut served: BTreeSet<PathBuf> = BTreeSet::new();
         let mut declared: BTreeSet<PathBuf> = BTreeSet::new();
@@ -1361,32 +1395,7 @@ impl SchemaCatalogue {
             }
         }
         served.extend(declared.iter().cloned());
-        // A schema under a test folder is no schema at all, as it is to every
-        // service's own walk (carrick#1626): a fixture copy of a served schema
-        // read here as another API's would make every document against it
-        // unresolved. One the repo declares is served whatever folder it is in.
-        let tracked: BTreeSet<PathBuf> = match crate::git_state::tracked_paths(
-            repo_root,
-            &["*.graphql", "*.gql"],
-        ) {
-            Ok(paths) => paths
-                .iter()
-                .map(|path| repo_relative(repo_root, Path::new(path)))
-                .collect(),
-            Err(reason) => {
-                debug!(
-                    "GraphQL schema catalogue: git cannot list tracked files ({reason}); reading every schema file on disk"
-                );
-                graphql_files_on_disk(repo_root)
-                    .iter()
-                    .map(|path| repo_relative(repo_root, path))
-                    .collect()
-            }
-        };
-        let tracked: BTreeSet<PathBuf> = tracked
-            .into_iter()
-            .filter(|file| !crate::file_finder::is_under_test_dir(file, Path::new("")))
-            .collect();
+        let tracked = tracked_schema_files(repo_root);
         let mut served_schemas = Vec::new();
         let schemas: Vec<KnownSchema> = served
             .iter()

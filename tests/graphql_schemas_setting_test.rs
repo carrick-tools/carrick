@@ -212,9 +212,118 @@ fn declared_schema_attributes_its_root_fields_to_the_serving_service() {
     );
 }
 
+/// Write `content` to `relative` under a variant's root.
+fn write(repo: &Path, relative: &str, content: &str) {
+    let path = repo.join(relative);
+    std::fs::create_dir_all(path.parent().unwrap()).expect("create dir");
+    std::fs::write(path, content).expect("write file");
+}
+
+/// The five root fields of the printed schema, each where its module
+/// defines it.
+fn widget_producers() -> BTreeSet<(String, String)> {
+    let queries = "apps/api/src/graphql/widgets/queries.ts";
+    let mutations = "apps/api/src/graphql/widgets/mutations.ts";
+    rows(&[
+        ("mutation|createWidget", mutations),
+        ("mutation|disposeWidget", mutations),
+        ("query|health", "apps/api/src/graphql/builder.ts"),
+        ("query|widget", queries),
+        ("query|widgets", queries),
+    ])
+}
+
+/// carrick#5307: a generated config names no `graphqlSchemas`. The printed
+/// schema is committed, and widgets-api's code defines every one of its root
+/// fields, so the scan finds it and serves it exactly as if it were declared.
 #[test]
-fn without_the_setting_the_report_hints_at_it_despite_a_consumer_row() {
+fn without_the_setting_the_printed_schema_the_code_defines_is_served() {
     let repo = variant(None);
+    let scan = scan(repo.path());
+
+    assert_eq!(
+        scan.graphql_rows("widgets-api", "endpoints"),
+        widget_producers(),
+        "every root field of the printed schema is a widgets-api producer"
+    );
+    assert!(scan.graphql_rows("widgets-web", "endpoints").is_empty());
+    assert_eq!(
+        scan.graphql_rows("widgets-web", "calls"),
+        rows(&[("query|widgets", "apps/web/src/catalogue.ts")]),
+        "the frontend's document is a call to the served schema"
+    );
+    assert_eq!(
+        scan.graphql_rows("widgets-api", "calls"),
+        rows(&[("query|openInvoices", "apps/api/src/billing/invoices.ts")])
+    );
+    assert!(
+        !scan.stdout.contains("graphqlSchemas"),
+        "a schema found in the code prints no hint:\n{}",
+        scan.stdout
+    );
+    assert!(
+        !scan
+            .stdout
+            .contains("which no service in this repository serves"),
+        "{}",
+        scan.stdout
+    );
+}
+
+/// A committed schema whose root fields the code does not all define is not
+/// found: a vendor copy that one module-scope call happens to key on stays
+/// another API's, and the server's own fields are still served.
+#[test]
+fn a_vendor_schema_the_code_only_touches_stays_another_apis() {
+    let repo = variant(None);
+    write(
+        repo.path(),
+        "tools/vendor/billing.graphql",
+        "type Query {\n  openInvoices: [Invoice!]!\n  invoice(id: ID!): Invoice\n}\n\n\
+         type Invoice {\n  id: ID!\n  total: Float!\n}\n",
+    );
+    // A module-scope call through a package whose object keys one vendor
+    // root field with a function: the reader places it, and only it.
+    write(
+        repo.path(),
+        "apps/web/src/menu.ts",
+        "import { defineMenu } from 'menu-kit';\n\n\
+         export const menu = defineMenu({\n  openInvoices: () => 'Open invoices',\n});\n",
+    );
+    let scan = scan(repo.path());
+
+    assert_eq!(
+        scan.graphql_rows("widgets-api", "endpoints"),
+        widget_producers()
+    );
+    assert!(scan.graphql_rows("widgets-web", "endpoints").is_empty());
+    // The api's billing document is now attributed to the vendor copy: a
+    // call to another team's API, not indexed.
+    assert!(scan.graphql_rows("widgets-api", "calls").is_empty());
+    assert!(
+        scan.stdout.contains("tools/vendor/billing.graphql"),
+        "the vendor copy is reported as a schema no service serves:\n{}",
+        scan.stdout
+    );
+}
+
+/// A printed copy that holds a field the code no longer defines is not
+/// read as served (precision first): the report hints at the setting, as
+/// before the scan could find printed schemas.
+#[test]
+fn a_stale_printed_copy_is_not_served_and_the_report_hints_at_the_setting() {
+    let repo = variant(None);
+    let printed = repo.path().join("apps/web/dist/graphql/schema.graphql");
+    let content = std::fs::read_to_string(&printed).expect("read printed schema");
+    std::fs::write(
+        &printed,
+        content.replacen(
+            "type Query {\n",
+            "type Query {\n  retiredWidget: Widget\n",
+            1,
+        ),
+    )
+    .expect("write printed schema");
     let scan = scan(repo.path());
 
     assert!(scan.graphql_rows("widgets-api", "endpoints").is_empty());

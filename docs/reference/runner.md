@@ -151,7 +151,8 @@ What a service reads, computed on the tree being scanned:
   `tsconfig.json` at or above its directory), every config its `extends`
   chain reads, and each directory or file that config's `include` or
   `files` names;
-- its manifest and its declared `graphqlSchemas`.
+- its manifest, its declared `graphqlSchemas`, and any committed printed
+  GraphQL schema the scan found its code defines.
 
 A service is analysed, and the run logs why, when:
 

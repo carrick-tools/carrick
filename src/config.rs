@@ -95,6 +95,14 @@ pub struct Config {
     /// repository declared.
     #[serde(skip)]
     pub nested_directories: Vec<String>,
+    /// Committed printed GraphQL schemas this service's own code defines,
+    /// found by the scan rather than declared (carrick#5307,
+    /// `engine::find_printed_graphql_schemas`): repository-relative paths,
+    /// read exactly as `graphql_schemas` entries are
+    /// ([`Config::served_graphql_schemas`]). Never serialized, so
+    /// `config_json` keeps what the repository declared.
+    #[serde(skip)]
+    pub printed_graphql_schemas: Vec<String>,
 }
 
 /// A service directory as the path segments it names, so `workers/edge`,
@@ -344,6 +352,18 @@ fn normalize_include_path(path: &str) -> String {
 }
 
 impl Config {
+    /// The printed schemas this service serves: its `graphqlSchemas` entries
+    /// and the committed printed schemas the scan found its code defines
+    /// (carrick#5307). The one list every reader of a service's served
+    /// schemas resolves ([`crate::graphql::resolve_declared_schemas`]).
+    pub fn served_graphql_schemas(&self) -> Vec<String> {
+        self.graphql_schemas
+            .iter()
+            .chain(&self.printed_graphql_schemas)
+            .cloned()
+            .collect()
+    }
+
     // Get vec of filepaths and create HashSet from json
     pub fn new(file_paths: Vec<PathBuf>) -> Result<Self, std::io::Error> {
         let mut merged_config = Config::default();

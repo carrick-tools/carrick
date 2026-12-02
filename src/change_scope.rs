@@ -2080,7 +2080,7 @@ pub fn service_inputs(
     }
     files.extend(walk.manifest.as_deref().and_then(relative));
     files.extend(
-        crate::graphql::resolve_declared_schemas(root, &service.graphql_schemas)
+        crate::graphql::resolve_declared_schemas(root, &service.served_graphql_schemas())
             .files
             .iter()
             .filter_map(|file| relative(file)),

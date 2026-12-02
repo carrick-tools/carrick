@@ -459,26 +459,51 @@ pub fn root_field_claims(
     schema: &SdlTypeFields,
     reader: &mut PackageValueReader,
 ) -> Vec<RootFieldClaim> {
-    if schema.roots.is_empty() {
-        return Vec::new();
+    root_field_claims_per_schema(file_path, content, &[schema], reader)
+        .pop()
+        .unwrap_or_default()
+}
+
+/// [`root_field_claims`] keyed on each of `schemas` in turn, with the file
+/// parsed once: one list of claims per schema, in order (carrick#5307 asks
+/// every committed schema of the repository of one file).
+pub fn root_field_claims_per_schema(
+    file_path: &Path,
+    content: &str,
+    schemas: &[&SdlTypeFields],
+    reader: &mut PackageValueReader,
+) -> Vec<Vec<RootFieldClaim>> {
+    let mut per_schema = vec![Vec::new(); schemas.len()];
+    if schemas.iter().all(|schema| schema.roots.is_empty()) {
+        return per_schema;
     }
     let Some((source_map, module)) =
         crate::swc_scanner::parse_standalone_module(file_path, content)
     else {
-        return Vec::new();
+        return per_schema;
     };
-    let mut walk = ClaimWalk {
-        file_path,
-        content,
-        schema,
-        source_map,
-        named: HashMap::new(),
-        claims: Vec::new(),
-    };
-    for call in reader.module_scope_package_calls(file_path, &module) {
-        walk.call_arguments(call);
+    let calls = reader.module_scope_package_calls(file_path, &module);
+    if calls.is_empty() {
+        return per_schema;
     }
-    walk.claims
+    for (schema, claims) in schemas.iter().zip(per_schema.iter_mut()) {
+        if schema.roots.is_empty() {
+            continue;
+        }
+        let mut walk = ClaimWalk {
+            file_path,
+            content,
+            schema,
+            source_map: source_map.clone(),
+            named: HashMap::new(),
+            claims: Vec::new(),
+        };
+        for call in &calls {
+            walk.call_arguments(call);
+        }
+        *claims = walk.claims;
+    }
+    per_schema
 }
 
 struct ClaimWalk<'a> {
