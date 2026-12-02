@@ -126,7 +126,7 @@ export type SyncRecord = {
 };
 
 /**
- * The record the last `carrick refresh --hosted-only` the cloud answered
+ * The record the last move of `carrick refresh` the cloud answered
  * wrote (carrick#3432), or null where there is none or it is of another shape.
  * A few hundred bytes, so the session start reads it where it could not read
  * the snapshot beside it.
@@ -135,7 +135,8 @@ export function lastSync(root: string): SyncRecord | null {
   const dir = path.join(root, ".carrick", "hosted");
   const file = path.join(dir, "last-sync.json");
   try {
-    // A full `carrick refresh` rewrites the snapshot and not this record, so
+    // A whole hosted read (`carrick refresh` with no copy to move) rewrites
+    // the snapshot and not this record, so
     // a snapshot newer than the record means the copy it describes is gone.
     // The move writes the record after the snapshot, so its own run passes.
     const snapshot = fs.statSync(path.join(dir, "snapshot.json"), { throwIfNoEntry: false });

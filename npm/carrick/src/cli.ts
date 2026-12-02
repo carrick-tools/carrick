@@ -173,16 +173,15 @@ export async function checkChanged(options: RunOptions): Promise<RunOutcome<Chan
 }
 
 /**
- * `carrick refresh`, run from the workspace root: rebuild the local read model.
- * With `hostedOnly`, move this machine's copy of the hosted index forward and
- * rebuild from it (READY-A2 T1). It prints on stderr, so the result is whether
- * it exited 0. Only the background runner calls it, under its lock.
+ * `carrick refresh`, run from the workspace root: put the hosted index on this
+ * machine, scanning nothing. It moves this machine's copy forward, or reads the
+ * hosted index in whole when there is no copy or a repo is missing from it
+ * (carrick#5321). It prints on stderr, so the result is whether it exited 0.
+ * Only the background runner calls it, under its lock.
  */
-export async function refresh(
-  options: RunOptions & { workspace: string; hostedOnly: boolean },
-): Promise<RunOutcome<true>> {
+export async function refresh(options: RunOptions & { workspace: string }): Promise<RunOutcome<true>> {
   return await run(
-    ["refresh", ...(options.hostedOnly ? ["--hosted-only"] : []), "--workspace", options.workspace],
+    ["refresh", "--workspace", options.workspace],
     options,
     (_stdout, exit) => (exit === 0 ? true : null),
   );

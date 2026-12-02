@@ -33,6 +33,15 @@ use std::time::{Duration, Instant};
 
 use carrick::keep_awake::{HELPER_ENV, LINE, OFF_ENV, OFF_FLAG, SAID_ENV};
 
+/// The binary, with the variable the hidden facts-only build needs: these
+/// tests build their read model with `__local-index`, which nothing a
+/// customer runs can start (carrick#5321).
+fn carrick_command() -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
+    command.env("CARRICK_TEST_LOCAL_INDEX", "1");
+    command
+}
+
 /// The variable the stand-in reads for where to write its record. Its own,
 /// not the scanner's: the scanner passes its environment on and knows nothing
 /// of it.
@@ -158,7 +167,7 @@ impl Bench {
 
     /// A mocked scan of `target`: the plain path the Action and the kits run.
     fn scan(&self, target: &Path) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_carrick"));
+        let mut command = carrick_command();
         command
             .arg(target)
             .arg("--allow-unprepared")
@@ -473,7 +482,7 @@ fn git(repo: &Path, args: &[&str]) {
 
 /// A build command in the workspace: `index`, `resume` or `refresh`.
 fn build(bench: &Bench, root: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_carrick"));
+    let mut command = carrick_command();
     command
         .args(args)
         .current_dir(root)
@@ -490,7 +499,7 @@ fn build(bench: &Bench, root: &Path, args: &[&str]) -> Command {
 fn a_build_holds_once_for_every_scan_it_runs() {
     let bench = Bench::new();
     let root = workspace(&bench, &["catalog-web", "inventory-svc"]);
-    let child = build(&bench, &root, &["refresh", "--workspace", "."])
+    let child = build(&bench, &root, &["__local-index", "--workspace", "."])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

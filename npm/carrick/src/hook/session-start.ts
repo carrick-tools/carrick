@@ -32,7 +32,6 @@ import {
   cooldownMs,
   forwardInBackground,
   markerPath,
-  refreshInBackground,
 } from "./refresh.ts";
 import { outdatedFiles, outdatedInstall, versionMismatch } from "../init/outdated.ts";
 import { bringUpToDate } from "../init/self-update.ts";
@@ -195,24 +194,17 @@ async function main(): Promise<void> {
   const rendered = renderSessionStart(outcome.result);
   if (rendered) lines.push(rendered);
 
-  // The hosted index the first CI scan writes is picked up here rather than by
-  // a command the developer has to remember (carrick#955). Detached and
-  // unwaited: a refresh is minutes of work and a hook is not.
-  let started: string | null = null;
-  try {
-    started = refreshInBackground(choice.root, outcome.result);
-  } catch (error) {
-    log("background refresh not started", String(error));
-  }
-  if (started) lines.push(started);
-  // Otherwise move the hosted index forward along this checkout's history, so
-  // the next `check --changed` judges the branch and not every merge
-  // since. Silent and unwaited.
-  else {
+  // `carrick refresh` in the background: it moves the hosted index forward
+  // along this checkout's history, so the next `check --changed` judges the
+  // branch and not every merge since, and it reads the hosted index in when
+  // this machine has none or a repo is still waiting for one (carrick#955,
+  // carrick#5321). It scans nothing. Silent and unwaited. Only for a folder
+  // `carrick init` set up, or one that already holds an index.
+  if (choice.markerFound || !outcome.result.error) {
     try {
-      forwardInBackground(choice.root, outcome.result);
+      forwardInBackground(choice.root);
     } catch (error) {
-      log("background hosted move not started", String(error));
+      log("background refresh not started", String(error));
     }
   }
   // The fact file the edit hooks read (`facts/fetch.ts`): detached, silent,

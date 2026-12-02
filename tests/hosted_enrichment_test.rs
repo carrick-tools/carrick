@@ -9,6 +9,15 @@ use std::process::Command;
 #[path = "support/real_packages.rs"]
 mod real_packages;
 
+/// The binary, with the variable the hidden facts-only build needs: these
+/// tests build their read model with `__local-index`, which nothing a
+/// customer runs can start (carrick#5321).
+fn carrick_command() -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
+    command.env("CARRICK_TEST_LOCAL_INDEX", "1");
+    command
+}
+
 const TOKEN: &str = "synthetic-hosted-reader";
 
 fn git(path: &Path, args: &[&str]) -> String {
@@ -30,7 +39,7 @@ fn git(path: &Path, args: &[&str]) -> String {
 }
 
 fn spawn(root: &Path, args: &[&str], token: Option<&str>) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_carrick"));
+    let mut command = carrick_command();
     command
         .args(args)
         .current_dir(root)
@@ -49,7 +58,9 @@ fn spawn(root: &Path, args: &[&str], token: Option<&str>) -> std::process::Outpu
     // a package writes the store's answer for it to `<root>/cassettes`, and
     // only the refresh reads it from there.
     let cassettes = root.join("cassettes");
-    if args.first() == Some(&"refresh") && cassettes.join("library-claims/default.json").is_file() {
+    if args.first() == Some(&"__local-index")
+        && cassettes.join("library-claims/default.json").is_file()
+    {
         command.env("CARRICK_MOCK_ALL", "1").env(
             "CARRICK_MOCK_FIXTURE_DIR",
             format!("{}/", cassettes.display()),
@@ -187,7 +198,7 @@ fn hosted_replay_tracks_working_tree_and_authentication_through_real_scan() {
         r#"{"repos":["orders"]}"#,
     )
     .unwrap();
-    run(root, &["refresh", "--workspace", "."], None);
+    run(root, &["__local-index", "--workspace", "."], None);
     let baseline = check(root, "orders/app.ts");
     assert_eq!(baseline["hosted_state"], "not_signed_in");
     let mut hosted = blobs(root).remove(0);
@@ -207,7 +218,7 @@ fn hosted_replay_tracks_working_tree_and_authentication_through_real_scan() {
     // hosted blob as it is, and this blob's answers were never turned into
     // rows (carrick#985).
     std::fs::write(repo.join("ahead.ts"), "export const ahead = 1;\n").unwrap();
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
     let enriched = check(root, "orders/app.ts");
     assert_eq!(enriched["hosted_state"], "enriched", "{enriched:#}");
     assert!(
@@ -276,7 +287,7 @@ fn hosted_replay_tracks_working_tree_and_authentication_through_real_scan() {
         r#"{"name":"orders","version":"1.0.0","dependencies":{"@remix-run/node":"^2.0.0","express":"^4.18.0"}}"#,
     )
     .unwrap();
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
     let changed_manifest = blobs(root).remove(0);
     assert_ne!(
         changed_manifest["cached_detection"]["notes"],
@@ -297,7 +308,7 @@ fn hosted_replay_tracks_working_tree_and_authentication_through_real_scan() {
         if phase == 2 {
             git(&repo, &["commit", "-qm", "edit"]);
         }
-        run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+        run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
         let answer = check(root, "orders/app.ts");
         assert!(
             !answer["items"]
@@ -316,7 +327,7 @@ fn hosted_replay_tracks_working_tree_and_authentication_through_real_scan() {
         "declare const app: any; app.get(\"/new\", () => 1);\n",
     )
     .unwrap();
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
     let deleted = check(root, "orders/app.ts");
     assert!(deleted["items"].as_array().unwrap().is_empty());
     assert_eq!(deleted["boundary"]["candidates_withheld_changed_files"], 1);
@@ -340,7 +351,7 @@ fn hosted_replay_tracks_working_tree_and_authentication_through_real_scan() {
         let mut bad = original.clone();
         bad["projects"]["project-1"][0][field] = value;
         save_snapshot(root, &bad);
-        run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+        run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
         let answer = check(root, "orders/app.ts");
         assert_eq!(answer["hosted_state"], state);
         assert!(
@@ -355,13 +366,13 @@ fn hosted_replay_tracks_working_tree_and_authentication_through_real_scan() {
     day_one["resolution"]["repos"][0]["services"] = json!([]);
     day_one["projects"]["project-1"] = json!([]);
     save_snapshot(root, &day_one);
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
     assert_eq!(check(root, "orders/app.ts")["hosted_state"], "no_index_yet");
     day_one["resolution"]["repos"][0] = json!({"full_name":"example/orders","connected":false});
     day_one["resolution"]["project_repos"] = json!([]);
     day_one["projects"] = json!({});
     save_snapshot(root, &day_one);
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
     assert_eq!(
         check(root, "orders/app.ts")["hosted_state"],
         "not_connected"
@@ -369,7 +380,7 @@ fn hosted_replay_tracks_working_tree_and_authentication_through_real_scan() {
     save_snapshot(root, &original);
     run(
         root,
-        &["refresh", "--workspace", "."],
+        &["__local-index", "--workspace", "."],
         Some("another-workspace-token"),
     );
     let switched = check(root, "orders/app.ts");
@@ -391,7 +402,7 @@ fn hosted_replay_tracks_working_tree_and_authentication_through_real_scan() {
         vec!["touch", "orders/app.ts", "--json"],
         vec!["status", "--json"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_carrick"))
+        let output = carrick_command()
             .args(args)
             .args(["--workspace", "."])
             .current_dir(root)
@@ -411,7 +422,7 @@ fn hosted_replay_tracks_working_tree_and_authentication_through_real_scan() {
         );
     }
     // Losing credentials cannot seed the prior signed-in model rows either.
-    run(root, &["refresh", "--workspace", "."], None);
+    run(root, &["__local-index", "--workspace", "."], None);
     assert_eq!(
         check(root, "orders/app.ts")["hosted_state"],
         "not_signed_in"
@@ -480,7 +491,7 @@ fn a_fetched_hosted_commit_is_replayed_by_the_refresh_the_sentence_names() {
         r#"{"repos":["orders"]}"#,
     )
     .unwrap();
-    run(root, &["refresh", "--workspace", "."], None);
+    run(root, &["__local-index", "--workspace", "."], None);
     let mut hosted = blobs(root).remove(0);
     hosted["commit_hash"] = json!(hosted_commit);
     let start = source.find("app.get(").unwrap() + 1;
@@ -499,7 +510,7 @@ fn a_fetched_hosted_commit_is_replayed_by_the_refresh_the_sentence_names() {
             .any(|r| r["path"] == "/hosted" && r["source"] == "candidate")
     };
 
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
     let missing = check(root, "orders/app.ts");
     assert_eq!(missing["hosted_state"], "commit_missing", "{missing:#}");
     assert!(!replayed(&missing), "{missing:#}");
@@ -553,7 +564,7 @@ fn a_fetched_hosted_commit_is_replayed_by_the_refresh_the_sentence_names() {
     assert_eq!(fetched_only["services"][0]["changed_since_index"], 0);
     assert_eq!(fetched_only["services"][0]["boundary_note"], note);
 
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
     let fetched = check(root, "orders/app.ts");
     assert_eq!(fetched["hosted_state"], "enriched", "{fetched:#}");
     assert_eq!(fetched["hosted"]["commit"], hosted_commit.as_str());
@@ -602,7 +613,7 @@ fn hosted_only_counterpart_keeps_real_type_verdict_and_has_no_local_navigation()
         r#"{"repos":["catalog-web","inventory-svc"]}"#,
     )
     .unwrap();
-    run(root, &["refresh", "--workspace", "."], None);
+    run(root, &["__local-index", "--workspace", "."], None);
     let before = check(root, "inventory-svc/src/inventory.ts");
     let data = blobs(root);
     std::fs::remove_dir_all(root.join("catalog-web")).unwrap();
@@ -612,7 +623,7 @@ fn hosted_only_counterpart_keeps_real_type_verdict_and_has_no_local_navigation()
     )
     .unwrap();
     snapshot(root, "inventory-svc", &data);
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
     let after = check(root, "inventory-svc/src/inventory.ts");
     assert!(!after["items"].as_array().unwrap().is_empty());
     assert_eq!(
@@ -689,7 +700,7 @@ fn hosted_only_counterpart_keeps_real_type_verdict_and_has_no_local_navigation()
         r#"{"repos":["catalog-web"]}"#,
     )
     .unwrap();
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
     let collision = check(root, "catalog-web/src/inventory.ts");
     assert_eq!(collision["service"], "inventory-svc");
     assert_eq!(
@@ -782,7 +793,7 @@ fn a_refresh_without_carrick_json_reads_with_the_hosted_config() {
         ]}"#,
     )
     .unwrap();
-    run(root, &["refresh", "--workspace", "."], None);
+    run(root, &["__local-index", "--workspace", "."], None);
     let call = |line: u32, path: &str| {
         json!({"candidate_id":format!("@line:{line}"),"line_number":line,
             "target":format!("${{process.env.API_URL}}{path}"),"method":"GET","pattern_matched":"fetch(",
@@ -824,7 +835,7 @@ fn a_refresh_without_carrick_json_reads_with_the_hosted_config() {
         .unwrap();
     }
 
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
     let status = run(root, &["status", "--workspace", ".", "--json"], Some(TOKEN));
     let states: Vec<(String, String)> = status["services"]
         .as_array()
@@ -930,7 +941,7 @@ fn an_edit_in_one_service_re_reads_that_service_and_carries_the_rest() {
 
     // The hosted index: what a scan of this commit writes, stamped by another
     // release at a time no run of this test writes.
-    run(root, &["refresh", "--workspace", "."], None);
+    run(root, &["__local-index", "--workspace", "."], None);
     const HOSTED_AT: &str = "2020-01-01T00:00:00Z";
     let mut hosted = blobs(root);
     assert_eq!(hosted.len(), 2);
@@ -951,7 +962,7 @@ fn an_edit_in_one_service_re_reads_that_service_and_carries_the_rest() {
         ),
     )
     .unwrap();
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
 
     let local = blobs(root);
     let of = |name: &str| local.iter().find(|b| b["service_name"] == name).unwrap();
@@ -1021,11 +1032,11 @@ fn indexed_at_hosted(root: &Path) -> (PathBuf, String) {
         r#"{"repos":["orders"]}"#,
     )
     .unwrap();
-    run(root, &["refresh", "--workspace", "."], None);
+    run(root, &["__local-index", "--workspace", "."], None);
     snapshot(root, "orders", &blobs(root));
     // Signed in, with the cloud out of reach: the index is built from the
     // snapshot at A and bound to this account.
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
     (repo, a)
 }
 
@@ -1070,7 +1081,7 @@ fn a_hosted_only_repo_under_another_folder_name_lists_its_operations_once() {
         r#"{"repos":["orders-checkout"]}"#,
     )
     .unwrap();
-    run(root, &["refresh", "--workspace", "."], None);
+    run(root, &["__local-index", "--workspace", "."], None);
     // The hosted copy is named for the repository, not the folder.
     let hosted: Vec<Value> = blobs(root)
         .into_iter()
@@ -1089,7 +1100,7 @@ fn a_hosted_only_repo_under_another_folder_name_lists_its_operations_once() {
         })
         .collect();
     snapshot(root, "orders", &hosted);
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
 
     let answer = run(
         root,
@@ -1184,11 +1195,7 @@ fn a_move_rewrites_the_local_index_the_hooks_read() {
     std::fs::create_dir_all(interrupted.join("replaced")).unwrap();
     std::fs::write(interrupted.join("replaced/0.json"), "{}").unwrap();
 
-    run(
-        root,
-        &["refresh", "--hosted-only", "--workspace", "."],
-        Some(TOKEN),
-    );
+    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
     assert!(
         !interrupted.exists(),
         "an interrupted swap's folder is swept"
@@ -1219,11 +1226,7 @@ fn a_rebuild_that_fails_keeps_both_files() {
     let index = std::fs::read(root.join(".carrick/index.json")).unwrap();
     let held = std::fs::read(root.join(".carrick/hosted/snapshot.json")).unwrap();
 
-    run(
-        root,
-        &["refresh", "--hosted-only", "--workspace", "."],
-        Some(TOKEN),
-    );
+    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
 
     assert_eq!(
         std::fs::read(root.join(".carrick/index.json")).unwrap(),
@@ -1246,11 +1249,7 @@ fn a_snapshot_head_does_not_hold_is_not_read_in() {
     split_at_a_new_commit(root, &repo, |moved| vec![moved]);
     git(&repo, &["checkout", "-q", "--detach", &a]);
 
-    run(
-        root,
-        &["refresh", "--hosted-only", "--workspace", "."],
-        Some(TOKEN),
-    );
+    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
 
     assert_eq!(index_commits(root), vec![a]);
 }
@@ -1384,7 +1383,7 @@ fn a_move_with_the_local_blobs_missing_keeps_the_unmoved_repo() {
         r#"{"repos":["orders","billing"]}"#,
     )
     .unwrap();
-    run(root, &["refresh", "--workspace", "."], None);
+    run(root, &["__local-index", "--workspace", "."], None);
     let of = |name: &str| -> Vec<Value> {
         blobs(root)
             .into_iter()
@@ -1395,7 +1394,7 @@ fn a_move_with_the_local_blobs_missing_keeps_the_unmoved_repo() {
         root,
         &[("orders", &of("orders")), ("billing", &of("billing"))],
     );
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
     let services = |index: &Value, name: &str| -> usize {
         index["repos"]
             .as_array()
@@ -1421,11 +1420,7 @@ fn a_move_with_the_local_blobs_missing_keeps_the_unmoved_repo() {
     std::fs::rename(root.join(".carrick/repos"), root.join("repos-away")).unwrap();
     let before = std::fs::read(root.join(".carrick/index.json")).unwrap();
 
-    run(
-        root,
-        &["refresh", "--hosted-only", "--workspace", "."],
-        Some(TOKEN),
-    );
+    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
 
     assert_eq!(
         std::fs::read(root.join(".carrick/index.json")).unwrap(),
@@ -1449,15 +1444,11 @@ fn a_snapshot_the_move_would_refuse_is_not_healed_in() {
         vec![moved]
     });
     git(&repo, &["checkout", "-q", "--detach", &a]);
-    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
+    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
     assert_eq!(index_commits(root), vec![a.clone()]);
     git(&repo, &["checkout", "-q", &branch]);
 
-    run(
-        root,
-        &["refresh", "--hosted-only", "--workspace", "."],
-        Some(TOKEN),
-    );
+    run(root, &["refresh", "--workspace", "."], Some(TOKEN));
 
     assert_eq!(index_commits(root), vec![a]);
 }

@@ -108,7 +108,7 @@ test("a written fact file starts the move", async (t) => {
   };
   assert.equal(await runFactsRefresh(ws.root, { request: stage("d1"), env, forward }), "written");
   assert.equal(started.length, 1);
-  // Asked of the re-check runner, which runs `refresh --hosted-only` under its lock.
+  // Asked of the re-check runner, which runs `refresh` under its lock.
   assert.equal(started[0]!.at(-1), ws.root);
   assert.ok(fs.existsSync(path.join(ws.root, ".carrick", "rechecks", "forward.request")));
   // The digest the file already holds: the cloud says unchanged and nothing starts.
