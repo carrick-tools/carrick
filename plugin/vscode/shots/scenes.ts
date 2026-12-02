@@ -102,7 +102,7 @@ export const SCENES: Scene[] = [
   {
     id: "http-request-body",
     protocol: "http",
-    sees: "A route that starts requiring a body field its callers do not send shows an Error on the schema, in the caller's voice.",
+    sees: "A route that starts requiring a body field its callers do not send shows an Error on the route, naming the field and what the caller sends.",
     check: "engine",
     kind: "break",
     workspace: "engine",
@@ -112,7 +112,7 @@ export const SCENES: Scene[] = [
       from: "z.object({ a: z.string(), n: z.number().optional() })",
       to: "z.object({ a: z.string(), n: z.number().optional(), m: z.string() })",
     },
-    waits: "the Error row on the schema after a save",
+    waits: "the Error row on the route after a save",
   },
   {
     id: "http-last-check-narrowed",
@@ -127,7 +127,7 @@ export const SCENES: Scene[] = [
   {
     id: "http-last-check-broken",
     protocol: "http",
-    sees: "The last-check list shows the broken route among the routes checked, after a breaking save.",
+    sees: "After a breaking save the last-check list marks the broken route with an error mark and lists it first.",
     check: "engine",
     kind: "last-check",
     workspace: "engine",
