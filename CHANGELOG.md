@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.194](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.193...carrick-v0.3.194) (2026-12-02)
+
+
+### Bug Fixes
+
+* **graphql:** serve a committed printed schema the server's code defines ([#5307](https://github.com/carrick-tools/carrick/issues/5307)) ([#5316](https://github.com/carrick-tools/carrick/issues/5316)) ([a8bee78](https://github.com/carrick-tools/carrick/commit/a8bee786b077e6d63a4c026a94b8a3fc1dcae4e2))
+
 ## [0.3.193](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.192...carrick-v0.3.193) (2026-12-02)
 
 
