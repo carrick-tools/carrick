@@ -5535,6 +5535,25 @@ function twice(x: boolean) { let w: any = 1; if (x) { w = 2; } w.get('/t'); }
         found.remove(0)
     }
 
+    /// [`param_entry`] for a parameter of a function written as an argument
+    /// of a call, keyed where it starts (carrick#3814 slice 1).
+    fn written_entry(file: &FileIr, name: &str) -> ((u32, String), ParamAt) {
+        let mut found: Vec<((u32, String), ParamAt)> = file
+            .param_bindings
+            .iter()
+            .filter(|((_, symbol), at)| {
+                symbol == name
+                    && at
+                        .function
+                        .as_deref()
+                        .is_some_and(super::super::decided_sites::is_written_key)
+            })
+            .map(|(key, at)| (key.clone(), at.clone()))
+            .collect();
+        assert_eq!(found.len(), 1, "{name}: {found:?}");
+        found.remove(0)
+    }
+
     /// What the module binding the call at `file:line` names as its callee
     /// holds, as discovery's `binding_callee` reads it: the compiler's call
     /// row names the declaration, and the resolver reads the table entry.
@@ -5809,8 +5828,10 @@ function twice(x: boolean) { let w: any = 1; if (x) { w = 2; } w.get('/t'); }
         assert_eq!(shape(Some("pair"), "prefix"), owned("pair", 0, &[]));
         assert_eq!(shape(Some("pair"), "name"), owned("pair", 1, &[]));
         assert_eq!(shape(Some("Bus.send"), "topic"), owned("Bus.send", 0, &[]));
-        // A callback is written inside a body: no definition holds it.
-        assert_eq!(shape(None, "item"), (None, 0, Vec::new()));
+        // A callback written at a call is keyed where it starts, the key the
+        // caller index lists the calls that run it under (carrick#3814).
+        let (_, item) = written_entry(file, "item");
+        assert_eq!((item.index, item.keys), (0, Vec::<String>::new()));
 
         let (_, written) = param_entry(file, Some("written"), "name");
         assert!(written.written, "{written:?}");
@@ -5828,7 +5849,7 @@ function twice(x: boolean) { let w: any = 1; if (x) { w = 2; } w.get('/t'); }
 
         // A parameter and a `const` that share a line and a name collide,
         // and the `const` stays placeable.
-        let (picked_at, picked) = param_entry(file, None, "picked");
+        let (picked_at, picked) = written_entry(file, "picked");
         assert!(picked.collides, "{picked:?}");
         let binding = file
             .module_bindings
@@ -5929,7 +5950,15 @@ function twice(x: boolean) { let w: any = 1; if (x) { w = 2; } w.get('/t'); }
             .find(|((_, symbol), _)| symbol == "n")
             .expect("the defaulted parameter has a parameter entry")
             .1;
-        assert_eq!(default.function, None);
+        // The callback is written at a call: keyed where it starts
+        // (carrick#3814 slice 1).
+        assert!(
+            default
+                .function
+                .as_deref()
+                .is_some_and(super::super::decided_sites::is_written_key),
+            "{default:?}"
+        );
         assert!(!default.written, "{default:?}");
     }
 
@@ -5942,7 +5971,7 @@ function twice(x: boolean) { let w: any = 1; if (x) { w = 2; } w.get('/t'); }
         };
         let path = on.path("services/web/src/callers.ts");
         let file = &on.inputs.files[&path];
-        let (picked_at, picked) = param_entry(file, None, "picked");
+        let (picked_at, picked) = written_entry(file, "picked");
         assert!(picked.collides, "{picked:?}");
         let binding = &file.module_bindings[&picked_at];
         assert!(!binding.unplaceable);
