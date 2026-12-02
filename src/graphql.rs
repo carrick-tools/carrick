@@ -14,8 +14,8 @@
 //! by calls, e.g. Pothos/TypeGraphQL/Nexus) states no SDL in source; its
 //! printed schema is read when the service names it in `graphqlSchemas`
 //! (carrick#1099, [`resolve_declared_schemas`]) or when the scan finds a
-//! committed schema file whose every root field the service's code defines
-//! (carrick#5307, `engine::find_printed_graphql_schemas`), and the scan report
+//! committed schema file whose root fields the service's code defines
+//! ([`printed_schema_server`], carrick#5307), and the scan report
 //! hints at that setting when a GraphQL-using server indexes no schema fields
 //! ([`service_notices`]).
 //!
@@ -384,6 +384,42 @@ impl SdlTypeFields {
         }
         self.roots.get(name).copied()
     }
+
+    /// Whether any type declares a field named `key`.
+    pub fn declares(&self, key: &str) -> bool {
+        self.fields.values().any(|fields| fields.contains(key))
+    }
+
+    /// Whether the root type of `kind` declares a field named `key`.
+    pub fn root_declares(&self, kind: GraphqlOperationKind, key: &str) -> bool {
+        self.roots
+            .iter()
+            .filter(|(_, root)| **root == kind)
+            .any(|(name, _)| self.fields.get(name).is_some_and(|f| f.contains(key)))
+    }
+}
+
+/// The share of a printed schema's root fields a service's code must define
+/// for the service to serve that file (carrick#5307): a print one or two
+/// fields behind the code is still the service's, and a vendor copy the code
+/// only touches is not.
+pub const PRINTED_SCHEMA_SHARE_PERCENT: usize = 90;
+
+/// Which service serves a committed printed schema, from how many of its
+/// `total` root fields each service's code defines (`placed`, one entry per
+/// service): the one service that defines at least
+/// [`PRINTED_SCHEMA_SHARE_PERCENT`] of them while no other service defines any. The one rule for
+/// carrick#5307; only the fields that service defines are served.
+pub fn printed_schema_server(placed: &[usize], total: usize) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    let mut definers = placed.iter().enumerate().filter(|(_, count)| **count > 0);
+    let (index, count) = definers.next()?;
+    if definers.next().is_some() {
+        return None;
+    }
+    (count * 100 >= PRINTED_SCHEMA_SHARE_PERCENT * total).then_some(index)
 }
 
 /// Repo-global GraphQL producer context for the file-analyzer (Stage B2).
@@ -3269,6 +3305,21 @@ fn is_builtin_type(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    /// carrick#5307: the share edge, and a second definer.
+    #[test]
+    fn a_printed_schema_is_served_from_ninety_percent_by_one_service() {
+        assert_eq!(printed_schema_server(&[0, 90, 0], 100), Some(1));
+        assert_eq!(printed_schema_server(&[0, 89, 0], 100), None);
+        assert_eq!(printed_schema_server(&[5, 5], 5), None, "two definers");
+        assert_eq!(
+            printed_schema_server(&[100, 1], 100),
+            None,
+            "another holds one"
+        );
+        assert_eq!(printed_schema_server(&[0, 0], 4), None);
+        assert_eq!(printed_schema_server(&[], 0), None);
+    }
 
     fn producer_lines(sdl: &str, base_line: u32) -> Vec<u32> {
         extract_from_document_text(sdl, Path::new("schema.graphql"), base_line)

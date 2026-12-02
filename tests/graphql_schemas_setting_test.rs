@@ -322,8 +322,90 @@ fn a_printed_schema_two_services_define_is_served_by_neither() {
     assert!(scan.graphql_rows("widgets-web", "endpoints").is_empty());
 }
 
-/// A printed copy that holds a field the code no longer defines is not
-/// read as served (precision first): the report hints at the setting, as
+/// Six more query fields, defined in code, for the share tests: with the
+/// fixture's five, a print of eleven defined fields.
+const EXTRA_FIELDS: [&str; 6] = ["gadgets", "gizmos", "sprockets", "cogs", "levers", "dials"];
+
+fn add_extra_fields(repo: &Path) {
+    let fields: String = EXTRA_FIELDS
+        .iter()
+        .map(|name| format!("  {name}: t.string({{ resolve: () => '{name}' }}),\n"))
+        .collect();
+    write(
+        repo,
+        "apps/api/src/graphql/widgets/extra.ts",
+        &format!(
+            "import {{ builder }} from '../builder';\n\nbuilder.queryFields((t) => ({{\n{fields}}}));\n"
+        ),
+    );
+}
+
+fn print_query_fields(repo: &Path, fields: &[&str]) {
+    let printed = repo.join("apps/web/dist/graphql/schema.graphql");
+    let content = std::fs::read_to_string(&printed).expect("read printed schema");
+    let lines: String = fields.iter().map(|field| format!("  {field}\n")).collect();
+    std::fs::write(
+        &printed,
+        content.replacen("type Query {\n", &format!("type Query {{\n{lines}"), 1),
+    )
+    .expect("write printed schema");
+}
+
+/// carrick#5307: a print that still holds a field the code dropped, with 11
+/// of its 12 root fields defined (92%, over the 90% share): the 11 are
+/// served and the dropped one is not stated.
+#[test]
+fn a_print_one_field_behind_a_removal_serves_only_the_fields_the_code_defines() {
+    let repo = variant(None);
+    add_extra_fields(repo.path());
+    let mut printed: Vec<String> = EXTRA_FIELDS
+        .iter()
+        .map(|name| format!("{name}: String!"))
+        .collect();
+    printed.push("retiredWidget: Widget".to_string());
+    print_query_fields(
+        repo.path(),
+        &printed.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let scan = scan(repo.path());
+
+    let mut wanted = widget_producers();
+    for name in EXTRA_FIELDS {
+        wanted.insert((
+            format!("query|{name}"),
+            "apps/api/src/graphql/widgets/extra.ts".to_string(),
+        ));
+    }
+    assert_eq!(scan.graphql_rows("widgets-api", "endpoints"), wanted);
+}
+
+/// carrick#5307: a field the code gained since the print. The print's five
+/// fields are all served, the fields object holding the new key included,
+/// and the new field is not stated.
+#[test]
+fn a_print_behind_an_added_field_still_serves_its_fields() {
+    let repo = variant(None);
+    let queries = repo.path().join("apps/api/src/graphql/widgets/queries.ts");
+    let content = std::fs::read_to_string(&queries).expect("read queries");
+    std::fs::write(
+        &queries,
+        content.replacen(
+            "builder.queryFields((t) => ({\n",
+            "builder.queryFields((t) => ({\n  widgetCount: t.int({ resolve: () => 0 }),\n",
+            1,
+        ),
+    )
+    .expect("write queries");
+    let scan = scan(repo.path());
+
+    assert_eq!(
+        scan.graphql_rows("widgets-api", "endpoints"),
+        widget_producers()
+    );
+}
+
+/// A printed copy whose root fields the code defines below the 90% share
+/// (5 of 6) is not read as served: the report hints at the setting, as
 /// before the scan could find printed schemas.
 #[test]
 fn a_stale_printed_copy_is_not_served_and_the_report_hints_at_the_setting() {

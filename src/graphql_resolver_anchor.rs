@@ -565,10 +565,7 @@ impl ClaimWalk<'_> {
         if keyed.is_empty() {
             return;
         }
-        let Some(kind) = self
-            .schema
-            .sole_root_holding(keyed.iter().map(|(key, _)| key.as_str()))
-        else {
+        let Some(kind) = self.root_fields_object(&keyed) else {
             for (_, prop) in keyed {
                 if let Prop::KeyValue(kv) = prop {
                     self.reach(&kv.value);
@@ -577,7 +574,9 @@ impl ClaimWalk<'_> {
             return;
         };
         for (field, prop) in keyed {
-            if !self.defines_a_field(prop) {
+            // A key the schema does not print is a field added in code since
+            // the schema was printed (carrick#5307): not stated here.
+            if !self.schema.root_declares(kind, &field) || !self.defines_a_field(prop) {
                 continue;
             }
             let key_span = match prop {
@@ -591,6 +590,28 @@ impl ClaimWalk<'_> {
                 line: self.source_map.lookup_char_pos(key_span.lo).line as u32,
             });
         }
+    }
+
+    /// The root kind `keyed` is the fields object of: every key is a field of
+    /// that one root type, or (a schema printed before the code gained a
+    /// field, carrick#5307) the keys the schema declares anywhere are all
+    /// fields of that one root type and every other key's value reads as a
+    /// field definition.
+    fn root_fields_object(&mut self, keyed: &[(String, &Prop)]) -> Option<GraphqlOperationKind> {
+        let schema = self.schema;
+        if let Some(kind) = schema.sole_root_holding(keyed.iter().map(|(key, _)| key.as_str())) {
+            return Some(kind);
+        }
+        let (known, unprinted): (Vec<_>, Vec<_>) =
+            keyed.iter().partition(|(key, _)| schema.declares(key));
+        if known.is_empty() || unprinted.is_empty() {
+            return None;
+        }
+        let kind = schema.sole_root_holding(known.iter().map(|(key, _)| key.as_str()))?;
+        unprinted
+            .iter()
+            .all(|(_, prop)| self.defines_a_field(prop))
+            .then_some(kind)
     }
 
     /// Whether a property of a root's fields object reads as a field
