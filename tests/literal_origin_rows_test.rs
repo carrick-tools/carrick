@@ -12,6 +12,13 @@
 //! (`https://h/${id}`) still states no route. `env-base.ts` is the control: an
 //! env base renders as before.
 //!
+//! Only a third party's origin states a route this way (carrick#5318
+//! review). `user-client.ts` writes a service-name origin, and the cassette
+//! holds the model's bare path there: that row stays, and pairs as it did.
+//! `collection-client.ts` reads a loopback origin through two helpers, and its
+//! caller passes a literal for a path parameter: the caller's row keeps that
+//! literal, and pairs with one route, not with every route under `/api/:shop`.
+//!
 //! Drives the real scanner binary on `.`, as the Action runs it, over a
 //! committed copy of `tests/fixtures/literal-origin-requests/repo` (one root
 //! service), offline, with the fixture's store answer replayed.
@@ -53,14 +60,24 @@ fn copy_dir(src: &Path, dst: &Path) {
     }
 }
 
-/// What one scan wrote: non-model rows as `file -> {(line, method, path)}`,
-/// and possible calls as `file -> {(line, slot, reason)}`.
+/// What one scan wrote: every row, the model's included, as
+/// `file -> {(line, method, path)}`, the source of each as
+/// `(file, line) -> source`, and possible calls as
+/// `file -> {(line, slot, reason)}`.
+#[derive(Clone)]
 struct Scan {
     rows: BTreeMap<String, BTreeSet<(u64, String, String)>>,
+    sources: BTreeMap<(String, u64), BTreeSet<String>>,
     leads: BTreeMap<String, BTreeSet<(u64, String, String)>>,
 }
 
+/// The fixture is scanned once per run.
 fn scan() -> Scan {
+    static SCAN: std::sync::OnceLock<Scan> = std::sync::OnceLock::new();
+    SCAN.get_or_init(scan_once).clone()
+}
+
+fn scan_once() -> Scan {
     let tmp = tempfile::tempdir().expect("temp dir");
     let repo = tmp.path().join("workspace");
     copy_dir(&fixture_dir().join("repo"), &repo);
@@ -108,6 +125,7 @@ fn scan() -> Scan {
         String::from_utf8_lossy(&output.stderr)
     );
     let mut rows: BTreeMap<String, BTreeSet<(u64, String, String)>> = BTreeMap::new();
+    let mut sources: BTreeMap<(String, u64), BTreeSet<String>> = BTreeMap::new();
     let mut leads: BTreeMap<String, BTreeSet<(u64, String, String)>> = BTreeMap::new();
     let mut blobs = 0;
     for entry in std::fs::read_dir(&storage).expect("the store reads") {
@@ -119,13 +137,17 @@ fn scan() -> Scan {
         let blob: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         for row in blob["calls"].as_array().into_iter().flatten() {
-            if row["resolution_source"] == "model" {
-                continue;
-            }
             let file = row["file_path"].as_str().unwrap_or_default();
             let (file, line) = file.rsplit_once(':').expect("a row names file:line");
+            let line: u64 = line.parse().expect("a line");
+            sources.entry((file.to_string(), line)).or_default().insert(
+                row["resolution_source"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
             rows.entry(file.to_string()).or_default().insert((
-                line.parse().expect("a line"),
+                line,
                 row["key"]["method"]
                     .as_str()
                     .unwrap_or_default()
@@ -145,7 +167,11 @@ fn scan() -> Scan {
         }
     }
     assert_eq!(blobs, 1, "the scan stored one blob");
-    Scan { rows, leads }
+    Scan {
+        rows,
+        sources,
+        leads,
+    }
 }
 
 fn set<const N: usize>(items: [(u64, &str, &str); N]) -> BTreeSet<(u64, String, String)> {
@@ -203,5 +229,85 @@ fn a_literal_origin_with_a_path_parameter_is_stated_where_the_parameter_is_fille
             "${process.env.REPORTS_URL}/api/v1/${report}/summary"
         )]),
         "an env base renders as it did"
+    );
+}
+
+/// The routes a sibling service serves, for the pairing checks below.
+const ROUTES: [&str; 4] = [
+    "/users/:id",
+    "/api/:shop/orders/:id",
+    "/api/:shop/order-lines",
+    "/api/:shop/invoices",
+];
+
+/// What each row of `file` pairs with in [`ROUTES`], by line, as the
+/// matcher reports a pair (`carrick_match::reportable_agreement`) on the key
+/// the scan stored.
+fn pairs_in(scan: &Scan, file: &str) -> BTreeMap<u64, BTreeSet<String>> {
+    let mut pairs: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    for (line, _, path) in scan.rows.get(file).into_iter().flatten() {
+        let paired = pairs.entry(*line).or_default();
+        for route in ROUTES {
+            if carrick_match::reportable_agreement(route, path).is_some() {
+                paired.insert(route.to_string());
+            }
+        }
+    }
+    pairs
+}
+
+fn paired<const N: usize>(items: [(u64, &[&str]); N]) -> BTreeMap<u64, BTreeSet<String>> {
+    items
+        .into_iter()
+        .map(|(line, routes)| (line, routes.iter().map(|r| r.to_string()).collect()))
+        .collect()
+}
+
+#[test]
+fn a_service_name_origin_keeps_the_models_row_and_its_pair() {
+    let scan = scan();
+    assert_eq!(
+        scan.rows
+            .get("src/user-client.ts")
+            .cloned()
+            .unwrap_or_default(),
+        set([(2, "POST", "/users/:id")]),
+        "the model's bare path is the row, not `http://user-service:3001/...`"
+    );
+    assert_eq!(
+        scan.sources
+            .get(&("src/user-client.ts".to_string(), 2))
+            .cloned()
+            .unwrap_or_default(),
+        BTreeSet::from(["model".to_string()]),
+    );
+    assert_eq!(
+        pairs_in(&scan, "src/user-client.ts"),
+        paired([(2, &["/users/:id"])]),
+    );
+}
+
+#[test]
+fn a_loopback_origin_keeps_the_callers_literal_and_pairs_no_wider() {
+    let scan = scan();
+    assert_eq!(
+        scan.rows
+            .get("src/collection-client.ts")
+            .cloned()
+            .unwrap_or_default(),
+        set([
+            (19, "GET", "/api/:shop/:collection"),
+            (24, "GET", "/api/:shop/orders/:id"),
+            (26, "GET", "/api/:shop/order-lines"),
+        ]),
+    );
+    assert_eq!(
+        pairs_in(&scan, "src/collection-client.ts"),
+        paired([
+            (19, &["/api/:shop/order-lines", "/api/:shop/invoices"]),
+            (24, &["/api/:shop/orders/:id"]),
+            (26, &["/api/:shop/order-lines"]),
+        ]),
+        "the caller's row pairs with the route its literal names, and no other"
     );
 }

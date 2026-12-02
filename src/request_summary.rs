@@ -13815,22 +13815,65 @@ fn render_target(url: &[Piece]) -> Option<String> {
     })
 }
 
-/// The `scheme://authority` that `text` opens with, where the source writes
-/// it whole: a scheme, a host that is not empty, then `/` or the end of the
-/// text. `None` for a protocol-relative `//host`, and where a query or a
+/// The `http(s)://authority` that `text` opens with, where the source writes
+/// it whole and its host names a third party ([`names_a_third_party`]): a
+/// scheme, the host, then `/` or the end of the text. `None` for a
+/// protocol-relative `//host`, for any other scheme, and where a query or a
 /// fragment follows the host (no route follows it).
+///
+/// Only a third party's origin (carrick#5318 review). Every other origin is
+/// read as before, and states no route. A row stated here overrules the
+/// model's row at the call (the request summary's precedence in
+/// `file_orchestrator`), and the row's key keeps a host that is not loopback
+/// whole (`UrlNormalizer::consumer_call_path`): a service-name host
+/// (`http://users:3001`) the model wrote as a bare `/users/:id` would stop
+/// pairing. A loopback host's key is stripped to a bare path, where a row
+/// that holds a parameter its caller's literal does not fill pairs more
+/// widely than the model's row did.
 fn literal_origin(text: &str) -> Option<&str> {
-    if text.starts_with("//") || !is_absolute_url(text) {
+    let after_scheme = if text.starts_with("https://") {
+        "https://".len()
+    } else if text.starts_with("http://") {
+        "http://".len()
+    } else {
         return None;
-    }
-    let after_scheme = text.find("://")? + 3;
+    };
     let authority_end = text[after_scheme..]
         .find(['/', '?', '#'])
         .map_or(text.len(), |at| after_scheme + at);
-    if authority_end == after_scheme || text[authority_end..].starts_with(['?', '#']) {
+    if text[authority_end..].starts_with(['?', '#']) {
         return None;
     }
-    Some(&text[..authority_end])
+    names_a_third_party(&text[after_scheme..authority_end]).then_some(&text[..authority_end])
+}
+
+/// Whether a URL's authority (`user@host:port`) names a host outside the
+/// system by its form alone: a dotted DNS name that is neither an address,
+/// loopback, nor under a special-use name a private network resolves
+/// (`.local`, `.localhost`, `.internal`, `.home.arpa`). A single-label host
+/// (`users`, `localhost`) is a service name on the network the request runs
+/// in. A dotted name a team runs inside its own network is not told apart
+/// here: `internalDomains` is not read by the request summaries.
+fn names_a_third_party(authority: &str) -> bool {
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.starts_with('[') {
+        return false;
+    }
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let Some((_, last)) = host.rsplit_once('.') else {
+        return false;
+    };
+    if last.is_empty() || last.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    ![".local", ".localhost", ".internal", ".home.arpa"]
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
 }
 
 /// The route part of a URL whose query holds a value the source does not
@@ -14015,6 +14058,35 @@ mod tests {
         assert_eq!(
             render_target(&[lit("https://"), opaque("host"), lit("/a/"), id()]),
             None
+        );
+    }
+
+    /// carrick#5318 review: only a third party's origin states a route. A
+    /// service-name, loopback, address or special-use host reads as before
+    /// (no route), so the model's row at the call stays, and so does the
+    /// caller walk. Any scheme but `http(s)` is no origin.
+    #[test]
+    fn only_a_third_party_origin_states_a_route() {
+        let id = || Piece::Param(0, "id".to_string());
+        let url = |origin: &str| render_target(&[lit(&format!("{origin}/users/")), id()]);
+        for origin in [
+            "http://user-service:3001",
+            "http://localhost:4000",
+            "http://127.0.0.1:4000",
+            "http://10.0.0.7",
+            "http://[::1]:4000",
+            "http://users.default.svc.cluster.local",
+            "https://ledger.internal",
+            "http://web.localhost",
+            "http://nas.home.arpa",
+            "ws://feed.example.com",
+            "ftp://files.example.com",
+        ] {
+            assert_eq!(url(origin), None, "{origin}");
+        }
+        assert_eq!(
+            url("https://bot:secret@api.example.com:8443").as_deref(),
+            Some("https://bot:secret@api.example.com:8443/users/${id}")
         );
     }
 
