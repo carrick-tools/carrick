@@ -9,7 +9,7 @@ export type FileNotice = {
   breaks?: number;
   checked?: number;
   total?: number;
-  routes?: Array<{ label: string; checked: boolean; why?: string }>;
+  routes?: Array<{ label: string; checked: boolean; why?: string; broken?: boolean }>;
 };
 
 /** Most files whose notice is kept. */
@@ -54,12 +54,21 @@ export function suffixOf(notice: FileNotice | undefined): string {
   return checked < total ? ` $(circle-slash) ${checked}/${total}` : ` $(check) ${total}/${total}`;
 }
 
-/** The quick pick's rows: one per route, or the sentence alone when there are none. */
-export function routeRows(notice: FileNotice | undefined, sentence: string): Array<{ label: string; description?: string }> {
+/** The quick pick's rows: one per route (a broken one first, marked), or the sentence alone when there are none. */
+export function routeRows(
+  notice: FileNotice | undefined,
+  sentence: string,
+): Array<{ label: string; description?: string; detail?: string }> {
   const routes = notice?.routes ?? [];
   if (routes.length === 0) return [{ label: sentence }];
-  return routes.map((route) => ({
-    label: `${route.checked ? "$(check)" : "$(circle-slash)"} ${route.label}`,
-    ...(route.why ? { description: route.why } : {}),
-  }));
+  // Routes with the same label, mark and reason are one row with a count (a number only: no new words).
+  const seen = new Map<string, { label: string; detail?: string; count: number }>();
+  for (const route of routes) {
+    const mark = route.broken ? "$(error)" : route.checked ? "$(check)" : "$(circle-slash)";
+    const key = `${mark}\0${route.label}\0${route.why ?? ""}`;
+    const row = seen.get(key);
+    if (row) row.count += 1;
+    else seen.set(key, { label: `${mark} ${route.label}`, ...(route.why ? { detail: route.why } : {}), count: 1 });
+  }
+  return [...seen.values()].map(({ count, label, detail }) => ({ label, ...(count > 1 ? { description: `×${count}` } : {}), ...(detail ? { detail } : {}) }));
 }

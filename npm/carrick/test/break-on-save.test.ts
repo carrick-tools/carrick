@@ -285,7 +285,7 @@ test("a cause is its own Error under the field, after the route's row, linked bo
     ["consumer in web", 6],
     [CAUSE_WORDS.causeLink("total"), 4],
   ]);
-  assert.equal(route.data, undefined, "the route's row is not a cause");
+  assert.equal(route.data?.cause, undefined, "the route's row is not a cause");
 });
 
 test("a variable cause names the field it is sent as, and an object cause underlines its line", (t) => {
@@ -325,7 +325,7 @@ test("routes that share one cause line share one row, naming the first route and
   assert.equal(causes.length, 1);
   assert.match(causes[0]!.message, /^GET \/orders\/:id /);
   assert.ok(causes[0]!.message.endsWith(CAUSE_WORDS.more(2)), "the count of the others");
-  assert.equal(rows.filter((r) => r.data === undefined).every((r) => r.relatedInformation?.some((x) => x.message === CAUSE_WORDS.causeLink("total"))), true, "each route links to it");
+  assert.equal(rows.filter((r) => r.data?.cause !== true).every((r) => r.relatedInformation?.some((x) => x.message === CAUSE_WORDS.causeLink("total"))), true, "each route links to it");
 });
 
 test("the cap keeps route rows first: causes take only what is left", (t) => {
@@ -379,4 +379,34 @@ test("carrick#4721: a route with one property left out reads 'which already diff
   fs.writeFileSync(file, JSON.stringify({ service: "orders", armed: [{ file: "src/routes.ts", label: "GET /a", narrowed: ["id"] }], unarmed: [] }));
   const notice = breakNotice(root, path.join(root, "orders/src/routes.ts"), "orders", { state: "ready" }, home)!;
   assert.deepEqual(notice.routes, [{ label: "GET /a", checked: true, why: "without id, which already differs from the caller's type" }]);
+});
+
+test("the engine's rows name their route, and the notice marks and sorts the broken routes first (carrick#5293)", (t) => {
+  const { root, home } = tree(t);
+  const rows = breakDiagnostics([line(root)], { root }).get(path.join(root, "orders/src/routes.ts"));
+  assert.equal(rows?.[0]?.data?.route, "GET /orders/:id", "the count and the broken set read the same rows");
+  const file = placedPath(root, "orders", home);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ service: "orders", armed: [{ file: "src/routes.ts", label: "GET /a" }, { file: "src/routes.ts", label: "GET /orders/:id" }], unarmed: [] }));
+  const notice = breakNotice(root, path.join(root, "orders/src/routes.ts"), "orders", { state: "ready" }, home, 1, "edit", new Set(["GET /orders/:id"]))!;
+  assert.deepEqual(notice.routes, [
+    { label: "GET /orders/:id", checked: true, broken: true },
+    { label: "GET /a", checked: true },
+  ]);
+});
+
+test("a request break marks the route's request entry, never its reply entry (carrick#5293)", (t) => {
+  const { root, home } = tree(t);
+  const request = line(root, { direction: "request", message: "Property 'm' is missing in type 'O2_0' but required in type '{ m: string; }'.", expected: "{ a: string; }" });
+  const rows = breakDiagnostics([request], { root }).get(path.join(root, "orders/src/routes.ts")) ?? [];
+  assert.deepEqual(rows.map((row) => row.data), [{ direction: "request", route: "GET /orders/:id (request body)" }]);
+  const file = placedPath(root, "orders", home);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ service: "orders", armed: [{ file: "src/routes.ts", label: "GET /orders/:id" }, { file: "src/routes.ts", label: "GET /orders/:id", direction: "request" }], unarmed: [] }));
+  const broken = new Set(rows.flatMap((row) => (row.data?.route === undefined ? [] : [row.data.route])));
+  const notice = breakNotice(root, path.join(root, "orders/src/routes.ts"), "orders", { state: "ready" }, home, 1, "edit", broken)!;
+  assert.deepEqual(notice.routes, [
+    { label: "GET /orders/:id (request body)", checked: true, broken: true },
+    { label: "GET /orders/:id", checked: true },
+  ]);
 });

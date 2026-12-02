@@ -117,6 +117,35 @@ function fixtureWith(root: string, extra: (items: Array<Record<string, unknown>>
   return file;
 }
 
+// carrick#5293: the last-check list marks the route a break sits on, from the rows the break count reads.
+test("the notice of a save with a break marks the broken route and lists it first", async (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  const env = fakeEnv({ ...ON, CARRICK_FAKE_FIXTURE: fixtureWith(workspace.root) });
+  const daemon = await standIn(t, workspace.root, env, [
+    { state: "ready", lines: [routeLine(workspace.file, workspace.root)], ms: 90 },
+  ]);
+  const placed = placedPath(workspace.root, "user-service", daemon.home);
+  fs.mkdirSync(path.dirname(placed), { recursive: true });
+  fs.writeFileSync(placed, JSON.stringify({
+    service: "user-service",
+    armed: [{ file: "src/routes/users.ts", label: "GET /r0" }, { file: "src/routes/users.ts", label: "GET /api/users/:id" }],
+    unarmed: [],
+  }));
+  const client = new LspClient({ env: { ...env, HOME: daemon.home } });
+  t.after(() => client.stop());
+  await client.initialize(workspace.root, "Visual Studio Code", { boundarySurface: true });
+  client.open(workspace.file);
+  await client.waitFor(() => lastRows(client, workspace.file).length > 0, "the check's rows");
+  save(client, workspace.file);
+  await client.waitFor(() => sentNotices(client).some((n) => n.breaks === 1), "the save's notice");
+  const notice = sentNotices(client).filter((n) => n.breaks === 1).at(-1)!;
+  assert.deepEqual(notice.routes, [
+    { label: "GET /api/users/:id", checked: true, broken: true },
+    { label: "GET /r0", checked: true },
+  ]);
+});
+
 test("a save the engine answers with a break shows it as an Error on the route, in place of the stored verdict there, and clears when it no longer holds", async (t) => {
   const workspace = makeWorkspace();
   t.after(() => workspace.cleanup());
