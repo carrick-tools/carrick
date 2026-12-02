@@ -4323,9 +4323,8 @@ fn check_changed_does_not_fail_on_a_row_an_older_scanners_index_cannot_date() {
         "marked as not checked:\n{text}"
     );
     assert!(
-        text.contains("written by carrick 0.0.1")
-            && text.contains("Run `carrick refresh` on the main branch"),
-        "one line says which build wrote the index and what to run:\n{text}"
+        text.contains("written by carrick 0.0.1") && !text.contains("carrick refresh"),
+        "one line says which build wrote the index, and sends no one to a local rebuild:\n{text}"
     );
     assert_eq!(code, Some(2), "not a pass and not a failure:\n{text}");
 
