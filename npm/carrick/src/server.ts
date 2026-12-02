@@ -192,7 +192,9 @@ function withEngineRows(uriPath: string, stored: Diagnostic[]): Diagnostic[] {
   // A cause row sits on the line that caused the break, not on a route: it hides no stored row (carrick#5246).
   // An engine row hides the stored row of its own side only (carrick#5284): a request break leaves the route's stored reply mismatch.
   const sided = (line: number, direction: string): string => `${line}\0${direction}`;
-  const lines = new Set(rows.filter((row) => row.data?.cause !== true).map((row) => sided(row.range.start.line, row.data?.direction ?? "response")));
+  // A route that moved since the index is stored at its index line (carrick#5292): the row says which.
+  const at = (row: Diagnostic): number => (typeof row.data?.indexLine === "number" ? row.data.indexLine : row.range.start.line);
+  const lines = new Set(rows.filter((row) => row.data?.cause !== true).map((row) => sided(at(row), row.data?.direction ?? "response")));
   const replaced = (row: Diagnostic): boolean => row.code === "type_mismatch" && row.data?.direction === "response" && lines.has(sided(row.range.start.line, "response"));
   return [...rows, ...stored.filter((row) => !replaced(row))];
 }

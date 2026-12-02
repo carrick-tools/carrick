@@ -289,3 +289,33 @@ test("the editor's route list and the doctor's words name a request row", async 
   assert.match(String(why[0]), /with no request rules from the compiler engine, usually an older version/);
   assert.match(String(why[1]), /where the scan ran out of time reading a caller's literal value/);
 });
+
+// carrick#5292: a break row's line is the route's line in the text being checked, not the index's line.
+const ROUTE_LINE = lineOf('app.post("/items"');
+const REPLY_BREAK = TEXT.replace("{ ok: true }", "{ ok: BROKEN }");
+const ROUTE = 'app.post("/items"';
+const above = (text: string, add: string): string => text.replace(`\n\n${ROUTE}`, `\n${add}\n\n${ROUTE}`);
+const removedAbove = (text: string): string => text.replace("declare const ctx: { req: { json<T>(): Promise<T> } };\n", "");
+const addedTop = (text: string): string => `// one more\n${text}`;
+
+for (const kind of ["reply", "request"] as const) {
+  const rows = (): Wire[] => (kind === "reply" ? [responseRow()] : [requestRow()]);
+  const broken = (): string => (kind === "reply" ? REPLY_BREAK : BREAK);
+  const rowLine = async (r: Rig, text: string): Promise<unknown> => {
+    const lines = await r.edit(text);
+    assert.equal(lines.length, 1, JSON.stringify(lines));
+    return lines[0]!["row_line"];
+  };
+
+  test(`${kind} row: a line added just above the route moves row_line by one`, async (t) => {
+    const r = await rig(t, rows());
+    assert.equal(await rowLine(r, above(broken(), "// added")), ROUTE_LINE + 1);
+  });
+
+  test(`${kind} row: a line added at the top and one removed above move it; an edit below does not`, async (t) => {
+    const r = await rig(t, rows());
+    assert.equal(await rowLine(r, addedTop(broken())), ROUTE_LINE + 1, "added above");
+    assert.equal(await rowLine(r, removedAbove(broken())), ROUTE_LINE - 1, "removed above");
+    assert.equal(await rowLine(r, `${broken()}\n// tail\n`), ROUTE_LINE, "added below");
+  });
+}

@@ -410,3 +410,12 @@ test("a request break marks the route's request entry, never its reply entry (ca
     { label: "GET /orders/:id", checked: true },
   ]);
 });
+
+test("a route that moved since the index shows at its current line and carries the index's line for the stored row", (t) => {
+  const { root } = tree(t);
+  const [moved] = breakDiagnostics([line(root, { row_line: 13, row_index_line: 12 })], { root }).get(path.join(root, "orders/src/routes.ts"))!;
+  assert.equal(moved!.range.start.line, 12, "row_line 13, zero-based");
+  assert.equal(moved!.data?.indexLine, 11, "the index's line 12, zero-based");
+  const [still] = breakDiagnostics([line(root)], { root }).get(path.join(root, "orders/src/routes.ts"))!;
+  assert.equal(still!.data?.indexLine, undefined, "an unmoved route carries no index line");
+});
