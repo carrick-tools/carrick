@@ -151,6 +151,29 @@ pub(super) struct MountEdge {
     /// Made in a file only tests import (carrick#2775); kept only while no
     /// mount made elsewhere hands the same instance.
     in_test_only: bool,
+    /// The call (`file:line`) that hands the instance in, where it is a
+    /// caller of the function the mount call is written in: the instance
+    /// is what that call fills the parameter with (carrick#5309).
+    origin: Option<String>,
+    /// Where the prefix is a parameter of the function the mount call is
+    /// written in: the prefix and its value as each caller fills it, by
+    /// the caller's `file:line` (carrick#5309). A chain that came up
+    /// through one caller takes that caller's prefix only, as a scope's
+    /// does (carrick#2635); every caller's is never every instance's.
+    by_origin: Vec<(String, Prefix, address::Value)>,
+}
+
+impl MountEdge {
+    /// The prefix and its value for a chain that came up through the call
+    /// `origin`: that call's own where it fills the prefix, else the
+    /// edge's whole reading.
+    fn prefix_for(&self, origin: Option<&str>) -> (&Prefix, &address::Value) {
+        origin
+            .and_then(|origin| self.by_origin.iter().find(|(at, ..)| at == origin))
+            .map_or((&self.prefix, &self.value), |(_, prefix, value)| {
+                (prefix, value)
+            })
+    }
 }
 
 /// What a service's instances are mounted under (carrick#2474 R3 S0).
@@ -424,10 +447,43 @@ fn verified_edges<'a>(
                 );
                 continue;
             }
-            for child in roots() {
-                let twin = made
+            // The calls that may run the function the mount call is written
+            // in: an instance one of them hands in goes with the prefix that
+            // call fills (carrick#5309). A caller whose prefix is not read
+            // leaves its own instance with no path, and the others theirs.
+            let handers = walk().handers(&placed);
+            let prefix = walk().prefix_of(&placed, &label.name, None);
+            let by_origin: Vec<(String, Prefix, address::Value)> = if handers.len() > 1
+                && !matches!(&prefix, Prefix::Unstated)
+                && !matches!(&prefix, Prefix::Stated { values } if values.len() == 1)
+            {
+                handers
                     .iter()
-                    .find(|(known, index)| known.twin_of(label) && edges[*index].child == child);
+                    .map(|hander| {
+                        let own = walk().prefix_of(&placed, &label.name, Some(hander));
+                        let value = walk().value_of(&placed, &label.name, &own);
+                        (hander.clone(), own, value)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut children: Vec<(MakerAt, Option<String>)> = Vec::new();
+            for end in walk().of_arg(placed, *arg, key.as_deref()) {
+                let Some(child) = maker_at(&end.end) else {
+                    continue;
+                };
+                let origin = handers.contains(&end.at).then_some(end.at);
+                if !children.contains(&(child.clone(), origin.clone())) {
+                    children.push((child, origin));
+                }
+            }
+            for (child, origin) in children {
+                let twin = made.iter().find(|(known, index)| {
+                    known.twin_of(label)
+                        && edges[*index].child == child
+                        && edges[*index].origin == origin
+                });
                 if let Some((_, index)) = twin {
                     let edge: &mut MountEdge = &mut edges[*index];
                     for parent in &parents {
@@ -438,15 +494,16 @@ fn verified_edges<'a>(
                     continue;
                 }
                 made.push((label, edges.len()));
-                let prefix = walk().prefix_of(&placed, &label.name, None);
                 edges.push(MountEdge {
                     child,
                     at: at.clone(),
                     member: label.member.clone(),
                     value: walk().value_of(&placed, &label.name, &prefix),
-                    prefix,
+                    prefix: prefix.clone(),
                     parents: parents.clone(),
                     in_test_only: inputs.test_only.contains(placed.file),
+                    origin,
+                    by_origin: by_origin.clone(),
                 });
             }
         }
@@ -533,12 +590,16 @@ impl Budget {
 }
 
 /// One chain per walk up from `end` to where it ends, each walk's end
-/// taking one of `budget`.
+/// taking one of `budget`. `origin` is the call (`file:line`) that handed
+/// in an instance below `end`, where a mount read it from a caller
+/// ([`MountEdge::origin`]): a mount above in the same function takes the
+/// prefix that call fills (carrick#5309).
 fn chains(
     end: &InstanceEnd,
     mounts: &Mounts,
     seen: &mut Vec<MakerAt>,
     budget: &mut Budget,
+    origin: Option<&str>,
 ) -> Vec<Chain> {
     if budget.left == 0 {
         budget.trimmed = true;
@@ -599,17 +660,17 @@ fn chains(
                 Vec::new()
             };
             for edge in served {
+                let origin = edge.origin.as_deref().or(origin);
+                let (prefix, value) = edge.prefix_for(origin);
                 for parent in &edge.parents {
-                    for mut chain in chains(parent, mounts, seen, budget) {
-                        chain.prefixes.push(edge.prefix.clone());
-                        chain
-                            .edges
-                            .push(edge_text(&edge.at, &edge.member, &edge.prefix));
+                    for mut chain in chains(parent, mounts, seen, budget, origin) {
+                        chain.prefixes.push(prefix.clone());
+                        chain.edges.push(edge_text(&edge.at, &edge.member, prefix));
                         chain.parts.push(part(
                             address::PartKind::Mount,
                             &edge.at,
                             &edge.member,
-                            &edge.value,
+                            value,
                         ));
                         out.push(chain);
                     }
@@ -630,7 +691,7 @@ fn chains(
             let at = format!("{file}:{line}");
             let mut out = Vec::new();
             for parent in parents {
-                for mut chain in chains(parent, mounts, seen, budget) {
+                for mut chain in chains(parent, mounts, seen, budget, origin) {
                     chain.prefixes.push(prefix.clone());
                     chain.edges.push(edge_text(&at, member, prefix));
                     chain
@@ -659,7 +720,7 @@ pub(super) fn aboves(ends: &[InstanceEnd], mounts: &Mounts) -> Vec<Above> {
     let mut budget = Budget::full();
     let mut out: Vec<Above> = Vec::new();
     for end in ends {
-        for chain in chains(end, mounts, &mut Vec::new(), &mut budget) {
+        for chain in chains(end, mounts, &mut Vec::new(), &mut budget, None) {
             let parts = chain
                 .edges
                 .into_iter()
@@ -696,7 +757,7 @@ pub(super) fn compose(
     let mut budget = Budget::full();
     let mut all: Vec<Chain> = Vec::new();
     for end in ends {
-        all.extend(chains(end, mounts, &mut Vec::new(), &mut budget));
+        all.extend(chains(end, mounts, &mut Vec::new(), &mut budget, None));
     }
     for chain in all {
         // Every stated value, one path each.
