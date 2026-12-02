@@ -8,3 +8,6 @@ test/**
 out/test/**
 .vscode-test/**
 tsconfig.test.json
+shots/**
+out/shots/**
+.shots/**

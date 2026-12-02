@@ -83,6 +83,8 @@
   "scripts": {
     "build": "tsc -p .",
     "test:editor": "npm run build && tsc -p tsconfig.test.json && node out/test/run.js",
+    "shots": "npm run build && tsc -p shots/tsconfig.json && node shots/run.ts",
+    "test:shots": "node --test shots/scenes.test.ts",
     "vscode:prepublish": "node -e \"require('fs').copyFileSync('../../LICENSE.md', 'LICENSE.md')\" && npm run build"
   },
   "devDependencies": {

@@ -307,6 +307,11 @@ jobs:
         working-directory: plugin/vscode
         run: xvfb-run -a npm run test:editor
 
+      # The screenshot scene list is well formed (plugin/vscode/shots/scenes.ts). The run itself is not a CI step.
+      - name: Check the screenshot scene list
+        working-directory: plugin/vscode
+        run: npm run test:shots
+
   # ---------------------------------------------------------------------------
   # The install matrix (carrick#853).
   #
