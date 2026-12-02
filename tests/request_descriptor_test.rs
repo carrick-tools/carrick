@@ -12,6 +12,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+/// The binary, with the variable the hidden facts-only build needs: these
+/// tests build their read model with `__local-index`, which nothing a
+/// customer runs can start (carrick#5321).
+fn carrick_command() -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
+    command.env("CARRICK_TEST_LOCAL_INDEX", "1");
+    command
+}
+
 const REQUESTS: &str = "ops-console/src/order-requests.ts";
 const INVOICES: &str = "ops-console/src/invoice-client.ts";
 
@@ -65,7 +74,7 @@ fn committed_copy(tmp: &Path) -> PathBuf {
 /// The scanner on `.` from inside `repo`, offline, with the fixture's
 /// cassettes.
 fn scan_command(repo: &Path, storage: &Path, home: &Path, cache: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_carrick"));
+    let mut cmd = carrick_command();
     cmd.arg(".")
         .current_dir(repo)
         .env("HOME", home)
@@ -274,7 +283,7 @@ fn workspace(held: Option<&str>) -> (tempfile::TempDir, Option<Vec<u8>>) {
 
 /// A local command in `dir`, offline, as a signed-in machine runs it.
 fn local(dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_carrick"))
+    carrick_command()
         .args(args)
         .current_dir(dir)
         .env_remove("CARRICK_TOKEN")
@@ -294,7 +303,7 @@ fn local(dir: &Path, args: &[&str]) -> std::process::Output {
 #[test]
 fn the_re_check_lists_each_descriptor_as_a_candidate_with_its_route() {
     let (dir, _) = workspace(None);
-    let refreshed = local(dir.path(), &["refresh", "--workspace", "."]);
+    let refreshed = local(dir.path(), &["__local-index", "--workspace", "."]);
     assert!(refreshed.status.success(), "refresh failed");
     let checked = local(
         dir.path(),
@@ -356,7 +365,7 @@ fn the_re_check_lists_each_descriptor_as_a_candidate_with_its_route() {
 fn check_changed_on_a_branch_adding_builders_fails_on_none() {
     let (dir, held) = workspace(Some(REQUESTS));
     assert!(
-        local(dir.path(), &["refresh", "--workspace", "."])
+        local(dir.path(), &["__local-index", "--workspace", "."])
             .status
             .success()
     );
@@ -409,7 +418,7 @@ fn check_changed_after(dir: &Path, edits: &[(&str, &str)]) -> std::process::Outp
 fn check_changed_on_a_route_whose_callers_are_built_requests_exits_0() {
     let (dir, _) = workspace(None);
     assert!(
-        local(dir.path(), &["refresh", "--workspace", "."])
+        local(dir.path(), &["__local-index", "--workspace", "."])
             .status
             .success()
     );
@@ -458,7 +467,7 @@ return send<Invoice>(`${this.baseUrl}/api/v2/invoices/${invoiceId}`, { method: \
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "invoice route and reader"]);
     assert!(
-        local(dir.path(), &["refresh", "--workspace", "."])
+        local(dir.path(), &["__local-index", "--workspace", "."])
             .status
             .success()
     );

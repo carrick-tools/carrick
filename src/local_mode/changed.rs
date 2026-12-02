@@ -1949,12 +1949,11 @@ impl ChangedOutput {
         }
         let other_build = self.other_build();
         if other_build > 0 {
-            // `refresh` indexes the working tree, so one run on a branch would
-            // take the branch's own new problems in as already indexed.
+            // The index is the hosted one, so its build is the cloud's and no
+            // command here rewrites it with this one (carrick#5321).
             out.push_str(&format!(
                 "not checked: {} the index was written by carrick {}, and this is carrick {}, \
-                 which may read them differently. Run `carrick refresh` on the main branch, then \
-                 check again.\n",
+                 which may read them differently.\n",
                 plural(
                     other_build,
                     "problem above looks new only because",

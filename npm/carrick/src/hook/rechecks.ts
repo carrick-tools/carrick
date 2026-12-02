@@ -193,10 +193,13 @@ export function lockPath(root: string): string {
   return path.join(rechecksDir(root), "runner.lock");
 }
 /**
- * The rebuilds a hook asks the runner for (`askJob`): `refresh` is
- * `carrick refresh`, `forward` is `carrick refresh --hosted-only`.
+ * The rebuild a hook asks the runner for (`askJob`): `forward` is
+ * `carrick refresh`, which reads the hosted index and scans nothing. There is
+ * no job that scans the workspace on this machine (carrick#5321).
  */
-export type Job = "refresh" | "forward";
+export type Job = "forward";
+/** Every job the runner takes, in the order it runs them. */
+export const JOBS: readonly Job[] = ["forward"];
 /** Where a hook asks the runner for `job`. */
 export function requestPath(root: string, job: Job): string {
   return path.join(rechecksDir(root), `${job}.request`);
@@ -606,12 +609,10 @@ function takeJob(root: string, job: Job): "taken" | "none" | "stuck" {
 }
 
 /**
- * The longest one rebuild may run under the lock: a full `carrick refresh`
- * scans every repo, which the CLI already bounds at three hours (its keep-awake
- * cap); the move is a read-in and a join, bounded like `check --changed`.
+ * The longest one rebuild may run under the lock: `carrick refresh` is a
+ * download, a read-in and a join, bounded like `check --changed`.
  */
 const JOB_LIMIT_MS: Record<Job, number> = {
-  refresh: 3 * 60 * 60_000,
   forward: CHANGED_BUDGET_MS,
 };
 
@@ -800,8 +801,7 @@ export async function runQueue(root: string, options: RunOptions = {}): Promise<
   // An edit returned to the queue because the read model was being rebuilt:
   // this runner stops once the lock goes, rather than take it again at once.
   let requeued = false;
-  const jobs: Job[] = ["refresh", "forward"];
-  const jobWaiting = () => jobs.some((job) => !stuck.has(job) && fs.existsSync(requestPath(root, job)));
+  const jobWaiting = () => JOBS.some((job) => !stuck.has(job) && fs.existsSync(requestPath(root, job)));
   for (;;) {
     recoverTaken(root, pid, clock(), options.home);
     for (;;) {
@@ -883,9 +883,9 @@ export async function runQueue(root: string, options: RunOptions = {}): Promise<
     }
     // A rebuild asked for (`askJob`), run while this runner holds the lock and
     // no re-check is reading; edits queued while it runs are taken before the
-    // lock goes. The full refresh first: the move then starts from it.
+    // lock goes.
     let ran = false;
-    for (const job of jobs) {
+    for (const job of JOBS) {
       const asked = stuck.has(job) ? "none" : takeJob(root, job);
       if (asked === "stuck") {
         stuck.add(job);
@@ -897,7 +897,6 @@ export async function runQueue(root: string, options: RunOptions = {}): Promise<
       const done = await refresh({
         cwd: root,
         workspace: root,
-        hostedOnly: job === "forward",
         limitMs: limit,
         env: { ...base, CARRICK_NO_KEEP_AWAKE: "1", CARRICK_TIMEOUT_MS: String(limit) },
         bin,

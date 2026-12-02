@@ -842,6 +842,35 @@ fn carried_as_is(blobs: &[CloudRepoData]) -> bool {
         })
 }
 
+/// Whether a build with no copy of `repo` to move may read its hosted blobs in
+/// as they are ([`super::index::Pass::Hosted`]): the two tests every move
+/// already applies, and nothing of its own. The blobs are this build's format
+/// from a clean tree ([`carried_as_is`]), and HEAD holds their commit
+/// ([`held_by_head`]), so an edit-time check diffs the checkout against a
+/// commit it descends from. `Err` with the sentence that says why not, which
+/// names the repo.
+pub(super) fn may_read_in(repo: &Path, blobs: &[CloudRepoData]) -> Result<(), String> {
+    let name = super::index::repo_label(repo);
+    if blobs.is_empty() {
+        return Err(format!("{name}: no hosted index yet"));
+    }
+    if !carried_as_is(blobs) {
+        return Err(format!(
+            "{name}: its hosted index was built from uncommitted changes or in another \
+             Carrick format, so it cannot be read as it is"
+        ));
+    }
+    let path = repo.to_string_lossy();
+    let commits: std::collections::BTreeSet<String> =
+        blobs.iter().map(|blob| blob.commit_hash.clone()).collect();
+    let Some(to) = newest_commit(&path, &commits) else {
+        return Err(format!(
+            "{name}: its hosted index spans commits that are not one line of history"
+        ));
+    };
+    held_by_head(&path, &name, &to)
+}
+
 /// Whether one repo's copy may move from the commits it holds (`held`) to
 /// `now`: the one rule every move of this machine's copy is decided by
 /// ([`Reader::forward`], and [`heal`] for a local index left behind its
@@ -1060,7 +1089,7 @@ fn kept_sentence(row: &SyncedRepo) -> (String, String) {
         return (
             format!(
                 "{name}'s local index could not move to main's latest because local and hosted \
-                 history diverged. Run `carrick refresh` to rebuild it from this checkout."
+                 history diverged. Run `git pull` on main, then `carrick refresh`."
             ),
             "history diverged from main".into(),
         );
@@ -1072,8 +1101,8 @@ fn kept_sentence(row: &SyncedRepo) -> (String, String) {
     if row.head_holds_hosted {
         return (
             format!(
-                "{index} and could not be moved to main's latest. Run `carrick refresh` to \
-                 rebuild it."
+                "{index} and could not move to main's latest. It is kept until a newer index \
+                 of main can be moved."
             ),
             "its copy could not be moved".into(),
         );
@@ -1095,9 +1124,8 @@ fn kept_sentence(row: &SyncedRepo) -> (String, String) {
     if row.head_detached {
         return (
             format!(
-                "{index} because HEAD is detached and this checkout is missing main's latest \
-                 commit{behind}. Check out main and run `git pull`, or run `carrick refresh` to \
-                 rebuild from this checkout."
+                "{index} because HEAD is detached and missing main's latest commit{behind}. \
+                 Check out main and run `git pull`."
             ),
             "detached HEAD behind main".into(),
         );
@@ -1105,7 +1133,7 @@ fn kept_sentence(row: &SyncedRepo) -> (String, String) {
     let fix = if row.on_default_branch == Some(true) {
         "Run `git pull` to update."
     } else {
-        "Run `git pull` on main, or `carrick refresh` on this branch."
+        "Merge or rebase main into this branch."
     };
     (
         format!("{index} because this checkout is missing main's latest commit{behind}. {fix}"),
@@ -1199,7 +1227,7 @@ fn hold_entries(resolution: &mut Resolution, old: &Resolution, kept: &[String]) 
 /// ([`Reader::forward`]), and rebuild the local read model from the moved
 /// copy in the same run, so every reader takes one generation: no scan, no
 /// model, no second download ([`super::index::Pass::Forwarded`]). Run by
-/// `carrick refresh --hosted-only`, which the hooks start in the background
+/// `carrick refresh` over a copy it can move, which the hooks start in the background
 /// under the re-check runner's lock.
 ///
 /// First, with no network, it heals a local index left behind its snapshot
@@ -1208,7 +1236,6 @@ pub(super) fn forward(workspace: &Workspace) -> Forward {
     forward_with(workspace, &|moved| {
         super::index::run(
             workspace,
-            None,
             &super::index::Pass::Forwarded(moved.iter().cloned().collect()),
         )
         .map(|_| ())
@@ -2001,6 +2028,28 @@ impl HostedInput {
     /// count of zero would read as "nothing had to be fetched".
     pub(super) fn download_line(&self) -> Option<String> {
         self.downloads.map(|downloads| downloads.line())
+    }
+
+    /// The sentence a hosted build says for a repo it left out, given
+    /// [`may_read_in`]'s `reason`. A repo with no remote naming an
+    /// `owner/repo`, and a machine that read no hosted index at all, are
+    /// stated as such: "no hosted index yet" would send the reader to wait
+    /// for one that is not coming.
+    pub(super) fn left_out_line(&self, repo: &Path, reason: &str) -> String {
+        let name = super::index::repo_label(repo);
+        if self.unnamed.contains_key(repo) {
+            return format!("{name}: its git remote is not a GitHub owner/repo");
+        }
+        if self.snapshot.is_none() {
+            return match &self.failure {
+                Some(failure) => format!("{name}: the hosted index could not be read: {failure}"),
+                None => format!(
+                    "{name}: this machine is not signed in. Run `carrick login`, then `carrick \
+                     refresh`."
+                ),
+            };
+        }
+        reason.to_string()
     }
 
     fn repo(&self, path: &Path) -> Option<&ResolvedRepo> {
@@ -5191,10 +5240,23 @@ mod tests {
         }
         assert!(on_main.contains("`git pull`") && !on_main.contains("carrick refresh"));
         assert!(on_main.contains("3 commits behind"), "{on_main}");
-        assert!(on_branch.contains("`git pull`") && on_branch.contains("`carrick refresh`"));
+        // No sentence offers to rebuild the copy from this checkout: that was
+        // a scan on this machine, and there is none (carrick#5321).
+        assert!(on_branch.contains("main into this branch"), "{on_branch}");
+        for line in [
+            &on_main,
+            &on_branch,
+            &detached,
+            &unfetched,
+            &unmovable,
+            &not_one_line,
+        ] {
+            assert!(!line.contains("carrick refresh` to rebuild"), "{line}");
+            assert!(!line.contains("on this branch"), "{line}");
+        }
         assert!(detached.contains("detached") && detached.contains("`git pull`"));
         assert!(unfetched.contains("`git fetch`"));
-        assert!(unmovable.contains("`carrick refresh`"));
+        assert!(unmovable.contains("It is kept"), "{unmovable}");
         assert!(not_one_line.contains("history diverged"), "{not_one_line}");
         assert!(!undated.contains("2026"), "{undated}");
     }

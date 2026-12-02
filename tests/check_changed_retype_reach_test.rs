@@ -30,8 +30,13 @@ use std::process::Command;
 #[path = "support/signed_in.rs"]
 mod signed_in;
 
-fn carrick() -> &'static str {
-    env!("CARGO_BIN_EXE_carrick")
+/// The binary, with the variable the hidden facts-only build needs: these
+/// tests build their read model with `__local-index`, which nothing a
+/// customer runs can start (carrick#5321).
+fn carrick_command() -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
+    command.env("CARRICK_TEST_LOCAL_INDEX", "1");
+    command
 }
 
 fn fixtures() -> PathBuf {
@@ -145,7 +150,7 @@ struct Observed {
 const JOIN_SETTLE_ENV: &str = "CARRICK_JOIN_SETTLE";
 
 fn command(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
-    let mut command = Command::new(carrick());
+    let mut command = carrick_command();
     command
         .args(args)
         .arg("--workspace")
@@ -232,7 +237,7 @@ fn observe(
     refresh_env: &[(&str, &str)],
     check_env: &[(&str, &str)],
 ) -> Observed {
-    let indexed = command(root, &["refresh"], refresh_env)
+    let indexed = command(root, &["__local-index"], refresh_env)
         .output()
         .expect("spawn refresh");
     assert!(
@@ -522,7 +527,9 @@ fn refresh_indexes_the_retype_and_check_changed_counts_what_it_moved() {
     }
     let dir = http_workspace();
     let root = dir.path();
-    let indexed = command(root, &["refresh"], &[]).output().expect("refresh");
+    let indexed = command(root, &["__local-index"], &[])
+        .output()
+        .expect("__local-index");
     assert!(
         indexed.status.success(),
         "{}",
@@ -821,7 +828,7 @@ const PRODUCER_ROUTE: &str = "mono/apps/api/app/routes/api.v1.widgets.$widgetId.
 fn indexed_and_edited() -> tempfile::TempDir {
     let workspace = http_workspace();
     let root = workspace.path();
-    let indexed = command(root, &["refresh"], &[])
+    let indexed = command(root, &["__local-index"], &[])
         .output()
         .expect("spawn refresh");
     assert!(

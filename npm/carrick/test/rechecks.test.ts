@@ -100,7 +100,7 @@ function argvs(log: string): string[][] {
     .map((line) => (JSON.parse(line) as { argv: string[] }).argv);
 }
 
-test("the refresh and the hosted move are run by the runner under its lock, after the queued re-checks", async () => {
+test("the hosted refresh is run by the runner under its lock, after the queued re-checks", async () => {
   const s = scratch();
   try {
     const now = Date.now();
@@ -109,29 +109,23 @@ test("the refresh and the hosted move are run by the runner under its lock, afte
     // The hook's side: the requests, and one runner started under the hook's claim.
     const start = (_command: string, args: string[]) => void started.push(args);
     assert.equal(askJob(s.root, "forward", { now, start }), true);
-    assert.equal(askJob(s.root, "refresh", { now, start }), false);
     assert.equal(started.length, 1);
     assert.ok(fs.existsSync(requestPath(s.root, "forward")));
-    assert.ok(fs.existsSync(requestPath(s.root, "refresh")));
     let rebuildsBeforeRelease = 0;
     await runQueue(s.root, {
       env: env(s),
       home: s.home,
       spawner: process.pid,
       afterRelease: () => {
-        // Both rebuilds ran before the lock went.
+        // The rebuild ran before the lock went.
         rebuildsBeforeRelease = argvs(s.log).filter((argv) => argv[0] === "refresh").length;
       },
     });
     const run = argvs(s.log);
     assert.equal(run[0]![1], "a.ts");
-    assert.deepEqual(run.slice(1), [
-      ["refresh", "--workspace", s.root],
-      ["refresh", "--hosted-only", "--workspace", s.root],
-    ]);
-    assert.equal(rebuildsBeforeRelease, 2);
+    assert.deepEqual(run.slice(1), [["refresh", "--workspace", s.root]]);
+    assert.equal(rebuildsBeforeRelease, 1);
     assert.equal(fs.existsSync(requestPath(s.root, "forward")), false);
-    assert.equal(fs.existsSync(requestPath(s.root, "refresh")), false);
     assert.equal(fs.existsSync(lockPath(s.root)), false);
   } finally {
     s.cleanup();

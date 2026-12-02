@@ -37,10 +37,10 @@ WORKSPACE:
     uninstall  Undo what init wrote on this machine for every folder: the MCP
                server in each agent client, the install id and the sign-in.
     derive    Print the repos and services a folder resolves to, writing nothing.
-    refresh    Re-scan one service, or every repo, and re-join the index.
-               What the session-start hook runs; it asks no model. With
-               --hosted-only it scans nothing: it moves this machine's copy
-               of the hosted index to a newer one that HEAD's history holds.
+    refresh    Download the index Carrick builds in the cloud, with no scan
+               on this machine. It updates the copy here when HEAD contains
+               the newer commit, or downloads the whole index when there is
+               no copy or a repo is missing from it.
     status     Every service the workspace holds, the commit each was indexed at,
                how far its repo has moved since, and its boundary.
     check      The routes and calls in one file, their counterparts in every
@@ -69,7 +69,7 @@ OPTIONS:
                    Let this machine idle-sleep during a scan. By default a scan
                    on macOS keeps it awake until the scan finishes, for at most
                    three hours, and says so; closing the lid still sleeps it.
-                   Applies to a scan of a path and to refresh.
+                   Applies to a scan of a path.
 
 ENVIRONMENT VARIABLES:
     CARRICK_TOKEN                   A Carrick API token, used in place of the

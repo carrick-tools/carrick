@@ -33,8 +33,13 @@ use std::time::{Duration, Instant};
 mod signed_in;
 use signed_in::{sign_in, sign_out};
 
-fn carrick() -> &'static str {
-    env!("CARGO_BIN_EXE_carrick")
+/// The binary, with the variable the hidden facts-only build needs: these
+/// tests build their read model with `__local-index`, which nothing a
+/// customer runs can start (carrick#5321).
+fn carrick_command() -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
+    command.env("CARRICK_TEST_LOCAL_INDEX", "1");
+    command
 }
 
 fn repo_root() -> PathBuf {
@@ -155,7 +160,7 @@ fn git(repo: &Path, args: &[&str]) {
 /// the answer the store gave before. The one test that wants the refusal
 /// builds its own command.
 fn as_signed_in(command: &mut Command, args: &[&str]) {
-    if matches!(args.first(), Some(&"check" | &"refresh")) {
+    if matches!(args.first(), Some(&"check" | &"__local-index")) {
         command.env("CARRICK_MOCK_ALL", "1");
     }
 }
@@ -165,7 +170,7 @@ fn as_signed_in(command: &mut Command, args: &[&str]) {
 /// test: a hook that fails an edit because an index is stale is the failure
 /// mode this path exists to avoid.
 fn run(workspace: &Path, args: &[&str]) -> String {
-    let mut command = Command::new(carrick());
+    let mut command = carrick_command();
     command
         .args(args)
         .current_dir(workspace)
@@ -189,7 +194,7 @@ fn run(workspace: &Path, args: &[&str]) -> String {
 /// is inherited by the scan subprocesses the indexer spawns, which is where
 /// the model would otherwise be called.
 fn run_mocked(workspace: &Path, args: &[&str]) -> String {
-    let output = Command::new(carrick())
+    let output = carrick_command()
         .args(args)
         .current_dir(workspace)
         .env_remove("CARRICK_TOKEN")
@@ -210,7 +215,7 @@ fn run_mocked(workspace: &Path, args: &[&str]) -> String {
 /// stderr. A build states what it did on stderr and prints the index map on
 /// stdout, so a test of what it SAID needs both (carrick#1251).
 fn run_mocked_output(workspace: &Path, args: &[&str]) -> (String, String) {
-    let output = Command::new(carrick())
+    let output = carrick_command()
         .args(args)
         .current_dir(workspace)
         .env_remove("CARRICK_TOKEN")
@@ -237,7 +242,7 @@ fn run_mocked_output(workspace: &Path, args: &[&str]) -> (String, String) {
 /// the pass these tests are about — deterministic rows from the working tree —
 /// and it is what the session-start hook runs.
 fn index(workspace: &Path) -> String {
-    run(workspace, &["refresh", "--workspace", "."])
+    run(workspace, &["__local-index", "--workspace", "."])
 }
 
 /// The same as [`run`], with extra environment. What a test of the re-check
@@ -255,7 +260,7 @@ fn run_with_env_code(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> (String, Option<i32>) {
-    let mut command = Command::new(carrick());
+    let mut command = carrick_command();
     command
         .args(args)
         .current_dir(workspace)
@@ -330,7 +335,6 @@ fn local_mode_answers_and_follows_an_edit() {
     let caller = "inventory-svc/src/inventory.ts";
 
     let map = index(root);
-    let retained_indexed_at = check_json(root, caller)["indexed_at"].clone();
     assert!(
         map.contains("catalog-web") && map.contains("inventory-svc"),
         "the map names every service:\n{map}"
@@ -391,16 +395,9 @@ fn local_mode_answers_and_follows_an_edit() {
         "and the row says the tree has moved:\n{stale:#}"
     );
 
-    // Refresh the one service that changed, and the break is the verdict.
-    run(
-        root,
-        &["refresh", "--service", "catalog-web", "--workspace", "."],
-    );
-    assert_eq!(
-        check_json(root, caller)["indexed_at"],
-        retained_indexed_at,
-        "a scoped refresh must preserve the unscanned service timestamp"
-    );
+    // Rebuild, and the break is the verdict. (A scoped rebuild of one service
+    // went with `refresh --service`, carrick#5321.)
+    run(root, &["__local-index", "--workspace", "."]);
     let broken = check(root, caller);
     assert!(
         broken.contains("type_mismatch"),
@@ -448,10 +445,7 @@ fn local_mode_answers_and_follows_an_edit() {
         "  activeCount: number;",
         "  activeCount: number;\n  label?: string;",
     );
-    run(
-        root,
-        &["refresh", "--service", "catalog-web", "--workspace", "."],
-    );
+    run(root, &["__local-index", "--workspace", "."]);
     let additive = check(root, caller);
     assert!(
         additive.contains("compatible") && !additive.contains("type_mismatch"),
@@ -653,7 +647,7 @@ fn workspace_ignoring_worktrees() -> tempfile::TempDir {
 /// stdout. Exit codes are not asserted: `check --changed` exits non-zero on a
 /// failing pair, which is what one of these runs is for.
 fn run_from(dir: &Path, root: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
-    let mut command = Command::new(carrick());
+    let mut command = carrick_command();
     command
         .args(args)
         .arg("--workspace")
@@ -1585,7 +1579,7 @@ fn the_json_matches_the_published_contract() {
     // carrick#1023 item 2, a non-zero exit, because a refusal from `check` is
     // the absence of an answer rather than a clean one. The body is printed
     // either way, which is what every reader of it depends on.
-    let outside = Command::new(carrick())
+    let outside = carrick_command()
         .args(["check", "/nowhere/x.ts", "--workspace", ".", "--json"])
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
@@ -2004,7 +1998,7 @@ fn local_mode_answers_over_a_real_corpus() {
     let claims = socket_claims_cassette();
     run_with_env(
         root,
-        &["refresh", "--workspace", "."],
+        &["__local-index", "--workspace", "."],
         &[(
             "CARRICK_MOCK_FIXTURE_DIR",
             claims.path().to_str().expect("utf-8 path"),
@@ -2096,8 +2090,8 @@ fn a_scan_states_its_progress_to_the_indexer_and_not_to_the_user() {
     let workspace = workspace("local-mode-workspace", &["catalog-web", "inventory-svc"]);
     let root = workspace.path();
 
-    let output = Command::new(carrick())
-        .args(["refresh", "--workspace", "."])
+    let output = carrick_command()
+        .args(["__local-index", "--workspace", "."])
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
         .env("XDG_CONFIG_HOME", root.join(".test-credentials"))
@@ -2147,8 +2141,8 @@ fn a_build_states_its_phases_and_counts_to_a_parent_that_is_reading() {
     let workspace = workspace("local-mode-workspace", &["catalog-web", "inventory-svc"]);
     let root = workspace.path();
 
-    let output = Command::new(carrick())
-        .args(["refresh", "--workspace", "."])
+    let output = carrick_command()
+        .args(["__local-index", "--workspace", "."])
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
         .env("XDG_CONFIG_HOME", root.join(".test-credentials"))
@@ -2462,7 +2456,7 @@ fn the_free_pass_counts_what_is_waiting_for_the_paid_one() {
 #[serial]
 fn an_unknown_subcommand_is_not_read_as_a_repository_path() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let output = Command::new(carrick())
+    let output = carrick_command()
         .arg("whoami")
         .current_dir(dir.path())
         .output()
@@ -2480,7 +2474,7 @@ fn an_unknown_subcommand_is_not_read_as_a_repository_path() {
     );
 
     // The package's own commands are named, not denied.
-    let init = Command::new(carrick())
+    let init = carrick_command()
         .arg("init")
         .current_dir(dir.path())
         .output()
@@ -2492,7 +2486,7 @@ fn an_unknown_subcommand_is_not_read_as_a_repository_path() {
     );
 
     // And a path that does not exist is still a path.
-    let path = Command::new(carrick())
+    let path = carrick_command()
         .arg("./no-such-repo")
         .current_dir(dir.path())
         .output()
@@ -2609,7 +2603,7 @@ fn a_detached_scan_outlives_the_command_that_started_it() {
 
     // The next build is what forgets it — `refresh` here, which is the build
     // that pays for nothing (carrick#1008).
-    run(root, &["refresh", "--workspace", "."]);
+    run(root, &["__local-index", "--workspace", "."]);
     assert!(
         !state.exists(),
         "a build clears the finished record it found:\n{}",
@@ -2637,7 +2631,7 @@ fn a_foreground_scan_is_named_by_status_and_says_it_was_interrupted() {
         std::fs::write(root.join(repo).join("carrick.json"), "{}\n").expect("write a config");
     }
     let output = std::fs::File::create(root.join("foreground.out")).expect("output file");
-    let mut build = Command::new(carrick())
+    let mut build = carrick_command()
         .args(["index", "--workspace", "."])
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
@@ -2739,7 +2733,7 @@ fn a_foreground_scan_is_named_by_status_and_says_it_was_interrupted() {
     // What the second terminal reads. The build may have written an index by
     // now or not, so the whole output is read, and neither half may tell the
     // user to start the scan that is running.
-    let asked = Command::new(carrick())
+    let asked = carrick_command()
         .args(["status", "--workspace", "."])
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
@@ -2909,7 +2903,7 @@ fn a_scan_is_reported_before_there_is_any_index_to_report() {
     // And the refusal beside it is written for THIS command: it takes no file,
     // and it must not order the scan that is already running (carrick#1023
     // item 1). The sentence is on stderr, so the whole output is read here.
-    let refused = Command::new(carrick())
+    let refused = carrick_command()
         .args(["status", "--workspace", "."])
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
@@ -2953,7 +2947,7 @@ fn a_check_refusal_exits_non_zero_and_a_touch_refusal_does_not() {
     let file = "catalog-web/app/routes/api.v1.widgets.$widgetId.ts";
     assert!(root.join(file).is_file(), "the fixture moved");
 
-    let refused = Command::new(carrick())
+    let refused = carrick_command()
         .args(["check", file, "--workspace", ".", "--json"])
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
@@ -2978,7 +2972,7 @@ fn a_check_refusal_exits_non_zero_and_a_touch_refusal_does_not() {
     assert_eq!(body["error"], serde_json::json!("not_indexed"));
     assert!(body["message"].as_str().is_some_and(|m| !m.is_empty()));
 
-    let touched = Command::new(carrick())
+    let touched = carrick_command()
         .args(["touch", file, "--workspace", "."])
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
@@ -2995,7 +2989,7 @@ fn a_check_refusal_exits_non_zero_and_a_touch_refusal_does_not() {
     // With an index, a verdict never moves the code — that is the half of the
     // old rule that stands.
     index(root);
-    let answered = Command::new(carrick())
+    let answered = carrick_command()
         .args(["check", file, "--workspace", "."])
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
@@ -3040,7 +3034,7 @@ fn a_successful_index_supersedes_the_record_of_the_scan_before_it() {
     std::fs::write(&failed, serde_json::to_vec_pretty(&record).unwrap()).expect("write it");
 
     // A free pass leaves it alone: nothing it did contradicts the failure.
-    run(root, &["refresh", "--workspace", "."]);
+    run(root, &["__local-index", "--workspace", "."]);
     assert!(
         failed.is_file(),
         "`refresh` runs from a hook and keeps the only account of the failure"
@@ -3360,7 +3354,7 @@ fn check_changed(workspace: &Path, json: bool) -> (Option<i32>, String) {
     if json {
         args.push("--json");
     }
-    let output = Command::new(carrick())
+    let output = carrick_command()
         .args(&args)
         .current_dir(workspace)
         .env_remove("CARRICK_TOKEN")
@@ -3378,7 +3372,7 @@ fn check_changed(workspace: &Path, json: bool) -> (Option<i32>, String) {
 /// The same with `--all`: the problems that do not fail the run are listed
 /// too, each with why.
 fn check_changed_all(workspace: &Path) -> (Option<i32>, String) {
-    let output = Command::new(carrick())
+    let output = carrick_command()
         .args(["check", "--changed", "--all", "--workspace", "."])
         .current_dir(workspace)
         .env_remove("CARRICK_TOKEN")
@@ -3395,7 +3389,7 @@ fn check_changed_all(workspace: &Path) -> (Option<i32>, String) {
 
 /// `carrick check <file>...`, with its exit code and its stdout.
 fn check_files(workspace: &Path, files: &[&str]) -> (Option<i32>, String) {
-    let output = Command::new(carrick())
+    let output = carrick_command()
         .arg("check")
         .args(files)
         .args(["--workspace", "."])
@@ -3635,7 +3629,7 @@ fn a_signalled_check_ends_its_re_scan_and_the_re_scans_sidecar() {
     )
     .expect("write the busy sidecar");
 
-    let mut check = Command::new(carrick())
+    let mut check = carrick_command()
         .args(["check", "--changed", "--workspace", "."])
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
@@ -3745,7 +3739,7 @@ fn check_changed_keeps_talking_to_a_caller_that_kills_silent_commands() {
     )
     .expect("write the sidecar that never answers");
 
-    let mut child = Command::new(carrick())
+    let mut child = carrick_command()
         .args(["check", "--changed", "--workspace", ".", "--json"])
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
@@ -3953,7 +3947,7 @@ fn check_changed_json_with(
     workspace: &Path,
     env: &[(&str, &str)],
 ) -> (Option<i32>, serde_json::Value, String) {
-    let mut command = Command::new(carrick());
+    let mut command = carrick_command();
     command
         .args(["check", "--changed", "--workspace", ".", "--json"])
         .current_dir(workspace)
@@ -4911,7 +4905,7 @@ fn check_changed_rescans_when_a_service_outside_the_edit_was_indexed_dirty() {
 fn a_second_recheck_of_the_same_edit_joins_its_copy() {
     let workspace = rechecked_monorepo();
     let root = workspace.path();
-    let mut command = Command::new(carrick());
+    let mut command = carrick_command();
     command
         .args([
             "check",
@@ -5415,7 +5409,7 @@ fn carry_workspace_with(prepare: impl FnOnce(&Path)) -> tempfile::TempDir {
     for repo in ["items-api", "items-web"] {
         std::fs::write(root.join(repo).join("carrick.json"), "{}\n").expect("write a config");
     }
-    let output = Command::new(carrick())
+    let output = carrick_command()
         .args(["index", "--workspace", "."])
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
@@ -5434,7 +5428,7 @@ fn carry_workspace_with(prepare: impl FnOnce(&Path)) -> tempfile::TempDir {
 
 /// A command with its exit code, since a failing check is the point here.
 fn carrick_code(workspace: &Path, args: &[&str]) -> (Option<i32>, String) {
-    let mut command = Command::new(carrick());
+    let mut command = carrick_command();
     command
         .args(args)
         .current_dir(workspace)
@@ -5497,7 +5491,7 @@ fn no_model_rescan_command(root: &Path, changed_only: bool) -> Command {
         serde_json::to_vec(&vec![stored_blob(root, "items-api")]).expect("serialise"),
     )
     .expect("write the previous generation");
-    let mut command = Command::new(carrick());
+    let mut command = carrick_command();
     command
         .arg(root.join("items-api"))
         .args(changed_only.then_some("--changed-only"))
@@ -6201,7 +6195,7 @@ fn carrying_leaves_a_clean_tree_and_a_model_scan_alone() {
         "return { id, connected: true };",
         "return { id, isConnected: true };",
     );
-    let output = Command::new(carrick())
+    let output = carrick_command()
         .args(["index", "--workspace", "."])
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
@@ -6830,7 +6824,7 @@ fn the_probe_walks_no_service_imports() {
     const WALK: &str = "recheck-timing no-service-reads";
     // The answer and the stderr of one `check`, with the timing lines on.
     let asked = |args: &[&str]| -> (serde_json::Value, String) {
-        let mut command = Command::new(carrick());
+        let mut command = carrick_command();
         command
             .args(args)
             .current_dir(root)
@@ -7146,7 +7140,7 @@ fn the_probe_times_each_step() {
         "--no-rescan",
         "--json",
     ];
-    let mut command = Command::new(carrick());
+    let mut command = carrick_command();
     command
         .args(args)
         .current_dir(root)
@@ -7210,7 +7204,7 @@ fn one_each_probe_reads_once() {
         }
         args.extend(files);
         args.extend(["--workspace", ".", "--recheck", "--no-rescan", "--json"]);
-        let mut command = Command::new(carrick());
+        let mut command = carrick_command();
         command
             .args(&args)
             .current_dir(root)
@@ -7280,7 +7274,7 @@ fn timed_recheck(root: &Path, full: bool) -> (serde_json::Value, String) {
     if !full {
         args.push("--no-rescan");
     }
-    let mut command = Command::new(carrick());
+    let mut command = carrick_command();
     command
         .args(&args)
         .current_dir(root)
@@ -7514,7 +7508,7 @@ fn a_re_check_states_how_long_each_phase_took_when_asked() {
         "--json",
     ];
     let run_it = |timing: bool| {
-        let mut command = Command::new(carrick());
+        let mut command = carrick_command();
         command
             .args(args)
             .current_dir(root)
@@ -7976,7 +7970,7 @@ fn a_type_neutral_edit_reuses_the_indexs_type_check_answer() {
     let workspace = shop();
     let root = workspace.path();
     let judging_join = [("CARRICK_JOIN_SETTLE", "off")];
-    run_with_env(root, &["refresh", "--workspace", "."], &judging_join);
+    run_with_env(root, &["__local-index", "--workspace", "."], &judging_join);
 
     let kept = |root: &Path| -> Vec<PathBuf> {
         let mut found = Vec::new();
@@ -8164,7 +8158,7 @@ fn check_changed_keeps_a_carried_walk_for_the_next_check() {
     let root = workspace.path();
     let env = walking_env(&root.join("repo"));
     let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    run_with_env(root, &["refresh", "--workspace", "."], &env_refs);
+    run_with_env(root, &["__local-index", "--workspace", "."], &env_refs);
     let positions = root.join(".carrick/positions");
     assert!(
         client_rows(&positions).is_some(),
@@ -8178,7 +8172,7 @@ fn check_changed_keeps_a_carried_walk_for_the_next_check() {
     text.push_str("\nexport function more(): number {\n  return 1;\n}\n");
     std::fs::write(&main, text).expect("edit the app");
     let check = || {
-        let output = Command::new(carrick())
+        let output = carrick_command()
             .args(["check", "--changed", "--workspace", "."])
             .current_dir(root)
             .env_remove("CARRICK_TOKEN")
@@ -8262,7 +8256,7 @@ fn a_re_check_keeps_the_walks_of_carried_services_the_scan_also_writes() {
     let mut env = walking_env(&root.join("repo"));
     env.push(("CARRICK_RECHECK_BUDGET_MS".into(), "600000".into()));
     let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    run_with_env(root, &["refresh", "--workspace", "."], &env_refs);
+    run_with_env(root, &["__local-index", "--workspace", "."], &env_refs);
     let positions = root.join(".carrick/positions");
     // A hosted index has no kept rows.
     std::fs::remove_dir_all(&positions).expect("remove the kept rows");
@@ -8331,7 +8325,7 @@ fn check_changed_says_when_the_library_store_cannot_be_asked() {
     .unwrap();
     let cassettes = format!("{}/", cassettes.display());
     let signed_in = |args: &[&str]| {
-        let output = Command::new(carrick())
+        let output = carrick_command()
             .args(args)
             .current_dir(root)
             .env_remove("CARRICK_TOKEN")
@@ -8351,7 +8345,7 @@ fn check_changed_says_when_the_library_store_cannot_be_asked() {
     git(&repo, &["rm", "-q", "carrick.json"]);
     commit_all(&repo, "no config");
     git(&repo, &["branch", "-M", "main"]);
-    let (code, _) = signed_in(&["refresh", "--workspace", "."]);
+    let (code, _) = signed_in(&["__local-index", "--workspace", "."]);
     assert_eq!(code, Some(0));
 
     git(&repo, &["checkout", "-qb", "feature"]);
@@ -8359,7 +8353,7 @@ fn check_changed_says_when_the_library_store_cannot_be_asked() {
     commit_all(&repo, "rename the route");
 
     let unsigned = |args: &[&str]| {
-        let output = Command::new(carrick())
+        let output = carrick_command()
             .args(args)
             .current_dir(root)
             .env_remove("CARRICK_TOKEN")
@@ -8426,7 +8420,7 @@ fn check_changed_says_when_the_library_store_cannot_be_asked() {
     )
     .unwrap();
     let offline = |args: &[&str]| {
-        let output = Command::new(carrick())
+        let output = carrick_command()
             .args(args)
             .current_dir(root)
             .env_remove("CARRICK_TOKEN")
@@ -8493,7 +8487,7 @@ fn a_re_scan_with_no_compiler_engine_says_it_did_not_run() {
         ("CARRICK_CHECK_BUDGET_MS", "600000".to_string()),
     ];
     let with_no_engine = |args: &[&str]| {
-        let mut command = Command::new(carrick());
+        let mut command = carrick_command();
         command
             .args(args)
             .current_dir(root)
@@ -8543,7 +8537,7 @@ const DOC_TABLE: &str = "repo/packages/routes/src/openapi.ts";
 /// replayed from the fixture's cassette: the re-scan `check --changed` runs
 /// reads the handlers as facts only when the store answers it too.
 fn documented_command(root: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(carrick());
+    let mut command = carrick_command();
     command
         .args(args)
         .current_dir(root)
@@ -8581,7 +8575,7 @@ fn documented_route_workspace() -> tempfile::TempDir {
         cassettes.join("library-claims/default.json"),
     )
     .expect("copy the store cassette");
-    let output = documented_command(root, &["refresh", "--workspace", "."])
+    let output = documented_command(root, &["__local-index", "--workspace", "."])
         .output()
         .expect("spawn carrick refresh");
     assert!(
@@ -9328,7 +9322,7 @@ fn shared_check(
         args.push("--no-rescan");
     }
     args.push("--json");
-    let mut command = Command::new(carrick());
+    let mut command = carrick_command();
     command
         .args(&args)
         .current_dir(root)
@@ -9850,7 +9844,7 @@ fn message_pair_workspace() -> (tempfile::TempDir, tempfile::TempDir) {
     let claims = claims_cassette("pr-seeds", &["orders-api", "storefront"]);
     run_with_env(
         workspace.path(),
-        &["refresh", "--workspace", "."],
+        &["__local-index", "--workspace", "."],
         &[(
             "CARRICK_MOCK_FIXTURE_DIR",
             claims.path().to_str().expect("utf-8 path"),
@@ -10065,7 +10059,7 @@ fn message_pair_with_three_emits() -> (tempfile::TempDir, tempfile::TempDir) {
     let claims = claims_cassette("pr-seeds", &["orders-api", "storefront"]);
     run_with_env(
         workspace.path(),
-        &["refresh", "--workspace", "."],
+        &["__local-index", "--workspace", "."],
         &[(
             "CARRICK_MOCK_FIXTURE_DIR",
             claims.path().to_str().expect("utf-8 path"),

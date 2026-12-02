@@ -55,6 +55,9 @@ pub struct IndexOutcome {
     /// and the join over them. Printed, and kept so the next build's opening
     /// line is a measurement rather than a guess (carrick#1452).
     pub timing: crate::scan_timing::Split,
+    /// The repos a [`Pass::Hosted`] build left out, one sentence each: the
+    /// read model lists them with no services. Empty on every other pass.
+    pub left_out: Vec<String>,
 }
 
 /// What one repo's scan is doing on a resume: where its collected answers are,
@@ -80,8 +83,19 @@ pub struct Resumption {
 /// except the one that deliberately does not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pass {
-    /// `refresh`: deterministic rows only. Asks no model and pays for nothing.
+    /// Deterministic rows only, from a scan of the working tree. Asks no model
+    /// and pays for nothing. No customer command builds an index this way
+    /// (carrick#5321): the edit-time re-check's per-service re-scan uses it
+    /// (`recheck::rescan_command`), and the hidden `__local-index` builds a
+    /// whole index with it for the offline tests only.
     Facts,
+    /// `carrick refresh` on a machine with no index to move forward, or one
+    /// that is missing a repo: download the hosted index and build the read
+    /// model from it alone. It never scans: a repo whose hosted copy this
+    /// checkout cannot read as it is ([`super::hosted::may_read_in`]) is left
+    /// out with its reason, and the next `refresh` reads it once it can
+    /// (carrick#5321).
+    Hosted,
     /// `carrick index`: the inferred scan.
     Infer,
     /// `carrick index --dispatch`: build every prompt, hand them to Carrick
@@ -102,7 +116,7 @@ pub enum Pass {
 impl Pass {
     /// Whether this pass asks the model anything at all.
     pub fn infers(&self) -> bool {
-        !matches!(self, Pass::Facts | Pass::Forwarded(_))
+        !matches!(self, Pass::Facts | Pass::Hosted | Pass::Forwarded(_))
     }
 
     /// Whether what this pass takes is what the next `carrick index` should be
@@ -176,21 +190,39 @@ pub enum Built {
         /// by the `carrick resume` that collects the jobs (carrick#1251).
         not_dispatched: Vec<(String, crate::progress::NotDispatched)>,
     },
+    /// [`Pass::Hosted`] found the read model already built from this hosted
+    /// copy, with the same repos: nothing was rewritten. Carries the repos it
+    /// still leaves out, one sentence each.
+    Unchanged(Vec<String>),
+    /// [`Pass::Hosted`] found no repo whose hosted copy this checkout can read:
+    /// nothing was written. One sentence per repo, saying why.
+    NothingToRead(Vec<String>),
 }
 
-/// Index every repo in the workspace, or re-index the one holding `only`.
+/// Why each repo of the workspace is left out of a [`Pass::Hosted`] build, one
+/// sentence each, in workspace order. Empty when every repo is read in.
+fn left_out(workspace: &Workspace, hosted: &super::hosted::HostedInput) -> Vec<String> {
+    workspace
+        .repos
+        .iter()
+        .filter_map(|repo| {
+            super::hosted::may_read_in(repo, &hosted.local_blobs(repo))
+                .err()
+                .map(|reason| hosted.left_out_line(repo, &reason))
+        })
+        .collect()
+}
+
+/// Index every repo in the workspace.
 ///
 /// An inferring pass turns each per-repo scan into a laptop scan: model
 /// analysis through Carrick Cloud, an upload, and the same payload written
 /// into this build's cache directory. The join phase never infers — it
 /// analyses nothing, it reads blobs back.
-pub fn run(workspace: &Workspace, only: Option<&str>, pass: &Pass) -> Result<Built, String> {
+pub fn run(workspace: &Workspace, pass: &Pass) -> Result<Built, String> {
     let started = Instant::now();
     // Build into a fresh generation. A failed scan leaves the last complete
     // read model intact; account changes never inherit previous local rows.
-    let requested = only
-        .map(|name| repo_for_service(workspace, &workspace.blobs_dir(), name))
-        .transpose()?;
     // The word `carrick status` said for the last scan is history the moment
     // this build starts: whatever it wrote, this run is writing a newer index
     // (carrick#1007 item 4).
@@ -269,9 +301,33 @@ pub fn run(workspace: &Workspace, only: Option<&str>, pass: &Pass) -> Result<Bui
                 .cloned()
                 .collect()
         }
-        _ if same_sources => requested
-            .map(|path| vec![path])
-            .unwrap_or_else(|| workspace.repos.clone()),
+        // Only the repos whose hosted copy this checkout can read as it is;
+        // the others are listed with no services and their reason.
+        Pass::Hosted => {
+            let readable: Vec<PathBuf> = workspace
+                .repos
+                .iter()
+                .filter(|repo| super::hosted::may_read_in(repo, &hosted.local_blobs(repo)).is_ok())
+                .cloned()
+                .collect();
+            if readable.is_empty() {
+                return Ok(Built::NothingToRead(left_out(workspace, &hosted)));
+            }
+            // The read model already holds exactly these repos from this
+            // hosted copy: nothing would change, so nothing is rebuilt. A
+            // repo still waiting for its hosted index costs one metadata
+            // request per `refresh`, not a rebuild.
+            let held: Vec<PathBuf> = previous
+                .iter()
+                .flat_map(|index| index.repos.iter())
+                .filter(|repo| !repo.services.is_empty())
+                .map(|repo| PathBuf::from(&repo.path))
+                .collect();
+            if same_sources && held == readable {
+                return Ok(Built::Unchanged(left_out(workspace, &hosted)));
+            }
+            readable
+        }
         _ => workspace.repos.clone(),
     };
     let generation = workspace
@@ -291,7 +347,13 @@ pub fn run(workspace: &Workspace, only: Option<&str>, pass: &Pass) -> Result<Bui
         pass,
     );
     let _ = std::fs::remove_dir_all(&generation);
-    result
+    match result {
+        Ok(Built::Indexed(mut outcome)) if matches!(pass, Pass::Hosted) => {
+            outcome.left_out = left_out(workspace, &hosted);
+            Ok(Built::Indexed(outcome))
+        }
+        other => other,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -309,7 +371,10 @@ fn run_generation(
 
     // A scoped refresh can retain unrequested local scans only when the
     // workspace paths and authenticated hosted sources are unchanged.
-    let retained = if targets.len() < workspace.repos.len() {
+    // A hosted build reads every repo it can and leaves the rest with no
+    // services: a blob the last build kept for a left-out repo is not this
+    // hosted copy's, so it is never carried.
+    let retained = if targets.len() < workspace.repos.len() && !matches!(pass, Pass::Hosted) {
         read_blobs(&workspace.blobs_dir())?
     } else {
         Vec::new()
@@ -403,7 +468,7 @@ fn run_generation(
             Pass::Forwarded(_) if hosted_blobs.is_empty() => {
                 return Err(format!("the newer copy holds no index for {name}"));
             }
-            Pass::Forwarded(_) => Some(hosted_blobs.clone()),
+            Pass::Forwarded(_) | Pass::Hosted => Some(hosted_blobs.clone()),
             Pass::Facts => current_hosted_blobs(repo, &hosted_blobs),
             _ => None,
         };
@@ -701,6 +766,7 @@ fn run_generation(
         not_dispatched,
         pending,
         timing: pass.measured_wait(timing),
+        left_out: Vec::new(),
     })))
 }
 
@@ -800,36 +866,6 @@ fn download_line(hosted: Option<String>, fetched: &[String]) -> Option<String> {
         Some(line) => format!("{line}; {fetched}"),
         None => fetched,
     })
-}
-
-/// The repo holding a named service, for `refresh --service`. The blobs know
-/// which repo each service belongs to, so a refresh names a service and the
-/// index answers with its repo.
-fn repo_for_service(workspace: &Workspace, blobs: &Path, service: &str) -> Result<PathBuf, String> {
-    let known = read_blobs(blobs)?;
-    let owner = known
-        .iter()
-        .find(|blob| service_id(blob) == service)
-        .map(|blob| blob.repo_name.clone());
-    let Some(repo_name) = owner else {
-        let names: Vec<String> = known.iter().map(service_id).collect();
-        return Err(format!(
-            "no indexed service named '{service}'. This workspace holds: {}",
-            if names.is_empty() {
-                "nothing yet — run `carrick init` first".to_string()
-            } else {
-                names.join(", ")
-            }
-        ));
-    };
-    workspace
-        .repos
-        .iter()
-        .find(|repo| repo_label(repo) == repo_name)
-        .cloned()
-        .ok_or_else(|| {
-            format!("service '{service}' was indexed from repo '{repo_name}', which the workspace no longer lists")
-        })
 }
 
 /// How many services each repo of this build declares, or None.
@@ -1040,7 +1076,7 @@ pub(super) fn scan_command(
                 }
             }
         }
-        Pass::Facts | Pass::Infer | Pass::Forwarded(_) => {}
+        Pass::Facts | Pass::Infer | Pass::Hosted | Pass::Forwarded(_) => {}
     }
     match peers.filter(|_| pass.infers()) {
         Some(peers) => {
