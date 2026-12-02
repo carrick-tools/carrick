@@ -1,5 +1,51 @@
 # Changelog
 
+## [0.3.193](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.192...carrick-v0.3.193) (2026-12-02)
+
+
+### Features
+
+* **editor:** break on save marks the line that caused the break ([#5254](https://github.com/carrick-tools/carrick/issues/5254)) ([2e60bee](https://github.com/carrick-tools/carrick/commit/2e60beea02521a8bc5701d718e9e11ba07f5ec4a))
+* **editor:** carrick.findSimilar, an on-demand find similar functions command ([#5274](https://github.com/carrick-tools/carrick/issues/5274)) ([f19171b](https://github.com/carrick-tools/carrick/commit/f19171b51c3e4aca4a4da241f1c01eab3354f287))
+* **editor:** the status bar says what the last check covered ([#5256](https://github.com/carrick-tools/carrick/issues/5256)) ([773cad1](https://github.com/carrick-tools/carrick/commit/773cad199b08d57cba19482a6c586a2504d338a4))
+* **facts:** say when an edit leaves a stored route or call site unwritten ([#5238](https://github.com/carrick-tools/carrick/issues/5238)) ([d6002b7](https://github.com/carrick-tools/carrick/commit/d6002b74b45452816b556f67c780ca215dd9037f))
+* **held:** check a route whose reply already differs from its caller's type, leaving out the properties that differ ([#5277](https://github.com/carrick-tools/carrick/issues/5277)) ([d5b9558](https://github.com/carrick-tools/carrick/commit/d5b95587d6521c6f75604f468d616f30713b4646))
+* **held:** check what a route accepts, from its callers' sent types ([#5287](https://github.com/carrick-tools/carrick/issues/5287)) ([06ad66f](https://github.com/carrick-tools/carrick/commit/06ad66f9dc73dfe4150580150bc0cdb636125655))
+* **hook:** name the line that caused a break when it is in another file ([#5283](https://github.com/carrick-tools/carrick/issues/5283)) ([fa82c16](https://github.com/carrick-tools/carrick/commit/fa82c160e45983ae8b8dbab184feb04c4fefa60f))
+* **init:** connect Devin Desktop and Antigravity to the MCP server ([#5258](https://github.com/carrick-tools/carrick/issues/5258)) ([a246c26](https://github.com/carrick-tools/carrick/commit/a246c263a7417221dfd75c564486a06f8bad4332))
+* **lsp:** callers lens for functions and types used from other services ([#5226](https://github.com/carrick-tools/carrick/issues/5226)) ([1b635b0](https://github.com/carrick-tools/carrick/commit/1b635b040d45e7b2a39fc1cca3233216e266032f))
+* **lsp:** the editor shows the compiler engine's break on save ([#878](https://github.com/carrick-tools/carrick/issues/878)) ([#5232](https://github.com/carrick-tools/carrick/issues/5232)) ([b107d69](https://github.com/carrick-tools/carrick/commit/b107d69ee77004416a1687fe3e408b65db505b4f))
+* **request_summary:** a callback an in-repo runner runs is named at the run or the handing call ([#5317](https://github.com/carrick-tools/carrick/issues/5317)) ([b74c794](https://github.com/carrick-tools/carrick/commit/b74c794e05f40d5e5dee2e29d2c7323ec0d464ae))
+* **sidecar:** publish the request rules as declarations beside the message rules ([#5286](https://github.com/carrick-tools/carrick/issues/5286)) ([6d0e13b](https://github.com/carrick-tools/carrick/commit/6d0e13bcc0d1f18ff70f40db770ba6ab2bc46595)), closes [#5284](https://github.com/carrick-tools/carrick/issues/5284)
+
+
+### Bug Fixes
+
+* **editor:** last-check list marks broken routes, reason on its own line, repeats counted ([#5296](https://github.com/carrick-tools/carrick/issues/5296)) ([56caca8](https://github.com/carrick-tools/carrick/commit/56caca828a5cee0f0ed811113fde676bb7701125))
+* **editor:** no index row outside the workspace; picker placeholder is the lens title ([#5244](https://github.com/carrick-tools/carrick/issues/5244)) ([2f5bb2d](https://github.com/carrick-tools/carrick/commit/2f5bb2df9a8b64102d9545a5659dae9cfac5216c))
+* **editor:** one diagnostics channel per client; relative paths in the callers picker ([#5269](https://github.com/carrick-tools/carrick/issues/5269)) ([82e09b5](https://github.com/carrick-tools/carrick/commit/82e09b548871a0c0b9c46b37faea1bd420ad425e))
+* **held:** a break row follows its route when lines are added or removed above it ([#5304](https://github.com/carrick-tools/carrick/issues/5304)) ([1660bbb](https://github.com/carrick-tools/carrick/commit/1660bbb3bc6ad80db7e0800edbd6f56710fc113a))
+* **held:** a check keeps its place and verdict when an edit rewrites the value a route sends ([#5267](https://github.com/carrick-tools/carrick/issues/5267)) ([ee90ea5](https://github.com/carrick-tools/carrick/commit/ee90ea5710f1eff9221e89370091604f81a46085))
+* **held:** index commit not fetched is said plainly and re-tried without a restart ([#5276](https://github.com/carrick-tools/carrick/issues/5276)) ([ad563df](https://github.com/carrick-tools/carrick/commit/ad563df07889add9340fdb61628228f3fe458d6d))
+* **held:** look up the cause of a break for every edit ask ([#5282](https://github.com/carrick-tools/carrick/issues/5282)) ([ca23912](https://github.com/carrick-tools/carrick/commit/ca23912ce2fceb37b40b900d0882c2db0c73180b))
+* **held:** the first gate of a main-checkout engine started by an edit reads the index commit's text ([#5052](https://github.com/carrick-tools/carrick/issues/5052)) ([#5233](https://github.com/carrick-tools/carrick/issues/5233)) ([5a54921](https://github.com/carrick-tools/carrick/commit/5a549219b4ffd4a3df7805de4948c4b740d363c1))
+* **hooks:** match Devin tool names so its edits, reads and commands get answers ([#5257](https://github.com/carrick-tools/carrick/issues/5257)) ([a1b878a](https://github.com/carrick-tools/carrick/commit/a1b878ab646aa8e13df56e1c4345105fe2f38635))
+* **init:** hooks in settings.local.json run from a subfolder or linked worktree ([#5245](https://github.com/carrick-tools/carrick/issues/5245)) ([cbbeebd](https://github.com/carrick-tools/carrick/commit/cbbeebd4a0d318214b18f4909787091da73aea7a)), closes [#5035](https://github.com/carrick-tools/carrick/issues/5035)
+* **init:** refuse below the git root instead of setting up the folder as its own project ([#5261](https://github.com/carrick-tools/carrick/issues/5261)) ([0a18a54](https://github.com/carrick-tools/carrick/commit/0a18a54d0f4ed3429c4df6303ea4b667bf04bff3)), closes [#5035](https://github.com/carrick-tools/carrick/issues/5035)
+* let Deno fetch modules from non-default hosts in install and type capture ([#5303](https://github.com/carrick-tools/carrick/issues/5303)) ([046b4d4](https://github.com/carrick-tools/carrick/commit/046b4d477c59e6f53a4c297d9ef5ec74c73de44b))
+* **lsp:** the status bar names the workspace's services ([#911](https://github.com/carrick-tools/carrick/issues/911)) ([#5231](https://github.com/carrick-tools/carrick/issues/5231)) ([bbed4c9](https://github.com/carrick-tools/carrick/commit/bbed4c9b6e3525cb3ff035d273d8926ad424e695))
+* **npm:** editor rows name the dispatch case and drop the raw result code ([#5248](https://github.com/carrick-tools/carrick/issues/5248)) ([#5270](https://github.com/carrick-tools/carrick/issues/5270)) ([483444e](https://github.com/carrick-tools/carrick/commit/483444eef21d39edaac7a0a031d970ed1c1744cb))
+* **npm:** go-to-definition gives no location when the counterpart line is unknown ([#5260](https://github.com/carrick-tools/carrick/issues/5260)) ([84dbded](https://github.com/carrick-tools/carrick/commit/84dbded31ff0c11be3ed99f1cc64304911076ea3))
+* **request_summary:** a function handed to a runner is named only by the call that handed it ([#5302](https://github.com/carrick-tools/carrick/issues/5302)) ([b37af43](https://github.com/carrick-tools/carrick/commit/b37af439ef4de6c1495c3388617a35bba85c8270))
+* **sidecar:** held request rules apply below the top level; a zod 4 catch reads silent ([#5291](https://github.com/carrick-tools/carrick/issues/5291)) ([ba2068f](https://github.com/carrick-tools/carrick/commit/ba2068f0ad9b1fc44220597bf93f45aa0e6dbdb8)), closes [#5284](https://github.com/carrick-tools/carrick/issues/5284)
+* **trace:** a mount helper serves each caller's router under that caller's path ([#5320](https://github.com/carrick-tools/carrick/issues/5320)) ([a40fa2f](https://github.com/carrick-tools/carrick/commit/a40fa2fc613f58794cd66be0184fbae025588789))
+
+
+### Documentation
+
+* **readme:** the census row and the pull request line match the product ([#5189](https://github.com/carrick-tools/carrick/issues/5189)) ([#5239](https://github.com/carrick-tools/carrick/issues/5239)) ([026668b](https://github.com/carrick-tools/carrick/commit/026668b7aee16da48ca2213170dd3911762baef9))
+* the census row of the skills reference matches the skill ([#5255](https://github.com/carrick-tools/carrick/issues/5255)) ([6d9c3b6](https://github.com/carrick-tools/carrick/commit/6d9c3b65fac23e073df1bc07742099bef36ca8d1))
+
 ## [0.3.192](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.191...carrick-v0.3.192) (2026-11-30)
 
 
