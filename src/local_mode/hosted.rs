@@ -744,7 +744,33 @@ impl Reader {
                 .into_iter()
                 .map(|blob| blob.commit_hash)
                 .collect();
+            // Nothing held and nothing hosted: the repo waits for its first
+            // hosted index, and says so where the kept repos are read.
             if now.is_empty() && held.is_empty() {
+                kept.push((path.clone(), format!("{name}: no hosted index yet")));
+                continue;
+            }
+            // A repo this copy holds nothing of, whose hosted index has
+            // landed: read in once HEAD holds its commit, by the test every
+            // move applies. Nothing else brings it in short of reading the
+            // whole hosted index again (carrick#5321).
+            if held.is_empty() {
+                let repo = path.to_string_lossy();
+                match newest_commit(&repo, &now)
+                    .ok_or_else(|| {
+                        format!(
+                            "{name}: its hosted index spans commits that are not one line of \
+                             history"
+                        )
+                    })
+                    .and_then(|to| held_by_head(&repo, name, &to).map(|()| to))
+                {
+                    Err(reason) => kept.push((path.clone(), reason)),
+                    Ok(to) => {
+                        approved.insert(path.clone(), now);
+                        moved.push((path.clone(), to));
+                    }
+                }
                 continue;
             }
             match may_move(path, name, &held, &now) {
@@ -1394,6 +1420,20 @@ fn heal(
         let blobs = input.local_blobs(path);
         let held: std::collections::BTreeSet<String> =
             blobs.iter().map(|blob| blob.commit_hash.clone()).collect();
+        // A repo the read model holds nothing of, which the snapshot does:
+        // read in by the test a hosted read applies ([`may_read_in`]), or
+        // skipped with its reason (carrick#5321).
+        let listed = index.repos.iter().any(|repo| Path::new(&repo.path) == path);
+        if listed && built.is_empty() && !held.is_empty() {
+            match may_read_in(path, &blobs) {
+                Err(reason) => kept.push((path.clone(), reason)),
+                Ok(()) => moved.push((
+                    path.clone(),
+                    newest_commit(&path.to_string_lossy(), &held).unwrap_or_default(),
+                )),
+            }
+            continue;
+        }
         if built.is_empty() || held.is_empty() || built.contains("") {
             continue;
         }
@@ -2035,6 +2075,48 @@ impl HostedInput {
     /// `owner/repo`, and a machine that read no hosted index at all, are
     /// stated as such: "no hosted index yet" would send the reader to wait
     /// for one that is not coming.
+    /// A hosted read ([`super::index::Pass::Hosted`]) that leaves `not_read`
+    /// out: the snapshot it wrote holds each of them back to what `before`
+    /// held (the snapshot on disk before the download), or to nothing, and
+    /// is written again. The snapshot then says what the read model holds,
+    /// so the move ([`forward`]) starts from that and reads each one in, or
+    /// moves its kept copy, once HEAD holds its hosted commit. The same
+    /// hold every move applies to a repo it keeps ([`hold_back`]).
+    pub(super) fn hold_out(
+        &mut self,
+        workspace: &Workspace,
+        before: Option<&HostedInput>,
+        not_read: &[PathBuf],
+    ) -> Result<(), String> {
+        let names: Vec<String> = not_read
+            .iter()
+            .filter_map(|path| self.remotes.get(path).cloned())
+            .collect();
+        let Some(snapshot) = self.snapshot.as_mut() else {
+            return Ok(());
+        };
+        if names.is_empty() {
+            return Ok(());
+        }
+        let fresh = snapshot.resolution.clone();
+        let nothing = {
+            let mut nothing = snapshot.clone();
+            nothing.resolution.repos.clear();
+            nothing.projects.clear();
+            nothing.stored_rows.clear();
+            nothing
+        };
+        let old = before
+            .and_then(|input| input.snapshot.as_ref())
+            .filter(|old| old.identity == snapshot.identity)
+            .unwrap_or(&nothing);
+        hold_back(snapshot, old, &fresh, &names);
+        persist(
+            &workspace.index_dir().join("hosted/snapshot.json"),
+            snapshot,
+        )
+    }
+
     pub(super) fn left_out_line(&self, repo: &Path, reason: &str) -> String {
         let name = super::index::repo_label(repo);
         if self.unnamed.contains_key(repo) {

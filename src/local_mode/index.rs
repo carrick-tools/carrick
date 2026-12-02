@@ -190,10 +190,6 @@ pub enum Built {
         /// by the `carrick resume` that collects the jobs (carrick#1251).
         not_dispatched: Vec<(String, crate::progress::NotDispatched)>,
     },
-    /// [`Pass::Hosted`] found the read model already built from this hosted
-    /// copy, with the same repos: nothing was rewritten. Carries the repos it
-    /// still leaves out, one sentence each.
-    Unchanged(Vec<String>),
     /// [`Pass::Hosted`] found no repo whose hosted copy this checkout can read:
     /// nothing was written. One sentence per repo, saying why.
     NothingToRead(Vec<String>),
@@ -231,24 +227,15 @@ pub fn run(workspace: &Workspace, pass: &Pass) -> Result<Built, String> {
     // A forwarded rebuild reads the snapshot `hosted::forward` has just
     // written and checked; downloading again could take a newer index that
     // nothing checked against HEAD.
-    let hosted = match pass {
+    // A hosted read holds back, in the snapshot it writes, every repo it does
+    // not read in, to what the snapshot before it held: so read before the
+    // download replaces it.
+    let before = matches!(pass, Pass::Hosted).then(|| super::hosted::cached(workspace));
+    let mut hosted = match pass {
         Pass::Forwarded(_) => super::hosted::cached(workspace),
         _ => super::hosted::refresh(workspace),
     };
     let previous = LocalIndex::read(&workspace.index_file()).ok();
-    let same_sources = previous.as_ref().is_some_and(|index| {
-        index.hosted_source_key == hosted.source_key()
-            && std::fs::read(workspace.index_dir().join("blobs-source.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Option<String>>(&bytes).ok())
-                == Some(index.hosted_source_key.clone())
-            && index
-                .repos
-                .iter()
-                .map(|r| PathBuf::from(&r.path))
-                .collect::<Vec<_>>()
-                == workspace.repos
-    });
     let targets = match pass {
         // A resume scans what the caller listed and nothing else: the repos
         // whose answers are in hand, and the repos that were never handed
@@ -301,8 +288,12 @@ pub fn run(workspace: &Workspace, pass: &Pass) -> Result<Built, String> {
                 .cloned()
                 .collect()
         }
-        // Only the repos whose hosted copy this checkout can read as it is;
-        // the others are listed with no services and their reason.
+        // Only the repos whose hosted copy this checkout can read as it is.
+        // The others keep the copy the last build of this account held, or
+        // are listed with no services, with their reason either way; and the
+        // snapshot written says the same, so the move (`hosted::forward`)
+        // later starts from what this machine really holds and brings each
+        // one forward once it can (carrick#5321).
         Pass::Hosted => {
             let readable: Vec<PathBuf> = workspace
                 .repos
@@ -313,19 +304,13 @@ pub fn run(workspace: &Workspace, pass: &Pass) -> Result<Built, String> {
             if readable.is_empty() {
                 return Ok(Built::NothingToRead(left_out(workspace, &hosted)));
             }
-            // The read model already holds exactly these repos from this
-            // hosted copy: nothing would change, so nothing is rebuilt. A
-            // repo still waiting for its hosted index costs one metadata
-            // request per `refresh`, not a rebuild.
-            let held: Vec<PathBuf> = previous
+            let not_read: Vec<PathBuf> = workspace
+                .repos
                 .iter()
-                .flat_map(|index| index.repos.iter())
-                .filter(|repo| !repo.services.is_empty())
-                .map(|repo| PathBuf::from(&repo.path))
+                .filter(|repo| !readable.contains(repo))
+                .cloned()
                 .collect();
-            if same_sources && held == readable {
-                return Ok(Built::Unchanged(left_out(workspace, &hosted)));
-            }
+            hosted.hold_out(workspace, before.as_ref(), &not_read)?;
             readable
         }
         _ => workspace.repos.clone(),
@@ -337,12 +322,45 @@ pub fn run(workspace: &Workspace, pass: &Pass) -> Result<Built, String> {
     std::fs::create_dir_all(&blobs).map_err(|e| format!("{}: {e}", blobs.display()))?;
     super::workspace::write_self_ignore(&workspace.index_dir())
         .map_err(|e| format!("could not write the .carrick/.gitignore: {e}"))?;
+    // The repos whose copy a build that does not rebuild them carries as the
+    // last build left it. A hosted read carries only a copy the last build
+    // read for this same account, and only whole: never a scan of this tree.
+    let kept_as_is: Vec<PathBuf> = match pass {
+        Pass::Hosted => previous
+            .as_ref()
+            .filter(|index| {
+                (
+                    index.hosted_identity.clone(),
+                    index.hosted_workspace.clone(),
+                ) == hosted.identity()
+            })
+            .map(|index| {
+                let local = read_blobs(&workspace.blobs_dir()).unwrap_or_default();
+                index
+                    .repos
+                    .iter()
+                    .filter(|repo| {
+                        !repo.services.is_empty() && super::recheck::holds_repo(&local, repo)
+                    })
+                    .map(|repo| PathBuf::from(&repo.path))
+                    .filter(|path| !targets.contains(path))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => workspace
+            .repos
+            .iter()
+            .filter(|repo| !targets.contains(repo))
+            .cloned()
+            .collect(),
+    };
     let result = run_generation(
         workspace,
         &hosted,
         &generation,
         &blobs,
         &targets,
+        &kept_as_is,
         started,
         pass,
     );
@@ -363,30 +381,23 @@ fn run_generation(
     generation: &Path,
     blobs: &Path,
     targets: &[PathBuf],
+    kept_as_is: &[PathBuf],
     started: Instant,
     pass: &Pass,
 ) -> Result<Built, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("could not find the carrick binary to run a scan with: {e}"))?;
 
-    // A scoped refresh can retain unrequested local scans only when the
-    // workspace paths and authenticated hosted sources are unchanged.
-    // A hosted build reads every repo it can and leaves the rest with no
-    // services: a blob the last build kept for a left-out repo is not this
-    // hosted copy's, so it is never carried.
-    let retained = if targets.len() < workspace.repos.len() && !matches!(pass, Pass::Hosted) {
-        read_blobs(&workspace.blobs_dir())?
-    } else {
+    // The repos this build does not rebuild keep the blobs the last build
+    // left (`kept_as_is`, decided by `run`).
+    let retained = if kept_as_is.is_empty() {
         Vec::new()
+    } else {
+        read_blobs(&workspace.blobs_dir())?
     };
     for (position, blob) in retained
         .into_iter()
-        .filter(|b| {
-            workspace
-                .repos
-                .iter()
-                .any(|p| repo_label(p) == b.repo_name && !targets.contains(p))
-        })
+        .filter(|b| kept_as_is.iter().any(|p| repo_label(p) == b.repo_name))
         .enumerate()
     {
         std::fs::write(
@@ -1026,6 +1037,10 @@ pub(super) fn scan_command(
     let mut command = Command::new(exe);
     command
         .arg(repo)
+        // A child of a command that is allowed to run: a hosted read's join,
+        // an edit-time re-scan, a build the gate already let through
+        // (`crate::internal_scan`, carrick#5321).
+        .env(crate::internal_scan::ENV, "1")
         .env(crate::logging::RUN_ID_ENV, crate::logging::run_id())
         .env(
             crate::logging::RUN_PHASE_ENV,
@@ -1164,6 +1179,10 @@ pub(super) fn join_command(
     let mut command = Command::new(exe);
     command
         .arg(repo)
+        // A child of a command that is allowed to run: a hosted read's join,
+        // an edit-time re-scan, a build the gate already let through
+        // (`crate::internal_scan`, carrick#5321).
+        .env(crate::internal_scan::ENV, "1")
         .env(crate::logging::RUN_ID_ENV, crate::logging::run_id())
         .env(crate::logging::RUN_PHASE_ENV, "workspace join")
         .env(crate::cloud_storage::CACHE_DIR_ENV, blobs)
