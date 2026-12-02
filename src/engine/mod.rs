@@ -3035,6 +3035,10 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 .service_name
                 .clone()
                 .unwrap_or_else(|| run.data.repo_name.clone());
+            let head_manifest = services
+                .iter()
+                .find(|service| service.service_name.as_deref().unwrap_or("(root)") == run.label)
+                .and_then(|service| head_manifest_projection(repo_path, service));
             if let Some(refreshed) = crate::change_scope::refreshed_carried(
                 payload,
                 &run.data,
@@ -3042,10 +3046,11 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 &git_state.commit,
                 git_state.dirty,
                 !uploads_to_hosted_index(),
+                head_manifest.as_ref(),
             ) {
                 info!(
                     "scope: {} carried and written at this commit: its verdicts, SDK edges, \
-                     boundary or its outcomes' build changed",
+                     boundary, manifest projection or its outcomes' build changed",
                     run.label
                 );
                 payloads.push(refreshed);
@@ -12240,6 +12245,34 @@ fn relativize_path_buf(path: &mut PathBuf, repo_root: &str) {
     }
 }
 
+/// A service's manifest set with every path repo-relative, as the blob holds
+/// it.
+fn relativize_packages(packages: &mut Packages, repo_root: &str) {
+    for path in &mut packages.source_paths {
+        relativize_path_buf(path, repo_root);
+    }
+    for info in packages.merged_dependencies.values_mut() {
+        relativize_path_buf(&mut info.source_path, repo_root);
+    }
+}
+
+/// The manifest projection a scan of `service` at HEAD would write: the
+/// packages its analysis loads (`load_packages_for_service`), relativized as
+/// `relativize_cloud_paths` writes them. `None` when a manifest cannot be
+/// read, which a carry never meets: an unreadable manifest analyses the
+/// service.
+fn head_manifest_projection(
+    repo_path: &str,
+    service: &Config,
+) -> Option<crate::change_scope::ManifestProjection> {
+    let mut packages = load_packages_for_service(repo_path, service).ok()?;
+    relativize_packages(&mut packages, &canonical_repo_path(repo_path));
+    Some(crate::change_scope::ManifestProjection {
+        package_json: serde_json::to_string(&packages).ok(),
+        packages,
+    })
+}
+
 /// Make every path in a cloud-bound payload repo-relative, once, at the
 /// boundary where analysis results stop being local coordinates and become
 /// index data.
@@ -12373,12 +12406,7 @@ fn relativize_cloud_paths(
     // so both have to be walked; `package_json` is a serialization of the same
     // struct, so re-serialize rather than leave the two disagreeing.
     if let Some(packages) = cloud_data.packages.as_mut() {
-        for path in &mut packages.source_paths {
-            relativize_path_buf(path, repo_path);
-        }
-        for info in packages.merged_dependencies.values_mut() {
-            relativize_path_buf(&mut info.source_path, repo_path);
-        }
+        relativize_packages(packages, repo_path);
         if let Ok(json) = serde_json::to_string(packages) {
             cloud_data.package_json = Some(json);
         }
@@ -18966,6 +18994,45 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         let files = vec![repo.join("apps/web/app/api/items/route.ts")];
         let reach = crate::derive_reach::service_reach(&repo, &service, &files).reach;
         assert_eq!(reach.route_roots, 1);
+    }
+
+    /// A carried service's manifest projection read at HEAD is the one an
+    /// analysed blob of the same tree holds: the packages its analysis loads,
+    /// relativized and serialized as `relativize_cloud_paths` writes them, so
+    /// a carry that moved nothing writes nothing.
+    #[test]
+    fn the_head_manifest_projection_is_the_analysed_blobs() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/hoisted-framework-root")
+            .canonicalize()
+            .unwrap();
+        let repo_path = repo.to_str().unwrap();
+        let service = Config {
+            directory: Some("apps/web".into()),
+            ..Config::default()
+        };
+        let mut analysed: CloudRepoData = serde_json::from_value(serde_json::json!({
+            "repo_name": "hoisted", "endpoints": [], "calls": [], "mounts": [], "apps": {},
+            "imported_handlers": [], "function_definitions": {}, "config_json": null,
+            "package_json": null, "last_updated": "2026-01-01T00:00:00Z", "commit_hash": "c",
+        }))
+        .unwrap();
+        analysed.packages = Some(load_packages_for_service(repo_path, &service).unwrap());
+        relativize_cloud_paths(
+            &mut analysed,
+            repo_path,
+            &served_paths::PathScrub::for_scan(repo_path),
+        );
+
+        let head = head_manifest_projection(repo_path, &service).unwrap();
+        assert!(
+            head.package_json.as_deref().is_some_and(
+                |json| json.contains("apps/web/package.json") && !json.contains(repo_path)
+            ),
+            "{:?}",
+            head.package_json
+        );
+        assert_eq!(head.package_json, analysed.package_json);
     }
 
     #[test]

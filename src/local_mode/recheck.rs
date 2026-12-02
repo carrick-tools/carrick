@@ -2919,6 +2919,10 @@ fn written_as_carried(
             "dirty",
             "last_updated",
             "scanner_build",
+            // HEAD's manifest projection, which a carried write takes when a
+            // version-only or dependency-only move left the service carried.
+            "packages",
+            "package_json",
         ] {
             blob.remove(key);
         }
@@ -4389,6 +4393,21 @@ mod tests {
             "last_updated": "2026-11-15T10:00:00Z", "commit_hash": commit, "file_results": {},
         }))
         .expect("a blob")
+    }
+
+    /// A carried write that took HEAD's manifest projection
+    /// (`change_scope::refreshed_carried`) is still a carried write; a blob
+    /// whose analysis moved (here its config) is not.
+    #[test]
+    fn a_carried_write_with_heads_manifest_projection_is_written_as_carried() {
+        let stored = blob_of("api", "aaaa");
+        let mut written = stored.clone();
+        crate::change_scope::stamp_carried(&mut written, "bbbb", false);
+        written.package_json = Some("{\"source_paths\":[\"api/package.json\"]}".to_string());
+        written.packages = Some(crate::packages::Packages::default());
+        assert!(super::written_as_carried(&written, &stored));
+        written.config_json = Some("{\"serviceName\":\"api\"}".to_string());
+        assert!(!super::written_as_carried(&written, &stored));
     }
 
     /// PR #4634 review, B4: the re-check of `web` also writes `api` (its join moved

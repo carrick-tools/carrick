@@ -666,12 +666,12 @@ fn is_package_input(path: &str) -> bool {
 /// change is listed, and those manifests and lockfiles then count like a
 /// version-only manifest.
 ///
-/// A run that carries under that rule, or under the dependency-only rule,
-/// and uploads would write a stored manifest projection (`packages`,
-/// `package_json`, `package_json_hash`) older than HEAD's (under the
-/// dependency rule, older dependency versions); `refreshed_carried` does not refresh it today because
-/// no uploading run carries (pinned by
-/// `a_carried_write_keeps_the_stored_manifest_projection`).
+/// A service carried under that rule, or under the dependency-only rule,
+/// keeps a stored manifest projection (`packages`, `package_json`) older
+/// than HEAD's (under the dependency rule, older dependency versions);
+/// `refreshed_carried` writes it with HEAD's projection, so an uploading
+/// push rescan leaves what a full scan would. It keeps the stored setup hash
+/// ([`ManifestProjection`] says why).
 ///
 /// A run that asks no model carries a blob another scanner release wrote in
 /// this cache format, the test `current_hosted_blobs` reads a hosted blob in
@@ -2403,6 +2403,12 @@ pub fn join_fields_changed(payload: &CloudRepoData, stored: &CloudRepoData) -> b
 /// workspace join can take this build's outcomes for its pairs
 /// (carrick#3884): the join reads a record only of its own build. A run that
 /// writes the hosted index does not, so a CI scan writes what it did before.
+///
+/// `head_manifest` is the service's manifest projection read at HEAD. A
+/// service carried under the version-only or the dependency-only rule keeps
+/// its rows, but a full scan would write HEAD's projection (carrick#2566), so
+/// a projection that differs from the stored one is written, at HEAD. `None`
+/// (not read) keeps the stored projection.
 pub fn refreshed_carried(
     mut payload: CloudRepoData,
     stored: &CloudRepoData,
@@ -2410,6 +2416,7 @@ pub fn refreshed_carried(
     head: &str,
     dirty: bool,
     writes_locally: bool,
+    head_manifest: Option<&ManifestProjection>,
 ) -> Option<CloudRepoData> {
     payload.boundary = stored.boundary.clone().map(|mut boundary| {
         boundary.fold_sdk_unresolved(sdk_unresolved);
@@ -2420,11 +2427,45 @@ pub fn refreshed_carried(
         record.scanner_build.as_ref().map(|build| &build.commit)
             != this_build.as_ref().map(|build| &build.commit)
     });
-    if !join_fields_changed(&payload, stored) && !(writes_locally && record_of_another_build) {
+    let manifest_moved = head_manifest.filter(|head| head.differs_from(stored));
+    if let Some(head) = manifest_moved {
+        head.apply(&mut payload);
+    }
+    if !join_fields_changed(&payload, stored)
+        && !(writes_locally && record_of_another_build)
+        && manifest_moved.is_none()
+    {
         return None;
     }
     stamp_carried(&mut payload, head, dirty);
     Some(payload)
+}
+
+/// What a scan writes of a service's manifests, read at HEAD: `packages` and
+/// its serialized `package_json`.
+///
+/// The setup gate's `package_json_hash` is not part of it. It says which
+/// manifests the stored detection, guidance and extraction config were made
+/// from, and a carry makes none of them again: a carried blob keeps the
+/// stored hash, so the next analysis of the service sees the manifests moved
+/// and asks its setup again, as a full scan would have now.
+#[derive(Debug, Clone)]
+pub struct ManifestProjection {
+    pub packages: crate::packages::Packages,
+    pub package_json: Option<String>,
+}
+
+impl ManifestProjection {
+    /// Whether a full scan would write another projection than `stored`
+    /// holds. `package_json` is the sorted serialization of `packages`.
+    fn differs_from(&self, stored: &CloudRepoData) -> bool {
+        self.package_json != stored.package_json
+    }
+
+    fn apply(&self, payload: &mut CloudRepoData) {
+        payload.packages = Some(self.packages.clone());
+        payload.package_json = self.package_json.clone();
+    }
 }
 
 /// Stamp a carried payload whose join fields changed as this run's: its
@@ -3811,16 +3852,31 @@ mod tests {
         assert!(!only_version_differs("{ broken", base));
     }
 
-    /// No run that uploads carries under the version-only rule today. If one
-    /// does, the carried write must refresh the stored manifest projection
-    /// from HEAD first (carrick#2566); until then this pins that
-    /// `refreshed_carried` leaves the projection as stored, so the refresh is
-    /// built before that run exists.
-    #[test]
-    fn a_carried_write_keeps_the_stored_manifest_projection() {
+    /// A stored blob with a manifest projection, and HEAD's projection after
+    /// a version-only bump of the service's manifest.
+    fn projections() -> (CloudRepoData, ManifestProjection) {
         let mut stored = stored("abcdef1234");
-        stored.package_json = Some("{\"version\":\"1.0.0\"}".to_string());
+        let mut packages = crate::packages::Packages::default();
+        packages.source_paths.push("apps/api/package.json".into());
+        stored.package_json = serde_json::to_string(&packages).ok();
+        stored.packages = Some(packages.clone());
         stored.package_json_hash = Some("hash-at-stored-commit".to_string());
+        packages
+            .internal_names
+            .insert("@fixture/shared".to_string());
+        let head = ManifestProjection {
+            package_json: serde_json::to_string(&packages).ok(),
+            packages,
+        };
+        (stored, head)
+    }
+
+    /// A service carried under the version-only or the dependency-only rule
+    /// keeps its rows, but a full scan would write HEAD's manifest projection
+    /// (carrick#2566). A carried write takes HEAD's.
+    #[test]
+    fn a_carried_write_takes_the_head_manifest_projection() {
+        let (stored, head) = projections();
         let mut payload = stored.clone();
         payload.compat_verdicts = Some(vec![
             serde_json::from_value(serde_json::json!({
@@ -3829,9 +3885,69 @@ mod tests {
             }))
             .unwrap(),
         ]);
-        let written = refreshed_carried(payload, &stored, &[], "1234567fff", false, false).unwrap();
-        assert_eq!(written.package_json, stored.package_json);
+        let written = refreshed_carried(
+            payload,
+            &stored,
+            &[],
+            "1234567fff",
+            false,
+            false,
+            Some(&head),
+        )
+        .unwrap();
+        assert_eq!(written.package_json, head.package_json);
+        // The setup gate's hash stays the stored one, so the next analysis
+        // asks its setup again from HEAD's manifests.
         assert_eq!(written.package_json_hash, stored.package_json_hash);
+        assert_eq!(
+            serde_json::to_string(&written.packages).unwrap(),
+            serde_json::to_string(&Some(&head.packages)).unwrap()
+        );
+    }
+
+    /// An uploading push rescan carries a service whose manifest moved only
+    /// its version: the projection alone is reason to write it, at HEAD, so
+    /// the index holds what a full scan would.
+    #[test]
+    fn a_projection_change_alone_writes_the_carried_service() {
+        let (stored, head) = projections();
+        let written = refreshed_carried(
+            stored.clone(),
+            &stored,
+            &[],
+            "1234567fff",
+            false,
+            false,
+            Some(&head),
+        )
+        .expect("HEAD's projection differs, so the carried service is written");
+        assert_eq!(written.commit_hash, "1234567fff");
+        assert_eq!(written.package_json, head.package_json);
+    }
+
+    /// The same projection at HEAD, or none read, writes nothing.
+    #[test]
+    fn an_unchanged_projection_writes_nothing() {
+        let (stored, _) = projections();
+        let same = ManifestProjection {
+            packages: stored.packages.clone().unwrap(),
+            package_json: stored.package_json.clone(),
+        };
+        for head in [Some(&same), None] {
+            assert!(
+                refreshed_carried(
+                    stored.clone(),
+                    &stored,
+                    &[],
+                    "1234567fff",
+                    false,
+                    false,
+                    head
+                )
+                .is_none(),
+                "{head:?}"
+            );
+        }
     }
 
     /// carrick#3884 R11: a carried consumer whose stored outcomes another
@@ -3855,23 +3971,42 @@ mod tests {
         })));
         let payload = stored.clone();
 
-        let written = refreshed_carried(payload.clone(), &stored, &[], "1234567fff", true, true)
-            .expect("a local run writes it");
+        let written = refreshed_carried(
+            payload.clone(),
+            &stored,
+            &[],
+            "1234567fff",
+            true,
+            true,
+            None,
+        )
+        .expect("a local run writes it");
         assert_eq!(written.commit_hash, "1234567fff");
         assert_eq!(written.dirty, Some(true));
         assert!(
-            refreshed_carried(payload.clone(), &stored, &[], "1234567fff", true, false).is_none(),
+            refreshed_carried(
+                payload.clone(),
+                &stored,
+                &[],
+                "1234567fff",
+                true,
+                false,
+                None
+            )
+            .is_none(),
             "a run that writes the hosted index does not"
         );
 
         stored.pair_outcomes = Some(record(crate::cloud_storage::ScannerBuild::current()));
         assert!(
-            refreshed_carried(stored.clone(), &stored, &[], "1234567fff", true, true).is_none(),
+            refreshed_carried(stored.clone(), &stored, &[], "1234567fff", true, true, None)
+                .is_none(),
             "a record of this build is left as stored"
         );
         stored.pair_outcomes = None;
         assert!(
-            refreshed_carried(stored.clone(), &stored, &[], "1234567fff", true, true).is_none(),
+            refreshed_carried(stored.clone(), &stored, &[], "1234567fff", true, true, None)
+                .is_none(),
             "no record, nothing to refresh"
         );
     }
