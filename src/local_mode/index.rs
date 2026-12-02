@@ -105,7 +105,7 @@ pub enum Pass {
     /// whose content still matches take their answer from the job; anything
     /// that has changed since is analysed now.
     Resume(BTreeMap<PathBuf, Resumption>),
-    /// `carrick refresh --hosted-only` after the hosted snapshot moved: the
+    /// `carrick refresh` after the hosted snapshot moved: the
     /// read model is rebuilt from the moved snapshot for these repos, and
     /// every other repo is retained as it is. It reads each moved repo's blobs
     /// straight from the snapshot (`hosted::forward` already checked them) and
