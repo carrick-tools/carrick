@@ -333,6 +333,12 @@ answer for each in the section 6 table.
    local index holds deterministic rows only. It is still there after opening
    the file on the other side of the row, which is what carrick#923 was.
 
+**The editor shots.** `npm run shots` in `plugin/vscode` plays the scene list in
+`plugin/vscode/shots/scenes.ts` in a real VS Code and writes one PNG per scene
+and `.shots/index.md`. The scene list is the description of what the editor shows,
+gaps included (`check: "none"`), so there is no second table. Run it once per
+batch of editor changes and look at every shot; reading them is not automated.
+
 ### Workspace root, multi-root and monorepos
 
 The server takes **`workspaceFolders[0]`** and nothing else, and it does not

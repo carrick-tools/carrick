@@ -232,3 +232,5 @@ tests/fixtures/**/.carrick/
 
 # VS Code downloaded by the extension test (plugin/vscode)
 .vscode-test/
+# The editor screenshot run's output (plugin/vscode/shots)
+plugin/vscode/.shots/

@@ -1,0 +1,22 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "A real workspace for `npm run shots -- --target <file>`",
+  "description": "Keep the file outside the repository: it names a workspace on this machine. The run opens `root`, makes the edit in `file`, waits for the Error row, shoots, then undoes the edit and saves. The file is put back as it was on exit, a signal included.",
+  "type": "object",
+  "required": ["root", "file", "edit"],
+  "additionalProperties": false,
+  "properties": {
+    "root": { "type": "string", "description": "The folder the editor opens: a workspace with an index and a fact file." },
+    "file": { "type": "string", "description": "The file the edit is made in, from `root`." },
+    "edit": {
+      "type": "object",
+      "required": ["from", "to"],
+      "additionalProperties": false,
+      "properties": {
+        "from": { "type": "string", "description": "Text that occurs once in `file`." },
+        "to": { "type": "string", "description": "What it is replaced by." }
+      }
+    },
+    "binary": { "type": "string", "description": "The carrick the editor runs, when it is not the one on PATH." }
+  }
+}

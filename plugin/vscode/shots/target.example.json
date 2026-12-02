@@ -1,0 +1,9 @@
+{
+  "root": "/path/to/your/workspace",
+  "file": "orders-api/src/routes/orders.ts",
+  "edit": {
+    "from": "total: order.total,",
+    "to": "total: String(order.total),"
+  },
+  "binary": "/path/to/carrick"
+}
