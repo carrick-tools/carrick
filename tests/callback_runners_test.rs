@@ -3,7 +3,9 @@
 //! twice, once handing `sendA` and once `sendB`, and `sendA`'s request is the
 //! first call's path, not the second's. Held in a member (`deps.postA`), an
 //! object key (`{ go: postA }`), passed on through a wrapper, imported, a
-//! `const` arrow or a static method, the answer is the same.
+//! `const` arrow or a static method, the answer is the same. A function
+//! written in place at the runner's call (`cb-*`, carrick#3814 slice 1) is
+//! named at the call that runs it, else at the call that handed it.
 //!
 //! Drives the real scanner binary on `.`, as the Action runs it, over a
 //! committed copy of `tests/fixtures/callback-runners/repo` (one root
@@ -19,7 +21,8 @@
 //!   as callers;
 //! - `rows_unchecked`: a file whose rows the key does not assert.
 //!
-//! Protocols: HTTP calls and socket events.
+//! Protocols: HTTP calls and socket events; a broker topic whose kind the
+//! label leaves to the model (`cb-topic`) stays a possible call.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
