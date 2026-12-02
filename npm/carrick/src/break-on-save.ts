@@ -279,7 +279,7 @@ export function breakNotice(
       checked: counted.checked,
       total: counted.total,
       routes: counted.routes
-        .map((route) => (broken.has(route.label) ? { ...route, broken: true as const } : route))
+        .map((route): NonNullable<BreakNotice["routes"]>[number] => (broken.has(route.label) ? { ...route, broken: true as const } : route))
         .sort((a, b) => Number(b.broken === true) - Number(a.broken === true))
         .slice(0, MAX_NOTICE_ROUTES),
     });
