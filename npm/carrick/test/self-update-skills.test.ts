@@ -15,6 +15,8 @@ import { currentVersion } from "../src/update.ts";
 import { bringUpToDate } from "../src/init/self-update.ts";
 import { excludeFile, writeFolderCopy } from "../src/init/repo-copies.ts";
 import { recordCliVersion } from "../src/init/outdated.ts";
+import { CODEX_HOOKS_FILE, writeCodexHooks } from "../src/init/codex.ts";
+import { launcherSource } from "../src/init/launcher.ts";
 import { skillFile, SKILL_ROOTS, TASK_SKILLS, writeTaskSkills } from "../src/init/task-skills.ts";
 
 const running = currentVersion()!;
@@ -168,4 +170,60 @@ test("a block an older version wrote gets the surface pattern once, silently", (
   bringUpToDate(workspace.root, null, running);
   assert.equal(fs.readFileSync(exclude, "utf8"), older);
   assert.equal(fs.statSync(exclude).mtimeMs, past.getTime());
+});
+
+// The launcher beside the Codex hook entries moves with the CLI, as the Claude Code copy does.
+
+const CODEX_LAUNCHER = path.join(".codex", "carrick-hook.sh");
+const OLD_LAUNCHER = "#!/bin/sh\n# an older launcher\nexit 0\n";
+
+/** A git repo holding our Codex entries and an older launcher beside them. */
+function codexInstallWithOldLauncher(): ReturnType<typeof makeWorkspace> {
+  const workspace = makeWorkspace();
+  git(workspace.root, "init", "-q");
+  writeCodexHooks(workspace.root);
+  fs.writeFileSync(path.join(workspace.root, CODEX_LAUNCHER), OLD_LAUNCHER);
+  return workspace;
+}
+
+for (const [session, projectDir] of [
+  ["Claude Code", (root: string) => root],
+  ["Codex", () => null],
+] as const) {
+  test(`an old Codex launcher is rewritten from a ${session} session and hooks.json is not touched`, (t) => {
+    const workspace = codexInstallWithOldLauncher();
+    t.after(() => workspace.cleanup());
+    const hooksBefore = fs.readFileSync(path.join(workspace.root, CODEX_HOOKS_FILE));
+
+    bringUpToDate(workspace.root, projectDir(workspace.root), running);
+
+    assert.equal(fs.readFileSync(path.join(workspace.root, CODEX_LAUNCHER), "utf8"), launcherSource());
+    assert.ok(hooksBefore.equals(fs.readFileSync(path.join(workspace.root, CODEX_HOOKS_FILE))));
+  });
+}
+
+test("a Codex launcher git tracks is held and named, not rewritten", (t) => {
+  const workspace = codexInstallWithOldLauncher();
+  t.after(() => workspace.cleanup());
+  git(workspace.root, "add", "-f", CODEX_LAUNCHER);
+  git(workspace.root, "commit", "-q", "-m", "tracked");
+  const held: string[] = [];
+
+  const lines = bringUpToDate(workspace.root, null, running, () => {}, held);
+
+  assert.equal(fs.readFileSync(path.join(workspace.root, CODEX_LAUNCHER), "utf8"), OLD_LAUNCHER);
+  assert.ok(held.includes(CODEX_LAUNCHER));
+  assert.ok(lines.some((line) => line.includes(CODEX_LAUNCHER) && line.includes("git tracks")));
+});
+
+test("a Codex launcher with no hook entries of ours beside it is left alone", (t) => {
+  const workspace = makeWorkspace();
+  t.after(() => workspace.cleanup());
+  git(workspace.root, "init", "-q");
+  fs.mkdirSync(path.join(workspace.root, ".codex"));
+  fs.writeFileSync(path.join(workspace.root, CODEX_LAUNCHER), OLD_LAUNCHER);
+
+  bringUpToDate(workspace.root, null, running);
+
+  assert.equal(fs.readFileSync(path.join(workspace.root, CODEX_LAUNCHER), "utf8"), OLD_LAUNCHER);
 });
