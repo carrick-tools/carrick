@@ -900,7 +900,8 @@ pub(crate) fn decide_files(
         &context.run.changed(commit),
         &walker,
     );
-    tracing::info!(
+    // Debug: the run log keeps it, the terminal never shows a scope reason.
+    tracing::debug!(
         "{} in {} ms",
         files.line(facts.label),
         started.elapsed().as_millis()
@@ -914,7 +915,7 @@ pub(crate) fn log_whole_files(context: ReachContext<'_>, facts: &ServiceFacts<'_
     let config_json = serde_json::to_string(facts.config).ok();
     let reason = gate_reason_of(&gate_of(context, facts, config_json.as_deref()), false)
         .unwrap_or_else(|| "changes_unread".to_string());
-    tracing::info!("{}", FileReach::whole(reason).line(facts.label));
+    tracing::debug!("{}", FileReach::whole(reason).line(facts.label));
 }
 
 /// The decision of a service whose analysis does not reach the point
