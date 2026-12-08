@@ -438,6 +438,8 @@ mod tests {
             scanner_build: None,
             graph: serde_json::json!({ "version": 1, "strings": [], "files": [] }),
             aliases: Default::default(),
+            stage_inputs: None,
+            untracked: Default::default(),
         };
         let object = TypeReachObject::encode(&serde_json::to_value(&record).unwrap()).unwrap();
 
