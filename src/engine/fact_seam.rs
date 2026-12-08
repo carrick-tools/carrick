@@ -56,7 +56,13 @@ pub async fn fact_files_of_tree(
     drop(sidecar);
     // The service's own process, as a scan starts one per service: the
     // receiver trace asks it for member declarations.
-    let service_sidecar = super::ServiceSidecar::start(Some(&recipe), &repo_path, &config, None);
+    let service_sidecar = super::ServiceSidecar::start(
+        Some(&recipe),
+        &repo_path,
+        &config,
+        None,
+        &super::service_workers::Plan::alone(),
+    );
     crate::position_rows::record_service_rows(
         &recipe,
         &crate::position_rows::ServiceWalk {

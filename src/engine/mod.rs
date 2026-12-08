@@ -21,7 +21,7 @@ use crate::services::{
     TypeSidecar,
     type_sidecar::{InferKind, TypeResolutionResult},
 };
-use crate::signature_pass::populate_function_signatures;
+use crate::signature_pass::{SignatureAsk, compose_function_signatures};
 use crate::type_manifest::{
     append_missing_aliases, build_manifest_type_alias_with_site_id, build_site_id,
     dts_alias_is_trivially_unknown, dts_defines_alias, is_http_method, is_producer_method,
@@ -59,6 +59,7 @@ pub(crate) mod served_paths;
 pub mod service_workers;
 pub mod setup_ahead;
 mod siblings;
+mod signature_lane;
 mod socket_sites;
 pub(crate) mod type_compat_v2;
 mod type_reach;
@@ -1102,20 +1103,6 @@ fn main_copy_against_base(
     copy
 }
 
-/// The sidecar the signature pass is allowed to ask, which is none at all when
-/// this run skips inference (`CARRICK_SKIP_SIGNATURES`).
-///
-/// Signatures are still composed from what the source annotates; what is
-/// dropped is the round trip that fills the slots it does not. The re-check
-/// behind an edit (carrick#1036) is the only caller that asks for this: it
-/// reads no signature and has a ten-second budget for the whole answer.
-fn signature_sidecar(sidecar: Option<&TypeSidecar>) -> Option<&TypeSidecar> {
-    if crate::local_mode::skip_signature_inference() {
-        return None;
-    }
-    sidecar
-}
-
 #[allow(dead_code)]
 pub async fn run_analysis_engine<T: CloudStorage + Sync>(
     storage: T,
@@ -1720,6 +1707,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             },
             generation: PreviousGeneration::Stored,
             memory: memories[at],
+            plan: plan.clone(),
         })
         .collect();
     // Each service's file-reader answers, asked while the service before it
@@ -2107,6 +2095,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                             .and_then(|peaks| peaks.analysis_mb),
                         run_cap_mb,
                     ),
+                    plan: plan.clone(),
                 }
             })
             .collect();
@@ -3572,6 +3561,9 @@ struct ServiceJob {
     /// Its sidecar's heap cap and its reservation of the run's budget
     /// (carrick#3084).
     memory: service_workers::ServiceMemory,
+    /// How the pass this job is in admits work, which its signature process
+    /// is admitted by too.
+    plan: service_workers::Plan,
 }
 
 type ServiceOutcome = Result<ServiceRun, Box<dyn std::error::Error + Send + Sync>>;
@@ -3722,6 +3714,7 @@ impl ServiceScan {
             return Box::pin(std::future::ready(stopped));
         }
         let memory = job.memory;
+        let plan = job.plan.clone();
         info!(
             "Service {} started: heap cap {} ({}), reservation {} MB, {} in flight",
             self.services[job.index]
@@ -3755,6 +3748,7 @@ impl ServiceScan {
                         job.previous.as_deref(),
                         job.generation,
                         memory.heap_cap_mb,
+                        &plan,
                     ),
                     span,
                 ))
@@ -3818,6 +3812,7 @@ impl ServiceScan {
             previous: Some(std::sync::Arc::new(run.data.clone())),
             generation: PreviousGeneration::ThisRun,
             memory: alone,
+            plan: service_workers::Plan::alone(),
         };
         *outcome = self
             .analyze_all(vec![job], &service_workers::Plan::alone())
@@ -3842,6 +3837,7 @@ impl ServiceScan {
         previous_data: Option<&CloudRepoData>,
         generation: PreviousGeneration,
         heap_cap_mb: Option<u64>,
+        plan: &service_workers::Plan,
     ) -> Result<ServiceRun, Box<dyn std::error::Error + Send + Sync>> {
         let service = &self.services[index];
         if self.without_deno[index] {
@@ -3858,7 +3854,14 @@ impl ServiceScan {
             service.service_name.clone(),
             // Boxed: the analysis future is large, and a wrapper that holds
             // it inline is another copy of it on a debug build's stack.
-            Box::pin(self.analyze_in_scope(index, service, previous_data, generation, heap_cap_mb)),
+            Box::pin(self.analyze_in_scope(
+                index,
+                service,
+                previous_data,
+                generation,
+                heap_cap_mb,
+                plan,
+            )),
         )
         .await
         // The one place the error is flattened: what is not the model's to
@@ -3879,6 +3882,7 @@ impl ServiceScan {
         previous_data: Option<&CloudRepoData>,
         generation: PreviousGeneration,
         heap_cap_mb: Option<u64>,
+        plan: &service_workers::Plan,
     ) -> Result<ServiceRun, Box<dyn std::error::Error>> {
         let total = self.services.len();
         // One line per service, at info, before the work starts. A scan of a
@@ -3926,8 +3930,13 @@ impl ServiceScan {
         // once discovery has ended: what is left of that wait is counted in
         // discovery's phase.
         let sidecar_started = Instant::now();
-        let sidecar =
-            ServiceSidecar::start(self.sidecar.as_ref(), &self.repo_path, service, heap_cap_mb);
+        let sidecar = ServiceSidecar::start(
+            self.sidecar.as_ref(),
+            &self.repo_path,
+            service,
+            heap_cap_mb,
+            plan,
+        );
         let sidecar_took = sidecar_started.elapsed();
 
         let analysis_started = Instant::now();
@@ -4017,10 +4026,9 @@ impl ServiceScan {
                 .unwrap_or_else(|| "unknown".to_string()),
             crate::scan_timing::files_of_current_service().unwrap_or(0),
         );
-        let analysis_peak_mb = sidecar
-            .held()
-            .and_then(TypeSidecar::peak_resident_bytes)
-            .map(|bytes| bytes / (1024 * 1024));
+        // The larger of the service's own process and its signature process:
+        // each is started at the cap this peak sizes (carrick#3084).
+        let analysis_peak_mb = sidecar.analysis_peak_mb();
         drop(sidecar);
 
         let mut data = analysis.data;
@@ -5983,6 +5991,7 @@ async fn analyze_current_repo_incremental(
     )?;
     // The service's own compiler engine got ready while discovery ran
     // (discovery reads no type); everything from here reads whether it did.
+    let service_sidecar = sidecar;
     let sidecar = sidecar.ready();
     let siblings = reached_siblings(neighbours, sidecar.is_some(), &request_inputs);
     crate::phase_timing::mark(crate::phase_timing::Phase::Discover);
@@ -6559,12 +6568,12 @@ async fn analyze_current_repo_incremental(
             );
 
             enter_stage(crate::scan_stage::Stage::Signatures)?;
-            // Compose function signatures, inferring unannotated slots via sidecar.
-            populate_function_signatures(
-                signature_sidecar(sidecar),
-                &mut function_definitions,
-                repo_path,
-            );
+            // Compose function signatures from the source. The slots it leaves
+            // unannotated are asked of a process of its own, beside the stages
+            // below, and put on the payload once they have ended.
+            compose_function_signatures(&mut function_definitions);
+            let signatures =
+                service_sidecar.ask_signatures(config, repo_path, &function_definitions);
             crate::phase_timing::mark(crate::phase_timing::Phase::Signatures);
             enter_stage(crate::scan_stage::Stage::BlobBuild)?;
 
@@ -6893,6 +6902,9 @@ async fn analyze_current_repo_incremental(
                 stamp_service_type_loss(&mut cloud_data);
             }
             crate::phase_timing::mark(crate::phase_timing::Phase::Definitions);
+            // The signature slots asked of their own process while all of the
+            // above went on: nothing above read a signature.
+            service_sidecar.merge_signatures(signatures, &mut cloud_data.function_definitions);
             if let Some(stub_dir) = stub_dir {
                 let _ = std::fs::remove_dir_all(&stub_dir);
             }
@@ -7010,7 +7022,7 @@ async fn analyze_current_repo_incremental(
         repo_path,
         config,
         packages,
-        sidecar,
+        service_sidecar,
         Discovered {
             cm,
             files,
@@ -12837,6 +12849,11 @@ struct ServiceSidecar {
     starting: std::sync::Mutex<Option<Result<TypeSidecar, String>>>,
     /// The process once waited for: `None` when it could not be started.
     ready: std::sync::OnceLock<Option<TypeSidecar>>,
+    /// How the run admits the service's signature process beside its own.
+    plan: service_workers::Plan,
+    /// The most the signature process held, in bytes; 0 when it ran none
+    /// or could not say.
+    signature_peak_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl ServiceSidecar {
@@ -12847,6 +12864,7 @@ impl ServiceSidecar {
         repo_path: &str,
         service: &Config,
         heap_cap_mb: Option<u64>,
+        plan: &service_workers::Plan,
     ) -> Self {
         let label = service.service_name.as_deref().unwrap_or("(root)");
         let starting = recipe.map(|recipe| {
@@ -12865,6 +12883,8 @@ impl ServiceSidecar {
             label: label.to_string(),
             starting: std::sync::Mutex::new(starting),
             ready: std::sync::OnceLock::new(),
+            plan: plan.clone(),
+            signature_peak_bytes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -12910,6 +12930,86 @@ impl ServiceSidecar {
     /// The process if it was waited for and got ready; never waits.
     fn held(&self) -> Option<&TypeSidecar> {
         self.ready.get().and_then(Option::as_ref)
+    }
+
+    /// Start asking the signature slots `function_definitions` leave
+    /// unannotated of a process of their own, beside the rest of the
+    /// service's analysis ([`signature_lane`]). `None` when there is nothing
+    /// to ask, no process to take the recipe from, or this run skips
+    /// inference (`CARRICK_SKIP_SIGNATURES`).
+    ///
+    /// Signatures are still composed from what the source annotates; what is
+    /// dropped is the round trip that fills the slots it does not. The
+    /// re-check behind an edit (carrick#1036) is the only caller that asks
+    /// for this: it reads no signature and has a ten-second budget for the
+    /// whole answer.
+    ///
+    /// The process is scoped as the service's own was: its root and tsconfig.
+    fn ask_signatures(
+        &self,
+        service: &Config,
+        repo_path: &str,
+        function_definitions: &HashMap<String, FunctionDefinition>,
+    ) -> Option<signature_lane::Lane> {
+        if crate::local_mode::skip_signature_inference() {
+            return None;
+        }
+        let sidecar = self.held()?;
+        let ask = SignatureAsk::of(function_definitions, repo_path)?;
+        debug!(
+            "Asking {} unannotated signature slot(s) of a process of their own",
+            ask.slots()
+        );
+        signature_lane::start(
+            ask,
+            signature_lane::Placement {
+                recipe: sidecar.recipe(),
+                root: service_sidecar_root(repo_path, service),
+                tsconfig: service.tsconfig.clone(),
+                plan: self.plan.clone(),
+                ledger: service_workers::run_ledger(),
+            },
+        )
+    }
+
+    /// Wait for what [`Self::ask_signatures`] asked, and put it on
+    /// `function_definitions`. Called once everything that does not read a
+    /// signature is done; the wait is the `Signatures` phase.
+    fn merge_signatures(
+        &self,
+        lane: Option<signature_lane::Lane>,
+        function_definitions: &mut HashMap<String, FunctionDefinition>,
+    ) {
+        let Some(lane) = lane else {
+            return;
+        };
+        if let Err(stopped) = enter_stage(crate::scan_stage::Stage::Signatures) {
+            // The run was told to stop: the lane is dropped, which ends it.
+            debug!("Signature inference not waited for: {stopped}");
+            return;
+        }
+        if let Some(answer) = lane.join() {
+            if let Some(peak) = answer.peak_bytes {
+                self.signature_peak_bytes
+                    .fetch_max(peak, std::sync::atomic::Ordering::Relaxed);
+            }
+            answer.ask.merge_into(function_definitions);
+        }
+        crate::phase_timing::mark(crate::phase_timing::Phase::Signatures);
+        crate::scan_stage::enter(crate::scan_stage::Stage::BlobBuild);
+    }
+
+    /// The most memory the service's own process or its signature process
+    /// held, in MB: what the next scan sizes the service by.
+    fn analysis_peak_mb(&self) -> Option<u64> {
+        let own = self.held().and_then(TypeSidecar::peak_resident_bytes);
+        let signatures = self
+            .signature_peak_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        own.into_iter()
+            .chain((signatures > 0).then_some(signatures))
+            .max()
+            .map(|bytes| bytes / (1024 * 1024))
     }
 }
 
@@ -16294,7 +16394,7 @@ async fn analyze_current_repo(
     repo_path: &str,
     service: &Config,
     packages: &Packages,
-    sidecar: Option<&TypeSidecar>,
+    service_sidecar: &ServiceSidecar,
     discovered: Discovered,
     previous_intents: PreviousIntents,
     settled: Option<SettledDetection>,
@@ -16305,6 +16405,7 @@ async fn analyze_current_repo(
     siblings: &siblings::Siblings,
 ) -> Result<ServiceAnalysis, Box<dyn std::error::Error>> {
     debug!("Running multi-agent analysis on: {}", repo_path);
+    let sidecar = service_sidecar.ready();
 
     let config = service;
 
@@ -16525,12 +16626,11 @@ async fn analyze_current_repo(
     );
 
     enter_stage(crate::scan_stage::Stage::Signatures)?;
-    // 4c. Compose function signatures, inferring unannotated slots via sidecar.
-    populate_function_signatures(
-        signature_sidecar(sidecar),
-        &mut function_definitions,
-        repo_path,
-    );
+    // 4c. Compose function signatures from the source. The slots it leaves
+    // unannotated are asked of a process of its own, beside the stages below,
+    // and put on the payload once they have ended.
+    compose_function_signatures(&mut function_definitions);
+    let signatures = service_sidecar.ask_signatures(config, repo_path, &function_definitions);
     crate::phase_timing::mark(crate::phase_timing::Phase::Signatures);
     enter_stage(crate::scan_stage::Stage::BlobBuild)?;
 
@@ -16897,6 +16997,9 @@ async fn analyze_current_repo(
     }
     stamp_service_type_loss(&mut cloud_data);
     crate::phase_timing::mark(crate::phase_timing::Phase::Definitions);
+    // The signature slots asked of their own process while all of the above
+    // went on: nothing above read a signature.
+    service_sidecar.merge_signatures(signatures, &mut cloud_data.function_definitions);
 
     // 7. Populate cache fields for future incremental runs. The MODEL's raw
     // answers, verbatim — the same rule the incremental branch caches under

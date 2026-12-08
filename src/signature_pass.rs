@@ -18,6 +18,7 @@ use crate::services::type_sidecar::{
 use crate::visitor::FunctionDefinition;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
@@ -67,29 +68,170 @@ struct SigTarget {
     slot: SigSlot,
 }
 
-/// Populate `signature` on every function definition, filling unannotated
-/// param/return types via the sidecar when one is available and ready.
+/// Compose `signature` on every function definition from what the source
+/// annotates and what is already on the definition.
 ///
 /// The file-level owner of module-scope calls is not a function (carrick#965):
 /// it is skipped here as well as in the inference requests, or its row would
 /// claim `() => unknown` — a signature for something that has none.
-pub fn populate_function_signatures(
-    sidecar: Option<&TypeSidecar>,
-    function_definitions: &mut HashMap<String, FunctionDefinition>,
-    repo_path: &str,
-) {
-    if let Some(sidecar) = sidecar {
-        match sidecar.wait_ready(ready_budget()) {
-            Ok(()) => infer_missing_types(sidecar, function_definitions, repo_path),
-            Err(e) => debug!("Sidecar not ready for signature inference: {e}"),
-        }
-    }
-
+///
+/// A slot the source leaves unannotated is filled by [`SignatureAsk`], which
+/// composes again the signatures it touches.
+pub fn compose_function_signatures(function_definitions: &mut HashMap<String, FunctionDefinition>) {
     for def in function_definitions.values_mut() {
         if def.name == crate::visitor::MODULE_SCOPE_KEY {
             continue;
         }
         def.signature = Some(compose_signature(def));
+    }
+}
+
+/// What a signature slot's answer needs of a definition: where it is, and the
+/// types it holds. Not its syntax tree, body or calls, which would be copied
+/// for every function the pass asks about.
+fn slim(def: &FunctionDefinition) -> FunctionDefinition {
+    FunctionDefinition {
+        name: def.name.clone(),
+        file_path: def.file_path.clone(),
+        node_type: crate::visitor::FunctionNodeType::Placeholder,
+        arguments: def
+            .arguments
+            .iter()
+            .map(|argument| crate::visitor::FunctionArgument {
+                name: argument.name.clone(),
+                type_ann: None,
+                type_string: argument.type_string.clone(),
+                is_explicit: argument.is_explicit,
+                is_optional: argument.is_optional,
+                has_default: argument.has_default,
+                default_value: None,
+                is_rest: argument.is_rest,
+            })
+            .collect(),
+        body_source: None,
+        is_exported: def.is_exported,
+        line_number: def.line_number,
+        end_line: def.end_line,
+        intent: None,
+        calls: vec![],
+        tokens: vec![],
+        return_type: def.return_type.clone(),
+        return_is_explicit: def.return_is_explicit,
+        signature: None,
+        intent_input_hash: None,
+        dispatch_table: None,
+    }
+}
+
+/// [`compose_function_signatures`] with the unannotated slots asked of
+/// `sidecar` first, one after the other on the calling thread: the pass as a
+/// test, or a caller with no analysis to overlap it with, runs it. A scan asks
+/// them on a process of its own ([`crate::engine::signature_lane`]).
+pub fn populate_function_signatures(
+    sidecar: Option<&TypeSidecar>,
+    function_definitions: &mut HashMap<String, FunctionDefinition>,
+    repo_path: &str,
+) {
+    compose_function_signatures(function_definitions);
+    if let (Some(sidecar), Some(mut ask)) =
+        (sidecar, SignatureAsk::of(function_definitions, repo_path))
+    {
+        ask.ask(sidecar, &AtomicBool::new(false));
+        ask.merge_into(function_definitions);
+    }
+}
+
+/// The unannotated signature slots of a service, ready to be asked of a
+/// compiler process, and the definitions they fill.
+///
+/// Built where the pass always was, from the definitions as they stand: the
+/// slots, their order and the batches they go in are the ones the pass always
+/// sent. It owns copies of the definitions its slots name, so it can be asked
+/// on a thread of its own while the service's analysis goes on, and its
+/// answers are put back by [`Self::merge_into`].
+pub struct SignatureAsk {
+    requests: Vec<InferRequestItem>,
+    targets: HashMap<String, SigTarget>,
+    /// The definitions the slots belong to, as they were when asked.
+    definitions: HashMap<String, FunctionDefinition>,
+}
+
+impl SignatureAsk {
+    /// The slots `function_definitions` leave unannotated, or `None` when
+    /// every one is annotated and there is nothing to ask.
+    pub fn of(
+        function_definitions: &HashMap<String, FunctionDefinition>,
+        repo_path: &str,
+    ) -> Option<Self> {
+        let repo_root_absolute = absolute_repo_root(repo_path);
+        let (requests, targets) = build_infer_requests(function_definitions, &repo_root_absolute);
+        if requests.is_empty() {
+            return None;
+        }
+        let definitions = targets
+            .values()
+            .filter_map(|target| {
+                function_definitions
+                    .get(&target.fn_name)
+                    .map(|def| (target.fn_name.clone(), slim(def)))
+            })
+            .collect();
+        Some(Self {
+            requests,
+            targets,
+            definitions,
+        })
+    }
+
+    /// How many slots there are to ask.
+    pub fn slots(&self) -> usize {
+        self.requests.len()
+    }
+
+    /// Ask the slots of `sidecar`, in batches, and keep what it answers. A
+    /// sidecar that is not ready answers nothing, and the slots keep what the
+    /// source says of them.
+    pub fn ask(&mut self, sidecar: &TypeSidecar, cancelled: &AtomicBool) {
+        match sidecar.wait_ready(ready_budget()) {
+            Ok(()) => self.infer(sidecar, cancelled),
+            Err(e) => debug!("Sidecar not ready for signature inference: {e}"),
+        }
+    }
+
+    /// Put what was answered on `function_definitions`, and compose again the
+    /// signatures it changed. A slot with no answer keeps what the definition
+    /// says of it.
+    pub fn merge_into(self, function_definitions: &mut HashMap<String, FunctionDefinition>) {
+        for target in self.targets.values() {
+            let (Some(asked), Some(def)) = (
+                self.definitions.get(&target.fn_name),
+                function_definitions.get_mut(&target.fn_name),
+            ) else {
+                continue;
+            };
+            match target.slot {
+                SigSlot::Return => {
+                    if asked.return_type.is_some() {
+                        def.return_type = asked.return_type.clone();
+                        def.return_is_explicit = asked.return_is_explicit;
+                    }
+                }
+                SigSlot::Param(index) => {
+                    if let (Some(from), Some(to)) =
+                        (asked.arguments.get(index), def.arguments.get_mut(index))
+                        && from.type_string.is_some()
+                    {
+                        to.type_string = from.type_string.clone();
+                        to.is_explicit = from.is_explicit;
+                    }
+                }
+            }
+        }
+        for name in self.definitions.keys() {
+            if let Some(def) = function_definitions.get_mut(name) {
+                def.signature = Some(compose_signature(def));
+            }
+        }
     }
 }
 
@@ -344,54 +486,53 @@ fn batch_timing_lines(
     lines
 }
 
-/// Build infer requests for unannotated slots, send them to the sidecar in
-/// batches, and merge each batch's results onto the function definitions as
-/// it returns.
-fn infer_missing_types(
-    sidecar: &TypeSidecar,
-    function_definitions: &mut HashMap<String, FunctionDefinition>,
-    repo_path: &str,
-) {
-    let repo_root_absolute = absolute_repo_root(repo_path);
-    let (requests, targets) = build_infer_requests(function_definitions, &repo_root_absolute);
-    if requests.is_empty() {
-        return;
-    }
-    let slots = requests.len();
+impl SignatureAsk {
+    /// Send the requests to the sidecar in batches, and merge each batch's
+    /// results onto the asked definitions as it returns.
+    fn infer(&mut self, sidecar: &TypeSidecar, cancelled: &AtomicBool) {
+        let slots = self.requests.len();
 
-    debug!(
-        "Inferring {slots} unannotated signature slot(s) in {} batch(es)",
-        slots.div_ceil(BATCH_SLOTS)
-    );
-
-    // Timed on its own: the phase line's `signatures` covers these round trips
-    // AND the scanner-side request build, and only the split says which grew
-    // (carrick#767).
-    let round_trips = std::time::Instant::now();
-    let outcome = infer_in_batches(
-        &requests,
-        BATCH_SLOTS,
-        &targets,
-        function_definitions,
-        |batch| sidecar.infer_types(batch, None),
-    );
-    let seconds = round_trips.elapsed().as_secs_f64();
-
-    if outcome.lost > 0 {
-        warn!(
-            "Signature inference: {} of {slots} slot(s) inferred, {} lost ({} batch(es) got no \
-             answer, {} slot(s) were never sent), in {seconds:.1}s of sidecar time",
-            outcome.inferred, outcome.lost, outcome.failed_batches, outcome.unsent,
-        );
-    } else {
         debug!(
-            "Signature inference: {} of {slots} slot(s) inferred, none lost, in {seconds:.1}s of \
-             sidecar time",
-            outcome.inferred
+            "Inferring {slots} unannotated signature slot(s) in {} batch(es)",
+            slots.div_ceil(BATCH_SLOTS)
         );
-    }
-    if let Some(line) = outcome.timing.summary() {
-        debug!("{line}");
+
+        // Timed on its own: the phase line's `signatures` covers these round
+        // trips AND the scanner-side request build, and only the split says
+        // which grew (carrick#767).
+        let round_trips = std::time::Instant::now();
+        let outcome = infer_in_batches(
+            &self.requests,
+            BATCH_SLOTS,
+            &self.targets,
+            &mut self.definitions,
+            |batch| {
+                if cancelled.load(Ordering::SeqCst) {
+                    return Err(SidecarError::NotReady(
+                        "the service the signatures were asked for ended".to_string(),
+                    ));
+                }
+                sidecar.infer_types(batch, None)
+            },
+        );
+        let seconds = round_trips.elapsed().as_secs_f64();
+
+        if outcome.lost > 0 {
+            warn!(
+                "Signature inference: {} of {slots} slot(s) inferred, {} lost ({} batch(es) got \
+                 no answer, {} slot(s) were never sent), in {seconds:.1}s of sidecar time",
+                outcome.inferred, outcome.lost, outcome.failed_batches, outcome.unsent,
+            );
+        } else {
+            debug!(
+                "Signature inference: {} of {slots} slot(s) inferred, none lost, in \
+                 {seconds:.1}s of sidecar time",
+                outcome.inferred
+            );
+        }
+        if let Some(line) = outcome.timing.summary() {
+            debug!("{line}");
+        }
     }
 }
 

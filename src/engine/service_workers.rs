@@ -111,9 +111,15 @@ impl ServiceMemory {
         });
         ServiceMemory {
             heap_cap_mb,
-            reservation_mb: heap_cap_mb.unwrap_or(V8_DEFAULT_HEAP_MB) + SERVICE_OVERHEAD_MB,
+            reservation_mb: Self::reservation_for_cap(heap_cap_mb),
             stored_peak_mb,
         }
+    }
+
+    /// The reservation of a process started with `heap_cap_mb`: the cap and
+    /// [`SERVICE_OVERHEAD_MB`], as a service's own is.
+    pub fn reservation_for_cap(heap_cap_mb: Option<u64>) -> u64 {
+        heap_cap_mb.unwrap_or(V8_DEFAULT_HEAP_MB) + SERVICE_OVERHEAD_MB
     }
 
     /// At the run's cap, whatever was stored: a service analysed again alone
@@ -203,6 +209,16 @@ impl Plan {
         }
     }
 
+    /// A plan with a memory budget of `budget_mb`, for a test.
+    #[cfg(test)]
+    pub(crate) fn with_budget_for_test(budget_mb: u64) -> Self {
+        Plan {
+            most_at_once: 2,
+            budget_mb: Some(budget_mb),
+            why: "a budget set by a test".to_string(),
+        }
+    }
+
     /// At most `count` at once, whatever they reserve.
     pub fn count(count: usize, why: &str) -> Self {
         let count = count.max(1);
@@ -274,6 +290,9 @@ pub struct Ledger {
 struct Held {
     in_flight: usize,
     reserved_mb: u64,
+    /// In flight services waiting at their join for a process of theirs that
+    /// the budget has not admitted (see [`Ledger::try_take_beside`]).
+    blocked: usize,
 }
 
 impl Ledger {
@@ -282,6 +301,7 @@ impl Ledger {
             held: Mutex::new(Held {
                 in_flight: 0,
                 reserved_mb: 0,
+                blocked: 0,
             }),
         }
     }
@@ -310,6 +330,63 @@ impl Ledger {
             held.in_flight = held.in_flight.saturating_sub(1);
             held.reserved_mb = held.reserved_mb.saturating_sub(reservation_mb);
         }
+    }
+
+    /// Take `reservation_mb` for a process that runs beside an in flight
+    /// service's own: its memory counts against the budget, it
+    /// is not another service, so it neither counts as in flight nor waits on
+    /// the count the plan allows.
+    ///
+    /// Taken when the plan has no budget, or while it fits what is left of
+    /// it. Also taken when every service in flight is itself waiting at its
+    /// join for such a process ([`Self::set_blocked`]): nothing would ever
+    /// give memory back, so the wait would never end.
+    pub fn try_take_beside(&self, plan: &Plan, reservation_mb: u64) -> bool {
+        let Ok(mut held) = self.held.lock() else {
+            return true;
+        };
+        let fits = plan
+            .budget_mb
+            .is_none_or(|budget| held.reserved_mb + reservation_mb <= budget);
+        let deadlocked = held.blocked > 0 && held.in_flight <= held.blocked;
+        if !fits && !deadlocked {
+            return false;
+        }
+        held.reserved_mb += reservation_mb;
+        true
+    }
+
+    /// What [`Self::try_take_beside`] took, given back.
+    pub fn give_back_beside(&self, reservation_mb: u64) {
+        if let Ok(mut held) = self.held.lock() {
+            held.reserved_mb = held.reserved_mb.saturating_sub(reservation_mb);
+        }
+    }
+
+    /// A service in flight is (`true`) or is no longer (`false`) waiting at
+    /// its join for the process [`Self::try_take_beside`] has not admitted.
+    pub fn set_blocked(&self, blocked: bool) {
+        if let Ok(mut held) = self.held.lock() {
+            held.blocked = if blocked {
+                held.blocked + 1
+            } else {
+                held.blocked.saturating_sub(1)
+            };
+        }
+    }
+
+    /// What the processes and services in flight reserve now, for a test.
+    #[cfg(test)]
+    pub(crate) fn reserved_mb(&self) -> u64 {
+        self.held.lock().map(|held| held.reserved_mb).unwrap_or(0)
+    }
+
+    /// Put `reservation_mb` and one service in flight, for a test.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self, reservation_mb: u64) {
+        let mut held = self.held.lock().unwrap();
+        held.in_flight += 1;
+        held.reserved_mb += reservation_mb;
     }
 }
 
