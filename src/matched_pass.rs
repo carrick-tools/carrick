@@ -1837,7 +1837,7 @@ fn annotate_ends(record: &mut Value, inputs: &Inputs<'_>, started: Instant) -> R
     // An end the engine would ask keeps the type it holds when that type was
     // read at this version and the change cannot reach the end's file; it is
     // then not asked, and a service with nothing left to ask never starts.
-    let kept = kept_types(record, &raw, &ends_in, &indexes, &stated, &prepared, inputs);
+    let kept = kept_types(record, raw, &ends_in, &indexes, &stated, &prepared, inputs);
     let mut at = 0;
     matched.retain(|_| {
         at += 1;
@@ -3328,7 +3328,8 @@ await fetch('/top');
         let older = |record: &mut Value| record["engine"]["scanner_version"] = json!("0.0.0");
         let failed = |record: &mut Value| record["engine"]["reason"] = json!("install_incomplete");
         let none = |_: &mut Value| {};
-        let cases: [(&str, &dyn Fn(&mut Value), Option<&ReachAnswerFile>); 7] = [
+        type Case<'a> = (&'a str, &'a dyn Fn(&mut Value), Option<&'a ReachAnswerFile>);
+        let cases: [Case<'_>; 7] = [
             ("older version", &older, Some(&unreached)),
             ("failed install", &failed, Some(&unreached)),
             ("no answer", &none, None),
