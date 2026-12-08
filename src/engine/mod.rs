@@ -1601,7 +1601,9 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     // A pull request's comparison with main reads the same listing against
     // its base (carrick#3170).
     let pr_changes = changes.clone().filter(|_| pr_run);
-    let reach = match changes.filter(|_| pr_run) {
+    // A push run with a change listing decides the same reach and only logs
+    // it (carrick#5344).
+    let reach = match changes {
         Some(changes) => {
             let own: Vec<CloudRepoData> = previous_generations
                 .iter()
@@ -1619,6 +1621,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 storage.type_reach_records(&own).await,
                 analysed_scopes,
                 changes,
+                pr_run,
             ))
         }
         None => None,
@@ -3395,8 +3398,9 @@ struct ServiceScan {
     /// its service's analysis, by the services that reach it, and by the
     /// owed-work retry.
     siblings: siblings::SiblingRegistry,
-    /// What a pull request run reads to decide each service's type reach
-    /// (carrick#3102); `None` on any other run.
+    /// What a run with a change listing reads to decide each service's
+    /// reached files (carrick#3102, carrick#5344); a pull request run acts on
+    /// it, a push run only logs it. `None` on a run without a listing.
     reach: Option<type_reach::ReachRun>,
     /// Where the lane that asks each service's file-reader answers ahead and
     /// the services' analyses meet (carrick#3131); `None` when the run asks
@@ -6005,6 +6009,23 @@ async fn analyze_current_repo_incremental(
         version_matches
     });
 
+    // Which files the change reaches, decided once for the service, on push
+    // and pull request runs alike (carrick#5344). The type stage's alias
+    // decision below reads it; a push run only logs it.
+    let file_reach = reach.zip(can_use_incremental).map(|(context, prev)| {
+        type_reach::decide_files(
+            context,
+            &type_reach::ServiceFacts {
+                id: prev.service_name.as_deref().unwrap_or(&prev.repo_name),
+                label: config.service_name.as_deref().unwrap_or("(root)"),
+                config,
+                stored: Some(prev),
+                repo_path,
+            },
+            sidecar,
+        )
+    });
+
     // Set when a no-model run could not replay the previous generation's
     // model answers; stated on the boundary of the blob the full analysis
     // below writes (carrick#3000).
@@ -6790,7 +6811,10 @@ async fn analyze_current_repo_incremental(
             // collected as it collects them, which is deterministic over the
             // same inputs. A service with no reached alias keeps main's
             // types below (carrick#3103).
-            let decision = if let Some(context) = reach {
+            let decision = if let Some((context, files)) = reach
+                .filter(|context| context.run.pr_run)
+                .zip(file_reach.as_ref())
+            {
                 let reach_started = Instant::now();
                 let (mut explicit, mut infer, _, body_asks, _) = file_orchestrator
                     .collect_type_requests_and_body_asks(
@@ -6818,7 +6842,7 @@ async fn analyze_current_repo_incremental(
                     },
                     &cloud_data,
                     &crate::services::type_sidecar::request_files(&explicit, &infer),
-                    sidecar,
+                    files,
                 )
             } else {
                 type_reach::ReachDecision::Whole {
@@ -6974,16 +6998,20 @@ async fn analyze_current_repo_incremental(
         place.refuse();
     }
     if let Some(context) = reach {
-        type_reach::decide_service_whole(
-            context,
-            &type_reach::ServiceFacts {
-                id: config.service_name.as_deref().unwrap_or(&repo_name),
-                label: config.service_name.as_deref().unwrap_or("(root)"),
-                config,
-                stored: previous_data,
-                repo_path,
-            },
-        );
+        let facts = type_reach::ServiceFacts {
+            id: config.service_name.as_deref().unwrap_or(&repo_name),
+            label: config.service_name.as_deref().unwrap_or("(root)"),
+            config,
+            stored: previous_data,
+            repo_path,
+        };
+        if context.run.pr_run {
+            type_reach::decide_service_whole(context, &facts);
+        }
+        // The reach line is said once: when the walk above did not run.
+        if file_reach.is_none() {
+            type_reach::log_whole_files(context, &facts);
+        }
     }
     // The intent content-hash cache is keyed purely on content
     // (INTENT_CACHE_VERSION + body + callee intents), so it stays valid even

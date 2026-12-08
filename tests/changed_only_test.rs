@@ -1072,3 +1072,64 @@ fn changed_only_with_no_cache_is_a_usage_error() {
         scan.output
     );
 }
+
+/// carrick#5344: a push re-scan decides which files its change reaches, once
+/// per analysed service, and says so in the run log. The line is the only
+/// difference: the blobs equal those of the same scan with the decision off.
+#[test]
+fn a_push_rescan_decides_reach_once_and_types_the_service_whole() {
+    let workspace = case();
+    workspace.edit(
+        "apps/api/src/types.ts",
+        "export interface Order {\n  id: string;\n  total?: number;\n}\n",
+    );
+    workspace.commit("B");
+    let off_store = workspace.repo.parent().unwrap().join("off-store");
+    copy_dir(&workspace.store, &off_store);
+    let scan = workspace.scan(&["--changed-only"]);
+    assert_eq!(scan.code, Some(0), "{}", scan.output);
+    let off = workspace.scan_with(
+        &off_store,
+        &["--changed-only"],
+        &[("CARRICK_TYPE_REACH", "off")],
+    );
+    assert_eq!(off.code, Some(0), "{}", off.output);
+    let lines: Vec<&str> = scan
+        .log
+        .lines()
+        .filter(|line| line.contains("reach: api "))
+        .collect();
+    assert_eq!(lines.len(), 1, "one reach line for api: {lines:?}");
+    assert!(
+        lines[0].contains(" files reached (1 changed)"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        !scan.log.contains("type_reach:"),
+        "a push run decides no aliases: {}",
+        scan.log
+    );
+    assert!(
+        off.log.contains("reach: api whole (off)"),
+        "the control says it is off: {}",
+        off.log
+    );
+    let pinned = |mut blob: serde_json::Value| {
+        blob["last_updated"] = serde_json::Value::Null;
+        serde_json::to_string_pretty(&blob).unwrap()
+    };
+    let on = workspace.blobs();
+    let control = blobs_in(&off_store);
+    assert_eq!(
+        on.keys().collect::<Vec<_>>(),
+        control.keys().collect::<Vec<_>>()
+    );
+    for service in on.keys() {
+        assert_eq!(
+            pinned(on[service].clone()),
+            pinned(control[service].clone()),
+            "{service}"
+        );
+    }
+}

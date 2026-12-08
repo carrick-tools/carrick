@@ -177,6 +177,13 @@ pub(crate) fn written_by_this_build(
 /// type rows (no stub, no manifest rows, a reach record that asked about no
 /// alias), so there is nothing of main's to keep (carrick#3140).
 pub(crate) fn gate_reason(gate: &Gate<'_>) -> Option<String> {
+    gate_reason_of(gate, true)
+}
+
+/// [`gate_reason`], optionally without the reasons that only stop keeping
+/// main's types (`types_degraded`, `no_types`). The reached files hold
+/// without them: they say nothing of what a change reaches (carrick#5344).
+fn gate_reason_of(gate: &Gate<'_>, keep_types: bool) -> Option<String> {
     if gate.off {
         return Some("off".to_string());
     }
@@ -192,10 +199,10 @@ pub(crate) fn gate_reason(gate: &Gate<'_>) -> Option<String> {
     if stored.config_json.as_deref() != gate.config_json {
         return Some("config_changed".to_string());
     }
-    if stored.types_degraded.is_some() {
+    if keep_types && stored.types_degraded.is_some() {
         return Some("types_degraded".to_string());
     }
-    if stored.capture_stub.is_none() {
+    if keep_types && stored.capture_stub.is_none() {
         let no_rows = stored
             .type_manifest
             .as_deref()
@@ -266,8 +273,6 @@ pub(crate) struct Inputs<'a> {
     pub gate: Gate<'a>,
     /// [`setup_differs`].
     pub setup_differs: bool,
-    /// `Err` when git could not compare the tree with main's commit.
-    pub changed: Result<Vec<Change>, String>,
     /// This run's manifest.
     pub manifest: &'a [TypeManifestEntry],
     /// The files of every request this run built for each alias, as the
@@ -365,34 +370,119 @@ fn relative(file: &str, repo_path: &str) -> String {
     super::repo_relative(file, repo_path)
 }
 
-/// The decision for one service.
-pub(crate) fn decide(inputs: &Inputs<'_>, walker: &dyn Walker) -> Decided {
-    if let Some(reason) = gate_reason(&inputs.gate) {
-        return Decided::whole(reason);
+/// The files a change reaches in one service (R), decided once per analysed
+/// service (carrick#5344). The one answerer of "what did this change reach":
+/// the type stage's alias decision reads it, and so does the run log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FileReach {
+    /// R: the walk's reached files and every changed path, over a graph of
+    /// `nodes` files.
+    Reached {
+        changed: Vec<String>,
+        files: BTreeSet<String>,
+        /// How many of `files` main's graph holds.
+        in_graph: usize,
+        nodes: usize,
+    },
+    Whole {
+        reason: String,
+        /// The repo input that decided `repo_input`.
+        whole_by: Option<String>,
+        /// How many files the change would have reached had the only whole
+        /// reason (a scope or a repo input) not held. Never acted on.
+        would_reach: Option<usize>,
+        /// Files in main's graph, when it was read.
+        nodes: Option<usize>,
+    },
+}
+
+impl FileReach {
+    fn whole(reason: impl Into<String>) -> Self {
+        FileReach::Whole {
+            reason: reason.into(),
+            whole_by: None,
+            would_reach: None,
+            nodes: None,
+        }
+    }
+
+    /// The one info line a service's reach gets.
+    pub fn line(&self, service: &str) -> String {
+        match self {
+            FileReach::Reached {
+                changed,
+                in_graph,
+                nodes,
+                ..
+            } => format!(
+                "reach: {service} {in_graph} of {nodes} files reached ({} changed)",
+                changed.len()
+            ),
+            FileReach::Whole {
+                reason,
+                would_reach,
+                nodes,
+                ..
+            } => {
+                let mut line = format!("reach: {service} whole ({reason})");
+                if let (Some(would), Some(nodes)) = (would_reach, nodes) {
+                    line.push_str(&format!(
+                        "; the change reaches {would} of {nodes} files (not acted on)"
+                    ));
+                }
+                line
+            }
+        }
+    }
+}
+
+/// Which files the changes of one service reach: the gate without the
+/// reasons that only stop keeping types, then the scope, the changes, the
+/// repo inputs and the sidecar's walk, in that order (carrick#5344). A scope
+/// or repo-input reason still walks, to say what it would have reached; it
+/// never turns `Whole` into `Reached`.
+pub(crate) fn file_reach(
+    gate: &Gate<'_>,
+    changes: &Result<Vec<Change>, String>,
+    walker: &dyn Walker,
+) -> FileReach {
+    if let Some(reason) = gate_reason_of(gate, false) {
+        return FileReach::whole(reason);
     }
     // The gate let neither through without them; a graph that cannot be
     // read is no record.
-    let (Some(stored), Some(record)) = (inputs.gate.stored, inputs.gate.record) else {
-        return Decided::whole("no_record");
+    let (Some(_), Some(record)) = (gate.stored, gate.record) else {
+        return FileReach::whole("no_record");
     };
     let Some(nodes) = graph_nodes(&record.graph) else {
-        return Decided::whole("no_record");
+        return FileReach::whole("no_record");
     };
-    if inputs.setup_differs {
-        return Decided::whole("setup_differs");
-    }
-    if let Some(Scope::Analysed { reason, .. }) = inputs.gate.scope
+    let whole =
+        |reason: String, whole_by: Option<String>, would_reach: Option<usize>| FileReach::Whole {
+            reason,
+            whole_by,
+            would_reach,
+            nodes: Some(nodes.len()),
+        };
+    // The first whole reason that still lets the walk run, for its count.
+    let mut pending: Option<(String, Option<String>)> = None;
+    if let Some(Scope::Analysed { reason, .. }) = gate.scope
         && *reason != Reason::InputsChanged
     {
-        return Decided::whole(format!("scope_{}", reason.as_str()));
+        pending = Some((format!("scope_{}", reason.as_str()), None));
     }
-    let changed = match &inputs.changed {
+    let changed = match changes {
         Ok(changed) => changed,
-        Err(_) => return Decided::whole("changes_unread"),
+        Err(_) => {
+            return match pending {
+                Some((reason, by)) => whole(reason, by, None),
+                None => whole("changes_unread".to_string(), None, None),
+            };
+        }
     };
     // A repo input keeps reach when the scope plan ruled it out for this
     // service, or when the change moves no package at all (carrick#3126).
-    let ruled_out = match inputs.gate.scope {
+    let ruled_out = match gate.scope {
         Some(Scope::Analysed {
             reason: Reason::InputsChanged,
             ruled_out,
@@ -405,6 +495,9 @@ pub(crate) fn decide(inputs: &Inputs<'_>, walker: &dyn Walker) -> Decided {
         .iter()
         .filter(|change| crate::change_scope::is_repo_input(&change.top))
     {
+        if pending.is_some() {
+            break;
+        }
         let quiet = if change.top.rsplit('/').next() == Some(".gitignore") {
             ruled_out.is_some_and(|ruled| ruled.gitignores.contains(&change.top))
         } else {
@@ -412,16 +505,17 @@ pub(crate) fn decide(inputs: &Inputs<'_>, walker: &dyn Walker) -> Decided {
                 || *moves_no_package.get_or_insert_with(|| walker.moves_no_package())
         };
         if !quiet {
-            return Decided {
-                whole_by: Some(change.top.clone()),
-                ..Decided::whole("repo_input")
-            };
+            pending = Some(("repo_input".to_string(), Some(change.top.clone())));
         }
     }
+    let giving_up = |pending: Option<(String, Option<String>)>, reason: &str| match pending {
+        Some((reason, by)) => whole(reason, by, None),
+        None => whole(reason.to_string(), None, None),
+    };
     if changed.iter().any(|change| {
         is_config_file(&change.path) || (nodes.contains(&change.path) && !is_source(&change.path))
     }) {
-        return Decided::whole("config_file");
+        return giving_up(pending, "config_file");
     }
 
     let mut walk_changes = Vec::new();
@@ -431,7 +525,7 @@ pub(crate) fn decide(inputs: &Inputs<'_>, walker: &dyn Walker) -> Decided {
         } else {
             match walker.before(&change.top) {
                 Some(text) => text,
-                None => return Decided::whole("before_text_missing"),
+                None => return giving_up(pending, "before_text_missing"),
             }
         };
         let after = if change.status == 'D' {
@@ -450,10 +544,10 @@ pub(crate) fn decide(inputs: &Inputs<'_>, walker: &dyn Walker) -> Decided {
     if !walk_changes.is_empty() {
         let answer = match walker.walk(&record.graph, &walk_changes) {
             Ok(answer) => answer,
-            Err(_) => return Decided::whole("sidecar"),
+            Err(_) => return giving_up(pending, "sidecar"),
         };
         let files = match answer.reached {
-            Reached::All => return Decided::whole("walk_all"),
+            Reached::All => return giving_up(pending, "walk_all"),
             Reached::Files(files) => files,
         };
         // A file main's graph does not hold may still be in the service's
@@ -469,10 +563,54 @@ pub(crate) fn decide(inputs: &Inputs<'_>, walker: &dyn Walker) -> Decided {
             .iter()
             .any(|file| nodes.contains(file) || added.contains(file.as_str()))
         {
-            return Decided::whole("augmentation");
+            return giving_up(pending, "augmentation");
         }
         reached_files.extend(files);
     }
+    // The change listing spans the whole scan root, so the share the log
+    // prints counts the service's own files: the ones its graph holds.
+    let in_graph = reached_files
+        .iter()
+        .filter(|file| nodes.contains(*file))
+        .count();
+    match pending {
+        Some((reason, by)) => whole(reason, by, Some(in_graph)),
+        None => FileReach::Reached {
+            changed: changed.iter().map(|change| change.path.clone()).collect(),
+            files: reached_files,
+            in_graph,
+            nodes: nodes.len(),
+        },
+    }
+}
+
+/// The decision for one service, over the reached files decided for it.
+pub(crate) fn decide_with(inputs: &Inputs<'_>, files: &FileReach) -> Decided {
+    if let Some(reason) = gate_reason(&inputs.gate) {
+        return Decided::whole(reason);
+    }
+    // The gate let neither through without them; a graph that cannot be
+    // read is no record.
+    let (Some(stored), Some(record)) = (inputs.gate.stored, inputs.gate.record) else {
+        return Decided::whole("no_record");
+    };
+    if graph_nodes(&record.graph).is_none() {
+        return Decided::whole("no_record");
+    }
+    if inputs.setup_differs {
+        return Decided::whole("setup_differs");
+    }
+    let (changed, reached_files) = match files {
+        FileReach::Whole {
+            reason, whole_by, ..
+        } => {
+            return Decided {
+                whole_by: whole_by.clone(),
+                ..Decided::whole(reason.clone())
+            };
+        }
+        FileReach::Reached { changed, files, .. } => (changed, files.clone()),
+    };
 
     let repo_path = inputs.repo_path;
     let mut main_keys: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
@@ -540,7 +678,7 @@ pub(crate) fn decide(inputs: &Inputs<'_>, walker: &dyn Walker) -> Decided {
     }
     Decided {
         decision: ReachDecision::Partial { reached, unreached },
-        changed: changed.iter().map(|change| change.path.clone()).collect(),
+        changed: changed.clone(),
         reached_files,
         aliases,
         whole_by: None,
@@ -560,6 +698,10 @@ pub(crate) struct ReachRun {
     /// index; empty when the run decided none.
     pub scopes: Vec<Option<Scope>>,
     pub changes: std::sync::Arc<crate::change_scope::ChangedSince>,
+    /// Whether this is a pull request run: only one acts on the reach (the
+    /// type stage's alias decision). A push run decides and logs it
+    /// (carrick#5344).
+    pub pr_run: bool,
     /// The scan root relative to the repository's top level (`""` when they
     /// are one), or `None` when git named no top level.
     pub scan_prefix: Option<String>,
@@ -571,6 +713,7 @@ impl ReachRun {
         records: std::collections::HashMap<String, TypeReachRecord>,
         scopes: Vec<Option<Scope>>,
         changes: std::sync::Arc<crate::change_scope::ChangedSince>,
+        pr_run: bool,
     ) -> Self {
         let scan_prefix = crate::git_state::toplevel(repo_path).ok().and_then(|top| {
             let top = top.canonicalize().unwrap_or(top);
@@ -584,6 +727,7 @@ impl ReachRun {
             records,
             scopes,
             changes,
+            pr_run,
             scan_prefix,
         }
     }
@@ -714,31 +858,63 @@ pub(crate) fn decide_service(
     facts: &ServiceFacts<'_>,
     this_run: &CloudRepoData,
     request_files: &BTreeMap<String, BTreeSet<String>>,
-    sidecar: Option<&crate::services::type_sidecar::TypeSidecar>,
+    files: &FileReach,
 ) -> ReachDecision {
     let config_json = serde_json::to_string(facts.config).ok();
-    let commit = facts
-        .stored
-        .map(|stored| stored.commit_hash.as_str())
-        .unwrap_or_default();
     let inputs = Inputs {
         gate: gate_of(context, facts, config_json.as_deref()),
         setup_differs: facts
             .stored
             .is_some_and(|stored| setup_differs(stored, this_run)),
-        changed: context.run.changed(commit),
         manifest: this_run.type_manifest.as_deref().unwrap_or_default(),
         request_files,
         repo_path: facts.repo_path,
     };
+    let decided = decide_with(&inputs, files);
+    report(facts, decided, Some(started.elapsed()))
+}
+
+/// Decide, once, which files this service's changes reach, and say it in
+/// one info line (carrick#5344). Runs on push and pull request runs alike,
+/// when the run has a change listing; the type stage's alias decision reads
+/// the answer. `sidecar` is the process that types the service.
+pub(crate) fn decide_files(
+    context: ReachContext<'_>,
+    facts: &ServiceFacts<'_>,
+    sidecar: Option<&crate::services::type_sidecar::TypeSidecar>,
+) -> FileReach {
+    let started = std::time::Instant::now();
+    let config_json = serde_json::to_string(facts.config).ok();
+    let commit = facts
+        .stored
+        .map(|stored| stored.commit_hash.as_str())
+        .unwrap_or_default();
     let walker = SidecarWalker {
         sidecar,
         repo_path: facts.repo_path,
         commit,
         changes: &context.run.changes,
     };
-    let decided = decide(&inputs, &walker);
-    report(facts, decided, Some(started.elapsed()))
+    let files = file_reach(
+        &gate_of(context, facts, config_json.as_deref()),
+        &context.run.changed(commit),
+        &walker,
+    );
+    tracing::info!(
+        "{} in {} ms",
+        files.line(facts.label),
+        started.elapsed().as_millis()
+    );
+    files
+}
+
+/// The reach line of a service whose analysis never reads a stored
+/// generation of this build: whole, for the gate's reason.
+pub(crate) fn log_whole_files(context: ReachContext<'_>, facts: &ServiceFacts<'_>) {
+    let config_json = serde_json::to_string(facts.config).ok();
+    let reason = gate_reason_of(&gate_of(context, facts, config_json.as_deref()), false)
+        .unwrap_or_else(|| "changes_unread".to_string());
+    tracing::info!("{}", FileReach::whole(reason).line(facts.label));
 }
 
 /// The decision of a service whose analysis does not reach the point
@@ -1024,6 +1200,27 @@ mod tests {
         }
     }
 
+    /// [`decide_with`] over a walk made here: the walk runs only when nothing
+    /// before it already makes the service whole.
+    fn decide(
+        inputs: &Inputs<'_>,
+        changed: &Result<Vec<Change>, String>,
+        walker: &dyn Walker,
+    ) -> Decided {
+        let lazy = gate_reason(&inputs.gate).is_some()
+            || inputs
+                .gate
+                .record
+                .is_none_or(|record| graph_nodes(&record.graph).is_none())
+            || inputs.setup_differs;
+        let files = if lazy {
+            FileReach::whole("unused")
+        } else {
+            file_reach(&inputs.gate, changed, walker)
+        };
+        decide_with(inputs, &files)
+    }
+
     struct Case {
         stored: Option<CloudRepoData>,
         record: Option<TypeReachRecord>,
@@ -1074,11 +1271,11 @@ mod tests {
                         scope: self.scope.as_ref(),
                     },
                     setup_differs: self.setup_differs,
-                    changed: self.changed.clone(),
                     manifest: &self.manifest,
                     request_files: &self.request_files,
                     repo_path: "/repo",
                 },
+                &self.changed,
                 walker,
             )
         }
@@ -1228,6 +1425,99 @@ mod tests {
                 detail: "out of memory".to_string(),
             });
         assert_eq!(case.reason(&Fake::reaching(&[])), "types_degraded");
+    }
+
+    impl Case {
+        fn files(&self, walker: &Fake) -> FileReach {
+            file_reach(
+                &Gate {
+                    off: self.off,
+                    stored: self.stored.as_ref(),
+                    this_build: self.this_build.clone(),
+                    cache_version: CACHE,
+                    config_json: self.config_json,
+                    record: self.record.as_ref(),
+                    scope: self.scope.as_ref(),
+                },
+                &self.changed,
+                walker,
+            )
+        }
+    }
+
+    #[test]
+    fn file_reach_ignores_the_type_keep_reasons() {
+        let mut blob = stored();
+        blob.types_degraded = Some(crate::cloud_storage::TypeDegradation {
+            stage: "capture".to_string(),
+            detail: "out of memory".to_string(),
+        });
+        let case = Case {
+            stored: Some(blob),
+            changed: Ok(vec![change('M', "src/a.ts")]),
+            ..Case::clean()
+        };
+        let walker = Fake::reaching(&["src/a.ts", "src/b.ts"]);
+        match case.files(&walker) {
+            FileReach::Reached { files, changed, .. } => {
+                assert_eq!(files.len(), 2);
+                assert_eq!(changed, vec!["src/a.ts".to_string()]);
+            }
+            whole => panic!("expected reached, got {whole:?}"),
+        }
+        assert_eq!(case.reason(&Fake::reaching(&[])), "types_degraded");
+    }
+
+    #[test]
+    fn the_reach_walk_runs_once_per_service() {
+        let case = Case::changing(vec![change('M', "src/a.ts")]);
+        let walker = Fake::reaching(&["src/a.ts"]);
+        let files = case.files(&walker);
+        let inputs = Inputs {
+            gate: Gate {
+                off: false,
+                stored: case.stored.as_ref(),
+                this_build: None,
+                cache_version: CACHE,
+                config_json: case.config_json,
+                record: case.record.as_ref(),
+                scope: None,
+            },
+            setup_differs: false,
+            manifest: &case.manifest,
+            request_files: &case.request_files,
+            repo_path: "/repo",
+        };
+        reached_of(&decide_with(&inputs, &files));
+        assert_eq!(walker.walked.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_scope_whole_service_reports_what_it_would_reach() {
+        let case = Case {
+            scope: Some(Scope::Analysed {
+                reason: Reason::UnresolvedImport,
+                detail: "x".to_string(),
+                ruled_out: Default::default(),
+            }),
+            changed: Ok(vec![change('M', "src/a.ts")]),
+            ..Case::clean()
+        };
+        match case.files(&Fake::reaching(&["src/a.ts"])) {
+            FileReach::Whole {
+                reason,
+                would_reach,
+                ..
+            } => {
+                assert_eq!(reason, "scope_unresolved_import");
+                assert_eq!(would_reach, Some(1));
+            }
+            reached => panic!("a scope reason never reaches: {reached:?}"),
+        }
+        assert_eq!(
+            case.reason(&Fake::reaching(&["src/a.ts"])),
+            "scope_unresolved_import"
+        );
     }
 
     #[test]
