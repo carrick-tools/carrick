@@ -3411,6 +3411,137 @@ pub struct OperationProgress {
     pub message: String,
 }
 
+/// The first progress frame of one stage of a request, as it arrived.
+#[derive(Debug, Clone)]
+pub struct StageMark {
+    phase: String,
+    /// The `emit` frame that reports the literal backfill, which the
+    /// compiler engine words as "emitting the backfilled surface".
+    backfill: bool,
+    at: Instant,
+}
+
+impl StageMark {
+    fn new(phase: &str, message: &str, at: Instant) -> Self {
+        Self {
+            phase: phase.to_string(),
+            backfill: phase == "emit" && message == "emitting the backfilled surface",
+            at,
+        }
+    }
+}
+
+/// The frames of the wait in hand: each stage's first frame, and when the
+/// answer came. Frame arrival in Rust is the clock; the compiler engine does
+/// not change.
+#[derive(Debug, Default)]
+struct StageLog {
+    marks: Vec<StageMark>,
+    end: Option<Instant>,
+}
+
+/// Wall time of each stage of a capture, in milliseconds. `None` is a stage
+/// that reported no frame.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CaptureStageMs {
+    pub program: Option<u64>,
+    pub anchors: Option<u64>,
+    pub emit: Option<u64>,
+    pub backfill: Option<u64>,
+    pub self_check: Option<u64>,
+}
+
+/// Each stage runs from its first frame to the next stage's first frame, and
+/// the last one to the answer (or to its own first frame when none came).
+fn stage_ms_from(marks: &[StageMark], end: Option<Instant>) -> CaptureStageMs {
+    let mut ms = CaptureStageMs::default();
+    for (index, mark) in marks.iter().enumerate() {
+        let stop = marks
+            .get(index + 1)
+            .map(|next| next.at)
+            .or(end)
+            .unwrap_or(mark.at);
+        let took = stop.saturating_duration_since(mark.at).as_millis() as u64;
+        let slot = match (mark.phase.as_str(), mark.backfill) {
+            ("program", _) => &mut ms.program,
+            ("anchors", _) => &mut ms.anchors,
+            ("emit", true) => &mut ms.backfill,
+            ("emit", false) => &mut ms.emit,
+            ("self-check", _) => &mut ms.self_check,
+            _ => continue,
+        };
+        *slot = Some(slot.unwrap_or(0) + took);
+    }
+    ms
+}
+
+/// The info line a capture prints (TC-0).
+pub fn capture_stage_line(
+    service: &str,
+    ms: &CaptureStageMs,
+    anchors: usize,
+    files: usize,
+    aliases: usize,
+) -> String {
+    let t = |stage: Option<u64>| stage.unwrap_or(0);
+    format!(
+        "capture: {service} program {}ms, anchors {}ms ({anchors}), emit {}ms ({files} files), \
+         backfill {}ms, self-check {}ms; {aliases} aliases",
+        t(ms.program),
+        t(ms.anchors),
+        t(ms.emit),
+        t(ms.backfill),
+        t(ms.self_check),
+    )
+}
+
+/// What the type stage asked of the sidecar since the last [`Self::reset`]:
+/// the infer batches and the bundle, with their wall times.
+#[derive(Debug, Default, Clone)]
+pub struct TypeStageStats {
+    infer_ms: Vec<u64>,
+    infer_requests: usize,
+    bundle_ms: u64,
+    bundle_symbols: usize,
+}
+
+impl TypeStageStats {
+    pub fn note_infer(&mut self, ms: u64, requests: usize) {
+        self.infer_ms.push(ms);
+        self.infer_requests += requests;
+    }
+
+    pub fn note_bundle(&mut self, ms: u64, symbols: usize) {
+        self.bundle_ms += ms;
+        self.bundle_symbols += symbols;
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// The info line the type stage prints (TC-0). `body_ms` and `body_asks` are
+/// the caller rows' own asks, timed by the caller.
+pub fn types_stage_line(
+    service: &str,
+    body_ms: u64,
+    body_asks: usize,
+    stats: &TypeStageStats,
+) -> String {
+    format!(
+        "types: {service} body asks {body_ms}ms ({body_asks}), infer {}ms ({} requests, \
+         {} batches, first {}ms, slowest {}ms), bundle {}ms ({} symbols)",
+        stats.infer_ms.iter().sum::<u64>(),
+        stats.infer_requests,
+        stats.infer_ms.len(),
+        stats.infer_ms.first().copied().unwrap_or(0),
+        stats.infer_ms.iter().copied().max().unwrap_or(0),
+        stats.bundle_ms,
+        stats.bundle_symbols,
+    )
+}
+
 /// How a sidecar process that is gone came to an end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessEnd {
@@ -3511,6 +3642,10 @@ pub struct TypeSidecar {
     /// The last progress frame of the wait in hand, or of the one that last
     /// ended: see [`Self::last_progress`].
     last_progress: Mutex<Option<OperationProgress>>,
+    /// Each stage's first frame of the wait in hand ([`Self::capture_stage_ms`]).
+    stage_log: Mutex<StageLog>,
+    /// What the type stage asked since [`Self::reset_type_stage`].
+    type_stage: Mutex<TypeStageStats>,
     /// How many items the request last sent carries: what a timeout costs
     /// ([`Self::restarting_on_timeout`]).
     in_flight_items: AtomicUsize,
@@ -3743,6 +3878,8 @@ impl TypeSidecar {
             scan_root: Mutex::new(None),
             operation_timeout: OPERATION_TIMEOUT,
             last_progress: Mutex::new(None),
+            stage_log: Mutex::new(StageLog::default()),
+            type_stage: Mutex::new(TypeStageStats::default()),
             in_flight_items: AtomicUsize::new(0),
             evidence: Mutex::new(evidence),
             death_noted: AtomicBool::new(false),
@@ -3761,6 +3898,23 @@ impl TypeSidecar {
     /// stage it had reached. Each wait for an answer starts it empty, so it
     /// is read after the request failed and before anything else is asked,
     /// a restart included.
+    /// Wall time of each stage of the last capture, from the frames of its
+    /// wait (TC-0). Read after the capture and before anything else is asked.
+    pub fn capture_stage_ms(&self) -> CaptureStageMs {
+        let log = self.stage_log.lock().unwrap();
+        stage_ms_from(&log.marks, log.end)
+    }
+
+    /// Start counting what the type stage asks (TC-0).
+    pub fn reset_type_stage(&self) {
+        self.type_stage.lock().unwrap().reset();
+    }
+
+    /// What the type stage asked since [`Self::reset_type_stage`].
+    pub fn type_stage_stats(&self) -> TypeStageStats {
+        self.type_stage.lock().unwrap().clone()
+    }
+
     pub fn last_progress(&self) -> Option<OperationProgress> {
         self.last_progress.lock().unwrap().clone()
     }
@@ -4308,8 +4462,14 @@ impl TypeSidecar {
             symbols: symbols.to_vec(),
         };
 
+        let started = Instant::now();
         self.send_request(&request)?;
-        self.operation_response()
+        let response = self.operation_response();
+        self.type_stage
+            .lock()
+            .unwrap()
+            .note_bundle(started.elapsed().as_millis() as u64, symbols.len());
+        response
     }
 
     /// Infer implicit types at specified locations.
@@ -4384,8 +4544,14 @@ impl TypeSidecar {
             framework_packages: framework_packages(server_claims),
         };
 
+        let started = Instant::now();
         self.send_request(&request)?;
-        self.operation_response()
+        let response = self.operation_response();
+        self.type_stage
+            .lock()
+            .unwrap()
+            .note_infer(started.elapsed().as_millis() as u64, requests.len());
+        response
     }
 
     /// Resolve surface type definitions from a v2 capture stub package.
@@ -5240,6 +5406,7 @@ impl TypeSidecar {
         let mut last_sign_of_life = Instant::now();
         let mut last_logged: Option<Instant> = None;
         *self.last_progress.lock().unwrap() = None;
+        *self.stage_log.lock().unwrap() = StageLog::default();
 
         loop {
             let remaining = timeout.saturating_sub(last_sign_of_life.elapsed());
@@ -5267,6 +5434,22 @@ impl TypeSidecar {
             if let Some(frame) = progress_frame(trimmed) {
                 if request_id.is_none_or(|id| id == frame.request_id) {
                     last_sign_of_life = Instant::now();
+                    {
+                        let mut log = self.stage_log.lock().unwrap();
+                        let phase = frame.phase.as_deref().unwrap_or_default();
+                        let mark = StageMark::new(
+                            phase,
+                            frame.message.as_deref().unwrap_or_default(),
+                            last_sign_of_life,
+                        );
+                        if !log
+                            .marks
+                            .iter()
+                            .any(|m| m.phase == mark.phase && m.backfill == mark.backfill)
+                        {
+                            log.marks.push(mark);
+                        }
+                    }
                     *self.last_progress.lock().unwrap() = Some(OperationProgress {
                         phase: frame.phase.clone().unwrap_or_default(),
                         message: frame.message.clone().unwrap_or_default(),
@@ -5285,6 +5468,7 @@ impl TypeSidecar {
             }
 
             if let Some(answer) = terminal(trimmed)? {
+                self.stage_log.lock().unwrap().end = Some(Instant::now());
                 return Ok(answer);
             }
         }
@@ -9779,5 +9963,82 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         );
         assert_ne!(sidecar.pid(), first, "a fresh process is left in place");
         assert_eq!(spawn_count(&spawns), 3, "first, the retry, the one left");
+    }
+}
+
+#[cfg(test)]
+mod stage_line_tests {
+    use super::*;
+
+    fn at(base: Instant, ms: u64) -> Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn stage_gaps_are_read_from_first_frames_and_the_backfill_is_told_apart() {
+        let t0 = Instant::now();
+        let marks = vec![
+            StageMark::new("program", "building", at(t0, 0)),
+            StageMark::new("anchors", "0 of 9", at(t0, 1_000)),
+            StageMark::new("emit", "emitting declarations", at(t0, 1_500)),
+            StageMark::new("emit", "emitting the backfilled surface", at(t0, 4_500)),
+            StageMark::new("self-check", "checking the stub", at(t0, 5_000)),
+        ];
+        let ms = stage_ms_from(&marks, Some(at(t0, 9_000)));
+        assert_eq!(
+            ms,
+            CaptureStageMs {
+                program: Some(1_000),
+                anchors: Some(500),
+                emit: Some(3_000),
+                backfill: Some(500),
+                self_check: Some(4_000),
+            }
+        );
+    }
+
+    #[test]
+    fn a_stage_that_never_reported_has_no_time() {
+        let t0 = Instant::now();
+        let marks = vec![StageMark::new("program", "building", at(t0, 0))];
+        let ms = stage_ms_from(&marks, Some(at(t0, 700)));
+        assert_eq!(ms.program, Some(700));
+        assert_eq!(ms.backfill, None);
+        assert_eq!(ms.self_check, None);
+    }
+
+    #[test]
+    fn the_capture_line_names_every_stage_and_counts() {
+        let ms = CaptureStageMs {
+            program: Some(1_000),
+            anchors: Some(500),
+            emit: Some(3_000),
+            backfill: Some(500),
+            self_check: Some(4_000),
+        };
+        assert_eq!(
+            capture_stage_line("api", &ms, 9, 31, 12),
+            "capture: api program 1000ms, anchors 500ms (9), emit 3000ms (31 files), \
+             backfill 500ms, self-check 4000ms; 12 aliases"
+        );
+    }
+
+    #[test]
+    fn the_types_line_counts_two_batches_and_names_the_first_and_slowest() {
+        let mut stats = TypeStageStats::default();
+        stats.note_infer(300, 500);
+        stats.note_infer(12_000, 40);
+        stats.note_bundle(6_500, 220);
+        assert_eq!(
+            types_stage_line("api", 2_500, 7, &stats),
+            "types: api body asks 2500ms (7), infer 12300ms (540 requests, 2 batches, \
+             first 300ms, slowest 12000ms), bundle 6500ms (220 symbols)"
+        );
+        stats.reset();
+        assert_eq!(
+            types_stage_line("api", 0, 0, &stats),
+            "types: api body asks 0ms (0), infer 0ms (0 requests, 0 batches, \
+             first 0ms, slowest 0ms), bundle 0ms (0 symbols)"
+        );
     }
 }

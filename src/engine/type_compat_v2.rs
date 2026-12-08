@@ -1084,6 +1084,18 @@ fn capture_once(
     )
     .inspect_err(|failure| warn!("v2 capture failed for {}: {}", service_id, failure))?;
 
+    // The stage times are the frames of the wait that just ended, read
+    // before anything else is asked of the sidecar.
+    info!(
+        "{}",
+        crate::services::type_sidecar::capture_stage_line(
+            service_id,
+            &sidecar.capture_stage_ms(),
+            anchors.len(),
+            result.emitted_files.len(),
+            result.fidelity.total_aliases as usize,
+        )
+    );
     debug!(
         "v2 capture for {}: {} alias(es), usable_rate {:.3}, {} emitted file(s), bare_checkout={}",
         service_id,

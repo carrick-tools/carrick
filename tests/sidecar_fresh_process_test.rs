@@ -93,6 +93,22 @@ readline.createInterface({{ input: process.stdin, terminal: false }}).on('line',
     fs.writeSync(1, JSON.stringify(answer).slice(0, 40));
     process.exit(134);
   }}
+  if (what === 'staged') {{
+    const report = (phase, message) =>
+      fs.writeSync(1, JSON.stringify({{ request_id, status: 'progress', phase, message }}) + '\n');
+    const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    report('program', 'building the program the anchors are read in');
+    pause(120);
+    report('anchors', '0 of 9');
+    report('anchors', '9 of 9');
+    pause(80);
+    report('emit', 'emitting declarations');
+    pause(60);
+    report('emit', 'emitting the backfilled surface');
+    pause(40);
+    report('self-check', 'checking the stub');
+    pause(30);
+  }}
   if (what === 'killed-resolving') {{
     const report = (phase, message) =>
       fs.writeSync(1, JSON.stringify({{ request_id, status: 'progress', phase, message }}) + '\n');
@@ -449,4 +465,32 @@ fn a_restart_that_cannot_start_a_process_says_so() {
         took < Duration::from_millis(500),
         "the refusal waited on a process that is gone: {took:?}"
     );
+}
+
+/// A capture's frames are timed as they arrive (TC-0): each stage's wall
+/// time is the gap to the next stage's first frame, the backfill is told
+/// apart from the declaration emit by its message, and the last stage ends
+/// at the answer.
+#[test]
+fn a_capture_times_each_stage_from_the_frames_it_reports() {
+    if !node_available() {
+        eprintln!("Skipping: node is not on PATH");
+        return;
+    }
+    let (_dir, _script, sidecar) = ready_stand_in("");
+    let (sidecar, error) = capture(sidecar, "staged");
+    assert!(matches!(error, SidecarError::CaptureFailed(_)), "{error:?}");
+    let stages = sidecar.capture_stage_ms();
+    let at_least = |got: Option<u64>, floor: u64, what: &str| {
+        let got = got.unwrap_or_else(|| panic!("{what} has no time: {stages:?}"));
+        assert!(
+            (floor..floor + 2_000).contains(&got),
+            "{what} {got} ms, wanted at least {floor}: {stages:?}"
+        );
+    };
+    at_least(stages.program, 100, "program");
+    at_least(stages.anchors, 60, "anchors");
+    at_least(stages.emit, 40, "emit");
+    at_least(stages.backfill, 20, "backfill");
+    at_least(stages.self_check, 10, "self-check");
 }
