@@ -40,6 +40,9 @@ const NOT_TYPESCRIPT_SOURCE: &str = "not_typescript_source";
 const PROTOCOL_NOT_READ: &str = "protocol_not_read";
 const NOT_LOCATED: &str = "not_located";
 const BUDGET_EXHAUSTED: &str = "budget_exhausted";
+/// A service stopped at the ceiling that had the whole budget, or one a
+/// pass left unstarted for having done so at this scanner version.
+pub(crate) const SERVICE_OVER_BUDGET: &str = "service_over_budget";
 const SITE_UNREADABLE: &str = "site_unreadable";
 const NOT_RECORDED: &str = "not_recorded";
 
@@ -70,6 +73,7 @@ const SOURCE_EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "m
 
 /// One service of the repository: where its compiler program is rooted and
 /// what the scan used to read its types.
+#[derive(Clone)]
 pub(crate) struct MatchedService {
     pub service_id: String,
     /// The root the compiler program of this service is initialised at.
@@ -241,6 +245,7 @@ enum Role {
 }
 
 /// An end the pass asks the compiler about.
+#[derive(Clone)]
 struct Ask {
     service: String,
     alias: String,
@@ -626,18 +631,115 @@ fn stated(service: &str, alias: Option<&str>, reason: String) -> MatchedEndTypes
 
 /// Read both ends of every pair and judge the pairs whose ends are both read.
 ///
-/// Services run one at a time, in the order the pairs name them. `ceiling` is
-/// checked before each service starts: a service not started once it has passed
-/// gives every end it owns `budget_exhausted`. It is not a bound on the whole
-/// run: a service that has started runs to its end, and the judge runs after
-/// the last service whatever the time.
-/// The result has one row per input pair, in input order. A row's `verdict` is
-/// `None` only with a `verdict_reason`.
+/// The caller owns its deadline: services run one at a time, in the order the
+/// pairs first name them, and at `ceiling` the running service is stopped
+/// (its compiler process is killed and not replaced) while the rest are not
+/// started. A service stopped while it was the first one started had the whole
+/// budget: its ends state `service_over_budget`. One stopped after another
+/// service started, and each one not started, states `budget_exhausted`. A
+/// service in `limits.skip` is not started and states `service_over_budget`.
+/// The judge runs after the last service whatever the time.
+/// The result has one row per input pair, in input order, and one run per
+/// service in the order they were taken. A row's `verdict` is `None` only
+/// with a `verdict_reason`.
+/// What the matched-pair pass leaves unstarted: the services whose ends keep
+/// `service_over_budget` from a pass at this scanner version.
+pub(crate) struct PassLimits<'a> {
+    pub skip: &'a HashSet<String>,
+}
+
+/// How one service of a pass ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServiceEnd {
+    /// Left unstarted: `skip` named it.
+    Skipped,
+    /// Left unstarted: the ceiling had passed.
+    NotStarted,
+    /// Started and ended inside the ceiling, typed or not.
+    Finished,
+    /// Started and stopped at the ceiling after another service had started.
+    Cut,
+    /// Started first, so with the whole budget, and stopped at the ceiling.
+    OverBudget,
+}
+
+/// One service of a pass: how it ended, how long it ran, how many ends it
+/// was asked about.
+#[derive(Debug, Clone)]
+pub(crate) struct ServiceRun {
+    pub end: ServiceEnd,
+    pub ms: u64,
+    pub asks: usize,
+}
+
+/// `type_service` on a thread of its own, given until `ceiling` runs out.
+/// Past it the thread is left behind and the compiler process it holds is
+/// killed (the service's capture runs in the same process), and none is
+/// started in its place; a thread that is stopped this way ends on the
+/// dead pipe and its answer is dropped. `Err(())` is a stop at the ceiling.
+fn type_service_by(
+    sidecar_path: &Path,
+    service: &MatchedService,
+    asks: &[&Ask],
+    remaining: Duration,
+) -> Result<(Result<ServiceTypes, String>, LocalConsumers), ()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = crate::services::type_sidecar::Cancel::default();
+    let worker = {
+        let sidecar_path = sidecar_path.to_path_buf();
+        let service = service.clone();
+        let asks: Vec<Ask> = asks.iter().map(|ask| (*ask).clone()).collect();
+        let cancel = cancel.clone();
+        move || {
+            cancel.watch_this_thread();
+            let refs: Vec<&Ask> = asks.iter().collect();
+            let mut consumers: LocalConsumers = HashMap::new();
+            let result = type_service(&sidecar_path, &service, &refs, &mut consumers);
+            let _ = tx.send((result, consumers));
+        }
+    };
+    if std::thread::Builder::new()
+        .name("matched-pass-service".into())
+        .spawn(worker)
+        .is_err()
+    {
+        return Ok((
+            Err("the service's thread could not be started".into()),
+            HashMap::new(),
+        ));
+    }
+    match rx.recv_timeout(remaining) {
+        Ok(done) => Ok(done),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            cancel.stop();
+            Err(())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok((
+            Err("the service's thread ended without an answer".into()),
+            HashMap::new(),
+        )),
+    }
+}
+
 pub(crate) fn type_matched_pairs(
     sidecar_path: &Path,
     services: &[MatchedService],
     pairs: &[MatchedPair],
     ceiling: Duration,
+    limits: &PassLimits<'_>,
+) -> (Vec<MatchedPairTypes>, Vec<ServiceRun>) {
+    let mut runs: Vec<ServiceRun> = Vec::new();
+    let rows = type_pairs(sidecar_path, services, pairs, ceiling, limits, &mut runs);
+    (rows, runs)
+}
+
+fn type_pairs(
+    sidecar_path: &Path,
+    services: &[MatchedService],
+    pairs: &[MatchedPair],
+    ceiling: Duration,
+    limits: &PassLimits<'_>,
+    runs: &mut Vec<ServiceRun>,
 ) -> Vec<MatchedPairTypes> {
     let started = Instant::now();
     let by_id: HashMap<&str, &MatchedService> = services
@@ -675,18 +777,37 @@ pub(crate) fn type_matched_pairs(
 
     let mut local_consumers: LocalConsumers = HashMap::new();
     let mut typed: HashMap<&str, Result<ServiceTypes, String>> = HashMap::new();
+    let mut any_started = false;
     for service_id in order {
         let service = by_id[service_id];
-        let result = if started.elapsed() >= ceiling {
-            Err(state(BUDGET_EXHAUSTED))
+        let asks = &asks_of[service_id];
+        let begun = Instant::now();
+        let (result, end) = if limits.skip.contains(service_id) {
+            (Err(state(SERVICE_OVER_BUDGET)), ServiceEnd::Skipped)
+        } else if started.elapsed() >= ceiling {
+            (Err(state(BUDGET_EXHAUSTED)), ServiceEnd::NotStarted)
         } else {
-            type_service(
+            let first = !any_started;
+            any_started = true;
+            match type_service_by(
                 sidecar_path,
                 service,
-                &asks_of[service_id],
-                &mut local_consumers,
-            )
+                asks,
+                ceiling.saturating_sub(started.elapsed()),
+            ) {
+                Ok((result, consumers)) => {
+                    local_consumers.extend(consumers);
+                    (result, ServiceEnd::Finished)
+                }
+                Err(()) if first => (Err(state(SERVICE_OVER_BUDGET)), ServiceEnd::OverBudget),
+                Err(()) => (Err(state(BUDGET_EXHAUSTED)), ServiceEnd::Cut),
+            }
         };
+        runs.push(ServiceRun {
+            end,
+            ms: u64::try_from(begun.elapsed().as_millis()).unwrap_or(u64::MAX),
+            asks: asks.len(),
+        });
         typed.insert(service_id, result);
     }
 
@@ -697,8 +818,8 @@ pub(crate) fn type_matched_pairs(
                 Ok(types) => read_end(&ask.service, &ask.alias, &types.entries),
                 Err(reason) => {
                     debug!("matched pairs: {} could not be read: {reason}", ask.service);
-                    let word = if reason == BUDGET_EXHAUSTED {
-                        state(BUDGET_EXHAUSTED)
+                    let word = if reason == BUDGET_EXHAUSTED || reason == SERVICE_OVER_BUDGET {
+                        reason.clone()
                     } else {
                         state(SITE_UNREADABLE)
                     };
@@ -850,6 +971,25 @@ pub(crate) fn type_matched_pairs(
 mod tests {
     use super::*;
     use serial_test::serial;
+
+    /// The rows of a pass that skips no service.
+    fn type_matched_pairs(
+        sidecar_path: &Path,
+        services: &[MatchedService],
+        pairs: &[MatchedPair],
+        ceiling: Duration,
+    ) -> Vec<MatchedPairTypes> {
+        super::type_matched_pairs(
+            sidecar_path,
+            services,
+            pairs,
+            ceiling,
+            &PassLimits {
+                skip: &HashSet::new(),
+            },
+        )
+        .0
+    }
 
     #[derive(serde::Deserialize)]
     struct FixtureEnd {

@@ -51,7 +51,7 @@
 //!   back the parsed body ([`crate::call_through::OwnCode`]).
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -73,7 +73,8 @@ use crate::cloud_storage::CloudRepoData;
 use crate::config::Config;
 use crate::engine::matched_types::{
     MatchedEnd, MatchedEndTypes, MatchedPair, MatchedPairTypes, MatchedProtocol, MatchedService,
-    MatchedVerdict, repo_file, type_matched_pairs,
+    MatchedVerdict, PassLimits, SERVICE_OVER_BUDGET, ServiceEnd, ServiceRun, repo_file,
+    type_matched_pairs,
 };
 use crate::position_rows::{FileRows, Kind, POSITIONS_DIR, Row};
 use crate::services::type_sidecar::VerdictBucket;
@@ -84,10 +85,12 @@ use crate::swc_scanner::SWC_SPAN_BASE;
 /// [--ceiling-secs <n>]`. Internal, so it is listed in no help text.
 pub const COMMAND: &str = "__matched-pass";
 
-/// How long the pass may run before a service not started yet is skipped
-/// (each of its ends says `budget_exhausted`): its share of the runner's
-/// window after the model step. The ceiling is checked only before each
-/// service starts, never during one: the runner applies the hard limit.
+/// How long the pass may run: its share of the runner's window after the
+/// model step. The pass owns this deadline. A service not started by then
+/// states `budget_exhausted` at each end; the service running at it is
+/// stopped (its compiler process killed), and states `service_over_budget`
+/// when it was the first one started, `budget_exhausted` otherwise. The
+/// record is written either way.
 pub const CEILING: Duration = Duration::from_secs(540);
 
 /// The record's word for a request side, which this build does not read.
@@ -1213,12 +1216,16 @@ pub fn annotate(record: &mut Value, inputs: &Inputs<'_>) -> Result<(), String> {
         match inputs.sidecar {
             None => (None, ("failed", Some("engine_not_found"))),
             Some(sidecar) => {
-                let rows = type_matched_pairs(
+                let (rows, runs) = type_matched_pairs(
                     sidecar,
                     engine_services,
                     &matched,
                     inputs.ceiling.saturating_sub(started.elapsed()),
+                    &PassLimits {
+                        skip: &HashSet::new(),
+                    },
                 );
+                summary_line(&runs, 0);
                 let status = status_of(&rows);
                 (Some(rows), status)
             }
@@ -1287,12 +1294,79 @@ fn engine_block(started: Instant, status: (&str, Option<&str>)) -> Value {
     engine
 }
 
-/// `done`, or `partial` when a service's time ran out before it started.
+/// The TS/JS source files under a service's directory, declaration files and
+/// the folders no scan reads (installed packages, build output) left out.
+fn source_file_count(root: &Path) -> usize {
+    crate::file_finder::source_files_below(root, &crate::packages::MANIFEST_SKIP_DIRS)
+        .iter()
+        .filter(|file| file.to_str().is_some_and(is_compiler_source))
+        .count()
+}
+
+/// The order the pass reads services in, as a sort key for each name in
+/// `services`: those whose ends were cut last time first (they now get the
+/// whole budget), then the rest by source file count, smallest first, ties
+/// in declared order. A service that is large no longer holds up the others
+/// on a first pass. A name the repository does not declare goes last.
+fn service_order<'a>(
+    prepared: &Prepared,
+    cut_before: &HashSet<String>,
+    services: impl Iterator<Item = &'a String>,
+) -> HashMap<String, (bool, usize, usize)> {
+    let mut rank: HashMap<String, (bool, usize, usize)> = HashMap::new();
+    for name in services {
+        if rank.contains_key(name) {
+            continue;
+        }
+        let key = match prepared.names.iter().position(|declared| declared == name) {
+            Some(declared) => (
+                !cut_before.contains(name),
+                source_file_count(&prepared.engine_services[declared].root),
+                declared,
+            ),
+            None => (true, usize::MAX, usize::MAX),
+        };
+        rank.insert(name.clone(), key);
+    }
+    rank
+}
+
+/// The pass's one line of counts on stderr (no names, paths or types).
+fn summary_line(runs: &[ServiceRun], kept: usize) {
+    let count = |end: ServiceEnd| runs.iter().filter(|run| run.end == end).count();
+    let (finished, cut, over) = (
+        count(ServiceEnd::Finished),
+        count(ServiceEnd::Cut),
+        count(ServiceEnd::OverBudget),
+    );
+    let ms: Vec<String> = runs
+        .iter()
+        .filter(|run| {
+            matches!(
+                run.end,
+                ServiceEnd::Finished | ServiceEnd::Cut | ServiceEnd::OverBudget
+            )
+        })
+        .map(|run| run.ms.to_string())
+        .collect();
+    crate::errln!(
+        "carrick {COMMAND}: summary services_started={} finished={finished} cut={cut} over_budget={over} asks={} kept={kept} ms_per_service=[{}]",
+        finished + cut + over,
+        runs.iter().map(|run| run.asks).sum::<usize>(),
+        ms.join(",")
+    );
+}
+
+/// `done`, or `partial` when a service's time ran out: before it started, or
+/// while it ran.
 fn status_of(types: &[MatchedPairTypes]) -> (&'static str, Option<&'static str>) {
     let cut = types.iter().any(|row| {
-        [&row.caller, &row.server]
-            .iter()
-            .any(|end| end.reason.as_deref() == Some("budget_exhausted"))
+        [&row.caller, &row.server].iter().any(|end| {
+            matches!(
+                end.reason.as_deref(),
+                Some("budget_exhausted" | SERVICE_OVER_BUDGET)
+            )
+        })
     });
     if cut {
         ("partial", Some("budget_exhausted"))
@@ -1531,12 +1605,30 @@ fn annotate_ends(record: &mut Value, inputs: &Inputs<'_>, started: Instant) -> R
             .insert((&end.kind, &end.method, &end.name));
     }
 
+    // What the record held at each end from an earlier pass decides the
+    // order the services run in and which are not started again.
+    let same_version = record
+        .pointer("/engine/scanner_version")
+        .and_then(Value::as_str)
+        == Some(env!("CARGO_PKG_VERSION"));
+    let mut cut_before: HashSet<String> = HashSet::new();
+    let mut over_before: HashSet<String> = HashSet::new();
+
     let mut parsed = HashMap::new();
     let mut indexes: Vec<usize> = Vec::new();
     let mut matched: Vec<MatchedPair> = Vec::new();
     let mut stated: Vec<(usize, &'static str)> = Vec::new();
     for (index, end) in ends_in.iter().enumerate() {
         let Some(end) = end else { continue };
+        match raw[index].pointer("/type/reason").and_then(Value::as_str) {
+            Some("budget_exhausted") => {
+                cut_before.insert(repo.service_of(&end.file));
+            }
+            Some(SERVICE_OVER_BUDGET) if same_version => {
+                over_before.insert(repo.service_of(&end.file));
+            }
+            _ => {}
+        }
         let several = end.call && operations_on_line[&(end.file.as_str(), end.line)].len() > 1;
         let (reason, span) = end_decided(
             &prepared.root,
@@ -1583,16 +1675,35 @@ fn annotate_ends(record: &mut Value, inputs: &Inputs<'_>, started: Instant) -> R
         }
     }
 
+    // The services run in the order their ends first appear, so the ends go
+    // in the order the services should run (a stable sort keeps the record's
+    // order within a service). A service of no known name goes last.
+    let rank = service_order(
+        &prepared,
+        &cut_before,
+        matched.iter().map(|m| &m.caller.service),
+    );
+    let mut order: Vec<usize> = (0..matched.len()).collect();
+    order.sort_by_key(|&at| rank[&matched[at].caller.service]);
+    let mut slots: Vec<Option<MatchedPair>> = matched.into_iter().map(Some).collect();
+    let matched: Vec<MatchedPair> = order
+        .iter()
+        .map(|&at| slots[at].take().expect("each end once"))
+        .collect();
+    let indexes: Vec<usize> = order.iter().map(|&at| indexes[at]).collect();
+
     let (types, status): (Option<Vec<MatchedPairTypes>>, (&str, Option<&str>)) =
         match inputs.sidecar {
             None => (None, ("failed", Some("engine_not_found"))),
             Some(sidecar) => {
-                let rows = type_matched_pairs(
+                let (rows, runs) = type_matched_pairs(
                     sidecar,
                     &prepared.engine_services,
                     &matched,
                     inputs.ceiling.saturating_sub(started.elapsed()),
+                    &PassLimits { skip: &over_before },
                 );
+                summary_line(&runs, 0);
                 let status = status_of(&rows);
                 (Some(rows), status)
             }
@@ -1707,7 +1818,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 /// written.
 pub fn run(args: &[String], sidecar: Option<&Path>) -> i32 {
     let usage = format!(
-        "usage: carrick {COMMAND} <record.json> --repo <dir> --out <file> [--store <dir>] [--ceiling-secs <n>]\n  --ceiling-secs: checked only before each service starts, not during one (the runner applies the hard limit)"
+        "usage: carrick {COMMAND} <record.json> --repo <dir> --out <file> [--store <dir>] [--ceiling-secs <n>]\n  --ceiling-secs: the pass's own deadline: a service running at it is stopped and the record is written"
     );
     let args = match parse_args(args) {
         Ok(args) => args,
@@ -2651,5 +2762,182 @@ await fetch('/top');
         let parsed = parsed_files();
         assert_eq!(parsed.len(), 1, "{parsed:?}");
         assert_eq!(record["pairs"][299]["wrapper"]["reason"], ROWS_MISSING);
+    }
+
+    /// A repository of services `(name, source file count)`, each a directory
+    /// of that many files with one call on line 1, and a fake compiler
+    /// process: it logs the root of every service it is started for, answers
+    /// `init`, and then never answers a service whose name starts `slow` and
+    /// refuses any other. Returns the repository, the fake and its log.
+    fn services_repo(services: &[(&str, usize)]) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let mut config = Vec::new();
+        for (name, files) in services {
+            std::fs::create_dir_all(repo.join(name)).unwrap();
+            for n in 0..*files {
+                std::fs::write(
+                    repo.join(name).join(format!("f{n}.ts")),
+                    "await fetch('/ok');\n",
+                )
+                .unwrap();
+            }
+            config.push(json!({ "name": name, "directory": name }));
+        }
+        std::fs::write(
+            repo.join("carrick.json"),
+            json!({ "services": config }).to_string(),
+        )
+        .unwrap();
+        let log = dir.path().join("started.log");
+        let fake = dir.path().join("fake.cjs");
+        std::fs::write(
+            &fake,
+            format!(
+                r#"
+                const fs = require('fs');
+                let slow = false;
+                require('readline').createInterface({{input: process.stdin}}).on('line', line => {{
+                  const r = JSON.parse(line);
+                  if (r.action === 'shutdown') process.exit(0);
+                  if (r.action === 'init') {{
+                    fs.appendFileSync({log}, r.repo_root.split('/').pop() + '\n');
+                    slow = r.repo_root.split('/').pop().startsWith('slow');
+                    console.log(JSON.stringify({{request_id: r.request_id, status: 'ready'}}));
+                    return;
+                  }}
+                  if (slow) return;
+                  console.log(JSON.stringify({{request_id: r.request_id, status: 'error', errors: ['fixture stop']}}));
+                }});
+                "#,
+                log = serde_json::to_string(&log).unwrap()
+            ),
+        )
+        .unwrap();
+        (dir, repo, fake, log)
+    }
+
+    /// The services the fake was started for, in order. The type stage
+    /// starts a fresh process for the capture, so a service logs twice in a
+    /// row: it is counted once.
+    fn started_services(log: &Path) -> Vec<String> {
+        let mut started: Vec<String> = std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        started.dedup();
+        started
+    }
+
+    fn one_end_in_each(services: &[&str]) -> Vec<Value> {
+        services
+            .iter()
+            .map(|name| end_of("call", "http", "route", &format!("{name}/f0.ts"), 1))
+            .collect()
+    }
+
+    fn run_pass(repo: &Path, fake: &Path, record: &mut Value, ceiling: Duration) {
+        annotate(
+            record,
+            &Inputs {
+                repo,
+                store: None,
+                sidecar: Some(fake),
+                ceiling,
+            },
+        )
+        .unwrap();
+    }
+
+    fn reasons(record: &Value) -> Vec<String> {
+        record["ends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|end| end["type"]["reason"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    /// F: a service that overruns the ceiling is stopped, the record is
+    /// written with the service that finished before it, and the status says
+    /// the pass was cut.
+    #[test]
+    fn a_service_running_at_the_ceiling_is_stopped_and_the_record_is_written() {
+        // `aa` is smaller, so it runs first and ends; `slow` then hangs.
+        let (_dir, repo, fake, log) = services_repo(&[("slow", 3), ("aa", 1)]);
+        let mut record = ends_record(one_end_in_each(&["slow", "aa"]));
+        let began = Instant::now();
+        run_pass(&repo, &fake, &mut record, Duration::from_secs(8));
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(started_services(&log), ["aa", "slow"]);
+        // `aa` ended inside the ceiling, with the stop its process gave.
+        assert_eq!(reasons(&record), ["budget_exhausted", "site_unreadable"]);
+        assert_eq!(record["engine"]["status"], "partial");
+        assert_eq!(record["engine"]["reason"], "budget_exhausted");
+    }
+
+    /// G: the first service started is stopped with the whole budget: it
+    /// says `service_over_budget`; a pass at the same version leaves it
+    /// unstarted and keeps the word, and a pass at another version retries it.
+    #[test]
+    fn a_first_service_that_overran_is_marked_and_not_started_again() {
+        let (_dir, repo, fake, log) = services_repo(&[("slow", 1), ("zz", 3)]);
+        let mut record = ends_record(one_end_in_each(&["slow", "zz"]));
+        run_pass(&repo, &fake, &mut record, Duration::from_secs(8));
+        assert_eq!(started_services(&log), ["slow"]);
+        assert_eq!(
+            reasons(&record),
+            ["service_over_budget", "budget_exhausted"]
+        );
+        assert_eq!(record["engine"]["reason"], "budget_exhausted");
+
+        // Same version: `slow` is not started, `zz` is (and ends).
+        let mut again = record.clone();
+        run_pass(&repo, &fake, &mut again, Duration::from_secs(30));
+        assert_eq!(started_services(&log), ["slow", "zz"]);
+        assert_eq!(reasons(&again), ["service_over_budget", "site_unreadable"]);
+        assert_eq!(again["engine"]["status"], "partial");
+
+        // Another scanner version: it is retried.
+        let mut newer = record.clone();
+        newer["engine"]["scanner_version"] = json!("0.0.0");
+        run_pass(&repo, &fake, &mut newer, Duration::from_secs(8));
+        assert_eq!(started_services(&log)[2], "slow");
+    }
+
+    /// A ceiling of zero starts nothing and writes no `service_over_budget`.
+    #[test]
+    fn a_ceiling_of_zero_starts_no_service() {
+        let (_dir, repo, fake, log) = services_repo(&[("aa", 1), ("slow", 2)]);
+        let mut record = ends_record(one_end_in_each(&["aa", "slow"]));
+        run_pass(&repo, &fake, &mut record, Duration::ZERO);
+        assert!(started_services(&log).is_empty());
+        assert_eq!(reasons(&record), ["budget_exhausted", "budget_exhausted"]);
+        assert_eq!(record["engine"]["status"], "partial");
+    }
+
+    /// The order: services cut last time first, then the rest smallest
+    /// first, ties in declared order.
+    #[test]
+    fn services_run_cut_first_then_smallest_first() {
+        let (_dir, repo, fake, log) = services_repo(&[("c3", 3), ("a1", 1), ("b2", 2), ("d2", 2)]);
+        let ends = one_end_in_each(&["c3", "a1", "b2", "d2"]);
+        let mut record = ends_record(ends.clone());
+        run_pass(&repo, &fake, &mut record, Duration::from_secs(30));
+        assert_eq!(started_services(&log), ["a1", "b2", "d2", "c3"]);
+
+        // `c3` was cut last time: it goes first.
+        std::fs::remove_file(&log).unwrap();
+        let mut held = ends;
+        held[0]["type"] =
+            json!({ "basis": "compiler", "type_kind": "response", "reason": "budget_exhausted" });
+        let mut record = ends_record(held);
+        run_pass(&repo, &fake, &mut record, Duration::from_secs(30));
+        assert_eq!(started_services(&log), ["c3", "a1", "b2", "d2"]);
     }
 }
