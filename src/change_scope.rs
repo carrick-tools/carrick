@@ -191,6 +191,15 @@ pub struct UnresolvedImport {
     pub could_be: CouldBe,
 }
 
+/// A specifier or probe path without the extension a source file is written
+/// under: `./x.js` names `./x.ts` too.
+fn written_base(path: &str) -> &str {
+    [".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .find_map(|ext| path.strip_suffix(ext))
+        .unwrap_or(path)
+}
+
 /// The repo paths an unresolved import could name, top-relative.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CouldBe {
@@ -199,7 +208,8 @@ pub enum CouldBe {
     /// A relative specifier, or an internal path with no file: the path
     /// itself, with any extension, or a directory index under it.
     Path(String),
-    /// A config mapping whose target is missing: anything under its root.
+    /// A config mapping whose target is missing and which probed no path:
+    /// anything under its root.
     Under(String),
     /// A bare specifier no manifest declares: a file whose path, extension
     /// dropped, ends with it (a `baseUrl` import the resolver missed). A
@@ -2031,35 +2041,54 @@ pub fn service_inputs(
                     && !index.declares_types_for(&specifier)
                 {
                     let bare = specifier.split(['?', '#']).next().unwrap_or("");
-                    let could_be = if relative_specifier {
+                    let could_be: Vec<CouldBe> = if relative_specifier {
                         // `./x.js` names `./x.ts` too, so the base drops it.
-                        let base = [".js", ".jsx", ".mjs", ".cjs"]
-                            .iter()
-                            .find_map(|ext| bare.strip_suffix(ext))
-                            .unwrap_or(bare);
-                        importer
-                            .parent()
-                            .and_then(|parent| relative(&parent.join(base)))
-                            .map_or(CouldBe::Anything, CouldBe::Path)
+                        vec![
+                            importer
+                                .parent()
+                                .and_then(|parent| relative(&parent.join(written_base(bare))))
+                                .map_or(CouldBe::Anything, CouldBe::Path),
+                        ]
                     } else {
                         match index.resolve(&importer, bare) {
                             crate::workspace_resolver::Resolution::Internal(path) => {
-                                relative(&root.join(path)).map_or(CouldBe::Anything, CouldBe::Path)
+                                vec![
+                                    relative(&root.join(path))
+                                        .map_or(CouldBe::Anything, CouldBe::Path),
+                                ]
                             }
                             crate::workspace_resolver::Resolution::AliasTargetMissing(missing) => {
-                                relative(&root.join(&missing.target_root))
-                                    .map_or(CouldBe::Anything, CouldBe::Under)
+                                // The mapping's probes are the only paths a
+                                // change could make this import resolve; its
+                                // whole root is named only when it probed none.
+                                let probes: Vec<CouldBe> = missing
+                                    .probed
+                                    .iter()
+                                    .map(|probe| {
+                                        relative(&root.join(written_base(probe)))
+                                            .map_or(CouldBe::Anything, CouldBe::Path)
+                                    })
+                                    .collect();
+                                if probes.is_empty() {
+                                    vec![
+                                        relative(&root.join(&missing.target_root))
+                                            .map_or(CouldBe::Anything, CouldBe::Under),
+                                    ]
+                                } else {
+                                    probes
+                                }
                             }
-                            _ => CouldBe::Named(bare.to_string()),
+                            _ => vec![CouldBe::Named(bare.to_string())],
                         }
                     };
-                    unresolved.push(UnresolvedImport {
-                        at: format!(
-                            "{} imports {specifier}",
-                            relative(&importer).unwrap_or_else(|| importer.display().to_string())
-                        ),
+                    let at = format!(
+                        "{} imports {specifier}",
+                        relative(&importer).unwrap_or_else(|| importer.display().to_string())
+                    );
+                    unresolved.extend(could_be.into_iter().map(|could_be| UnresolvedImport {
+                        at: at.clone(),
                         could_be,
-                    });
+                    }));
                 }
                 continue;
             };
@@ -3117,6 +3146,64 @@ mod tests {
             Some(Reason::UnresolvedImport),
             "a missing alias target that has appeared"
         );
+    }
+
+    /// carrick#5345: an alias whose target is missing on the checkout names
+    /// only the paths its mapping probed, not the whole source folder it maps
+    /// onto. A README or a test under that folder moves nothing the import
+    /// could resolve to; the file the mapping probes does.
+    #[test]
+    fn a_missing_alias_target_names_only_the_paths_its_mapping_probes() {
+        let (repo, _) = committed_repo(&[
+            ("package.json", r#"{ "name": "mono", "private": true }"#),
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }"#,
+            ),
+            (
+                "src/app.ts",
+                "import { client } from \"@/gen/client\";\nexport const app = client;\n",
+            ),
+            (
+                "src/app.test.ts",
+                "import { app } from \"./app\";\nexport const t = app;\n",
+            ),
+            ("src/notes.md", "notes\n"),
+        ]);
+        let repo_path = repo.path().to_string_lossy().to_string();
+        let top = crate::git_state::toplevel(&repo_path).unwrap();
+        let service: Config = serde_json::from_value(serde_json::json!({
+            "name": "api",
+            "directory": ".",
+        }))
+        .unwrap();
+        let inputs = || service_inputs(&repo_path, &top, &service, &ClosureReads::default());
+        let blob = stored("abcdef1234");
+        let decide =
+            |change: &[ChangedPath]| reason(&decide_with(Some(&blob), Ok(change), inputs()));
+
+        assert_eq!(
+            decide(&changed(&[('M', "src/notes.md")])),
+            None,
+            "a README under the mapped folder cannot make the import resolve"
+        );
+        assert_ne!(
+            decide(&changed(&[('M', "src/app.test.ts")])),
+            Some(Reason::UnresolvedImport),
+            "a test under the mapped folder is not the import's target"
+        );
+        assert_ne!(
+            decide(&changed(&[('M', "src/other.ts")])),
+            Some(Reason::UnresolvedImport),
+            "a file under the folder that the mapping did not probe"
+        );
+        for path in ["src/gen/client.ts", "src/gen/client/index.ts"] {
+            assert_eq!(
+                decide(&changed(&[('A', path)])),
+                Some(Reason::UnresolvedImport),
+                "{path} is what the mapping probes"
+            );
+        }
     }
 
     /// carrick#4569: the repository root, spelt as a relative `.` (the run's
