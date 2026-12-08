@@ -11,8 +11,8 @@
 #
 #   1. `carrick` on PATH.
 #   2. The places a global install lands under nvm, fnm, volta, asdf, mise and
-#      the npm global prefix, and this project's node_modules/.bin. The newest
-#      Node's install wins. It is started with its own bin directory first on
+#      the npm global prefix. A project's node_modules is never looked at.
+#      The newest Node's install wins. It is started with its own bin directory first on
 #      PATH, so `#!/usr/bin/env node` picks the Node it was installed under.
 #   3. Nothing found: print one line at session start, nothing for any other
 #      event, and exit 0, so the agent is never blocked.
@@ -80,7 +80,6 @@ versioned "${MISE_DATA_DIR:-$home/.local/share/mise}/installs/node" bin
 # Not versioned by directory: a global bin directory of its own. Ranked below
 # any versioned install, in the order written.
 consider "${VOLTA_HOME:-$home/.volta}/bin/carrick" 0.0.2
-consider "${CLAUDE_PROJECT_DIR:-$PWD}/node_modules/.bin/carrick" 0.0.1
 
 npmrc_prefix=''
 if [ -f "$home/.npmrc" ]; then
