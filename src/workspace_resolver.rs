@@ -92,6 +92,11 @@ pub struct MissingAliasTarget {
     /// resolve. A build step that never ran looks like this; a single
     /// mis-spelled import does not.
     pub directory_missing: bool,
+    /// The repo-relative paths every mapping that claimed the specifier
+    /// probed, in probe order, as written (no extension added). Empty when a
+    /// mapping named none. What a change would have to touch to make the
+    /// import resolve (change scope reads it, carrick#5345).
+    pub probed: Vec<String>,
 }
 
 /// The answer for a specifier no package accounted for: the mapping that
@@ -655,7 +660,20 @@ impl WorkspaceIndex {
         };
         let from_file = self.repo_relative(from_file);
         let mut claimed: Option<MissingAliasTarget> = None;
+        let mut probed: Vec<String> = Vec::new();
         for matched in aliases.resolve(&from_file, specifier) {
+            match &matched.target {
+                AliasTarget::Paths(candidates) => probed.extend(
+                    candidates
+                        .iter()
+                        .map(|candidate| candidate.to_string_lossy().replace('\\', "/")),
+                ),
+                AliasTarget::Leaves { dir, leaves } => probed.extend(
+                    leaves
+                        .iter()
+                        .map(|leaf| dir.join(leaf).to_string_lossy().replace('\\', "/")),
+                ),
+            }
             let resolved = match &matched.target {
                 AliasTarget::Paths(candidates) => candidates
                     .iter()
@@ -670,7 +688,10 @@ impl WorkspaceIndex {
             }
         }
         match claimed {
-            Some(missing) => AliasOutcome::Missing(missing),
+            Some(mut missing) => {
+                missing.probed = probed;
+                AliasOutcome::Missing(missing)
+            }
             None => AliasOutcome::Unclaimed,
         }
     }
@@ -696,6 +717,7 @@ impl WorkspaceIndex {
             declared_by: declared.key,
             target_root: declared.target_root,
             directory_missing,
+            probed: Vec::new(),
         }
     }
 
@@ -1428,6 +1450,7 @@ mod tests {
                 declared_by: "@gen/*".to_string(),
                 target_root: "src/generated/".to_string(),
                 directory_missing: true,
+                probed: vec!["src/generated/client".to_string()],
             }),
             "the mapping is named as written, not the specifier that went through it"
         );
@@ -1453,6 +1476,7 @@ mod tests {
                 declared_by: "@generated-client/".to_string(),
                 target_root: "src/db/generated/client/".to_string(),
                 directory_missing: true,
+                probed: vec!["src/db/generated/client/models.ts".to_string()],
             })
         );
     }
@@ -1476,6 +1500,7 @@ mod tests {
                 declared_by: "@/*".to_string(),
                 target_root: "src/".to_string(),
                 directory_missing: false,
+                probed: vec!["src/absent".to_string()],
             })
         );
     }
