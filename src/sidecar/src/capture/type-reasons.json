@@ -11,6 +11,10 @@
     "sentence": "the type walk hit its budget before resolving this",
     "decided": "never"
   },
+  "service_over_budget": {
+    "sentence": "the service had the whole time budget and was stopped before it finished",
+    "decided": "never"
+  },
   "no_payload_evidence": {
     "sentence": "nothing in the handler states what it returns",
     "decided": "never"

@@ -3162,11 +3162,67 @@ fn track(child: &Arc<Mutex<Child>>) {
         }
     }
     // Started after the signal's sweep, by a thread that had not yet
-    // noticed it: ended here, so no sidecar outlives the run.
-    if crate::shutdown::requested().is_some()
+    // noticed it: ended here, so no sidecar outlives the run. The same for a
+    // sidecar this thread's pass has cancelled ([`Cancel`]).
+    let cancelled = CANCEL.with(|cell| {
+        cell.borrow().as_ref().is_some_and(|cancel| {
+            if let Ok(mut held) = cancel.held.lock() {
+                held.retain(|child| child.strong_count() > 0);
+                held.push(Arc::downgrade(child));
+            }
+            cancel.stopped.load(Ordering::SeqCst)
+        })
+    });
+    if (crate::shutdown::requested().is_some() || cancelled)
         && let Ok(mut child) = child.lock()
     {
         let _ = child.kill();
+    }
+}
+
+thread_local! {
+    /// The [`Cancel`] the sidecars this thread starts are held by.
+    static CANCEL: std::cell::RefCell<Option<Cancel>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A way to end the sidecars one thread starts, and no others: a pass that
+/// stops a worker at a deadline kills that worker's sidecar (its capture runs
+/// in the same process) while the rest of this process's sidecars run on.
+#[derive(Clone, Default)]
+pub struct Cancel {
+    stopped: Arc<AtomicBool>,
+    held: Arc<Mutex<Vec<std::sync::Weak<Mutex<Child>>>>>,
+}
+
+impl Cancel {
+    /// From now, every sidecar the calling thread starts, a restart included,
+    /// is held here and ended at once once [`Cancel::stop`] has been called.
+    pub fn watch_this_thread(&self) {
+        CANCEL.with(|cell| *cell.borrow_mut() = Some(self.clone()));
+    }
+
+    /// Kill every sidecar the watched thread holds and any it starts later.
+    /// Returns how many were killed. A handle the thread has locked at this
+    /// moment is asked again for up to a second.
+    pub fn stop(&self) -> usize {
+        self.stopped.store(true, Ordering::SeqCst);
+        let held: Vec<Arc<Mutex<Child>>> = match self.held.lock() {
+            Ok(held) => held.iter().filter_map(std::sync::Weak::upgrade).collect(),
+            Err(_) => return 0,
+        };
+        let mut killed = 0;
+        for child in held {
+            for _ in 0..20 {
+                if let Ok(mut child) = child.try_lock() {
+                    if child.kill().is_ok() {
+                        killed += 1;
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        killed
     }
 }
 
