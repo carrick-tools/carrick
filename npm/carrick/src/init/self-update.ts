@@ -36,6 +36,11 @@
 // session is on leaves a diff, and two teammates on different versions would flip
 // it back and forth.
 //
+// The Codex launcher copy (`.codex/carrick-hook.sh`) moves with the CLI too, from
+// either harness, where our entries sit in `.codex/hooks.json` and git does not
+// track it. Codex trusts the hook entry (`codex.ts`), not the script it calls, so
+// rewriting the script asks nothing of the user.
+//
 // `.codex/hooks.json` is never written: a changed project hook is untrusted until
 // Codex records its hash (`codex.ts`), so only `carrick init` plus the user's
 // approval can move it.
@@ -74,7 +79,8 @@ import {
   SETTINGS_FILES,
   withCarrickAllow,
 } from "./settings.ts";
-import { launcherDiffers, writeLauncher } from "./launcher.ts";
+import { CODEX_DIR, installedCodexHooks } from "./codex.ts";
+import { LAUNCHER_FILE, launcherDiffers, writeLauncher } from "./launcher.ts";
 import { addToExcludeBlock, committedHooksAreOurs, recordedRepoCopy, trackedPaths } from "./repo-copies.ts";
 import {
   inspectTaskSkills,
@@ -190,6 +196,25 @@ export function updateHooks(
     }
   }
   return changed;
+}
+
+/**
+ * The Codex launcher copy beside our entries, rewritten to this version's. Returns
+ * true when it was written. A copy git tracks is the team's: named in `held`.
+ */
+function updateCodexLauncher(workspace: string, tracked: Set<string>, held: string[]): boolean {
+  const relative = path.join(CODEX_DIR, LAUNCHER_FILE);
+  const folder = path.join(workspace, CODEX_DIR);
+  try {
+    if (installedCodexHooks(workspace).length === 0 || !launcherDiffers(folder)) return false;
+    if (tracked.has(relative)) {
+      held.push(relative);
+      return false;
+    }
+    return writeLauncher(folder) === "written";
+  } catch {
+    return false;
+  }
 }
 
 /** File names as one phrase: "a", "a and b", "a, b and c". */
@@ -410,8 +435,9 @@ export function bringUpToDate(
     const named = listed(allowed.map((file) => path.relative(workspace, path.join(projectDir ?? workspace, file))));
     lines.push(`Carrick allowed its read-only MCP tools in ${named}, so headless runs (\`claude -p\`) can call them.`);
   }
-  const rootTracked = trackedPaths(workspace, [...SKILL_ROOTS, AGENTS_FILE, CLAUDE_FILE, RULES_FILE]) ?? new Set();
+  const rootTracked = trackedPaths(workspace, [...SKILL_ROOTS, AGENTS_FILE, CLAUDE_FILE, RULES_FILE, path.join(CODEX_DIR, LAUNCHER_FILE)]) ?? new Set();
   const rootHeld: string[] = [];
+  updateCodexLauncher(workspace, rootTracked, rootHeld);
   const skills = updateSkills(workspace, rootTracked, rootHeld);
   if (skills.length > 0) {
     const roots = [...new Set(skills.map((file) => path.dirname(path.dirname(file))))];
