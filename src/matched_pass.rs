@@ -76,13 +76,15 @@ use crate::engine::matched_types::{
     MatchedVerdict, PassLimits, SERVICE_OVER_BUDGET, ServiceEnd, ServiceRun, repo_file,
     type_matched_pairs,
 };
+use crate::engine::type_reach::{REACH_ANSWER_VERSION, ReachAnswerFile, root_key};
 use crate::position_rows::{FileRows, Kind, POSITIONS_DIR, Row};
 use crate::services::type_sidecar::VerdictBucket;
 use crate::swc_scanner::SWC_SPAN_BASE;
 
 /// The command the cloud runner and the offline harness run:
 /// `carrick __matched-pass <record> --repo <dir> --out <file> [--store <dir>]
-/// [--ceiling-secs <n>]`. Internal, so it is listed in no help text.
+/// [--ceiling-secs <n>] [--base <commit>] [--reach <file>]`. Internal, so it
+/// is listed in no help text.
 pub const COMMAND: &str = "__matched-pass";
 
 /// How long the pass may run: its share of the runner's window after the
@@ -995,6 +997,12 @@ pub struct Inputs<'a> {
     /// The engine's entry point; `None` when it was not found.
     pub sidecar: Option<&'a Path>,
     pub ceiling: Duration,
+    /// The commit the types the record's ends hold were read at (`--base`).
+    /// `None`: no type is kept, every end is read again.
+    pub base: Option<&'a str>,
+    /// The scan's file-level reach of this commit (`--reach`), when it wrote
+    /// one.
+    pub reach: Option<&'a ReachAnswerFile>,
 }
 
 /// What both record formats read before any end is asked: the repository's
@@ -1450,6 +1458,155 @@ fn end_decided(
     }
 }
 
+// ---- Keeping a type the change cannot reach (carrick#5343) ----------------
+
+/// Words an end's type never keeps. The words decided before the engine is
+/// asked are worked out again on every pass; `site_unreadable` is also what
+/// a failed service writes on every end; `budget_exhausted` is retried; and
+/// `service_over_budget` is the over-budget skip's, not a type.
+const NEVER_KEPT: [&str; 10] = [
+    PROTOCOL_NOT_READ,
+    NOT_TYPESCRIPT_SOURCE,
+    NOT_LOCATED,
+    SEVERAL_SITES_ON_LINE,
+    ROWS_MISSING,
+    NOT_IN_WRAPPER,
+    REQUEST_SIDE_NOT_READ,
+    "site_unreadable",
+    "budget_exhausted",
+    SERVICE_OVER_BUDGET,
+];
+
+/// Whether the types the input's ends hold may be kept at all: read by this
+/// scanner version, by a run whose install did not fail.
+fn types_keepable(record: &Value) -> bool {
+    record
+        .pointer("/engine/scanner_version")
+        .and_then(Value::as_str)
+        == Some(env!("CARGO_PKG_VERSION"))
+        && record.pointer("/engine/reason").and_then(Value::as_str) != Some("install_incomplete")
+}
+
+/// Whether an end's earlier `type` is one a pass may keep: a compiler type
+/// read at the end's own `file:line`, or an engine word.
+fn keepable_type(held: &Value, end: &EndIn) -> bool {
+    if held.get("basis").and_then(Value::as_str) != Some("compiler") {
+        return false;
+    }
+    match held.get("reason") {
+        Some(reason) => reason
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty() && !NEVER_KEPT.contains(&reason)),
+        None => {
+            held.get("alias").and_then(Value::as_str).is_some()
+                && held.pointer("/read_at/file").and_then(Value::as_str) == Some(&end.file)
+                && held.pointer("/read_at/line").and_then(Value::as_u64)
+                    == Some(u64::from(end.line))
+        }
+    }
+}
+
+/// Whether the change from `base` to `commit` cannot reach `file`, read in
+/// the service at `root` with `tsconfig`. `base == commit` holds whatever
+/// the answer. Otherwise the scan's answer must be of this version and
+/// commit, and every answer of the service (matched on root and tsconfig)
+/// must leave the file: a missing, stale or unmatched answer reaches it.
+fn unreached(
+    base: &str,
+    commit: &str,
+    reach: Option<&ReachAnswerFile>,
+    root: &str,
+    tsconfig: Option<&str>,
+    file: &str,
+) -> bool {
+    if !commit.is_empty() && base == commit {
+        return true;
+    }
+    let Some(reach) = reach.filter(|reach| {
+        reach.version == REACH_ANSWER_VERSION
+            && reach.scanner_version == env!("CARGO_PKG_VERSION")
+            && !commit.is_empty()
+            && reach.head == commit
+    }) else {
+        return false;
+    };
+    let mut services = reach
+        .services
+        .iter()
+        .filter(|service| service.root == root && service.tsconfig.as_deref() == tsconfig)
+        .peekable();
+    services.peek().is_some() && services.all(|service| service.leaves(base, file))
+}
+
+/// The ends whose earlier `type` this pass keeps, by index, with that type
+/// byte for byte. An end keeps it only when all of these hold:
+/// 1. the record's types were read at this version, by an install that did
+///    not fail ([`types_keepable`]), and `--base` names where;
+/// 2. the end is an HTTP end the engine would ask: nothing decided before
+///    the engine stops it, worked out again over the whole record;
+/// 3. its type is a compiler type read at its own place, or an engine word
+///    ([`keepable_type`]);
+/// 4. the change cannot reach its file ([`unreached`]);
+/// 5. every other end at its `file:line` keeps its type too: one end read
+///    again reads the whole site again.
+fn kept_types(
+    record: &Value,
+    raw: &[Value],
+    ends_in: &[Option<EndIn>],
+    indexes: &[usize],
+    stated: &[(usize, &'static str)],
+    prepared: &Prepared,
+    inputs: &Inputs<'_>,
+) -> HashMap<usize, Value> {
+    let mut kept: HashMap<usize, Value> = HashMap::new();
+    let Some(base) = inputs.base.filter(|_| types_keepable(record)) else {
+        return kept;
+    };
+    let commit = record
+        .get("commit")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let root = prepared.root.to_string_lossy();
+    for &index in indexes {
+        let Some(end) = &ends_in[index] else { continue };
+        if stated.iter().any(|(at, _)| *at == index) || !takes_type(&raw[index]) {
+            continue;
+        }
+        let Some(held) = raw[index]
+            .get("type")
+            .filter(|held| keepable_type(held, end))
+        else {
+            continue;
+        };
+        let Some((service, _)) = owner_of(&end.file, &prepared.services) else {
+            continue;
+        };
+        let config = &prepared.services[service];
+        if unreached(
+            base,
+            commit,
+            inputs.reach,
+            &root_key(&root, config),
+            config.tsconfig.as_deref(),
+            &end.file,
+        ) {
+            kept.insert(index, held.clone());
+        }
+    }
+    let read_again: HashSet<(&str, u32)> = indexes
+        .iter()
+        .filter(|index| !kept.contains_key(index))
+        .filter_map(|&index| ends_in[index].as_ref())
+        .map(|end| (end.file.as_str(), end.line))
+        .collect();
+    kept.retain(|&index, _| {
+        ends_in[index]
+            .as_ref()
+            .is_some_and(|end| !read_again.contains(&(end.file.as_str(), end.line)))
+    });
+    kept
+}
+
 /// The longest type text, in characters, the cloud stores on an end
 /// (carrick-cloud `model_record_core.ts`).
 const MAX_END_TYPE_CHARS: usize = 16_000;
@@ -1566,8 +1723,10 @@ fn type_of(read: &MatchedEndTypes, call: bool, file: &str, line: u32) -> Value {
 /// database function; `not_typescript_source` for a serving end in a
 /// table's or function's schema file; `not_located`,
 /// `several_sites_on_line`, the type stage's own words). A request side is
-/// not an end and is not read here (carrick#4996). Every end is read on every
-/// run: a carried end's type is never kept.
+/// not an end and is not read here (carrick#4996). A `type` an end holds in
+/// the input was read at the input's `engine.scanner_version` and commit
+/// `--base`; it is kept only by [`kept_types`] (carrick#5343), and every
+/// other end is read again or stated.
 fn annotate_ends(record: &mut Value, inputs: &Inputs<'_>, started: Instant) -> Result<(), String> {
     let repo_name = record
         .get("repo")
@@ -1675,6 +1834,17 @@ fn annotate_ends(record: &mut Value, inputs: &Inputs<'_>, started: Instant) -> R
         }
     }
 
+    // An end the engine would ask keeps the type it holds when that type was
+    // read at this version and the change cannot reach the end's file; it is
+    // then not asked, and a service with nothing left to ask never starts.
+    let kept = kept_types(record, &raw, &ends_in, &indexes, &stated, &prepared, inputs);
+    let mut at = 0;
+    matched.retain(|_| {
+        at += 1;
+        !kept.contains_key(&indexes[at - 1])
+    });
+    indexes.retain(|index| !kept.contains_key(index));
+
     // The services run in the order their ends first appear, so the ends go
     // in the order the services should run (a stable sort keeps the record's
     // order within a service). A service of no known name goes last.
@@ -1703,7 +1873,7 @@ fn annotate_ends(record: &mut Value, inputs: &Inputs<'_>, started: Instant) -> R
                     inputs.ceiling.saturating_sub(started.elapsed()),
                     &PassLimits { skip: &over_before },
                 );
-                summary_line(&runs, 0);
+                summary_line(&runs, kept.len());
                 let status = status_of(&rows);
                 (Some(rows), status)
             }
@@ -1713,15 +1883,22 @@ fn annotate_ends(record: &mut Value, inputs: &Inputs<'_>, started: Instant) -> R
         .get_mut("ends")
         .and_then(Value::as_array_mut)
         .expect("checked above");
+    // A type is kept only by the rule above: every other end's goes, read or
+    // not.
+    for (index, end) in out.iter_mut().enumerate() {
+        if let Some(slot) = end.as_object_mut() {
+            match kept.get(&index) {
+                Some(held) => slot.insert("type".to_string(), held.clone()),
+                None => slot.remove("type"),
+            };
+        }
+    }
     for (position, &index) in indexes.iter().enumerate() {
         let Some(end) = &ends_in[index] else { continue };
         let takes = takes_type(&out[index]);
         let Some(slot) = out[index].as_object_mut() else {
             continue;
         };
-        // A type from an earlier run is never kept: the pass reads every end
-        // again, since a type depends on other files.
-        slot.remove("type");
         if !takes {
             // The cloud refuses a `type` on any other end: the stop reason
             // stays in the log.
@@ -1771,6 +1948,8 @@ struct Args {
     out: PathBuf,
     store: Option<PathBuf>,
     ceiling: Duration,
+    base: Option<String>,
+    reach: Option<PathBuf>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -1781,6 +1960,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         .map(PathBuf::from)
         .filter(|dir| !dir.as_os_str().is_empty());
     let mut ceiling = CEILING;
+    let mut base = None;
+    let mut reach = None;
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let mut value = || {
@@ -1799,6 +1980,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     .map_err(|_| "--ceiling-secs takes a whole number of seconds".to_string())?;
                 ceiling = Duration::from_secs(secs);
             }
+            "--base" => base = Some(value()?),
+            "--reach" => reach = Some(PathBuf::from(value()?)),
             flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
             path if record.is_none() => record = Some(PathBuf::from(path)),
             extra => return Err(format!("unexpected argument {extra}")),
@@ -1810,6 +1993,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         out: out.ok_or("--out is required")?,
         store,
         ceiling,
+        base,
+        reach,
     })
 }
 
@@ -1818,7 +2003,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
 /// written.
 pub fn run(args: &[String], sidecar: Option<&Path>) -> i32 {
     let usage = format!(
-        "usage: carrick {COMMAND} <record.json> --repo <dir> --out <file> [--store <dir>] [--ceiling-secs <n>]\n  --ceiling-secs: the pass's own deadline: a service running at it is stopped and the record is written"
+        "usage: carrick {COMMAND} <record.json> --repo <dir> --out <file> [--store <dir>] [--ceiling-secs <n>] [--base <commit>] [--reach <file>]\n  --ceiling-secs: the pass's own deadline: a service running at it is stopped and the record is written\n  --base: the commit the types the record's ends hold were read at; without it every end is read again\n  --reach: the scan's reach answer for this commit ({})",
+        crate::engine::type_reach::TYPE_REACH_ANSWER_ENV
     );
     let args = match parse_args(args) {
         Ok(args) => args,
@@ -1837,11 +2023,31 @@ pub fn run(args: &[String], sidecar: Option<&Path>) -> i32 {
             return 1;
         }
     };
+    // An answer that cannot be read keeps nothing by reach: every end it
+    // would have kept is read again.
+    let reach: Option<ReachAnswerFile> =
+        args.reach.as_ref().and_then(|path| {
+            match std::fs::read(path)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
+            {
+                Ok(reach) => Some(reach),
+                Err(e) => {
+                    crate::errln!(
+                        "carrick {COMMAND}: {}: {e}; no type kept by reach",
+                        path.display()
+                    );
+                    None
+                }
+            }
+        });
     let inputs = Inputs {
         repo: &args.repo,
         store: args.store.as_deref(),
         sidecar,
         ceiling: args.ceiling,
+        base: args.base.as_deref(),
+        reach: reach.as_ref(),
     };
     if let Err(e) = annotate(&mut record, &inputs) {
         crate::errln!("carrick {COMMAND}: {e}");
@@ -2336,6 +2542,8 @@ await fetch('/top');
                 store: None,
                 sidecar: None,
                 ceiling: CEILING,
+                base: None,
+                reach: None,
             },
         )
     }
@@ -2733,6 +2941,8 @@ await fetch('/top');
                 store: None,
                 sidecar: Some(Path::new("/nonexistent/engine.js")),
                 ceiling: Duration::ZERO,
+                base: None,
+                reach: None,
             },
         )
         .unwrap();
@@ -2845,6 +3055,8 @@ await fetch('/top');
                 store: None,
                 sidecar: Some(fake),
                 ceiling,
+                base: None,
+                reach: None,
             },
         )
         .unwrap();
@@ -2939,5 +3151,262 @@ await fetch('/top');
         let mut record = ends_record(held);
         run_pass(&repo, &fake, &mut record, Duration::from_secs(30));
         assert_eq!(started_services(&log), ["c3", "a1", "b2", "d2"]);
+    }
+
+    // ---- keeping a type the change cannot reach (carrick#5343) -------------
+
+    /// The record's commit in [`ends_record`].
+    fn commit() -> String {
+        "0".repeat(40)
+    }
+
+    const BASE: &str = "1111111111111111111111111111111111111111";
+
+    /// A read type no engine reading of the fixtures could give.
+    fn sentinel(file: &str, line: u32) -> Value {
+        json!({
+            "basis": "compiler",
+            "type_kind": "response",
+            "alias": "Sentinel",
+            "resolved_definition": "{ sentinel: true }",
+            "expanded_definition": "{ sentinel: true }",
+            "read_at": { "file": file, "line": line },
+        })
+    }
+
+    /// One call end in each service, each holding the sentinel type, in a
+    /// record read at this version.
+    fn held_record(services: &[&str]) -> Value {
+        let ends = one_end_in_each(services)
+            .into_iter()
+            .map(|mut end| {
+                let file = end["file"].as_str().unwrap().to_string();
+                end["type"] = sentinel(&file, 1);
+                end
+            })
+            .collect();
+        let mut record = ends_record(ends);
+        record["engine"] = json!({
+            "status": "done",
+            "ms": 1,
+            "scanner_version": env!("CARGO_PKG_VERSION"),
+        });
+        record
+    }
+
+    /// The scan's answer for `repo` at the record's commit, from `BASE`: each
+    /// service `(name, reached files)`, every `<name>/f*.ts` a node.
+    fn answer_for(repo: &Path, reached: &[(&str, &[&str])]) -> ReachAnswerFile {
+        let root = repo.canonicalize().unwrap();
+        let services = crate::service_derivation::resolve(&root).unwrap().services;
+        let root_text = root.to_string_lossy().into_owned();
+        ReachAnswerFile {
+            version: REACH_ANSWER_VERSION,
+            scanner_version: env!("CARGO_PKG_VERSION").to_string(),
+            head: commit(),
+            services: reached
+                .iter()
+                .map(|(name, files)| {
+                    let config = services
+                        .iter()
+                        .find(|s| s.service_name.as_deref() == Some(name))
+                        .unwrap();
+                    let nodes = std::fs::read_dir(repo.join(name))
+                        .unwrap()
+                        .map(|e| format!("{name}/{}", e.unwrap().file_name().to_string_lossy()))
+                        .collect();
+                    crate::engine::type_reach::ServiceReach {
+                        id: name.to_string(),
+                        root: root_key(&root_text, config),
+                        tsconfig: config.tsconfig.clone(),
+                        base: BASE.to_string(),
+                        whole: None,
+                        nodes,
+                        reached: files.iter().map(|f| f.to_string()).collect(),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn keep_pass(
+        repo: &Path,
+        fake: &Path,
+        record: &mut Value,
+        base: Option<&str>,
+        reach: Option<&ReachAnswerFile>,
+    ) {
+        annotate(
+            record,
+            &Inputs {
+                repo,
+                store: None,
+                sidecar: Some(fake),
+                ceiling: Duration::from_secs(30),
+                base,
+                reach,
+            },
+        )
+        .unwrap();
+    }
+
+    fn type_at(record: &Value, at: usize) -> &Value {
+        &record["ends"][at]["type"]
+    }
+
+    /// A and B: an end whose file the change does not reach keeps its type
+    /// byte for byte, and its service is never started; an end whose file
+    /// is reached (its own edit, or the file defining its type) is read
+    /// again.
+    #[test]
+    fn an_unreached_end_keeps_its_type_and_a_reached_one_is_read_again() {
+        let (_dir, repo, fake, log) = services_repo(&[("aa", 2), ("bb", 1)]);
+        let mut record = held_record(&["aa", "bb"]);
+        // `aa/f1.ts` changed and reaches nothing of `aa/f0.ts`; the change to
+        // `bb`'s type reaches `bb/f0.ts`.
+        let reach = answer_for(&repo, &[("aa", &["aa/f1.ts"]), ("bb", &["bb/f0.ts"])]);
+        keep_pass(&repo, &fake, &mut record, Some(BASE), Some(&reach));
+        assert_eq!(type_at(&record, 0), &sentinel("aa/f0.ts", 1));
+        assert_eq!(type_at(&record, 1)["reason"], "site_unreadable");
+        assert_eq!(started_services(&log), ["bb"]);
+    }
+
+    /// C: with no `--base`, every end is read again, as before.
+    #[test]
+    fn with_no_base_every_end_is_read_again() {
+        let (_dir, repo, fake, log) = services_repo(&[("aa", 2), ("bb", 1)]);
+        let mut record = held_record(&["aa", "bb"]);
+        let reach = answer_for(&repo, &[("aa", &[]), ("bb", &[])]);
+        keep_pass(&repo, &fake, &mut record, None, Some(&reach));
+        assert_eq!(reasons(&record), ["site_unreadable", "site_unreadable"]);
+        assert_eq!(started_services(&log), ["bb", "aa"]);
+    }
+
+    /// D: `--base` at the record's own commit keeps every type, with no
+    /// answer, and starts no service.
+    #[test]
+    fn a_base_at_the_records_commit_keeps_every_type_and_starts_nothing() {
+        let (_dir, repo, fake, log) = services_repo(&[("aa", 1), ("bb", 1)]);
+        let input = held_record(&["aa", "bb"]);
+        let mut record = input.clone();
+        keep_pass(&repo, &fake, &mut record, Some(&commit()), None);
+        assert_eq!(record["ends"], input["ends"]);
+        assert!(started_services(&log).is_empty());
+        assert_eq!(record["engine"]["status"], "done");
+    }
+
+    /// E: a new end on a kept end's line makes the line name two calls:
+    /// both state `several_sites_on_line`, the kept type is not kept.
+    #[test]
+    fn a_new_end_on_a_kept_ends_line_states_several_sites_for_both() {
+        let (_dir, repo, fake, _log) = services_repo(&[("aa", 1)]);
+        let mut record = held_record(&["aa"]);
+        let mut added = end_of("call", "http", "route", "aa/f0.ts", 1);
+        added["path"] = json!("/other");
+        record["ends"].as_array_mut().unwrap().push(added);
+        keep_pass(&repo, &fake, &mut record, Some(&commit()), None);
+        assert_eq!(
+            reasons(&record),
+            [SEVERAL_SITES_ON_LINE, SEVERAL_SITES_ON_LINE]
+        );
+    }
+
+    /// Another scanner version, a failed install, no answer, a stale answer
+    /// or a whole reason: every end is read again.
+    #[test]
+    fn every_doubt_reads_the_end_again() {
+        let (_dir, repo, fake, _log) = services_repo(&[("aa", 1)]);
+        let unreached = answer_for(&repo, &[("aa", &[])]);
+        let mut stale = unreached.clone();
+        stale.head = BASE.to_string();
+        let mut whole = unreached.clone();
+        whole.services[0].whole = Some("no_record".to_string());
+        let mut other_base = unreached.clone();
+        other_base.services[0].base = "2".repeat(40);
+        let mut other_root = unreached.clone();
+        other_root.services[0].root = "elsewhere".to_string();
+        let older = |record: &mut Value| record["engine"]["scanner_version"] = json!("0.0.0");
+        let failed = |record: &mut Value| record["engine"]["reason"] = json!("install_incomplete");
+        let none = |_: &mut Value| {};
+        let cases: [(&str, &dyn Fn(&mut Value), Option<&ReachAnswerFile>); 7] = [
+            ("older version", &older, Some(&unreached)),
+            ("failed install", &failed, Some(&unreached)),
+            ("no answer", &none, None),
+            ("stale answer", &none, Some(&stale)),
+            ("whole", &none, Some(&whole)),
+            ("other base", &none, Some(&other_base)),
+            ("other root", &none, Some(&other_root)),
+        ];
+        // The control: the same pass keeps the type.
+        let mut control = held_record(&["aa"]);
+        keep_pass(&repo, &fake, &mut control, Some(BASE), Some(&unreached));
+        assert_eq!(type_at(&control, 0), &sentinel("aa/f0.ts", 1));
+        for (name, change, reach) in cases {
+            let mut record = held_record(&["aa"]);
+            change(&mut record);
+            keep_pass(&repo, &fake, &mut record, Some(BASE), reach);
+            assert_eq!(reasons(&record), ["site_unreadable"], "{name}");
+        }
+    }
+
+    /// The words never kept are read again; an engine word is kept.
+    #[test]
+    fn only_a_read_type_or_an_engine_word_is_kept() {
+        let (_dir, repo, fake, _log) = services_repo(&[("aa", 1)]);
+        let word = |reason: &str| json!({ "basis": "compiler", "type_kind": "response", "reason": reason });
+        for reason in ["budget_exhausted", "site_unreadable", NOT_LOCATED] {
+            let mut record = held_record(&["aa"]);
+            record["ends"][0]["type"] = word(reason);
+            keep_pass(&repo, &fake, &mut record, Some(&commit()), None);
+            assert_eq!(reasons(&record), ["site_unreadable"], "{reason}");
+        }
+        let mut record = held_record(&["aa"]);
+        record["ends"][0]["type"] = word("unresolved_import");
+        keep_pass(&repo, &fake, &mut record, Some(&commit()), None);
+        assert_eq!(type_at(&record, 0), &word("unresolved_import"));
+        // A read type read at another place is not this end's.
+        let mut record = held_record(&["aa"]);
+        record["ends"][0]["type"] = sentinel("aa/f0.ts", 2);
+        keep_pass(&repo, &fake, &mut record, Some(&commit()), None);
+        assert_eq!(reasons(&record), ["site_unreadable"]);
+    }
+
+    /// One end read again at a `file:line` reads every end there again.
+    #[test]
+    fn an_end_read_again_reads_its_whole_site_again() {
+        let (_dir, repo, fake, log) = services_repo(&[("aa", 1)]);
+        let mut record = held_record(&["aa"]);
+        // A serving end on the same line, with no type held.
+        record["ends"]
+            .as_array_mut()
+            .unwrap()
+            .push(end_of("endpoint", "http", "route", "aa/f0.ts", 1));
+        keep_pass(&repo, &fake, &mut record, Some(&commit()), None);
+        assert_ne!(type_at(&record, 0), &sentinel("aa/f0.ts", 1));
+        assert_eq!(started_services(&log), ["aa"]);
+    }
+
+    /// The pure answer: only a node outside the reached files, at the same
+    /// base, with no whole reason, is left.
+    #[test]
+    fn an_answer_leaves_only_an_unreached_node() {
+        let reach = crate::engine::type_reach::ServiceReach {
+            id: "aa".to_string(),
+            root: "aa".to_string(),
+            tsconfig: None,
+            base: BASE.to_string(),
+            whole: None,
+            nodes: vec!["aa/a.ts".to_string(), "aa/b.ts".to_string()],
+            reached: vec!["aa/b.ts".to_string()],
+        };
+        assert!(reach.leaves(BASE, "aa/a.ts"));
+        assert!(!reach.leaves(BASE, "aa/b.ts"));
+        assert!(!reach.leaves(BASE, "aa/c.ts"));
+        assert!(!reach.leaves(&commit(), "aa/a.ts"));
+        let whole = crate::engine::type_reach::ServiceReach {
+            whole: Some("setup_differs".to_string()),
+            ..reach
+        };
+        assert!(!whole.leaves(BASE, "aa/a.ts"));
     }
 }

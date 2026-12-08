@@ -61,7 +61,7 @@ pub mod setup_ahead;
 mod siblings;
 mod socket_sites;
 pub(crate) mod type_compat_v2;
-mod type_reach;
+pub(crate) mod type_reach;
 pub(crate) mod upload_boundary;
 mod walk_lane;
 
@@ -1872,6 +1872,16 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     if runs.is_empty() && first_failure.is_none() && !without_deno.is_empty() {
         first_failure = Some(without_deno.remove(0));
     }
+    write_reach_answer(
+        scan.reach.as_ref(),
+        &services,
+        &scan_index,
+        &runs,
+        previous_generations,
+        &repo_name,
+        repo_path,
+        &git_state,
+    );
     if let Some((index, error)) = first_failure {
         // Not a model failure — those defer, they do not reach here — so
         // something this run cannot work around. Every other service ran to
@@ -4331,6 +4341,71 @@ fn previous_generation<'a>(
     generations
         .iter()
         .find(|r| r.repo_name == repo_name && r.service_name == service.service_name)
+}
+
+/// Write every service's file-level reach to the file
+/// [`type_reach::TYPE_REACH_ANSWER_ENV`] names, for the model pass to keep
+/// the types this run's change cannot reach (carrick#5343). An analysed
+/// service gives the answer its analysis decided, whole when its setup
+/// differs from the stored one's; a carried one has no change. A service
+/// that failed is left out, and so is every service on a run with no change
+/// listing or a dirty tree: the pass reads their ends again.
+#[allow(clippy::too_many_arguments)]
+fn write_reach_answer(
+    reach: Option<&type_reach::ReachRun>,
+    services: &[Config],
+    scan_index: &[Option<usize>],
+    runs: &[ServiceRun],
+    previous_generations: &[CloudRepoData],
+    repo_name: &str,
+    repo_path: &str,
+    git_state: &crate::git_state::GitState,
+) {
+    let Some(path) = std::env::var_os(type_reach::TYPE_REACH_ANSWER_ENV)
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+    else {
+        return;
+    };
+    let mut answers = Vec::new();
+    if let Some(run) = reach.filter(|_| !git_state.dirty && !git_state.commit.is_empty()) {
+        for (service, at) in services.iter().zip(scan_index) {
+            let stored = previous_generation(previous_generations, repo_name, service);
+            // The id the records and the analysis key a service by.
+            let key = match stored {
+                Some(stored) => stored.service_name.as_deref().unwrap_or(&stored.repo_name),
+                None => service.service_name.as_deref().unwrap_or(repo_name),
+            };
+            if at.is_none() {
+                answers.push(type_reach::carried_reach(
+                    run,
+                    &type_reach::ServiceFacts {
+                        id: key,
+                        label: service.service_name.as_deref().unwrap_or("(root)"),
+                        config: service,
+                        stored,
+                        repo_path,
+                    },
+                ));
+                continue;
+            }
+            let Some(this_run) = runs
+                .iter()
+                .find(|r| !r.carried && r.data.service_name == service.service_name)
+            else {
+                continue;
+            };
+            let setup_differs =
+                stored.is_some_and(|stored| type_reach::setup_differs(stored, &this_run.data));
+            if let Some(answer) = run.analysed_answer(key, setup_differs) {
+                answers.push(answer);
+            }
+        }
+    }
+    let written = type_reach::write_answer(&path, &git_state.commit, answers);
+    if let Err(error) = written {
+        warn!("type reach answer: {}: {error}", path.display());
+    }
 }
 
 /// Ship a dispatched run's prompts and say what came back (carrick#1229).
