@@ -82,7 +82,7 @@ use swc_ecma_ast::{
     Str, Tpl, TsEntityName,
 };
 use swc_ecma_visit::{Visit, VisitWith};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// File-analyzer calls this stage queues at once.
 ///
@@ -12122,6 +12122,8 @@ impl FileOrchestrator {
             );
         // A caller row's own call is asked first, and joins the requests
         // only where the answer names the body member it read (carrick#4196).
+        let body_asks_started = std::time::Instant::now();
+        let body_asks_count = body_asks.len();
         let hand_back_bodies = if body_asks.is_empty() {
             Default::default()
         } else {
@@ -12140,6 +12142,7 @@ impl FileOrchestrator {
                 }
             }
         };
+        let body_asks_ms = body_asks_started.elapsed().as_millis() as u64;
         debug!(
             "[FileOrchestrator] {} of {} caller row(s) asked at their own call read a body member; {} not asked: their function hands back no transport response",
             hand_back_bodies.len(),
@@ -12186,10 +12189,6 @@ impl FileOrchestrator {
             extra_infer.len()
         );
 
-        // Timed on its own for the same reason the signature pass is: the
-        // phase line's `types` covers this round trip plus the scanner-side
-        // request collection (carrick#767).
-        let round_trip = std::time::Instant::now();
         // A call whose result label went unanswered is not inferred: read
         // without the label, its type is the envelope (carrick#4154). A call
         // that writes no body argument is answered here (carrick#4165).
@@ -12198,6 +12197,7 @@ impl FileOrchestrator {
             .filter(|request| !request.result_unanswered && !request.answered_no_body())
             .cloned()
             .collect();
+        sidecar.reset_type_stage();
         let mut result = sidecar
             .resolve_all_types(&explicit, &asked, extraction_config, server_claims)
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
@@ -12210,9 +12210,14 @@ impl FileOrchestrator {
         // entry carries is that answer's, never the first one's.
         result.hand_back_bodies =
             crate::services::type_sidecar::hand_back_bodies(&kept_asks, &result.inferred_types);
-        debug!(
-            "[FileOrchestrator] Sidecar type resolution round trip: {:.1}s",
-            round_trip.elapsed().as_secs_f64()
+        info!(
+            "{}",
+            crate::services::type_sidecar::types_stage_line(
+                config.service_name.as_deref().unwrap_or("service"),
+                body_asks_ms,
+                body_asks_count,
+                &sidecar.type_stage_stats(),
+            )
         );
 
         let result = Self::append_inline_aliases(result, inline_aliases);

@@ -43,6 +43,9 @@ Resolved N services in widgets
 Using MockStorage
 What this scan could not classify
 api at an unknown commit: N file(s) sent to the analyzer
+capture: web program Nms, anchors Nms (N), emit Nms (N files), backfill Nms, self-check Nms; N aliases
+types: api body asks Nms (N), infer Nms (N requests, N batches, first Nms, slowest Nms), bundle Nms (N symbols)
+types: web body asks Nms (N), infer Nms (N requests, N batches, first Nms, slowest Nms), bundle Nms (N symbols)
 web at an unknown commit: N file(s) sent to the analyzer
 | :--- | :--- | :--- |
 | Method | Path | Called from |
