@@ -64,7 +64,7 @@ test("fnm, in both of its directory layouts", (t) => {
   assert.match(run(h, ["hook", "stop"], { FNM_DIR: path.join(h, "fnm-here") }).stdout, /^fnm-dir /);
 });
 
-test("volta, asdf, mise and a project-local install", (t) => {
+test("volta, asdf and mise", (t) => {
   const cases: Array<[string[], string, NodeJS.ProcessEnv?]> = [
     [[".volta", "bin", "carrick"], "volta"],
     [[".asdf", "installs", "nodejs", "24.9.0", "bin", "carrick"], "asdf"],
@@ -75,9 +75,58 @@ test("volta, asdf, mise and a project-local install", (t) => {
     stub(path.join(h, ...relative), name);
     assert.match(run(h, ["hook", "post-read"]).stdout, new RegExp(`^${name} `));
   }
+});
+
+/** A project folder whose package.json holds `manifest`, if any. */
+function project(h: string, manifest: string | null): string {
+  const dir = path.join(h, "project");
+  fs.mkdirSync(dir, { recursive: true });
+  if (manifest !== null) fs.writeFileSync(path.join(dir, "package.json"), manifest);
+  return dir;
+}
+
+const PROJECT_BIN = ["node_modules", "carrick", "bin", "carrick.mjs"];
+
+test("a project install is chosen when the project declares carrick", (t) => {
   const h = home(t);
-  stub(path.join(h, "project", "node_modules", ".bin", "carrick"), "local");
-  assert.match(run(h, ["hook", "post-read"], { CLAUDE_PROJECT_DIR: path.join(h, "project") }).stdout, /^local /);
+  const dir = project(h, JSON.stringify({ devDependencies: { carrick: "^0.3.0" } }, null, 2));
+  stub(path.join(dir, ...PROJECT_BIN), "local");
+  assert.match(run(h, ["hook", "post-read"], { CLAUDE_PROJECT_DIR: dir }).stdout, /^local /);
+});
+
+test("a one-line package.json that declares carrick still counts", (t) => {
+  const h = home(t);
+  const dir = project(h, '{"name":"x","devDependencies":{"carrick":"^0.3.0"}}');
+  stub(path.join(dir, ...PROJECT_BIN), "local");
+  assert.match(run(h, ["hook", "post-read"], { CLAUDE_PROJECT_DIR: dir }).stdout, /^local /);
+  fs.writeFileSync(path.join(dir, "package.json"), '{"devDependencies":{"carrick" : "^0.3.0"}}');
+  assert.match(run(h, ["hook", "post-read"], { CLAUDE_PROJECT_DIR: dir }).stdout, /^local /);
+});
+
+test("a package folder the project does not declare is not the install", (t) => {
+  const h = home(t);
+  const dir = project(h, JSON.stringify({ devDependencies: { other: "1.0.0" } }, null, 2));
+  stub(path.join(dir, ...PROJECT_BIN), "local");
+  assert.equal(run(h, ["--where"], { CLAUDE_PROJECT_DIR: dir }).stdout, "");
+  const none = project(h, null);
+  assert.equal(run(h, ["--where"], { CLAUDE_PROJECT_DIR: none }).stdout, "");
+});
+
+test("a file under .bin is not the install, with or without a global one", (t) => {
+  const h = home(t);
+  const dir = project(h, JSON.stringify({ devDependencies: { carrick: "^0.3.0" } }, null, 2));
+  stub(path.join(dir, "node_modules", ".bin", "carrick"), "planted");
+  assert.equal(run(h, ["--where"], { CLAUDE_PROJECT_DIR: dir }).stdout, "");
+  const global = path.join(h, ".volta", "bin", "carrick");
+  stub(global, "volta");
+  assert.equal(run(h, ["--where"], { CLAUDE_PROJECT_DIR: dir }).stdout.trim(), global);
+});
+
+test("the project install path is the bin file the package declares", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(here, "..", "package.json"), "utf8")) as {
+    bin: Record<string, string>;
+  };
+  assert.equal(manifest.bin.carrick, PROJECT_BIN.slice(2).join("/"));
 });
 
 test("the npm global prefix: by environment, and by ~/.npmrc", (t) => {
