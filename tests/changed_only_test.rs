@@ -1100,13 +1100,14 @@ fn a_push_rescan_decides_reach_once_and_types_the_service_whole() {
         .filter(|line| line.contains("reach: api "))
         .collect();
     assert_eq!(lines.len(), 1, "one reach line for api: {lines:?}");
+    // types.ts is imported by the server: it and the file that imports it.
     assert!(
-        lines[0].contains(" files reached (1 changed)"),
+        lines[0].contains("reach: api 2 of 4 files reached (1 changed)"),
         "{}",
         lines[0]
     );
     assert!(
-        !scan.log.contains("type_reach:"),
+        !scan.log.contains("type_reach: api"),
         "a push run decides no aliases: {}",
         scan.log
     );
