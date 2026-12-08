@@ -11,9 +11,8 @@
 #
 #   1. `carrick` on PATH.
 #   2. The places a global install lands under nvm, fnm, volta, asdf, mise and
-#      the npm global prefix, and this project's own install (when its package.json
-#      declares carrick). The newest
-#      Node's install wins. It is started with its own bin directory first on
+#      the npm global prefix. A project's node_modules is never looked at.
+#      The newest Node's install wins. It is started with its own bin directory first on
 #      PATH, so `#!/usr/bin/env node` picks the Node it was installed under.
 #   3. Nothing found: print one line at session start, nothing for any other
 #      event, and exit 0, so the agent is never blocked.
@@ -81,23 +80,6 @@ versioned "${MISE_DATA_DIR:-$home/.local/share/mise}/installs/node" bin
 # Not versioned by directory: a global bin directory of its own. Ranked below
 # any versioned install, in the order written.
 consider "${VOLTA_HOME:-$home/.volta}/bin/carrick" 0.0.2
-
-# A project install: the package's own bin file (the `bin` field of its
-# package.json), never `node_modules/.bin/carrick`, which any dependency can
-# link a file into. Taken only when the project's own package.json declares
-# `carrick`, so a dependency's hoisted `carrick` alias is not run. File tests
-# and builtins only. Residual: an npm script named `carrick` also matches.
-project=${CLAUDE_PROJECT_DIR:-$PWD}
-if [ -f "$project/package.json" ]; then
-  while IFS= read -r line || [ -n "$line" ]; do
-    case $line in
-      *'"carrick":'* | *'"carrick" :'*)
-        consider "$project/node_modules/carrick/bin/carrick.mjs" 0.0.1
-        break
-        ;;
-    esac
-  done <"$project/package.json"
-fi
 
 npmrc_prefix=''
 if [ -f "$home/.npmrc" ]; then
