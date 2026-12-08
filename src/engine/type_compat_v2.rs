@@ -8912,7 +8912,7 @@ mod tests {
     #[test]
     fn every_listed_reason_decides_as_the_list_says() {
         let list: BTreeMap<String, serde_json::Value> = serde_json::from_str(TYPE_REASONS).unwrap();
-        assert_eq!(list.len(), 23, "{:?}", list.keys());
+        assert_eq!(list.len(), 24, "{:?}", list.keys());
         for (reason, row) in &list {
             let decided = row["decided"].as_str().unwrap();
             for kind in [InferKind::CallResult, InferKind::ResponseBody] {
