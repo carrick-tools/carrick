@@ -1742,12 +1742,12 @@ fn stranded_consumers(
                     );
                     let reason = match serves_now {
                         Some(ref now) => format!(
-                            "the index paired this call with {operation} at {route_at}, which \
-                             now serves {now}"
+                            "Carrick's index had paired this call with {operation} at {route_at}, \
+                             which now serves {now}"
                         ),
                         None => format!(
-                            "the index paired this call with {operation} at {route_at}, and that \
-                             file no longer serves it"
+                            "Carrick's index had paired this call with {operation} at {route_at}, \
+                             but that file no longer serves it"
                         ),
                     };
                     // Both sides are rows the source states: the route the
