@@ -2040,6 +2040,11 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         .filter(|(_, run)| run.owed.worth_retrying())
         .map(|(index, _)| index)
         .collect();
+    for run in &runs {
+        if let Some(line) = run.owed.not_retried_for_refusal_line(&run.label) {
+            info!("{line}");
+        }
+    }
     let retry_budget_left = crate::retry_budget::remaining();
     if !retrying.is_empty() && !crate::local_mode::no_model() && retry_budget_left.is_zero() {
         // The run already spent its ceiling on waiting (carrick#1126): what is
