@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.3.198](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.197...carrick-v0.3.198) (2026-12-09)
+
+
+### Features
+
+* **compiler-engine:** log program build time and file count at info (A1 F-time) ([#5365](https://github.com/carrick-tools/carrick/issues/5365)) ([b3faf78](https://github.com/carrick-tools/carrick/commit/b3faf78abe524eae40e23833ead91953cc777748))
+* **scanner:** say where a re-read service's time goes ([#5371](https://github.com/carrick-tools/carrick/issues/5371)) ([3eff706](https://github.com/carrick-tools/carrick/commit/3eff706ddbb0044ec77be6fd8f68c0ef3a880352))
+
+
+### Bug Fixes
+
+* **call-graph:** a call through an unproven value is a possible caller ([#5372](https://github.com/carrick-tools/carrick/issues/5372)) ([96f2f63](https://github.com/carrick-tools/carrick/commit/96f2f639620884ed42bb84ebde516a08981e3c0c))
+* **check:** name the calls an edit strands when a served operation changes name ([#5374](https://github.com/carrick-tools/carrick/issues/5374)) ([66e16db](https://github.com/carrick-tools/carrick/commit/66e16db1ee964419405fd8989a3057a57a6dee0b))
+* **engine:** time the whole program build in the program built in line ([#5378](https://github.com/carrick-tools/carrick/issues/5378)) ([585f7c5](https://github.com/carrick-tools/carrick/commit/585f7c583000fce018996e23de3ed46d7c209147))
+* **hook:** say the same-name line only when the similar answer judges the same job ([#5368](https://github.com/carrick-tools/carrick/issues/5368)) ([5fff084](https://github.com/carrick-tools/carrick/commit/5fff084e781bc37e04f5ebfdfbf24d72c3f058b8))
+* **usage:** count a busy day from a per-day tally the timings trim does not drop ([#5366](https://github.com/carrick-tools/carrick/issues/5366)) ([917f829](https://github.com/carrick-tools/carrick/commit/917f829d822ea9a28aa42b0729ae2c3fbb55555d))
+
+
+### Documentation
+
+* **local-mode:** a changed operation name lists the calls it strands ([#5375](https://github.com/carrick-tools/carrick/issues/5375)) ([92c6af9](https://github.com/carrick-tools/carrick/commit/92c6af9c95343b229d87759c9c735ae9068a2bbb))
+
 ## [0.3.197](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.196...carrick-v0.3.197) (2026-12-09)
 
 
