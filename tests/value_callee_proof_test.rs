@@ -193,6 +193,46 @@ fn a_parameter_two_callers_fill_with_two_functions_is_a_possible_caller_of_both(
     );
 }
 
+/// A local whose other value the walk reads as no function of the
+/// repository (a library call's result, the language's own function, a
+/// function a caller writes in place) is not proven to be the function it
+/// may also hold: each call through it is a possible caller.
+#[test]
+fn a_local_whose_other_value_is_no_repository_function_is_a_possible_caller() {
+    if !sidecar_available() {
+        eprintln!("Skipping: node or the built sidecar is missing");
+        return;
+    }
+    let edges = edges_of(&scan_blob());
+    // `formatEither` (`raw ? String : plainText`) takes no edge on main
+    // either; it must not gain a proven one.
+    assert_eq!(
+        edges_to(&edges, "plainText"),
+        vec![
+            possible("applyOr", "plainText", "src/other.ts", 24, "format"),
+            possible("formatLooked", "plainText", "src/other.ts", 12, "format"),
+        ]
+    );
+}
+
+/// A call through a parameter of the function it is written in, made from
+/// an inner function, is never a proven caller: the inner function's own
+/// callers do not fill that parameter.
+#[test]
+fn a_parameter_of_the_outer_function_is_no_proven_value_of_an_inner_call() {
+    if !sidecar_available() {
+        eprintln!("Skipping: node or the built sidecar is missing");
+        return;
+    }
+    let edges = edges_of(&scan_blob());
+    assert!(
+        edges_to(&edges, "quietText")
+            .iter()
+            .all(|(_, _, _, _, through)| through.is_some()),
+        "no proven caller of quietText: {edges:#?}"
+    );
+}
+
 /// A parameter every caller fills with the one function is proven to be
 /// it: the call through it stays a proven caller.
 #[test]
