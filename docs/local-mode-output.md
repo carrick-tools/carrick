@@ -292,9 +292,15 @@ one `rescan-drift` line in the debug log (on stderr when
 `CARRICK_RECHECK_DRIFT` is set). A mount edit that removes a router's routes,
 rather than moving them, reads the same as drift and is not listed. Neither is
 a call that a handler-less route table still documenting the old path keeps
-matched. A route renamed in its own file
-lists the callers it strands, wherever they are. The rows of the edited file
-itself are `items`, not here.
+matched. An operation the edited file served and no longer serves under the
+same name lists every call the index paired with it, wherever it is, unless
+the re-join still pairs that call with a route (a renamed path parameter).
+This covers a changed HTTP method or path, a renamed GraphQL field, socket
+event, pub/sub topic or RPC procedure, and a deleted file. The pairing is read
+from the route's row, so a call whose own row names no producer is listed too.
+Its `reason` names the old operation and, when the same line still holds a
+route, what it serves now. The rows of the edited file itself are `items`, not
+here.
 
 | field | type | meaning |
 |---|---|---|
@@ -735,18 +741,23 @@ A problem the index already held is counted as that, whatever else holds for
 it. `--json` always lists every problem, with its `source`,
 `already_indexed`, `unconfirmed` and `fails`.
 
-**Files the work did not touch.** A row in such a file, in a repo this run
-re-scanned, is reported in two cases. Both are marked `outside_the_change` and
-never add to `routes`, `calls` or `type_checked`, which are about the changed
-files.
+**Files the work did not touch.** A row in such a file is reported in three
+cases. All three are marked `outside_the_change` and never add to `routes`,
+`calls` or `type_checked`, which are about the changed files.
 
-- A call the index matched, whose old producer sits in a file changed since
-  the index or is still read at the same line under another path (a mount on
-  its chain moved it), that now reaches no route. It is listed when it
+- A call in any repo that the index paired with an operation a changed file
+  served, when that file no longer serves the operation under the same name
+  and the re-join pairs the call with no route. This is the list of consumers
+  `get_operation` gives for the old operation: a changed HTTP method or path, a
+  renamed GraphQL field, socket event, pub/sub topic or RPC procedure, or a
+  deleted file. It fails when both rows are facts.
+- A call that the index matched, whose old producer sits in a file changed
+  since the index or is still read at the same line under another path (a
+  mount on its chain moved it), that now reaches no route. It is listed when it
   fails, and with `--all` otherwise. A mount edit that removes the routes,
   rather than moving them, reads as re-scan drift and is not listed.
-- A pair whose rebuilt verdict is a mismatch (`type_mismatch` or
-  `method_mismatch`) and that the index did not already hold as a mismatch at
+- A pair in a repo this run re-scanned whose rebuilt verdict is a mismatch
+  (`type_mismatch` or `method_mismatch`) and that the index did not already hold as a mismatch at
   the same line. If the index held it resolved and compatible, the work moved
   it: it fails like a problem in a changed file, on a fact. If the index held
   no such row, or an unresolved one, it may have resolved for a reason
