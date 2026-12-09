@@ -63,7 +63,7 @@ export function findImplementations(options: ImplementationsOptions): Implementa
     const service = loader.getProjectFor(key).getLanguageService().compilerObject;
     const program = service.getProgram();
     if (!program) throw new Error('the language service built no program');
-    const finder = new ImplementationFinder(program, service, new PositionWalker(program, paths, loader));
+    const finder = new ImplementationFinder(program, new PositionWalker(program, paths, loader));
     for (const index of indexes) {
       answers[index] = finder.answer(queries[index]);
       options.onAnswer?.();
@@ -84,7 +84,6 @@ class ImplementationFinder {
 
   constructor(
     private readonly program: ts.Program,
-    private readonly service: ts.LanguageService,
     private readonly walker: PositionWalker
   ) {
     this.checker = program.getTypeChecker();
@@ -134,10 +133,7 @@ class ImplementationFinder {
     const name = ts.getNameOfDeclaration(declaration) ?? declaration;
     const declaringFile = name.getSourceFile();
     const found = new Map<string, { file: ts.SourceFile; start: number }>();
-    for (const location of this.service.getImplementationAtPosition(
-      declaringFile.fileName,
-      name.getStart(declaringFile)
-    ) ?? []) {
+    for (const location of implementationLocations(this.program, declaringFile, name.getStart(declaringFile))) {
       const file = this.program.getSourceFile(location.fileName);
       if (!file) continue;
       const start = location.textSpan.start;
@@ -164,6 +160,119 @@ class ImplementationFinder {
     implementations.sort((a, b) => compareNames(a.file, b.file) || a.start - b.start);
     return { implementations: implementations.map(({ named }) => named), too_many: false };
   }
+}
+
+/**
+ * What `LanguageService.getImplementationAtPosition` names at `position`, as
+ * file and span start, without the display text it builds for each entry
+ * (TypeScript's own `toImplementationLocation`: a symbol lookup and a type
+ * print per entry, which this action never reads). The entries and the walk
+ * over them are TypeScript's `getImplementationsAtPosition`, step for step;
+ * the internals it calls are those of the pinned TypeScript, and
+ * implementations.test.ts holds the answers equal to the language service's.
+ */
+export function implementationLocations(
+  program: ts.Program,
+  sourceFile: ts.SourceFile,
+  position: number
+): Array<{ fileName: string; textSpan: { start: number } }> {
+  const internal = ts as unknown as TypeScriptInternals;
+  const references = internal.FindAllReferences;
+  const sourceFiles = program.getSourceFiles();
+  const node = internal.getTouchingPropertyName(sourceFile, position);
+  const entriesAt = (at: ts.Node, atPosition: number): ImplementationEntry[] | undefined => {
+    if (at.kind === ts.SyntaxKind.SourceFile) return undefined;
+    const parent = at.parent;
+    if (parent.kind === ts.SyntaxKind.ShorthandPropertyAssignment) {
+      const result: ImplementationEntry[] = [];
+      references.Core.getReferenceEntriesForShorthandPropertyAssignment(at, program.getTypeChecker(), (found) =>
+        result.push(nodeEntry(found))
+      );
+      return result;
+    }
+    if (at.kind === ts.SyntaxKind.SuperKeyword || internal.isSuperProperty(parent)) {
+      const symbol = program.getTypeChecker().getSymbolAtLocation(at);
+      return symbol?.valueDeclaration && [nodeEntry(symbol.valueDeclaration)];
+    }
+    return references.getReferenceEntriesForNode(atPosition, at, program, sourceFiles, NEVER_CANCELLED, {
+      implementations: true,
+      use: REFERENCES_USE,
+    });
+  };
+
+  const entries = entriesAt(node, position);
+  let reached: ImplementationEntry[] | undefined;
+  if (
+    node.parent.kind === ts.SyntaxKind.PropertyAccessExpression ||
+    node.parent.kind === ts.SyntaxKind.BindingElement ||
+    node.parent.kind === ts.SyntaxKind.ElementAccessExpression ||
+    node.kind === ts.SyntaxKind.SuperKeyword
+  ) {
+    reached = entries && [...entries];
+  } else if (entries) {
+    const queue = internal.createQueue(entries);
+    const seen = new Set<number>();
+    while (!queue.isEmpty()) {
+      const entry = queue.dequeue();
+      if (!internal.addToSeen(seen, internal.getNodeId(entry.node as ts.Node))) continue;
+      (reached ??= []).push(entry);
+      const more = entriesAt(entry.node as ts.Node, (entry.node as ts.Node).pos);
+      if (more) queue.enqueue(...more);
+    }
+  }
+  return (reached ?? []).map((entry) => {
+    if (entry.kind === SPAN_ENTRY) return { fileName: entry.fileName as string, textSpan: entry.textSpan as { start: number } };
+    const at = entry.node as ts.Node;
+    const file = at.getSourceFile();
+    // TypeScript's `getTextSpan`: a string literal's span is inside its quotes.
+    const start = at.getStart(file);
+    return { fileName: file.fileName, textSpan: { start: ts.isStringLiteralLike(at) && at.getEnd() - start > 2 ? start + 1 : start } };
+  });
+}
+
+/** TypeScript's `nodeEntry`: a declaration is named by its name. */
+function nodeEntry(node: ts.Node): ImplementationEntry {
+  return { kind: NODE_ENTRY, node: (node as ts.Node & { name?: ts.Node }).name ?? node };
+}
+
+/** `FindAllReferences.EntryKind.Span` and `.Node` in the pinned TypeScript. */
+const SPAN_ENTRY = 0;
+const NODE_ENTRY = 1;
+/** `FindAllReferences.FindReferencesUse.References`. */
+const REFERENCES_USE = 1;
+const NEVER_CANCELLED: ts.CancellationToken = { isCancellationRequested: () => false, throwIfCancellationRequested: () => {} };
+
+interface ImplementationEntry {
+  kind: number;
+  node?: ts.Node;
+  fileName?: string;
+  textSpan?: { start: number };
+}
+
+/** The parts of the pinned TypeScript's unexported surface this file reads. */
+interface TypeScriptInternals {
+  getTouchingPropertyName(sourceFile: ts.SourceFile, position: number): ts.Node;
+  getNodeId(node: ts.Node): number;
+  addToSeen(seen: Set<number>, key: number): boolean;
+  isSuperProperty(node: ts.Node): boolean;
+  createQueue<T>(items: T[]): { isEmpty(): boolean; dequeue(): T; enqueue(...items: T[]): void };
+  FindAllReferences: {
+    getReferenceEntriesForNode(
+      position: number,
+      node: ts.Node,
+      program: ts.Program,
+      sourceFiles: readonly ts.SourceFile[],
+      cancellationToken: ts.CancellationToken,
+      options: { implementations: boolean; use: number }
+    ): ImplementationEntry[] | undefined;
+    Core: {
+      getReferenceEntriesForShorthandPropertyAssignment(
+        node: ts.Node,
+        checker: ts.TypeChecker,
+        add: (node: ts.Node) => void
+      ): void;
+    };
+  };
 }
 
 /**
