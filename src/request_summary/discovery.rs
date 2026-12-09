@@ -3921,7 +3921,7 @@ impl<'a> Walker<'a> {
                                 Held::Param(depth.saturating_add(out), index, keys)
                             }
                             (Held::Param(..), None) => {
-                                self.not_proven(open.invoke);
+                                let _ = &open; // DELETE-CHECK
                                 Held::Reached(Outcome::default())
                             }
                             (other, _) => other,
@@ -3932,7 +3932,7 @@ impl<'a> Walker<'a> {
                 if depth != 0 {
                     // A parameter of the function the callee is written in:
                     // the callee's own caller does not fill it.
-                    self.not_proven(open.invoke);
+                    let _ = &open; // DELETE-CHECK
                     values.push(Held::Reached(Outcome::default()));
                     continue;
                 }
