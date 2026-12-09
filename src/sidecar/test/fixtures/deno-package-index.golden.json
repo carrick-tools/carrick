@@ -1,0 +1,171 @@
+{
+  "owner <root>/main.tsx": {},
+  "owner <@types/react@19.0.10>": {
+    "packageOf": "@types/react",
+    "directory": "<@types/react@19.0.10>",
+    "name": "@types/react"
+  },
+  "owner <@types/react@19.0.10>/package.json": {
+    "packageOf": "@types/react",
+    "directory": "<@types/react@19.0.10>",
+    "name": "@types/react"
+  },
+  "owner <@types/react@19.0.10>/nested/x.d.ts": {
+    "packageOf": "@types/react",
+    "directory": "<@types/react@19.0.10>",
+    "name": "@types/react"
+  },
+  "owner <@types/react@19.0.10>-sibling/x.d.ts": {},
+  "owner <@types/react@19.2.7>": {
+    "packageOf": "@types/react",
+    "directory": "<@types/react@19.2.7>",
+    "name": "@types/react"
+  },
+  "owner <@types/react@19.2.7>/package.json": {
+    "packageOf": "@types/react",
+    "directory": "<@types/react@19.2.7>",
+    "name": "@types/react"
+  },
+  "owner <@types/react@19.2.7>/nested/x.d.ts": {
+    "packageOf": "@types/react",
+    "directory": "<@types/react@19.2.7>",
+    "name": "@types/react"
+  },
+  "owner <@types/react@19.2.7>-sibling/x.d.ts": {},
+  "owner <csstype@3.2.4>": {
+    "packageOf": "csstype",
+    "directory": "<csstype@3.2.4>",
+    "name": "csstype"
+  },
+  "owner <csstype@3.2.4>/package.json": {
+    "packageOf": "csstype",
+    "directory": "<csstype@3.2.4>",
+    "name": "csstype"
+  },
+  "owner <csstype@3.2.4>/nested/x.d.ts": {
+    "packageOf": "csstype",
+    "directory": "<csstype@3.2.4>",
+    "name": "csstype"
+  },
+  "owner <csstype@3.2.4>-sibling/x.d.ts": {},
+  "owner <hono@4.12.12>": {
+    "packageOf": "hono",
+    "directory": "<hono@4.12.12>",
+    "name": "hono"
+  },
+  "owner <hono@4.12.12>/package.json": {
+    "packageOf": "hono",
+    "directory": "<hono@4.12.12>",
+    "name": "hono"
+  },
+  "owner <hono@4.12.12>/nested/x.d.ts": {
+    "packageOf": "hono",
+    "directory": "<hono@4.12.12>",
+    "name": "hono"
+  },
+  "owner <hono@4.12.12>-sibling/x.d.ts": {},
+  "owner <react@19.2.3>": {
+    "packageOf": "react",
+    "directory": "<react@19.2.3>",
+    "name": "react"
+  },
+  "owner <react@19.2.3>/package.json": {
+    "packageOf": "react",
+    "directory": "<react@19.2.3>",
+    "name": "react"
+  },
+  "owner <react@19.2.3>/nested/x.d.ts": {
+    "packageOf": "react",
+    "directory": "<react@19.2.3>",
+    "name": "react"
+  },
+  "owner <react@19.2.3>-sibling/x.d.ts": {},
+  "owner <zod@4.0.17>": {
+    "packageOf": "zod",
+    "directory": "<zod@4.0.17>",
+    "name": "zod"
+  },
+  "owner <zod@4.0.17>/package.json": {
+    "packageOf": "zod",
+    "directory": "<zod@4.0.17>",
+    "name": "zod"
+  },
+  "owner <zod@4.0.17>/nested/x.d.ts": {
+    "packageOf": "zod",
+    "directory": "<zod@4.0.17>",
+    "name": "zod"
+  },
+  "owner <zod@4.0.17>-sibling/x.d.ts": {},
+  "resolve react from <root>/main.tsx": {
+    "file": "<@types/react@19.2.7>/index.d.ts",
+    "external": true
+  },
+  "resolve react/jsx-runtime from <root>/main.tsx": {
+    "file": "<@types/react@19.2.7>/jsx-runtime.d.ts",
+    "external": true
+  },
+  "resolve csstype from <root>/main.tsx": {
+    "file": "<csstype@3.2.4>/index.d.ts",
+    "external": true
+  },
+  "resolve zod from <root>/main.tsx": {
+    "file": "<zod@4.0.17>/index.d.cts",
+    "external": true
+  },
+  "resolve zod/v4 from <root>/main.tsx": {
+    "file": "<zod@4.0.17>/v4/index.d.cts",
+    "external": true
+  },
+  "resolve hono from <root>/main.tsx": {
+    "file": "<hono@4.12.12>/dist/types/index.d.ts",
+    "external": true
+  },
+  "resolve @types/react from <@types/react@19.0.10>/index.d.ts": {
+    "file": "<@types/react@19.0.10>/index.d.ts",
+    "external": true
+  },
+  "resolve @types/react/jsx-runtime from <@types/react@19.0.10>/index.d.ts": {
+    "file": "<@types/react@19.0.10>/jsx-runtime.d.ts",
+    "external": true
+  },
+  "resolve csstype from <@types/react@19.0.10>/index.d.ts": {
+    "file": "<csstype@3.2.4>/index.d.ts",
+    "external": true
+  },
+  "resolve @types/react from <@types/react@19.2.7>/index.d.ts": {
+    "file": "<@types/react@19.2.7>/index.d.ts",
+    "external": true
+  },
+  "resolve @types/react/jsx-runtime from <@types/react@19.2.7>/index.d.ts": {
+    "file": "<@types/react@19.2.7>/jsx-runtime.d.ts",
+    "external": true
+  },
+  "resolve csstype from <@types/react@19.2.7>/index.d.ts": {
+    "file": "<csstype@3.2.4>/index.d.ts",
+    "external": true
+  },
+  "resolve csstype from <csstype@3.2.4>/index.d.ts": {
+    "file": "<csstype@3.2.4>/index.d.ts",
+    "external": true
+  },
+  "resolve hono from <hono@4.12.12>/index.d.ts": {
+    "file": "<hono@4.12.12>/dist/types/index.d.ts",
+    "external": true
+  },
+  "resolve react from <react@19.2.3>/index.d.ts": {
+    "file": "<react@19.2.3>/index.js",
+    "external": true
+  },
+  "resolve react/jsx-runtime from <react@19.2.3>/index.d.ts": {
+    "file": "<react@19.2.3>/jsx-runtime.js",
+    "external": true
+  },
+  "resolve zod from <zod@4.0.17>/index.d.ts": {
+    "file": "<zod@4.0.17>/index.d.cts",
+    "external": true
+  },
+  "resolve zod/v4 from <zod@4.0.17>/index.d.ts": {
+    "file": "<zod@4.0.17>/v4/index.d.cts",
+    "external": true
+  }
+}
