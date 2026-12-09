@@ -1647,8 +1647,10 @@ pub(super) fn judge(
 /// a changed method reaches the join as a wrong verb, never as an unmatched
 /// call, so the call-side rule in [`judge`] sees neither. The rule reads
 /// operation keys only, so a changed HTTP method or path, a renamed GraphQL
-/// field, socket event or pub/sub topic, a renamed RPC procedure and a deleted
-/// producer file all count. A consumer in a changed file is left to the rules
+/// field, socket event or pub/sub topic and a deleted producer file all count.
+/// A renamed RPC procedure counts only when the rename changes the row's key:
+/// the index row carries no procedure, so a procedure renamed under the same
+/// path is not seen here. A consumer in a changed file is left to the rules
 /// that judge that file's own rows, a call the re-join still pairs (a renamed
 /// path parameter) is not stranded, and a consumer outside this workspace
 /// (`remote`, or a service no repo holds) has no line to name. A call another
