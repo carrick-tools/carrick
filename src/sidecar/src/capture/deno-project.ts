@@ -225,6 +225,13 @@ export class DenoProject {
    * resolved (`npmReadRoots`); empty otherwise. */
   readonly readRoots: string[];
   private bound: ReadBound | undefined;
+  /** Positive answers of the recorded-edge and npm branches, kept for the
+   * project's life (resolver-cache): every program rebuild asks again for each
+   * import of each file, and the answers depend only on the key. Misses are
+   * not kept, so a file added later still resolves, and the read bound is
+   * applied after the lookup, so it is never cached. */
+  private readonly answers = new Map<string, ts.ResolvedModule>();
+  private readonly optionKeys = new WeakMap<ts.CompilerOptions, string>();
 
   constructor(readonly config: DenoConfig, readonly repoRoot: string) {
     // Named from where the service sits in its workspace, never from the
@@ -396,16 +403,39 @@ export class DenoProject {
   }
 
   private resolveUnbounded(spec: string, from: string, options: ts.CompilerOptions, host: ts.ModuleResolutionHost): ts.ResolvedModule | undefined {
+    const key = `${this.optionsKey(options)}\0${from}\0${spec}`;
+    const kept = this.answers.get(key);
+    if (kept) return kept;
     const edge = this.edges.get(path.resolve(from))?.get(spec);
     if (edge) {
       const target = this.targetPath(edge, from);
       if (!target || !fs.existsSync(target)) return undefined;
       if (!/\.(?:[cm]?tsx?|jsx?|json)$/i.test(target)) return undefined;
-      return { resolvedFileName: target, isExternalLibraryImport: this.isNpmFile(target) };
+      const answer = { resolvedFileName: target, isExternalLibraryImport: this.isNpmFile(target) };
+      this.answers.set(key, answer);
+      return answer;
     }
     // Generated capture imports and the internals of installed npm packages
     // use TypeScript resolution. Recorded failed Deno edges never fall back.
-    return this.resolveNpm(spec, from, options) ?? ts.resolveModuleName(spec, from, options, host).resolvedModule;
+    const npm = this.resolveNpm(spec, from, options);
+    if (npm) {
+      this.answers.set(key, npm);
+      return npm;
+    }
+    return ts.resolveModuleName(spec, from, options, host).resolvedModule;
+  }
+
+  /** Each rebuild passes a new options object, so the key is the options'
+   * resolution-relevant values (TypeScript's own key for its resolution
+   * caches), read once per object. Both names are exported but untyped. */
+  private optionsKey(options: ts.CompilerOptions): string {
+    let key = this.optionKeys.get(options);
+    if (key === undefined) {
+      const api = ts as unknown as { getKeyForCompilerOptions(o: ts.CompilerOptions, d: readonly unknown[]): string; moduleResolutionOptionDeclarations: readonly unknown[] };
+      key = api.getKeyForCompilerOptions(options, api.moduleResolutionOptionDeclarations);
+      this.optionKeys.set(options, key);
+    }
+    return key;
   }
 
   private npmOwner(file: string): NpmPackage | undefined {
