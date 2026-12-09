@@ -4182,21 +4182,17 @@ fn retype_consumer_calls(
         }
     }
     let ceiling = RetypeCeiling::starting_now(RETYPE_SCAN_CEILING);
-    for (service, items) in by_service {
-        let answers = retype_service(
-            sidecar,
-            service,
-            &local_consumers[service],
-            &items,
-            &ceiling,
-            |base| {
-                crate::services::sidecar_pool::pool_size(
-                    crate::services::sidecar_pool::resident_mb(base)
-                        .unwrap_or(RETYPE_PROCESS_FLOOR_MB)
-                        .max(RETYPE_PROCESS_FLOOR_MB),
-                )
-            },
-        );
+    let memory = RetypeMemory::machine();
+    let answered = retype_services(
+        sidecar,
+        &by_service,
+        local_consumers,
+        &ceiling,
+        &memory,
+        &|_, _| {},
+    );
+    // Applied in the services' order, whichever finished first.
+    for answers in &answered {
         for outcome in outcomes.iter_mut() {
             if let Some(answer) = answers.get(&outcome.pair_key) {
                 apply_retype(outcome, answer, form_of(&outcome.pair_key));
@@ -4204,6 +4200,143 @@ fn retype_consumer_calls(
         }
     }
     procedure_pairs
+}
+
+/// The memory the retype's processes have been promised, for every service
+/// retyping at once. Each service sizes its pool from the memory free now
+/// less what the others have claimed and not yet built, so two services
+/// reading the same free memory together cannot both spend it.
+struct RetypeMemory {
+    claimed_mb: std::sync::Mutex<u64>,
+    /// The free memory now, in MB.
+    available: Box<dyn Fn() -> Option<u64> + Sync>,
+    cores: usize,
+}
+
+impl RetypeMemory {
+    fn machine() -> Self {
+        Self {
+            claimed_mb: std::sync::Mutex::new(0),
+            available: Box::new(crate::services::machine::available_memory_mb),
+            cores: crate::services::machine::cores(),
+        }
+    }
+
+    /// Sets aside `mb`, as a process about to start.
+    fn claim(&self, mb: u64) {
+        *self.claimed_mb.lock().unwrap() += mb;
+    }
+
+    fn release(&self, mb: u64) {
+        let mut claimed = self.claimed_mb.lock().unwrap();
+        *claimed = claimed.saturating_sub(mb);
+    }
+
+    /// The pool a service may run, its processes taking about `per_mb`
+    /// each; the memory its extra processes need is claimed until
+    /// [`Self::release`]d. Returns the pool and what it claimed.
+    fn claim_pool(&self, per_mb: u64) -> (crate::services::sidecar_pool::PoolSize, u64) {
+        let mut claimed = self.claimed_mb.lock().unwrap();
+        let left = (self.available)().map(|free| free.saturating_sub(*claimed));
+        let size = crate::services::sidecar_pool::pool_size_in(left, per_mb, self.cores);
+        let extra = size.processes.saturating_sub(1) as u64 * per_mb;
+        *claimed += extra;
+        (size, extra)
+    }
+
+    /// How many services may retype at once, each on a process of its own.
+    fn services_at_once(&self) -> usize {
+        let claimed = *self.claimed_mb.lock().unwrap();
+        crate::services::sidecar_pool::services_at_once(
+            (self.available)().map(|free| free.saturating_sub(claimed)),
+            RETYPE_PROCESS_FLOOR_MB,
+            self.cores,
+        )
+    }
+}
+
+/// [`retype_service`] for every service, several at once, each on a process
+/// of its own: the scan's `sidecar` takes the first, and a worker that takes
+/// another starts one more, up to what the memory holds
+/// ([`RetypeMemory::services_at_once`]). The answers come back in the
+/// services' order, so the caller applies them as a serial run would. The
+/// scan's one `ceiling` is shared. `observe` is told when each service starts
+/// (`true`) and ends (`false`).
+fn retype_services(
+    sidecar: &TypeSidecar,
+    by_service: &BTreeMap<&str, Vec<RetypeItem>>,
+    local_consumers: &LocalConsumers,
+    ceiling: &RetypeCeiling,
+    memory: &RetypeMemory,
+    observe: &(dyn Fn(&str, bool) + Sync),
+) -> Vec<HashMap<String, RetypeOutcome>> {
+    use crate::services::sidecar_pool::resident_mb;
+    let services: Vec<(&str, &Vec<RetypeItem>)> = by_service
+        .iter()
+        .map(|(name, items)| (*name, items))
+        .collect();
+    let workers = memory.services_at_once().min(services.len()).max(1);
+    if workers > 1 {
+        info!(
+            "Retyping {} consumer service(s), {workers} at a time",
+            services.len()
+        );
+    }
+    let queue: std::sync::Mutex<std::collections::VecDeque<usize>> =
+        std::sync::Mutex::new((0..services.len()).collect());
+    let answers: std::sync::Mutex<Vec<HashMap<String, RetypeOutcome>>> =
+        std::sync::Mutex::new(vec![HashMap::new(); services.len()]);
+    let work = |own_process: bool| {
+        let mut spawned: Option<TypeSidecar> = None;
+        // The memory set aside for this worker's own process until it has
+        // built its program, which the free memory then counts.
+        let base_claim = std::cell::Cell::new(0_u64);
+        loop {
+            let Some(index) = queue.lock().unwrap().pop_front() else {
+                return;
+            };
+            let (service, items) = services[index];
+            let consumer = &local_consumers[service];
+            if !own_process && spawned.is_none() {
+                memory.claim(RETYPE_PROCESS_FLOOR_MB);
+                base_claim.set(RETYPE_PROCESS_FLOOR_MB);
+                match sidecar.spawn_scoped_like(&consumer.root, consumer.tsconfig.as_deref()) {
+                    Ok(process) => spawned = Some(process),
+                    Err(e) => {
+                        // The service goes back to the others; this worker
+                        // ends, and the scan's own worker takes what is left.
+                        warn!("A process to retype {service}'s consumer calls did not start: {e}");
+                        memory.release(base_claim.take());
+                        queue.lock().unwrap().push_front(index);
+                        return;
+                    }
+                }
+            }
+            let process = spawned.as_ref().unwrap_or(sidecar);
+            let pool_claim = std::cell::Cell::new(0_u64);
+            observe(service, true);
+            let result = retype_service(process, service, consumer, items, ceiling, |base| {
+                memory.release(base_claim.take());
+                let per = resident_mb(base)
+                    .unwrap_or(RETYPE_PROCESS_FLOOR_MB)
+                    .max(RETYPE_PROCESS_FLOOR_MB);
+                let (size, claimed) = memory.claim_pool(per);
+                pool_claim.set(pool_claim.get() + claimed);
+                size
+            });
+            observe(service, false);
+            memory.release(pool_claim.take());
+            memory.release(base_claim.take());
+            answers.lock().unwrap()[index] = result;
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            scope.spawn(|| work(false));
+        }
+        work(true);
+    });
+    answers.into_inner().unwrap()
 }
 
 /// Retype one service's items, one request per file, until the scan's
@@ -5656,6 +5789,139 @@ mod tests {
             .iter()
             .map(|(id, answer)| (id.clone(), (answer.outcome, answer.reason.clone())))
             .collect()
+    }
+
+    /// Two consumer services retype at once, each on a process of its own
+    /// under the scan's one ceiling, and every answer is the one the
+    /// services' serial retype gives, in the services' order. The stand-in
+    /// spends at least 150 ms a request, so three requests keep a service
+    /// busy for about half a second: run one after the other, the second
+    /// would start after the first ended.
+    #[test]
+    fn two_services_retype_at_once_under_one_ceiling() {
+        use crate::services::sidecar_pool::test_support::{base_at, retype_item};
+        use std::sync::Mutex;
+        let dir = tempfile::tempdir().unwrap();
+        let root_of = |name: &str| {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            dir.path().join(name).canonicalize().unwrap()
+        };
+        let web = root_of("web");
+        let admin = root_of("admin");
+        let sidecar = base_at(&web);
+        let calls = |root: &std::path::Path, prefix: &str| -> Vec<RetypeItem> {
+            (0..3)
+                .map(|n| {
+                    retype_item(
+                        &root
+                            .join(format!("src/{prefix}{n}.ts"))
+                            .display()
+                            .to_string(),
+                        &format!("{prefix}-{n}0"),
+                    )
+                })
+                .collect()
+        };
+        let by_service: BTreeMap<&str, Vec<RetypeItem>> =
+            BTreeMap::from([("admin", calls(&admin, "a")), ("web", calls(&web, "w"))]);
+        let local_consumers: LocalConsumers = HashMap::from([
+            ("admin".to_string(), consumer_at(&admin)),
+            ("web".to_string(), consumer_at(&web)),
+        ]);
+        let ceiling = RetypeCeiling::starting_now(std::time::Duration::from_secs(600));
+        let memory = RetypeMemory {
+            claimed_mb: Mutex::new(0),
+            available: Box::new(|| Some(64_000)),
+            cores: 8,
+        };
+        let spans: Mutex<Vec<(String, bool, std::time::Instant)>> = Mutex::new(Vec::new());
+        let answered = retype_services(
+            &sidecar,
+            &by_service,
+            &local_consumers,
+            &ceiling,
+            &memory,
+            &|service, started| {
+                spans.lock().unwrap().push((
+                    service.to_string(),
+                    started,
+                    std::time::Instant::now(),
+                ));
+            },
+        );
+
+        let spans = spans.into_inner().unwrap();
+        let at = |service: &str, started: bool| {
+            spans
+                .iter()
+                .find(|(name, start, _)| name == service && *start == started)
+                .map(|(_, _, instant)| *instant)
+                .unwrap()
+        };
+        assert!(
+            at("admin", true) < at("web", false) && at("web", true) < at("admin", false),
+            "the two services' retypes overlapped in time"
+        );
+
+        // The serial run's answers, one service at a time on the one process.
+        let serial = |service: &str, root: &std::path::Path| {
+            read_answers(&retype_service(
+                &sidecar,
+                service,
+                &consumer_at(root),
+                &by_service[service],
+                &ceiling,
+                processes(1),
+            ))
+            .into_iter()
+            .map(|(id, (verdict, _))| (id, verdict))
+            .collect::<BTreeMap<_, _>>()
+        };
+        let verdicts = |answers: &HashMap<String, RetypeOutcome>| {
+            read_answers(answers)
+                .into_iter()
+                .map(|(id, (verdict, _))| (id, verdict))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(answered.len(), 2);
+        assert_eq!(
+            verdicts(&answered[0]),
+            serial("admin", &admin),
+            "admin, first"
+        );
+        assert_eq!(verdicts(&answered[1]), serial("web", &web), "web, second");
+        assert_eq!(answered[0].len(), 3);
+        assert_eq!(
+            *memory.claimed_mb.lock().unwrap(),
+            0,
+            "every claim on the memory is given back"
+        );
+    }
+
+    /// Services sizing their pools together share the free memory: what one
+    /// has claimed is not free to the next, so together they never take more
+    /// extra processes than the memory holds. 4,096 MB free, 2,048 MB kept
+    /// back and 1,024 MB a process holds two more processes in all.
+    #[test]
+    fn services_retyping_together_cannot_both_spend_the_same_free_memory() {
+        let memory = RetypeMemory {
+            claimed_mb: std::sync::Mutex::new(0),
+            available: Box::new(|| Some(4096)),
+            cores: 8,
+        };
+        let (first, claimed_first) = memory.claim_pool(1024);
+        let (second, claimed_second) = memory.claim_pool(1024);
+        let extra = (first.processes - 1) + (second.processes - 1);
+        assert!(extra <= 2, "{first:?} then {second:?}");
+        assert_eq!(first.processes, 3, "the first sees all the free memory");
+        assert_eq!(second.processes, 1, "the second sees none of it");
+        memory.release(claimed_first);
+        memory.release(claimed_second);
+        assert_eq!(
+            memory.claim_pool(1024).0.processes,
+            3,
+            "released memory is free again"
+        );
     }
 
     /// carrick#1945, carrick#1996: a service's retype goes one file a
