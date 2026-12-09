@@ -597,7 +597,7 @@ export class ProjectLoader {
     const project = this.buildDefault();
     // ts-morph builds the compiler program and its checker on first use;
     // build both now, or the costly part stays on the first request's path.
-    project.getTypeChecker();
+    project.getProgram().compilerObject.getTypeChecker();
     this.prebuilt = project;
   }
 
