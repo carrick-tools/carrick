@@ -28,8 +28,8 @@ export function applyBoth(text: string): string {
   return applyOr(text, (t) => t.toUpperCase()) + applyOr(text);
 }
 
-// The value is a parameter of the function the call is written in, not of
-// the inner function the call sits in: its own caller does not fill it.
+// The value is a parameter of the outer function, called from an inner one;
+// the outer function's one caller fills it with one function.
 export function quietText(text: string): string {
   return text.toLowerCase();
 }

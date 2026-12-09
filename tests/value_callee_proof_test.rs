@@ -215,21 +215,20 @@ fn a_local_whose_other_value_is_no_repository_function_is_a_possible_caller() {
     );
 }
 
-/// A call through a parameter of the function it is written in, made from
-/// an inner function, is never a proven caller: the inner function's own
-/// callers do not fill that parameter.
+/// A call an inner function makes through a parameter of the outer
+/// function is proven when every caller of the outer function fills that
+/// parameter with the one function: the edge stays proven, written to the
+/// outer function.
 #[test]
-fn a_parameter_of_the_outer_function_is_no_proven_value_of_an_inner_call() {
+fn an_outer_parameter_every_caller_fills_with_one_function_is_a_proven_caller() {
     if !sidecar_available() {
         eprintln!("Skipping: node or the built sidecar is missing");
         return;
     }
     let edges = edges_of(&scan_blob());
-    assert!(
-        edges_to(&edges, "quietText")
-            .iter()
-            .all(|(_, _, _, _, through)| through.is_some()),
-        "no proven caller of quietText: {edges:#?}"
+    assert_eq!(
+        edges_to(&edges, "quietText"),
+        vec![proven("makeFormatter", "quietText", "src/other.ts", 38)]
     );
 }
 
