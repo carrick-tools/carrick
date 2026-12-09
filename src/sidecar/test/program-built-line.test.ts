@@ -64,4 +64,34 @@ describe('program built line', () => {
     assert.ok(Number(lines[0][2]) >= 2, 'the compiler program holds both files of the tsconfig and the library files');
     assert.ok(Number(lines[0][1]) >= Number(lines[0][3]) + Number(lines[0][4]) + Number(lines[0][5]) - 3, lines[0][0]);
   });
+
+  it('build answers after its line, answers as a process that built nothing, and the next request builds nothing again', async () => {
+    const root = writeTree();
+    const client = new SidecarClient();
+    clients.push(client);
+    await client.start();
+    const init = await client.send<{ status: string }>({ action: 'init', request_id: 'init', repo_root: root }, 60_000);
+    assert.strictEqual(init.status, 'ready');
+
+    const build = await client.send<{ status: string; errors?: string[] }>({ action: 'build', request_id: 'build' }, 60_000);
+    assert.strictEqual(build.status, 'success', JSON.stringify(build.errors));
+    assert.strictEqual([...client.stderr().matchAll(LINE)].length, 1, `the build's line came before its answer:\n${client.stderr()}`);
+
+    // Held aside: the process lists what one that built nothing lists.
+    const listed = await client.send<{ status: string; files?: string[] }>({ action: 'list_program_files', request_id: 'list' }, 60_000);
+    assert.deepStrictEqual(listed.files, []);
+
+    const answer = await client.send<{ status: string; errors?: string[] }>(
+      {
+        action: 'infer',
+        request_id: 'infer',
+        requests: [{ file_path: path.join(root, 'src', 'a.ts'), line_number: 1, infer_kind: 'signature_return', alias: 'total' }],
+      },
+      60_000
+    );
+    assert.strictEqual(answer.status, 'success', JSON.stringify(answer.errors));
+    assert.strictEqual([...client.stderr().matchAll(LINE)].length, 1, `the request took the built program:\n${client.stderr()}`);
+    const after = await client.send<{ status: string; files?: string[] }>({ action: 'list_program_files', request_id: 'list-2' }, 60_000);
+    assert.strictEqual(after.files?.length, 2, 'taken by the request, it is the process program');
+  });
 });

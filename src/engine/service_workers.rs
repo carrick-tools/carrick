@@ -475,6 +475,20 @@ pub(super) trait WalkedPass {
     /// reads has ended. Heard once per position, before it is admitted, and
     /// only heard: admission is decided as it was (carrick#3131).
     fn gate_opened(&mut self, _position: usize) {}
+    /// Whether the analysis at `position` may start ahead, at its service's
+    /// walk's admission, when the budget holds both. None does by default.
+    fn starts_ahead(&self, _position: usize) -> bool {
+        false
+    }
+    /// The analysis at `position` was admitted beside its service's walk,
+    /// its reservation held from now: start what it can before the walk
+    /// ends (its process, and the program that process builds). Its
+    /// [`Self::start_analysis`] still waits for its gate.
+    fn started_ahead(&mut self, _position: usize) {}
+    /// What the analysis at `position` started ahead was let go before its
+    /// gate opened, its reservation given back: stop it. Its analysis
+    /// starts as one never started ahead.
+    fn let_go(&mut self, _position: usize) {}
     /// Start the pass's analysis at `position`, whose gate opened on the
     /// walks of `reads` (its own among them).
     fn start_analysis(
@@ -529,9 +543,19 @@ enum Ended<W, R> {
 ///   service's own rows. A carried service is reached through
 ///   [`WalkedPass::reached`] the first time any rows name it: walked once
 ///   for the pass, or filled. Ready analyses are admitted in their order
-///   given; one that does not fit holds the ones behind it. An analysis
-///   reserves nothing before it is ready, so none holds memory while it
-///   waits for a walk.
+///   given; one that does not fit holds the ones behind it.
+/// - An analysis reserves nothing before it is ready, except one started
+///   ahead: when its service's walk is admitted and the budget holds the
+///   analysis's reservation beside it, a pass that asks
+///   ([`WalkedPass::starts_ahead`]) takes both, and the analysis starts
+///   what it can while the walk runs ([`WalkedPass::started_ahead`]). It
+///   still waits for its gate, and starts at once when it opens, its
+///   reservation already held. A held reservation never makes the run's
+///   budget run over: when nothing is running and a walk or a ready
+///   analysis does not fit beside the held ones, every one held is let go
+///   ([`WalkedPass::let_go`]) and its reservation given back first, so
+///   whatever is admitted alone is alone. A walk that died of memory lets
+///   go of its own analysis held ahead.
 /// - A walk that died of memory ([`WalkEnd::Again`]) is queued again at the
 ///   tail, and admitted only once nothing else is in flight.
 ///
@@ -565,6 +589,17 @@ pub(super) async fn walks_and_analyses<P: WalkedPass>(
     let mut running = FuturesUnordered::new();
     // The analyses whose open gate the pass has been told of.
     let mut heard_open: BTreeSet<usize> = BTreeSet::new();
+    // The analyses started ahead, each holding its reservation, that have
+    // not started yet.
+    let mut ahead: BTreeSet<usize> = BTreeSet::new();
+    // Give back every reservation held ahead and tell the pass to stop what
+    // it started.
+    let let_go_all = |ahead: &mut BTreeSet<usize>, pass: &mut P| {
+        for position in std::mem::take(ahead) {
+            ledger.give_back(analyses[position].1);
+            pass.let_go(position);
+        }
+    };
     loop {
         for &position in &waiting {
             if !heard_open.contains(&position)
@@ -575,10 +610,25 @@ pub(super) async fn walks_and_analyses<P: WalkedPass>(
             }
         }
         loop {
-            if let Some(head) = queue.front().copied() {
-                let alone = running.is_empty();
-                let admitted =
+            // An analysis started ahead whose gate opened starts first: its
+            // reservation is held already.
+            let held_ready = waiting.iter().enumerate().find_map(|(at, &position)| {
+                if !ahead.contains(&position) {
+                    return None;
+                }
+                gate_open(analyses[position].0, &state, &reaches).map(|reads| (at, reads))
+            });
+            if let Some(head) = queue.front().copied().filter(|_| held_ready.is_none()) {
+                let mut alone = running.is_empty() && ahead.is_empty();
+                let mut admitted =
                     (!head.again || alone) && ledger.try_take(plan, head.reservation_mb, alone);
+                if !admitted && running.is_empty() && !ahead.is_empty() {
+                    // Nothing running will end and free budget: the walk
+                    // starts alone, without what was held ahead.
+                    let_go_all(&mut ahead, pass);
+                    alone = true;
+                    admitted = ledger.try_take(plan, head.reservation_mb, alone);
+                }
                 if admitted {
                     queue.pop_front();
                     let job = pass.start_walk(head.service, head.again);
@@ -590,13 +640,29 @@ pub(super) async fn walks_and_analyses<P: WalkedPass>(
                             walk: job.await,
                         }
                     }));
+                    // Its own analysis, ahead, when the budget holds both.
+                    let own = waiting
+                        .iter()
+                        .copied()
+                        .find(|position| analyses[*position].0 == head.service);
+                    if let Some(position) = own
+                        && !head.again
+                        && !ahead.contains(&position)
+                        && pass.starts_ahead(position)
+                        && ledger.try_take(plan, analyses[position].1, false)
+                    {
+                        ahead.insert(position);
+                        pass.started_ahead(position);
+                    }
                     continue;
                 }
             }
             // The walk at the head does not fit beside what is in flight: a
             // ready analysis that does may start meanwhile.
-            let ready = waiting.iter().enumerate().find_map(|(at, &position)| {
-                gate_open(analyses[position].0, &state, &reaches).map(|reads| (at, reads))
+            let ready = held_ready.or_else(|| {
+                waiting.iter().enumerate().find_map(|(at, &position)| {
+                    gate_open(analyses[position].0, &state, &reaches).map(|reads| (at, reads))
+                })
             });
             // Nothing in flight, nothing queued and nothing ready: a gate
             // names a walk the pass will never end. Never wait on it.
@@ -611,8 +677,17 @@ pub(super) async fn walks_and_analyses<P: WalkedPass>(
             };
             let position = waiting[at];
             let reservation_mb = analyses[position].1;
-            if !ledger.try_take(plan, reservation_mb, running.is_empty()) {
-                break;
+            if !ahead.remove(&position) {
+                let alone = running.is_empty() && ahead.is_empty();
+                if !ledger.try_take(plan, reservation_mb, alone) {
+                    if !running.is_empty() || ahead.is_empty() {
+                        break;
+                    }
+                    // Nothing running will end and free budget: the analysis
+                    // starts alone, without what was held ahead.
+                    let_go_all(&mut ahead, pass);
+                    ledger.try_take(plan, reservation_mb, true);
+                }
             }
             waiting.remove(at);
             let job = pass.start_analysis(position, &reads);
@@ -639,6 +714,17 @@ pub(super) async fn walks_and_analyses<P: WalkedPass>(
                 ledger.give_back(reservation_mb);
                 match pass.walk_ended(service, again, walk) {
                     WalkEnd::Again { reservation_mb } if !again => {
+                        // Walked again alone: its analysis held ahead goes.
+                        let own: Vec<usize> = ahead
+                            .iter()
+                            .copied()
+                            .filter(|position| analyses[*position].0 == service)
+                            .collect();
+                        for position in own {
+                            ahead.remove(&position);
+                            ledger.give_back(analyses[position].1);
+                            pass.let_go(position);
+                        }
                         queue.push_back(QueuedWalk {
                             service,
                             reservation_mb,
@@ -845,6 +931,13 @@ mod tests {
         reached_by: Vec<(usize, usize)>,
         /// Each analysis whose gate was heard open, and when.
         gates: Vec<(usize, Duration)>,
+        /// Whether analyses start ahead when the budget holds them.
+        starts_ahead: bool,
+        /// Analyses started ahead and not yet started or let go, and since
+        /// when. Each is a `Ran` named `ahead <position>` once it ends.
+        held: BTreeMap<usize, Duration>,
+        /// Analyses let go after they were started ahead.
+        let_go: Vec<usize>,
     }
 
     impl StandIn {
@@ -869,6 +962,18 @@ mod tests {
 
         fn ran(&self) -> Vec<Ran> {
             self.ran.lock().unwrap().clone()
+        }
+
+        /// End the hold of `position` started ahead, if it has one.
+        fn end_hold(&mut self, position: usize) {
+            if let Some(started) = self.held.remove(&position) {
+                self.ran.lock().unwrap().push(Ran {
+                    what: format!("ahead {position}"),
+                    started,
+                    ended: self.began.elapsed(),
+                    reservation_mb: self.analysis_mb[position],
+                });
+            }
         }
 
         fn one(&self, what: &str) -> Ran {
@@ -919,11 +1024,25 @@ mod tests {
             self.gates.push((position, self.began.elapsed()));
         }
 
+        fn starts_ahead(&self, _: usize) -> bool {
+            self.starts_ahead
+        }
+
+        fn started_ahead(&mut self, position: usize) {
+            self.held.insert(position, self.began.elapsed());
+        }
+
+        fn let_go(&mut self, position: usize) {
+            self.end_hold(position);
+            self.let_go.push(position);
+        }
+
         fn start_analysis(
             &mut self,
             position: usize,
             _: &BTreeSet<usize>,
         ) -> futures::future::BoxFuture<'static, usize> {
+            self.end_hold(position);
             let job = self.job(
                 format!("analysis {position}"),
                 self.analysis_secs[position],
@@ -949,6 +1068,9 @@ mod tests {
             ran: Default::default(),
             reached_by: Vec::new(),
             gates: Vec::new(),
+            starts_ahead: false,
+            held: BTreeMap::new(),
+            let_go: Vec::new(),
         }
     }
 
@@ -1121,9 +1243,118 @@ mod tests {
         take_schedules();
     }
 
+    /// When the analysis's process first started: ahead of it, or at its own
+    /// start.
+    fn first_start(ran: &[Ran], position: usize) -> Duration {
+        ran.iter()
+            .filter(|ran| {
+                ran.what == format!("ahead {position}")
+                    || ran.what == format!("analysis {position}")
+            })
+            .map(|ran| ran.started)
+            .min()
+            .expect("the analysis ran")
+    }
+
+    /// Every moment a job or a hold starts, what is in flight with it never
+    /// reserves more than `budget`, except one alone.
+    fn assert_within(budget: u64, ran: &[Ran]) {
+        for (reserved, in_flight, _) in reserved_at_each_start(ran) {
+            assert!(
+                in_flight == 1 || reserved <= budget,
+                "{reserved} MB reserved by {in_flight} in flight, over {budget}: {ran:#?}"
+            );
+        }
+    }
+
+    /// P6: a budget that holds a service's walk and its analysis together
+    /// starts the analysis ahead, at the walk's admission, and the analysis
+    /// itself still waits for the walk. A budget that holds one starts it
+    /// after the walk, as before.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(schedules)]
+    async fn an_analysis_starts_ahead_only_when_the_budget_holds_it_beside_its_walk() {
+        for (analysis_mb, ahead) in [(4_096, true), (4_097, false)] {
+            take_schedules();
+            let plan = plan_under(16_384, 1_700, 8, None);
+            let budget = plan.budget_mb.unwrap();
+            let mut pass = stand_in(1);
+            pass.starts_ahead = true;
+            pass.walk_secs = vec![5];
+            pass.walk_mb = vec![budget - 4_096];
+            pass.analysis_mb = vec![analysis_mb];
+            let walks = [(0, pass.walk_mb[0])];
+            let analyses = [(0, analysis_mb)];
+            let ledger = Ledger::new();
+            walks_and_analyses(&ledger, &plan, &walks, &analyses, &mut pass).await;
+            assert_eq!(ledger.in_flight(), 0, "every reservation is given back");
+            let ran = pass.ran();
+            let walked = pass.one("walk 0");
+            assert!(pass.one("analysis 0").started >= walked.ended, "{ran:#?}");
+            if ahead {
+                assert!(first_start(&ran, 0) < walked.ended, "{ran:#?}");
+            } else {
+                assert!(first_start(&ran, 0) >= walked.ended, "{ran:#?}");
+            }
+            assert_within(budget, &ran);
+            assert!(pass.let_go.is_empty(), "{ran:#?}");
+            take_schedules();
+        }
+    }
+
+    /// P6: an analysis held ahead whose rows reach a walk that does not fit
+    /// beside the hold is let go, so the reached walk runs within the
+    /// budget; the analysis then starts as one never started ahead. A walk
+    /// that died of memory lets go of its own hold, and is walked again
+    /// alone.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(schedules)]
+    async fn a_hold_ahead_is_let_go_before_the_budget_would_run_over() {
+        take_schedules();
+        let plan = plan_under(16_384, 1_700, 8, None);
+        let budget = plan.budget_mb.unwrap();
+        let mut pass = stand_in(3);
+        pass.starts_ahead = true;
+        pass.walk_secs = vec![2, 3, 1];
+        pass.walk_mb = vec![2_048, 2_048, budget - 2_048];
+        pass.analysis_mb = vec![4_096, 4_096, 1_024];
+        pass.reaches[0] = BTreeSet::from([2]);
+        pass.dies_once = BTreeSet::from([1]);
+        pass.again_mb = budget;
+        let walks = [(0, 2_048), (1, 2_048)];
+        let analyses = [(0, 4_096), (1, 4_096)];
+        let ledger = Ledger::new();
+        walks_and_analyses(&ledger, &plan, &walks, &analyses, &mut pass).await;
+        assert_eq!(ledger.in_flight(), 0, "every reservation is given back");
+        let ran = pass.ran();
+        assert_within(budget, &ran);
+        assert!(
+            pass.let_go.contains(&0) && pass.let_go.contains(&1),
+            "{:?}: {ran:#?}",
+            pass.let_go
+        );
+        // Each was held ahead, and its walk was the reason it was let go.
+        assert!(first_start(&ran, 0) < pass.one("walk 0").ended, "{ran:#?}");
+        assert!(first_start(&ran, 1) < pass.one("walk 1").ended, "{ran:#?}");
+        // The walk again ran alone, the carried walk within the budget, and
+        // each analysis after the walks it reads.
+        let again = pass.one("walk 1 again");
+        for other in ran.iter().filter(|ran| ran.what != "walk 1 again") {
+            assert!(
+                other.ended <= again.started || other.started >= again.ended,
+                "{} ran beside the walk again: {ran:#?}",
+                other.what
+            );
+        }
+        assert!(pass.one("analysis 0").started >= pass.one("walk 2").ended);
+        assert!(pass.one("analysis 1").started >= again.ended);
+        take_schedules();
+    }
+
     /// Jobs start in declared order, no more than the width at once, and
     /// each result is kept at its own index whatever order they end in.
     #[tokio::test(start_paused = true)]
+    #[serial_test::serial(schedules)]
     async fn jobs_start_in_declared_order_and_keep_their_index() {
         take_schedules();
         let took = [5u64, 1, 2, 1];

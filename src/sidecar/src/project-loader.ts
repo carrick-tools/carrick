@@ -193,6 +193,8 @@ function statesJsDepth(configPath: string): boolean {
  */
 export class ProjectLoader {
   private project: Project | null = null;
+  /** The default project `prebuild` built, until `getProject` takes it. */
+  private prebuilt: Project | null = null;
   /**
    * Set by `load()`; builds the ts-morph project on first `getProject()`,
    * and the default project's `scripts` program for `scriptProjectFor`.
@@ -549,6 +551,7 @@ export class ProjectLoader {
   releaseProjectFor(key: string): void {
     if (key === '') {
       this.project = null;
+      this.prebuilt = null;
     } else {
       this.ownerProjects.delete(key);
     }
@@ -567,11 +570,41 @@ export class ProjectLoader {
       );
     }
     if (!this.project) {
-      const startTime = performance.now();
-      this.project = this.buildProject('listed');
-      this.logProgramBuilt(this.project, Math.round(performance.now() - startTime), '');
+      this.project = this.prebuilt ?? this.buildDefault();
+      this.prebuilt = null;
     }
     return this.project;
+  }
+
+  /**
+   * Build the default project now, before any request needs it, and hold it
+   * aside until one does: `getProject` then takes it instead of building
+   * again. Until then the process answers as one that has built nothing
+   * (`isBuilt`, `builtProject`, `builtProjects`), so a request's answer is
+   * the same whether the build came early or not. For a process started
+   * while its service's walk runs, so the build is off the analysis's path.
+   *
+   * @throws Error if load() has not succeeded, or if the build fails
+   */
+  prebuild(): void {
+    if (!this.initialized || !this.buildProject) {
+      throw new Error(
+        'Project not initialized. Call load() first and ensure it succeeds.'
+      );
+    }
+    if (this.project || this.prebuilt) return;
+    const project = this.buildDefault();
+    // ts-morph builds the compiler program and its checker on first use;
+    // build both now, or the costly part stays on the first request's path.
+    project.getTypeChecker();
+    this.prebuilt = project;
+  }
+
+  private buildDefault(): Project {
+    const startTime = performance.now();
+    const project = this.buildProject!('listed');
+    this.logProgramBuilt(project, Math.round(performance.now() - startTime), '');
+    return project;
   }
 
   /**

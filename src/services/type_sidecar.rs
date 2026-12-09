@@ -2050,6 +2050,8 @@ enum SidecarRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         tsconfig_path: Option<String>,
     },
+    #[serde(rename = "build")]
+    Build { request_id: String },
     #[serde(rename = "list_program_files")]
     ListProgramFiles { request_id: String },
     #[serde(rename = "reach_graph")]
@@ -2089,6 +2091,7 @@ impl SidecarRequest {
     fn item_count(&self) -> usize {
         match self {
             SidecarRequest::Init { .. }
+            | SidecarRequest::Build { .. }
             | SidecarRequest::ListProgramFiles { .. }
             | SidecarRequest::ReachGraph { .. }
             | SidecarRequest::Shutdown { .. } => 0,
@@ -4601,6 +4604,27 @@ impl TypeSidecar {
         Ok(response.definitions.unwrap_or_default())
     }
 
+    /// Build the default program now and have the process hold it for the
+    /// first request that needs it: answered once the program is built,
+    /// under the operation timeout. Until a request takes it, the process
+    /// answers as one that has built nothing ([`Self::program_files`] lists
+    /// nothing, [`Self::reach_graph`] builds no other), so no answer depends
+    /// on whether this was asked. Asked of a service's analysis process while
+    /// its walk runs, to take the build off the analysis's path.
+    pub fn build_program(&self) -> Result<(), SidecarError> {
+        self.ensure_ready()?;
+        let request = SidecarRequest::Build {
+            request_id: self.next_request_id(),
+        };
+        self.send_request(&request)?;
+        let response = self.operation_response()?;
+        if response.status != "success" {
+            let errors = response.errors.unwrap_or_default();
+            return Err(SidecarError::BuildFailed(errors.join("; ")));
+        }
+        Ok(())
+    }
+
     /// The root files the init'd project's program was built from, in order
     /// (carrick#2027). The roots decide the program's file order, and with
     /// `stableTypeOrdering` the compiler orders two types of the same name by
@@ -6111,6 +6135,8 @@ pub enum SidecarError {
     CheckFailed(String),
     /// The sidecar could not list or add its program's files
     ProgramFilesFailed(String),
+    /// The sidecar answered a build request with an error
+    BuildFailed(String),
     /// The sidecar answered a reach_graph or reach request with an error (carrick#3100)
     ReachFailed(String),
     /// The sidecar answered a position-rows walk with an error (carrick#2405)
@@ -6181,6 +6207,7 @@ impl SidecarError {
             | SidecarError::CaptureFailed(_)
             | SidecarError::CheckFailed(_)
             | SidecarError::ProgramFilesFailed(_)
+            | SidecarError::BuildFailed(_)
             | SidecarError::ReachFailed(_)
             | SidecarError::PositionRowsFailed(_)
             | SidecarError::ImplementationsFailed(_) => false,
@@ -6209,6 +6236,7 @@ impl std::fmt::Display for SidecarError {
             SidecarError::CaptureFailed(e) => write!(f, "v2 capture failed: {}", e),
             SidecarError::CheckFailed(e) => write!(f, "v2 check failed: {}", e),
             SidecarError::ProgramFilesFailed(e) => write!(f, "Program files request failed: {}", e),
+            SidecarError::BuildFailed(e) => write!(f, "Program build failed: {}", e),
             SidecarError::ReachFailed(e) => write!(f, "Reach request failed: {}", e),
             SidecarError::PositionRowsFailed(e) => write!(f, "Position rows walk failed: {}", e),
             SidecarError::ImplementationsFailed(e) => {

@@ -1723,6 +1723,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             },
             generation: PreviousGeneration::Stored,
             memory: memories[at],
+            ahead: None,
         })
         .collect();
     // Each service's file-reader answers, asked while the service before it
@@ -2125,6 +2126,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                             .and_then(|peaks| peaks.analysis_mb),
                         run_cap_mb,
                     ),
+                    ahead: None,
                 }
             })
             .collect();
@@ -3591,6 +3593,10 @@ struct ServiceJob {
     /// Its sidecar's heap cap and its reservation of the run's budget
     /// (carrick#3084).
     memory: service_workers::ServiceMemory,
+    /// Its compiler engine, started ahead beside its walk with the program
+    /// building ([`ServiceSidecar::start_ahead`]); `None` starts one when the
+    /// analysis starts.
+    ahead: Option<ServiceSidecar>,
 }
 
 type ServiceOutcome = Result<ServiceRun, Box<dyn std::error::Error + Send + Sync>>;
@@ -3631,6 +3637,43 @@ impl service_workers::WalkedPass for WalkThenAnalyze {
     fn gate_opened(&mut self, position: usize) {
         if let Some(board) = &self.scan.ahead {
             board.mark_gate_open(position);
+        }
+    }
+
+    /// A service's compiler engine starts beside its walk, building its
+    /// program, when it would build one: the run has an engine, the service
+    /// was typed last time, and no infer answer cache is kept (an answer is
+    /// served from it only by a process that has built nothing,
+    /// `src/sidecar/src/index.ts` `inferAnswerKey`).
+    fn starts_ahead(&self, position: usize) -> bool {
+        let Some(job) = self.jobs[position].as_ref() else {
+            return false;
+        };
+        self.scan.sidecar.is_some()
+            && !self.scan.without_deno[job.index]
+            && job.generation == PreviousGeneration::Stored
+            && job
+                .previous
+                .as_ref()
+                .is_some_and(|previous| previous.type_manifest.is_some())
+            && std::env::var_os(crate::services::type_sidecar::INFER_CACHE_ENV).is_none()
+            && crate::scan_health::type_memory_stop().is_ok()
+    }
+
+    fn started_ahead(&mut self, position: usize) {
+        if let Some(job) = self.jobs[position].as_mut() {
+            job.ahead = Some(ServiceSidecar::start_ahead(
+                self.scan.sidecar.as_ref(),
+                &self.scan.repo_path,
+                &self.scan.services[job.index],
+                job.memory.heap_cap_mb,
+            ));
+        }
+    }
+
+    fn let_go(&mut self, position: usize) {
+        if let Some(job) = self.jobs[position].as_mut() {
+            job.ahead = None;
         }
     }
 
@@ -3774,6 +3817,7 @@ impl ServiceScan {
                         job.previous.as_deref(),
                         job.generation,
                         memory.heap_cap_mb,
+                        job.ahead,
                     ),
                     span,
                 ))
@@ -3837,6 +3881,7 @@ impl ServiceScan {
             previous: Some(std::sync::Arc::new(run.data.clone())),
             generation: PreviousGeneration::ThisRun,
             memory: alone,
+            ahead: None,
         };
         *outcome = self
             .analyze_all(vec![job], &service_workers::Plan::alone())
@@ -3861,6 +3906,7 @@ impl ServiceScan {
         previous_data: Option<&CloudRepoData>,
         generation: PreviousGeneration,
         heap_cap_mb: Option<u64>,
+        ahead: Option<ServiceSidecar>,
     ) -> Result<ServiceRun, Box<dyn std::error::Error + Send + Sync>> {
         let service = &self.services[index];
         if self.without_deno[index] {
@@ -3877,7 +3923,14 @@ impl ServiceScan {
             service.service_name.clone(),
             // Boxed: the analysis future is large, and a wrapper that holds
             // it inline is another copy of it on a debug build's stack.
-            Box::pin(self.analyze_in_scope(index, service, previous_data, generation, heap_cap_mb)),
+            Box::pin(self.analyze_in_scope(
+                index,
+                service,
+                previous_data,
+                generation,
+                heap_cap_mb,
+                ahead,
+            )),
         )
         .await
         // The one place the error is flattened: what is not the model's to
@@ -3898,6 +3951,7 @@ impl ServiceScan {
         previous_data: Option<&CloudRepoData>,
         generation: PreviousGeneration,
         heap_cap_mb: Option<u64>,
+        ahead: Option<ServiceSidecar>,
     ) -> Result<ServiceRun, Box<dyn std::error::Error>> {
         let total = self.services.len();
         // One line per service, at info, before the work starts. A scan of a
@@ -3943,10 +3997,12 @@ impl ServiceScan {
         // It is dropped, and its process stopped, when this analysis ends.
         // It gets ready while discovery runs, and the analysis waits for it
         // once discovery has ended: what is left of that wait is counted in
-        // discovery's phase.
+        // discovery's phase. Or it was started beside the walk, its program
+        // building while the walk ran, when the ledger held both.
         let sidecar_started = Instant::now();
-        let sidecar =
-            ServiceSidecar::start(self.sidecar.as_ref(), &self.repo_path, service, heap_cap_mb);
+        let sidecar = ahead.unwrap_or_else(|| {
+            ServiceSidecar::start(self.sidecar.as_ref(), &self.repo_path, service, heap_cap_mb)
+        });
         let sidecar_took = sidecar_started.elapsed();
 
         let analysis_started = Instant::now();
@@ -12968,13 +13024,55 @@ pub(crate) fn service_sidecar_root(repo_path: &str, service: &Config) -> std::pa
 ///
 /// It is started when the service is admitted and waited for only once
 /// discovery has run ([`Self::ready`]): discovery reads no type, so the
-/// process gets ready beside it rather than before it.
+/// process gets ready beside it rather than before it. Or it is started
+/// ahead, when the run's ledger admitted the analysis beside the service's
+/// walk ([`Self::start_ahead`]): it gets ready and builds its program while
+/// the walk runs, and the analysis waits for that build instead.
 struct ServiceSidecar {
     label: String,
     /// The process started and not yet waited for.
-    starting: std::sync::Mutex<Option<Result<TypeSidecar, String>>>,
+    starting: std::sync::Mutex<Option<Starting>>,
     /// The process once waited for: `None` when it could not be started.
-    ready: std::sync::OnceLock<Option<TypeSidecar>>,
+    ready: std::sync::OnceLock<Option<std::sync::Arc<TypeSidecar>>>,
+}
+
+/// A service's process not yet waited for.
+enum Starting {
+    /// Started; [`ServiceSidecar::ready`] waits for it to get ready.
+    Now(Result<TypeSidecar, String>),
+    /// Started ahead, getting ready and building on a thread of its own.
+    Ahead(Ahead),
+}
+
+/// A process started ahead of its analysis, and the thread that waits for
+/// it to get ready and then has it build its program. Stopped if it is
+/// dropped before the analysis waits for it: let go by the ledger, or its
+/// analysis never started.
+struct Ahead {
+    sidecar: std::sync::Arc<TypeSidecar>,
+    thread: Option<std::thread::JoinHandle<Result<(), AheadEnd>>>,
+    /// Starts a process as [`ServiceSidecar::start`] does, for when the
+    /// build failed: the analysis then runs as one never started ahead.
+    fresh: Option<Box<dyn FnOnce() -> Option<Result<TypeSidecar, String>> + Send>>,
+}
+
+/// How an [`Ahead`] thread fell short.
+enum AheadEnd {
+    /// The process did not get ready, as [`ServiceSidecar::ready`] would
+    /// have found it.
+    NotReady(String),
+    /// It got ready, and its build failed or timed out.
+    Build(String),
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        // Not waited for: stop the process, so what the ledger gave back is
+        // not still held. The thread ends on the stopped process.
+        if self.thread.is_some() {
+            self.sidecar.stop();
+        }
+    }
 }
 
 impl ServiceSidecar {
@@ -12986,8 +13084,101 @@ impl ServiceSidecar {
         service: &Config,
         heap_cap_mb: Option<u64>,
     ) -> Self {
+        Self {
+            label: service
+                .service_name
+                .as_deref()
+                .unwrap_or("(root)")
+                .to_string(),
+            starting: std::sync::Mutex::new(
+                Self::spawn(recipe, repo_path, service, heap_cap_mb).map(Starting::Now),
+            ),
+            ready: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// [`Self::start`], with the process asked to build its program as soon
+    /// as it is ready, on a thread of its own: started beside the service's
+    /// walk, so the build is off the analysis's path. Every answer the
+    /// process gives is the one it gives without the build
+    /// ([`TypeSidecar::build_program`]); only when the program is built
+    /// moves. A build that fails leaves the analysis to start a process as
+    /// [`Self::start`] does.
+    fn start_ahead(
+        recipe: Option<&crate::services::type_sidecar::SidecarRecipe>,
+        repo_path: &str,
+        service: &Config,
+        heap_cap_mb: Option<u64>,
+    ) -> Self {
+        let label = service
+            .service_name
+            .as_deref()
+            .unwrap_or("(root)")
+            .to_string();
+        let starting = Self::spawn(recipe, repo_path, service, heap_cap_mb).map(|spawned| {
+            let sidecar = match spawned {
+                Ok(sidecar) => std::sync::Arc::new(sidecar),
+                Err(e) => return Starting::Now(Err(e)),
+            };
+            let building = std::sync::Arc::clone(&sidecar);
+            let (thread_label, name) = (label.clone(), service.service_name.clone());
+            let thread = std::thread::Builder::new()
+                .name(format!("carrick-build-{label}"))
+                .spawn(move || {
+                    let span = tracing::info_span!("service", name = %thread_label);
+                    let _entered = span.enter();
+                    // A loss the build records is the service's, as it is
+                    // when its analysis builds the program.
+                    crate::current_service::sync_scope(name, || {
+                        building
+                            .wait_ready(crate::services::type_sidecar::ready_budget())
+                            .map_err(|e| AheadEnd::NotReady(e.to_string()))?;
+                        let started = Instant::now();
+                        building
+                            .build_program()
+                            .map_err(|e| AheadEnd::Build(e.to_string()))?;
+                        info!(
+                            "Compiler engine of service {thread_label} built its program ahead \
+                             of its analysis in {} ms",
+                            started.elapsed().as_millis()
+                        );
+                        Ok(())
+                    })
+                });
+            let thread = match thread {
+                Ok(thread) => Some(thread),
+                Err(e) => {
+                    debug!("No build thread for service '{label}' ({e}); it builds when asked");
+                    None
+                }
+            };
+            let (recipe, repo_path, service) =
+                (recipe.cloned(), repo_path.to_string(), service.clone());
+            Starting::Ahead(Ahead {
+                sidecar,
+                thread,
+                fresh: Some(Box::new(move || {
+                    Self::spawn(recipe.as_ref(), &repo_path, &service, heap_cap_mb)
+                })),
+            })
+        });
+        Self {
+            label,
+            starting: std::sync::Mutex::new(starting),
+            ready: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The service's process from `recipe`, initialising; `None` with no
+    /// recipe.
+    fn spawn(
+        recipe: Option<&crate::services::type_sidecar::SidecarRecipe>,
+        repo_path: &str,
+        service: &Config,
+        heap_cap_mb: Option<u64>,
+    ) -> Option<Result<TypeSidecar, String>> {
         let label = service.service_name.as_deref().unwrap_or("(root)");
-        let starting = recipe.map(|recipe| {
+        recipe.map(|recipe| {
             let recipe = recipe.clone().with_heap_cap_mb(heap_cap_mb);
             let service_root = service_sidecar_root(repo_path, service);
             debug!(
@@ -12998,16 +13189,12 @@ impl ServiceSidecar {
             recipe
                 .start_scoped(&service_root, service.tsconfig.as_deref())
                 .map_err(|e| e.to_string())
-        });
-        Self {
-            label: label.to_string(),
-            starting: std::sync::Mutex::new(starting),
-            ready: std::sync::OnceLock::new(),
-        }
+        })
     }
 
     /// The process, ready, or `None` with the loss recorded when it could
-    /// not be started or did not get ready. Waits for it the first time.
+    /// not be started or did not get ready. Waits for it the first time:
+    /// for a process started ahead, until its program is built.
     fn ready(&self) -> Option<&TypeSidecar> {
         self.ready
             .get_or_init(|| {
@@ -13017,12 +13204,33 @@ impl ServiceSidecar {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()?;
                 let waited = Instant::now();
-                let readied = starting.and_then(|sidecar| {
-                    sidecar
-                        .wait_ready(crate::services::type_sidecar::ready_budget())
-                        .map(|()| sidecar)
-                        .map_err(|e| e.to_string())
-                });
+                let readied = match starting {
+                    Starting::Now(started) => Self::wait(started),
+                    Starting::Ahead(mut ahead) => {
+                        let ended = ahead.thread.take().map_or(Ok(()), |thread| {
+                            thread.join().unwrap_or_else(|_| {
+                                Err(AheadEnd::Build("its thread panicked".to_string()))
+                            })
+                        });
+                        match ended {
+                            Ok(()) => Ok(std::sync::Arc::clone(&ahead.sidecar)),
+                            Err(AheadEnd::NotReady(e)) => Err(e),
+                            Err(AheadEnd::Build(e)) => {
+                                warn!(
+                                    "Compiler engine of service '{}' could not build its program \
+                                     ahead ({e}); starting another for the analysis",
+                                    self.label
+                                );
+                                let fresh = ahead.fresh.take();
+                                drop(ahead);
+                                fresh.and_then(|fresh| fresh()).map_or_else(
+                                    || Err("no process could be started".to_string()),
+                                    Self::wait,
+                                )
+                            }
+                        }
+                    }
+                };
                 match readied {
                     Ok(sidecar) => {
                         debug!(
@@ -13042,12 +13250,22 @@ impl ServiceSidecar {
                     }
                 }
             })
-            .as_ref()
+            .as_deref()
+    }
+
+    /// Wait for a process started now to get ready.
+    fn wait(started: Result<TypeSidecar, String>) -> Result<std::sync::Arc<TypeSidecar>, String> {
+        started.and_then(|sidecar| {
+            sidecar
+                .wait_ready(crate::services::type_sidecar::ready_budget())
+                .map(|()| std::sync::Arc::new(sidecar))
+                .map_err(|e| e.to_string())
+        })
     }
 
     /// The process if it was waited for and got ready; never waits.
     fn held(&self) -> Option<&TypeSidecar> {
-        self.ready.get().and_then(Option::as_ref)
+        self.ready.get().and_then(Option::as_deref)
     }
 }
 

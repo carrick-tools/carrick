@@ -389,6 +389,10 @@ export const ShutdownRequestSchema = BaseRequestSchema.extend({
   action: z.literal('shutdown'),
 });
 
+export const BuildRequestSchema = BaseRequestSchema.extend({
+  action: z.literal('build'),
+});
+
 export const ListProgramFilesRequestSchema = BaseRequestSchema.extend({
   action: z.literal('list_program_files'),
 });
@@ -883,6 +887,7 @@ export const SidecarRequestSchema = z.discriminatedUnion('action', [
   ListLibrarySurfaceRequestSchema,
   HealthRequestSchema,
   ShutdownRequestSchema,
+  BuildRequestSchema,
   ListProgramFilesRequestSchema,
   WriteShadowRequestSchema,
   FindSiteRequestSchema,

@@ -73,6 +73,7 @@ import type {
   ListLibrarySurfaceResponse,
   HealthResponse,
   ShutdownResponse,
+  BuildResponse,
   ListProgramFilesResponse,
   WriteShadowResponse,
   FindSiteResponse,
@@ -940,6 +941,24 @@ function handleListProgramFiles(
 }
 
 /**
+ * Handle the 'build' action: build the default program now and hold it for
+ * the first request that needs it (`ProjectLoader.prebuild`). Answers once
+ * the program is built, after its `program built in` line. Asked of a
+ * service's process while its walk runs, so the build is off the analysis's
+ * path; every later answer is the one the process would give without it.
+ */
+function handleBuild(request: SidecarRequest & { action: 'build' }): BuildResponse {
+  try {
+    initializedLoader().prebuild();
+    return { request_id: request.request_id, status: 'success' };
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    logError(`Building the program failed: ${error}`);
+    return { request_id: request.request_id, status: 'error', errors: [error] };
+  }
+}
+
+/**
  * Handle the 'write_shadow' action: write the service's program as the shadow
  * tree a held-open compiler reads (held-shadow.ts). Builds the default
  * project if the process has not, reads it, and changes nothing in the
@@ -1178,6 +1197,8 @@ function handleRequest(request: SidecarRequest): SidecarResponse {
       return handleVerifyLibraryClaims(request);
     case 'list_library_surface':
       return handleListLibrarySurface(request);
+    case 'build':
+      return handleBuild(request);
     case 'list_program_files':
       return handleListProgramFiles(request);
     case 'write_shadow':

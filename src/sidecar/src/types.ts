@@ -345,6 +345,15 @@ export interface ShutdownRequest extends BaseRequest {
 }
 
 /**
+ * Build the init'd project's default program now and hold it for the first
+ * request that needs it (`ProjectLoader.prebuild`). Asked of a service's
+ * process while its walk still runs, so the build is off the analysis's path.
+ */
+export interface BuildRequest extends BaseRequest {
+  action: 'build';
+}
+
+/**
  * List the root files the init'd project's program was built from, in order
  * (carrick#2027).
  */
@@ -1098,6 +1107,7 @@ export type SidecarRequest =
   | ResolveDefinitionsRequest
   | HealthRequest
   | ShutdownRequest
+  | BuildRequest
   | ListProgramFilesRequest
   | WriteShadowRequest
   | FindSiteRequest
@@ -1379,6 +1389,13 @@ export interface PositionRowsCounts {
   load_ms: number;
   /** Time spent walking the files and writing the rows. */
   walk_ms: number;
+}
+
+/**
+ * Response for the build action: `success` once the program is built.
+ */
+export interface BuildResponse extends BaseResponse {
+  errors?: string[];
 }
 
 /**
@@ -1810,6 +1827,7 @@ export type SidecarResponse =
   | ResolveDefinitionsResponse
   | HealthResponse
   | ShutdownResponse
+  | BuildResponse
   | ListProgramFilesResponse
   | WriteShadowResponse
   | FindSiteResponse
