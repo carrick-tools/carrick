@@ -28,7 +28,7 @@ import {
 } from './capture/index.js';
 import { moduleFormatResolutionHost } from './module-format.js';
 import { ExternalImports, registerExternalImports } from './origin.js';
-import { pinProgramRoots } from './program-files.js';
+import { onFirstProgramBuilt, pinProgramRoots } from './program-files.js';
 import { defaultLibraryOptions } from './default-library.js';
 
 /**
@@ -521,10 +521,7 @@ export class ProjectLoader {
       const startTime = performance.now();
       project = this.projectFromConfig(key);
       this.ownerProjects.set(key, project);
-      this.log(
-        `program built in ${Math.round(performance.now() - startTime)} ms ` +
-          `(${project.getSourceFiles().length} files), owner ${key}`
-      );
+      this.logProgramBuilt(project, Math.round(performance.now() - startTime), `, owner ${key}`);
     }
     return project;
   }
@@ -572,13 +569,25 @@ export class ProjectLoader {
     if (!this.project) {
       const startTime = performance.now();
       this.project = this.buildProject('listed');
-      const buildTimeMs = Math.round(performance.now() - startTime);
-      this.log(
-        `program built in ${buildTimeMs} ms ` +
-          `(${this.project.getSourceFiles().length} files)`
-      );
+      this.logProgramBuilt(this.project, Math.round(performance.now() - startTime), '');
     }
     return this.project;
+  }
+
+  /**
+   * Log what a program cost once its checker first exists: the whole build,
+   * the ts-morph project (`projectMs`), the compiler program and the checker
+   * (the last two are built on first use, so they are timed where that
+   * happens; carrick#5365).
+   */
+  private logProgramBuilt(project: Project, projectMs: number, suffix: string): void {
+    onFirstProgramBuilt(project, ({ programMs, checkerMs, files }) => {
+      this.log(
+        `program built in ${projectMs + programMs + checkerMs} ms ` +
+          `(${files} files; project ${projectMs} ms, compiler program ${programMs} ms, ` +
+          `checker ${checkerMs} ms)${suffix}`
+      );
+    });
   }
 
   /**

@@ -115,3 +115,80 @@ export function addProgramFiles(
   if (added > 0) project.getProgram().compilerObject;
   return added;
 }
+
+/** What a project's first compiler program cost, in whole milliseconds. */
+export interface ProgramBuildTimes {
+  /** The compiler program (`ts.createProgram`): resolution, parsing and binding. */
+  programMs: number;
+  /** The type checker's creation. */
+  checkerMs: number;
+  /** The compiler program's source-file count. */
+  files: number;
+}
+
+/**
+ * Report what `project`'s first compiler program and its first type checker
+ * cost, when the checker first exists. ts-morph builds the program on the
+ * first read of `compilerObject` and the checker on the first
+ * `getTypeChecker()`, long after the project is made, so timing the project's
+ * construction misses both. This times those two reads where they happen and
+ * changes nothing about when they happen, and reports once. A program a
+ * caller already read before this call is timed as 0 (its cost sits in the
+ * project's own time), a program dropped before it gets a checker is replaced
+ * by the next one, and a program that never gets a checker reports nothing.
+ */
+export function onFirstProgramBuilt(project: Project, report: (times: ProgramBuildTimes) => void): void {
+  const program = project.getProgram();
+  const descriptor = Object.getOwnPropertyDescriptor(Program.prototype, 'compilerObject');
+  const getCompilerObject = descriptor?.get;
+  if (getCompilerObject === undefined) {
+    throw new Error('ts-morph Program.compilerObject changed: onFirstProgramBuilt must be revisited');
+  }
+  let programMs = 0;
+  let reported = false;
+  const watchChecker = (compiler: Program['compilerObject']): void => {
+    const getTypeChecker = compiler.getTypeChecker.bind(compiler);
+    compiler.getTypeChecker = () => {
+      compiler.getTypeChecker = getTypeChecker;
+      const started = performance.now();
+      const checker = getTypeChecker();
+      if (!reported) {
+        reported = true;
+        report({
+          programMs,
+          checkerMs: Math.round(performance.now() - started),
+          files: compiler.getSourceFiles().length,
+        });
+      }
+      return checker;
+    };
+  };
+  const arm = (): void => {
+    if (reported) return;
+    if ((program as unknown as { _isCompilerProgramCreated(): boolean })._isCompilerProgramCreated()) {
+      watchChecker(program.compilerObject);
+      return;
+    }
+    Object.defineProperty(program, 'compilerObject', {
+      configurable: true,
+      get() {
+        delete (program as unknown as Record<string, unknown>).compilerObject;
+        const started = performance.now();
+        const compiler = getCompilerObject.call(program) as Program['compilerObject'];
+        programMs = Math.round(performance.now() - started);
+        watchChecker(compiler);
+        return compiler;
+      },
+    });
+  };
+  // A file added before the checker exists makes ts-morph drop the program and
+  // build another: watch the one that gets the checker.
+  const resettable = program as unknown as ResettableProgram;
+  const reset = resettable._reset.bind(program);
+  resettable._reset = (rootNames, host) => {
+    delete (program as unknown as Record<string, unknown>).compilerObject;
+    reset(rootNames, host);
+    arm();
+  };
+  arm();
+}
