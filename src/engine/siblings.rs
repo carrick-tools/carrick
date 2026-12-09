@@ -38,6 +38,18 @@ fn label_of(service: &Config) -> &str {
     service.service_name.as_deref().unwrap_or("(root)")
 }
 
+/// The run-log line saying which services a read waits for, split by why:
+/// `by_the_rows` hold calls its rows declare, `by_the_rule` are waited for
+/// only because its rows may call through an unresolved import. Debug, never
+/// the terminal: the reason is not shown there.
+fn gate_line(label: &str, by_the_rows: &[&str], by_the_rule: &[&str]) -> String {
+    format!(
+        "gate: a read of {label} waits for {} service(s) its rows declare calls in {by_the_rows:?}, and {} only by the unresolved-import rule {by_the_rule:?}",
+        by_the_rows.len(),
+        by_the_rule.len(),
+    )
+}
+
 /// One service of the run, read for another's walk.
 pub(super) struct Sibling {
     /// Where its install lives: its packages are asked from here.
@@ -157,6 +169,25 @@ impl SiblingRegistry {
     ) -> BTreeSet<usize> {
         let mut reads = self.declared_in(positions);
         if positions.may_call_through_an_unresolved_import() {
+            // The run log, not the terminal: which services a read waits for
+            // because its rows declare calls in them, and which only because
+            // of the unresolved-import rule (the reason is never shown).
+            let by_the_rule: Vec<&str> = (0..self.services.len())
+                .filter(|index| *index != service && !reads.contains(index))
+                .map(|index| label_of(&self.services[index]))
+                .collect();
+            let by_the_rows: Vec<&str> = reads
+                .iter()
+                .map(|index| label_of(&self.services[*index]))
+                .collect();
+            debug!(
+                "{}",
+                gate_line(
+                    label_of(&self.services[service]),
+                    &by_the_rows,
+                    &by_the_rule
+                )
+            );
             info!(
                 "The rows of {} may call through an unresolved import; a read of it waits for \
                  every service's walk",
@@ -329,6 +360,101 @@ mod tests {
     use super::*;
 
     fn shared<T: Send + Sync>() {}
+
+    /// A rows file with one error-typed call to a symbol declared in its own
+    /// file: the shape that may go through an unresolved import.
+    fn unresolved_rows() -> crate::position_rows::PositionIndex {
+        use crate::position_rows::{FLAG_ERROR_TYPE, FileRows, Header, Kind, Row, RowsFile};
+        let text = "f();\n";
+        crate::position_rows::PositionIndex::of(
+            Path::new("/repo"),
+            RowsFile {
+                header: Header {
+                    v: crate::position_rows::FORMAT_VERSION,
+                    typescript: "6.0.2".to_string(),
+                    service: "app".to_string(),
+                    files: 1,
+                },
+                files: vec![FileRows {
+                    f: "src/a.ts".to_string(),
+                    h: Some(crate::position_rows::content_hash(text.as_bytes())),
+                    skip: None,
+                    r: vec![Row(
+                        Kind::Call,
+                        0,
+                        3,
+                        Some("f".to_string()),
+                        Some("src/a.ts".to_string()),
+                        Some(1),
+                        None,
+                        Some("string".to_string()),
+                        FLAG_ERROR_TYPE,
+                    )],
+                }],
+            },
+        )
+    }
+
+    #[derive(Clone, Default)]
+    struct Logged(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logged {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logged {
+        type Writer = Logged;
+        fn make_writer(&'a self) -> Logged {
+            self.clone()
+        }
+    }
+
+    /// A read whose rows may call through an unresolved import says, in the
+    /// run log only, how many services it waits for by that rule alone.
+    #[test]
+    fn the_gate_names_the_services_read_only_by_the_unresolved_import_rule() {
+        let named = |name: &str| Config {
+            service_name: Some(name.to_string()),
+            ..Default::default()
+        };
+        let services = [named("app"), named("client"), named("worker")];
+        let registry = SiblingRegistry::new("/repo-that-is-not-there", &services, vec![], None);
+        let log = Logged::default();
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(log.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .finish(),
+        );
+        let reads = tracing::dispatcher::with_default(&dispatch, || {
+            registry.walks_read_by(0, &unresolved_rows())
+        });
+        assert_eq!(reads, BTreeSet::from([1, 2]));
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains(
+                "gate: a read of app waits for 0 service(s) its rows declare calls in [], \
+                 and 2 only by the unresolved-import rule [\"client\", \"worker\"]"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_gate_line_splits_the_services_by_why_they_are_read() {
+        assert_eq!(
+            gate_line("app", &["client"], &["worker", "cron"]),
+            "gate: a read of app waits for 1 service(s) its rows declare calls in [\"client\"], \
+             and 2 only by the unresolved-import rule [\"worker\", \"cron\"]"
+        );
+    }
 
     /// Services are analysed on threads of their own, and a sibling one of
     /// them builds is read by the others.

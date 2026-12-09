@@ -292,6 +292,89 @@ pub fn mark(phase: Phase) {
     });
 }
 
+/// Run `work` and return its output with how long it took, from the first
+/// poll: the branches of a join each state their own time this way.
+pub async fn timed<Work: Future>(work: Work) -> (Work::Output, Duration) {
+    let started = Instant::now();
+    let output = work.await;
+    (output, started.elapsed())
+}
+
+/// One info line splitting a stage into named parts, in the progress lines'
+/// shape (the service's place and the elapsed time, no name). A line made
+/// outside [`record`] is dropped, as a mark is. It states times only: a
+/// reason a service was read or analysed belongs to the debug log, never to
+/// the terminal.
+pub fn split(stage: &str, parts: &[(&str, Duration)]) {
+    let _ = RECORDER.try_with(|recorder| {
+        let recorder = recorder.lock().unwrap_or_else(PoisonError::into_inner);
+        tracing::info!(
+            "{}",
+            progress_line(
+                &split_text(stage, parts),
+                recorder.position,
+                "",
+                recorder.started.elapsed()
+            )
+        );
+    });
+}
+
+fn split_text(stage: &str, parts: &[(&str, Duration)]) -> String {
+    let parts: Vec<String> = parts
+        .iter()
+        .map(|(name, took)| format!("{name} {:.1} s", took.as_secs_f64()))
+        .collect();
+    format!("{stage}: {}", parts.join(", "))
+}
+
+/// The model join's branches, each with its own elapsed time (the join
+/// ends with the slowest, so the line says which one that was).
+pub fn log_model_join(
+    answers: Duration,
+    summaries: Duration,
+    library: Duration,
+    facts: Duration,
+    walk: Duration,
+) {
+    split(
+        "model join",
+        &[
+            ("answers", answers),
+            ("summaries", summaries),
+            ("library", library),
+            ("facts", facts),
+            ("walk", walk),
+        ],
+    );
+}
+
+/// Laps of a straight-line stage: each [`Laps::lap`] names the time since the
+/// one before it, and [`Laps::log`] states them all as one [`split`] line.
+pub struct Laps {
+    last: Instant,
+    parts: Vec<(&'static str, Duration)>,
+}
+
+impl Laps {
+    pub fn start() -> Self {
+        Laps {
+            last: Instant::now(),
+            parts: Vec::new(),
+        }
+    }
+
+    pub fn lap(&mut self, name: &'static str) {
+        let now = Instant::now();
+        self.parts.push((name, now.duration_since(self.last)));
+        self.last = now;
+    }
+
+    pub fn log(&self, stage: &str) {
+        split(stage, &self.parts);
+    }
+}
+
 /// Run `ask`, attributing the time before it to `before` and the ask itself to
 /// [`Phase::Implementations`], so the ask is not counted inside whichever
 /// stage's mark follows it (carrick#3861).

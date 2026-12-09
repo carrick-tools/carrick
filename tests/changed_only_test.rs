@@ -1182,6 +1182,21 @@ fn a_push_rescan_decides_reach_once_and_types_the_service_whole() {
         "a push run decides no aliases: {}",
         scan.log
     );
+    // The re-read says where its time went, in the run log and on the
+    // terminal, and says no reason a service was read.
+    for stage in [
+        "model join: answers ",
+        "protocols: scans ",
+        "implementations: ask ",
+    ] {
+        assert!(scan.log.contains(stage), "no `{stage}` line: {}", scan.log);
+        assert!(
+            scan.output.contains(stage),
+            "no `{stage}` line: {}",
+            scan.output
+        );
+    }
+    assert!(!scan.output.contains("gate: a read of"), "{}", scan.output);
     assert!(
         off.log.contains("reach: api whole (off)"),
         "the control says it is off: {}",

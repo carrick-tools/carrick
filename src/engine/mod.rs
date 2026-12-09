@@ -6422,14 +6422,8 @@ async fn analyze_current_repo_incremental(
                     }
                     None => crate::agents::asked_ahead::AheadRole::None,
                 });
-            let (
-                analysis,
-                (settled, (placements, returned), fallbacks, caller_stops),
-                library_answer,
-                first_declarations,
-                entered,
-            ) = tokio::join!(
-                file_orchestrator.analyze_files(
+            let (analysis, summaries, library_answer, first_declarations, entered) = tokio::join!(
+                crate::phase_timing::timed(file_orchestrator.analyze_files(
                     &files,
                     &cached_model_results,
                     &setup.guidance,
@@ -6441,16 +6435,18 @@ async fn analyze_current_repo_incremental(
                     &graphql_producer_hints,
                     &graphql_consumer_hints,
                     &normalizer,
-                ),
-                compose_summaries(
+                )),
+                crate::phase_timing::timed(compose_summaries(
                     &request_inputs,
                     settling,
                     sidecar,
                     &semantics_root,
                     summaries_sender,
-                ),
-                async { settled_from(library_handed, library_ask.as_ref(), early_answer).await },
-                fact_files_of(
+                )),
+                crate::phase_timing::timed(async {
+                    settled_from(library_handed, library_ask.as_ref(), early_answer).await
+                }),
+                crate::phase_timing::timed(fact_files_of(
                     library_ask.as_deref(),
                     first_answer,
                     &request_inputs,
@@ -6462,8 +6458,20 @@ async fn analyze_current_repo_incremental(
                         from_dir: &semantics_root,
                     },
                     fact_sender,
-                ),
+                )),
                 walk_entered(&request_inputs, &implementations, Path::new(repo_path)),
+            );
+            let (analysis, took_answers) = analysis;
+            let ((settled, (placements, returned), fallbacks, caller_stops), took_summaries) =
+                summaries;
+            let (library_answer, took_library) = library_answer;
+            let (first_declarations, took_facts) = first_declarations;
+            crate::phase_timing::log_model_join(
+                took_answers,
+                took_summaries,
+                took_library,
+                took_facts,
+                entered.1,
             );
             let mut fallbacks = analysis_fallbacks(fallbacks, &analysis, |done| &done.stats);
             fallbacks.counts().extend(library_ask_health(
@@ -6519,6 +6527,7 @@ async fn analyze_current_repo_incremental(
             // the GraphQL consumer file set folds transport data calls out of
             // the graph (#307) so every downstream surface (cloud projection,
             // type manifest, type requests) sees the same call set.
+            let mut laps = crate::phase_timing::Laps::start();
             let mut protocol_extractions = scan_protocol_extractions(
                 repo_path,
                 service,
@@ -6538,6 +6547,7 @@ async fn analyze_current_repo_incremental(
                 graphql_schemas,
                 analysis.builds_graphql_schema_in_code,
             );
+            laps.lap("scans");
             let (library, claims, unready) = library_rows(
                 &request_inputs,
                 library_ask.as_deref(),
@@ -6548,6 +6558,7 @@ async fn analyze_current_repo_incremental(
             protocol_extractions.library = library;
             protocol_extractions.implementations_unanswered = implementations.unanswered.clone();
             let server_claims = server_claims_of(&claims, &semantics_root);
+            laps.lap("library");
             let declarations = settled_declarations(
                 first_declarations,
                 &request_inputs,
@@ -6558,6 +6569,7 @@ async fn analyze_current_repo_incremental(
                 &semantics_root,
                 Path::new(repo_path),
             );
+            laps.lap("declarations");
             let results = result_index_of(
                 &request_inputs,
                 Path::new(repo_path),
@@ -6573,6 +6585,7 @@ async fn analyze_current_repo_incremental(
                 &semantics_root,
             );
             let file_orchestrator = file_orchestrator.with_result_index(results.clone());
+            laps.lap("results");
             let asked_packages = library_ask.as_ref().map(|ask| ask.asked.packages());
             let (site_rows, site_payloads) = site_rows_of(
                 &request_inputs,
@@ -6595,6 +6608,7 @@ async fn analyze_current_repo_incremental(
                 },
             )
             .await;
+            laps.lap("sites");
             protocol_extractions.site = site_rows;
             let keys = crate::site_rows::key_learned_bases(
                 &mut protocol_extractions.site,
@@ -6636,6 +6650,8 @@ async fn analyze_current_repo_incremental(
             let fallbacks = route_fallbacks(fallbacks, &protocol_extractions.site, &traced);
             let route_boundaries = std::mem::take(&mut protocol_extractions.site.boundaries);
             let unread_registrations = std::mem::take(&mut protocol_extractions.site.traced.unread);
+            laps.lap("routes");
+            laps.log("protocols");
             crate::phase_timing::mark(crate::phase_timing::Phase::Protocols);
 
             // Collect the intents started after discovery (body_source is
@@ -8862,23 +8878,36 @@ fn implementations_for(
     before: crate::phase_timing::Phase,
 ) -> crate::request_summary::implementations::Implementations {
     use crate::request_summary::implementations::{Implementations, implementations_of};
-    let Some(sidecar) = sidecar else {
-        return Implementations::default();
-    };
-    if inputs.positions.is_none() {
-        return Implementations::default();
-    }
     let started = Instant::now();
-    let found = crate::phase_timing::implementations_ask(before, || {
-        implementations_of(inputs, |queries| {
-            sidecar.implementations(queries, scan_root)
-        })
-    });
-    debug!(
-        asked = found.asked,
-        answered = found.answered(),
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "implementations: interface members read through the sidecar"
+    let mut asked_for = std::time::Duration::ZERO;
+    let found = match sidecar {
+        Some(sidecar) if inputs.positions.is_some() => {
+            let found = crate::phase_timing::implementations_ask(before, || {
+                implementations_of(inputs, |queries| {
+                    // The compiler engine's one request: the first of a
+                    // process pays the program build.
+                    let asked = Instant::now();
+                    let answers = sidecar.implementations(queries, scan_root);
+                    asked_for = asked.elapsed();
+                    answers
+                })
+            });
+            debug!(
+                asked = found.asked,
+                answered = found.answered(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "implementations: interface members read through the sidecar"
+            );
+            found
+        }
+        _ => Implementations::default(),
+    };
+    crate::phase_timing::split(
+        "implementations",
+        &[
+            ("ask", asked_for),
+            ("rest", started.elapsed().saturating_sub(asked_for)),
+        ],
     );
     found
 }
@@ -16553,14 +16582,8 @@ async fn analyze_current_repo(
     );
     let (early_answer, first_answer) = tokio::sync::oneshot::channel();
     let (fact_sender, fact_files) = tokio::sync::oneshot::channel();
-    let (
-        analysis_result,
-        (settled, (placements, returned), fallbacks, caller_stops),
-        library_answer,
-        first_declarations,
-        entered,
-    ) = tokio::join!(
-        orchestrator.run_complete_analysis(
+    let (analysis_result, summaries, library_answer, first_declarations, entered) = tokio::join!(
+        crate::phase_timing::timed(orchestrator.run_complete_analysis(
             files.clone(),
             packages,
             &setup,
@@ -16573,16 +16596,18 @@ async fn analyze_current_repo(
             crate::agents::file_orchestrator::SummarySource::later(summaries),
             crate::agents::file_orchestrator::FactFileSource::later(fact_files),
             document_sites,
-        ),
-        compose_summaries(
+        )),
+        crate::phase_timing::timed(compose_summaries(
             &request_inputs,
             settling,
             sidecar,
             &service_root,
             summaries_sender,
-        ),
-        async { settled_from(own_library, library_ask.as_ref(), early_answer).await },
-        fact_files_of(
+        )),
+        crate::phase_timing::timed(async {
+            settled_from(own_library, library_ask.as_ref(), early_answer).await
+        }),
+        crate::phase_timing::timed(fact_files_of(
             library_ask.as_deref(),
             first_answer,
             &request_inputs,
@@ -16594,8 +16619,19 @@ async fn analyze_current_repo(
                 from_dir: &service_root,
             },
             fact_sender,
-        ),
+        )),
         walk_entered(&request_inputs, &implementations, Path::new(repo_path)),
+    );
+    let (analysis_result, took_answers) = analysis_result;
+    let ((settled, (placements, returned), fallbacks, caller_stops), took_summaries) = summaries;
+    let (library_answer, took_library) = library_answer;
+    let (first_declarations, took_facts) = first_declarations;
+    crate::phase_timing::log_model_join(
+        took_answers,
+        took_summaries,
+        took_library,
+        took_facts,
+        entered.1,
     );
     let mut fallbacks = analysis_fallbacks(fallbacks, &analysis_result, |done| &done.stats);
     fallbacks.counts().extend(library_ask_health(
@@ -16641,6 +16677,7 @@ async fn analyze_current_repo(
     // GraphQL consumer file set folds transport data calls out of the mount
     // graph (#307) so every downstream surface (cloud projection, type
     // manifest, type requests) sees the same call set.
+    let mut laps = crate::phase_timing::Laps::start();
     let mut protocol_extractions = scan_protocol_extractions(
         repo_path,
         service,
@@ -16661,6 +16698,7 @@ async fn analyze_current_repo(
         graphql_schemas,
         analysis_result.builds_graphql_schema_in_code,
     );
+    laps.lap("scans");
     let (library, claims, unready) = library_rows(
         &request_inputs,
         library_ask.as_deref(),
@@ -16671,6 +16709,7 @@ async fn analyze_current_repo(
     protocol_extractions.library = library;
     protocol_extractions.implementations_unanswered = implementations.unanswered.clone();
     let server_claims = server_claims_of(&claims, &service_root);
+    laps.lap("library");
     let declarations = settled_declarations(
         first_declarations,
         &request_inputs,
@@ -16681,6 +16720,7 @@ async fn analyze_current_repo(
         &service_root,
         Path::new(repo_path),
     );
+    laps.lap("declarations");
     let results = result_index_of(
         &request_inputs,
         Path::new(repo_path),
@@ -16695,6 +16735,7 @@ async fn analyze_current_repo(
         sidecar,
         &service_root,
     );
+    laps.lap("results");
     let asked_packages = library_ask.as_ref().map(|ask| ask.asked.packages());
     let (site_rows, site_payloads) = site_rows_of(
         &request_inputs,
@@ -16717,6 +16758,7 @@ async fn analyze_current_repo(
         },
     )
     .await;
+    laps.lap("sites");
     protocol_extractions.site = site_rows;
     let keys = crate::site_rows::key_learned_bases(
         &mut protocol_extractions.site,
@@ -16771,6 +16813,8 @@ async fn analyze_current_repo(
         debug!("Declared operations materialised from carrick.json: {declared}");
     }
     let analysis_result = analysis_result;
+    laps.lap("routes");
+    laps.log("protocols");
     crate::phase_timing::mark(crate::phase_timing::Phase::Protocols);
 
     // Cloud-bound paths must be repo-relative. The incremental path gets

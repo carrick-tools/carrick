@@ -152,3 +152,53 @@ fn a_scan_says_when_each_local_stage_starts_and_ends() {
         assert!(!line.contains(".ts") && !line.contains(".js"), "{line}");
     }
 }
+
+/// Where the time goes inside the three long stages: the model join's own
+/// branches, the protocols phase by sub-step and the implementations phase
+/// by its first ask. Each line carries its numbers, and none says why a
+/// service was read or analysed: that stays in the run log.
+#[test]
+fn a_scan_splits_the_model_join_protocols_and_implementations() {
+    let stderr = scan_stderr();
+    let line_of = |stage: &str| -> &str {
+        stderr
+            .lines()
+            .find(|line| line.contains(&format!("Phase progress: {stage}: ")))
+            .unwrap_or_else(|| panic!("no `{stage}` line in:\n{stderr}"))
+    };
+    let has_seconds = |line: &str, names: &[&str]| {
+        for name in names {
+            let at = line
+                .find(&format!("{name} "))
+                .unwrap_or_else(|| panic!("`{name}` missing in {line}"));
+            let rest = &line[at + name.len() + 1..];
+            let number: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            assert!(
+                number.parse::<f64>().is_ok() && rest[number.len()..].starts_with(" s"),
+                "`{name}` has no seconds in {line}"
+            );
+        }
+    };
+    has_seconds(
+        line_of("model join"),
+        &["answers", "summaries", "library", "facts", "walk"],
+    );
+    has_seconds(
+        line_of("protocols"),
+        &[
+            "scans",
+            "library",
+            "declarations",
+            "results",
+            "sites",
+            "routes",
+        ],
+    );
+    has_seconds(line_of("implementations"), &["ask", "rest"]);
+    for reason in ["unresolved-import", "stored_incomplete", "config_file"] {
+        assert!(!stderr.contains(reason), "{reason} reached the terminal");
+    }
+}
