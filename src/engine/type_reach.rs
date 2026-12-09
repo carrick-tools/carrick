@@ -420,11 +420,14 @@ impl FileReach {
             ),
             FileReach::Whole {
                 reason,
+                whole_by,
                 would_reach,
                 nodes,
-                ..
             } => {
-                let mut line = format!("reach: {service} whole ({reason})");
+                let mut line = match whole_by {
+                    Some(by) => format!("reach: {service} whole ({reason}: {by})"),
+                    None => format!("reach: {service} whole ({reason})"),
+                };
                 if let (Some(would), Some(nodes)) = (would_reach, nodes) {
                     line.push_str(&format!(
                         "; the change reaches {would} of {nodes} files (not acted on)"
@@ -512,10 +515,15 @@ pub(crate) fn file_reach(
         Some((reason, by)) => whole(reason, by, None),
         None => whole(reason.to_string(), None, None),
     };
-    if changed.iter().any(|change| {
+    // The first changed path that makes it whole is named, so the run log
+    // says which file decided it (a tsconfig, or a JSON file the graph holds).
+    if let Some(change) = changed.iter().find(|change| {
         is_config_file(&change.path) || (nodes.contains(&change.path) && !is_source(&change.path))
     }) {
-        return giving_up(pending, "config_file");
+        return match pending {
+            Some(_) => giving_up(pending, "config_file"),
+            None => whole("config_file".to_string(), Some(change.path.clone()), None),
+        };
     }
 
     let mut walk_changes = Vec::new();
@@ -1937,13 +1945,38 @@ mod tests {
         ] {
             let case = Case::changing(vec![change('M', path)]);
             assert_eq!(case.reason(&Fake::reaching(&[])), "config_file", "{path}");
+            // The path that decided it is named, for the run log.
+            let decided = case.decide(&Fake::reaching(&[]));
+            assert_eq!(decided.whole_by.as_deref(), Some(path), "{path}");
         }
+    }
+
+    #[test]
+    fn the_reach_line_of_a_whole_names_the_path_that_decided_it() {
+        let whole = FileReach::Whole {
+            reason: "config_file".to_string(),
+            whole_by: Some("src/data.json".to_string()),
+            would_reach: None,
+            nodes: None,
+        };
+        assert_eq!(
+            whole.line("api"),
+            "reach: api whole (config_file: src/data.json)"
+        );
+        assert_eq!(
+            FileReach::whole("off").line("api"),
+            "reach: api whole (off)"
+        );
     }
 
     #[test]
     fn a_changed_graph_node_that_is_not_source_is_whole() {
         let case = Case::changing(vec![change('M', "src/data.json")]);
         assert_eq!(case.reason(&Fake::reaching(&[])), "config_file");
+        assert_eq!(
+            case.decide(&Fake::reaching(&[])).whole_by.as_deref(),
+            Some("src/data.json")
+        );
         // The same file outside the graph is just a changed path.
         let elsewhere = Case::changing(vec![change('M', "docs/data.json")]);
         reached_of(&elsewhere.decide(&Fake::reaching(&[])));
