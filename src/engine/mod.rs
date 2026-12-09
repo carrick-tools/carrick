@@ -13055,7 +13055,7 @@ struct ServiceSidecar {
 /// A service's process not yet waited for.
 enum Starting {
     /// Started; [`ServiceSidecar::ready`] waits for it to get ready.
-    Now(Result<TypeSidecar, String>),
+    Now(Box<Result<TypeSidecar, String>>),
     /// Started ahead, getting ready and building on a thread of its own.
     Ahead(Ahead),
 }
@@ -13069,8 +13069,11 @@ struct Ahead {
     thread: Option<std::thread::JoinHandle<Result<(), AheadEnd>>>,
     /// Starts a process as [`ServiceSidecar::start`] does, for when the
     /// build failed: the analysis then runs as one never started ahead.
-    fresh: Option<Box<dyn FnOnce() -> Option<Result<TypeSidecar, String>> + Send>>,
+    fresh: Option<FreshStart>,
 }
+
+/// Starts a process as [`ServiceSidecar::start`] does.
+type FreshStart = Box<dyn FnOnce() -> Option<Result<TypeSidecar, String>> + Send>;
 
 /// How an [`Ahead`] thread fell short.
 enum AheadEnd {
@@ -13108,7 +13111,8 @@ impl ServiceSidecar {
                 .unwrap_or("(root)")
                 .to_string(),
             starting: std::sync::Mutex::new(
-                Self::spawn(recipe, repo_path, service, heap_cap_mb).map(Starting::Now),
+                Self::spawn(recipe, repo_path, service, heap_cap_mb)
+                    .map(|started| Starting::Now(Box::new(started))),
             ),
             ready: std::sync::OnceLock::new(),
         }
@@ -13132,10 +13136,14 @@ impl ServiceSidecar {
             .as_deref()
             .unwrap_or("(root)")
             .to_string();
-        let starting = Self::spawn(recipe, repo_path, service, heap_cap_mb).map(|spawned| {
+        // Started from the ledger, outside the analysis: its start reads as
+        // the service's, as it does when the analysis starts it.
+        let spawned = tracing::info_span!("service", name = %label)
+            .in_scope(|| Self::spawn(recipe, repo_path, service, heap_cap_mb));
+        let starting = spawned.map(|spawned| {
             let sidecar = match spawned {
                 Ok(sidecar) => std::sync::Arc::new(sidecar),
-                Err(e) => return Starting::Now(Err(e)),
+                Err(e) => return Starting::Now(Box::new(Err(e))),
             };
             let building = std::sync::Arc::clone(&sidecar);
             let (thread_label, name) = (label.clone(), service.service_name.clone());
@@ -13222,7 +13230,7 @@ impl ServiceSidecar {
                     .take()?;
                 let waited = Instant::now();
                 let readied = match starting {
-                    Starting::Now(started) => Self::wait(started),
+                    Starting::Now(started) => Self::wait(*started),
                     Starting::Ahead(mut ahead) => {
                         let ended = ahead.thread.take().map_or(Ok(()), |thread| {
                             thread.join().unwrap_or_else(|_| {

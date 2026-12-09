@@ -412,7 +412,7 @@ fn every_scan_states_what_it_stated_before() {
 
 /// Each service's compiler engine is started before its discovery and
 /// waited for after it: discovery reads no type, so the process gets ready
-/// beside it.
+/// beside it. One started ahead of its analysis gets ready beside the walk.
 #[test]
 fn each_service_s_engine_gets_ready_beside_its_discovery() {
     for (scan, scanned) in scanned() {
@@ -429,6 +429,19 @@ fn each_service_s_engine_gets_ready_beside_its_discovery() {
             // read here is the first ready after the analysis started its own.
             let discovered = position(&lines, started, "Discovered ", service, scan);
             let ready = position(&lines, started, "Sidecar ready", service, scan);
+            // An engine started ahead, beside the service's walk, may be
+            // ready and have built its program before discovery ends.
+            if lines
+                .iter()
+                .any(|line| line.contains("built its program ahead of its analysis"))
+            {
+                assert!(
+                    started < discovered && started < ready,
+                    "{scan} scan, {service}: the engine started ahead at line {started}, discovery \
+                     ended at {discovered} and the engine was ready at {ready}"
+                );
+                continue;
+            }
             assert!(
                 started < discovered && discovered < ready,
                 "{scan} scan, {service}: the engine was started at line {started}, discovery \

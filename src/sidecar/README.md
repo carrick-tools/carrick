@@ -139,6 +139,7 @@ Frames are written by the work itself, between units, except for `check_v2`, who
 | `verify_client_semantics` | yes | Check claims about an HTTP client library against its type declarations |
 | `verify_library_claims` | yes | Check library claims of every role against the package's own declarations |
 | `list_library_surface` | yes | List a package's declared surface the way the verifier reads it, with its full-surface hash |
+| `build` | yes | Build the default program now and hold it for the first request that needs it; every answer stays the one given without it |
 | `list_program_files` | yes | The files the program was built from, in order |
 | `write_shadow` | yes | Writes the program as a shadow tree for a held-open TypeScript 7 compiler (`out_dir`, outside the checkout) |
 | `find_site` | no | The node an old text's span named, found again in a new text by the slot it sat in (a call's n-th child, a `return`'s expression, an arrow body), nearest the old position; reads no program and no disk |
@@ -938,6 +939,19 @@ Response fields: `tsconfig`, `own_files` (relative to the scan root), `vendored`
 
 ```json
 { "request_id": "14", "action": "find_site", "file": "src/orders.ts", "oldText": "...", "newText": "...", "start": 120, "end": 138 }
+```
+
+#### `build` - The program built ahead of the first request
+
+`build` builds the default program and holds it aside; it answers once the program is built, after its `program built in` line. The first request that needs the default program takes it instead of building one (`program built ahead taken`). Until then the process answers as one that has built nothing: `list_program_files` lists nothing and `reach_graph` reads no program it built. The scanner sends it to a service's process while the service's walk runs, so the build is off the analysis's path.
+
+```json
+{ "request_id": "11", "action": "build" }
+```
+
+Response:
+```json
+{ "request_id": "11", "status": "success" }
 ```
 
 #### `list_program_files` and `add_program_files` - One program, one file order
