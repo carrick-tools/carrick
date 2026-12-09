@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.197](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.196...carrick-v0.3.197) (2026-12-09)
+
+
+### Features
+
+* **matched-pass:** keep a type the change cannot reach ([#5358](https://github.com/carrick-tools/carrick/issues/5358)) ([daba813](https://github.com/carrick-tools/carrick/commit/daba81303a800830ec586fea54c2d6871e801abe))
+* **scanner:** decide which files a change reaches once per re-read service, on push runs too ([#5353](https://github.com/carrick-tools/carrick/issues/5353)) ([4eb7fbb](https://github.com/carrick-tools/carrick/commit/4eb7fbb794516d5c5a832e0add5a47cc1960869f))
+* **sidecar:** log capture stages and the type stage's split at info level ([#5351](https://github.com/carrick-tools/carrick/issues/5351)) ([46e9781](https://github.com/carrick-tools/carrick/commit/46e9781edfffa091536fff213acd03405941a7b1))
+
+
+### Bug Fixes
+
+* **change-scope:** a missing alias target names only the paths its mapping probed ([#5346](https://github.com/carrick-tools/carrick/issues/5346)) ([d74231b](https://github.com/carrick-tools/carrick/commit/d74231b4e167f974f537680f931dc9a1688b7a07))
+* **matched-pass:** own the deadline, stop the running service at the ceiling ([#5350](https://github.com/carrick-tools/carrick/issues/5350)) ([13a1556](https://github.com/carrick-tools/carrick/commit/13a15568c209bb513565623b1be8d98fc814556f))
+
 ## [0.3.196](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.195...carrick-v0.3.196) (2026-12-02)
 
 
