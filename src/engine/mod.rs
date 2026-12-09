@@ -1078,9 +1078,14 @@ fn main_copy_against_base(
             copy.ours.len(),
             names.join(", ")
         );
-        // A stale service this run read again can make another service's
-        // call pair with another producer than main's (F1-D15).
-        if let Some(moved) = pr_removals::moved_surface(as_uploaded, main_self, &copy.stale) {
+    }
+    if !copy.stale.is_empty() || copy.base_moved {
+        // A stale service this run read again, or a service main added since
+        // its index, can make another service's call pair with another
+        // producer than main's (F1-D15).
+        if let Some(moved) =
+            pr_removals::moved_surface(as_uploaded, main_self, &copy.stale, copy.base_moved)
+        {
             info!(
                 "Routes or events in {moved} differ from main's index, so a call may pair \
                  with a different producer than on main. Every finding is posted as not \

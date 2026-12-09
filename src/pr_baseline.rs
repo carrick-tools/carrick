@@ -292,6 +292,12 @@ pub struct CopyJudgement {
     /// copy, so any call may pair with another producer than main's
     /// (F1-D15).
     pub whole: bool,
+    /// Main's copy was stored at another commit than the PR's base. A
+    /// service of this run that neither the copy nor the peers hold may be
+    /// one main added since its index, so a row naming it is not main's to
+    /// compare (F1). The cheap rule; whether the gap touches the service's
+    /// roots is tracked as a follow-up.
+    pub base_moved: bool,
 }
 
 impl CopyJudgement {
@@ -320,7 +326,8 @@ impl CopyJudgement {
             _ if self.whole => true,
             Some(id) if self.stale.contains(*id) => true,
             Some(id) if self.ours.contains(*id) || self.peers.contains(*id) => false,
-            _ => any,
+            Some(_) => any || self.base_moved,
+            None => any,
         };
         if sides.iter().any(stale) {
             MainCopy::Stale
@@ -952,7 +959,7 @@ pub fn service_id(data: &CloudRepoData) -> String {
 }
 
 /// Which services of main's copy are provably not main as this PR's base has
-/// it, service by service (F1). See `docs/reference/runner.md`.
+/// it, service by service (F1).
 ///
 /// A service is stale when it was stored from a working tree with
 /// uncommitted changes, or at a commit `differs` says has changes against
@@ -992,6 +999,7 @@ pub fn main_copy(
         && !read_alike(&stale);
     CopyJudgement {
         ours: main_self.iter().map(service_id).collect(),
+        base_moved: base.is_some_and(|base| main_self.iter().any(|repo| repo.commit_hash != base)),
         stale,
         other_scanner,
         ..CopyJudgement::default()
@@ -2208,6 +2216,64 @@ mod tests {
                 "{finding:?}"
             );
         }
+    }
+
+    /// F1: main added service `orders-api` after its index (derived
+    /// services, no config edit), and a PR from the new base edits `web`.
+    /// No service is stale, yet a finding naming `orders-api`, which neither
+    /// copy holds, is not main's to compare: main introduced it. With the
+    /// copy at the base, the same finding is the PR's.
+    #[test]
+    fn a_service_in_neither_copy_is_stale_when_main_moved_past_the_copy() {
+        let copy = main_copy_with("src/screens/rules.tsx:1", "compatible", true);
+        let no_difference = |_: &CloudRepoData, _: &str| Some(false);
+        let key = "orders-api|POST|/orders~rules-web|src/checkout.ts|request";
+        let judged = |base: &str| {
+            let judgement = main_copy(
+                std::slice::from_ref(&copy),
+                Some(base),
+                no_difference,
+                |_| true,
+            );
+            assert!(judgement.stale.is_empty());
+            let mut pr = vec![type_mismatch(key, "src/checkout.ts:52")];
+            mark_on_main(&mut pr, &main_side(Vec::new()), &judgement);
+            pr
+        };
+        let moved = judged("bbbb2222");
+        assert_eq!(on_main(&moved[0]), None, "{:?}", moved[0]);
+        assert_eq!(unknown(&moved[0]), Some(OnMainUnknown::MainIndexStale));
+        let same = judged("aaaa1111");
+        assert_eq!(on_main(&same[0]), Some(false), "{:?}", same[0]);
+    }
+
+    /// A stale service is not compared by [`untouched_reading`]: its
+    /// untouched files hold bytes main changed since its copy read them.
+    #[test]
+    fn a_stale_service_is_left_out_of_the_untouched_reading() {
+        let main = service("0.0.1", &[(CART, ORDER), (CHECKOUT, ORDER)]);
+        let pr = service(
+            env!("CARGO_PKG_VERSION"),
+            &[(CART, ORDER), (CHECKOUT, ORDER)],
+        );
+        // Differing readings of the untouched file part the two scanners...
+        let mut shifted = main.clone();
+        shifted.calls[0] = serde_json::from_value(call_row(CART, 3, "POST", "/orders")).unwrap();
+        let against = |stale: &BTreeSet<String>| {
+            untouched_reading(
+                std::slice::from_ref(&pr),
+                std::slice::from_ref(&shifted),
+                &untouched(&[CART]),
+                stale,
+            )
+        };
+        assert!(matches!(
+            against(&BTreeSet::new()),
+            UntouchedReading::Differ { .. }
+        ));
+        // ...unless that service is stale, and is not compared at all.
+        let stale = BTreeSet::from(["web".to_string()]);
+        assert_eq!(against(&stale), UntouchedReading::NothingToCompare);
     }
 
     /// A copy at another commit this clone cannot compare is main's latest

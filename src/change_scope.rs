@@ -2298,8 +2298,7 @@ fn top_relative(top: &Path, path: &Path) -> Option<String> {
 /// the copy's commit against the base ([`Against::Between`]). A pull-request
 /// run compares its findings with main's stored copy, and a copy stored at an
 /// older commit than the base is still main's when nothing its service reads
-/// changed in between, whatever else main changed. Documented in
-/// `docs/reference/runner.md`.
+/// changed in between, whatever else main changed.
 ///
 /// A service's inputs are computed on the scanned tree, which can differ from
 /// the base's where the pull request itself edits a file outside the
