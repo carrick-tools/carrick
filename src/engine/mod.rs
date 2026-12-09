@@ -1115,7 +1115,8 @@ fn main_copy_against_base(
     if !uncompared.is_empty() {
         info!(
             "Main's index ({}) is not at this PR's base ({base_named}), and this clone lacks \
-             the commit {} were indexed at. The run compares with that index as main's latest.",
+             the commit main's index of {} sits at. The run compares with that index as main's \
+             latest.",
             scanned.join(", "),
             uncompared.join(", ")
         );

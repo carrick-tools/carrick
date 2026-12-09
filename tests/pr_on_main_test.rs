@@ -204,15 +204,15 @@ fn commit(repo: &Path, message: &str) {
     git(repo, &["commit", "-q", "--allow-empty", "-m", message]);
 }
 
-/// Whether the working tree of `repo` differs from its HEAD.
-fn has_uncommitted_changes(repo: &Path) -> bool {
+/// How the working tree of `repo` differs from its HEAD, as git lists it.
+fn porcelain(repo: &Path) -> Vec<u8> {
     let out = Command::new("git")
         .args(["status", "--porcelain"])
         .current_dir(repo)
         .output()
         .expect("git failed to spawn");
     assert!(out.status.success(), "git status failed");
-    !out.stdout.is_empty()
+    out.stdout
 }
 
 /// Rewrite the consumer's verb, with `padding` comment lines above the call
@@ -2996,8 +2996,9 @@ async fn seed_payload_from(
         &seed_cassettes(&main.trees.join(repo_name)),
         &seed_cassettes(&repo),
     );
+    let before = porcelain(&repo);
     main_moves(&repo);
-    if has_uncommitted_changes(&repo) {
+    if porcelain(&repo) != before {
         commit(&repo, "main: after its index");
     }
     let base = head(&repo);
