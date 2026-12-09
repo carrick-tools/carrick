@@ -1020,7 +1020,7 @@ type DroppedPaths = Box<dyn Fn(Option<&str>) -> bool + Send + Sync>;
 ///
 /// It is the one lister of what changed on a run (carrick#3697): the PR
 /// delta's diff and main's row places ([`crate::pr_delta_anchor::run`]), the
-/// copy judge ([`CopyJudge`]) and the pull request's fork point all read it,
+/// copy judge ([`CopyAgainstBase`]) and the pull request's fork point all read it,
 /// each listing and each file's hunks asked of git once per commit pair. The
 /// rename policy is [`crate::git_state::changed_paths`]'s.
 ///
@@ -1229,6 +1229,19 @@ enum Against<'a> {
     /// the paths changed since it that install packages
     /// ([`is_package_input`], [`packages_moved_since`]).
     Packages(&'a str),
+    /// Main's copy of a service, stored at `from`, against a pull request's
+    /// base `to` ([`CopyAgainstBase`]): both sides are commits, so every fact
+    /// of the new side is read at `to`, never from the working tree. An
+    /// added test and a `.gitignore` are read as they always were for this
+    /// question: an added test counts, and a `.gitignore` counts where the
+    /// service reads its directory. `loads_unread` says the pull request's
+    /// own change edits a repository input or a file the service reads, so
+    /// what it loads, read on this tree, may not be the base's.
+    Between {
+        from: &'a str,
+        to: &'a str,
+        loads_unread: bool,
+    },
 }
 
 /// What the closure walks over one tree share across its services. Services
@@ -1305,8 +1318,23 @@ impl<'r> Walks<'r> {
             Against::Base(commit) | Against::Inputs(commit) | Against::Packages(commit) => {
                 Some(commit)
             }
+            Against::Between { from, .. } => Some(from),
         };
-        let changed = commit.map(|commit| changes.since(commit));
+        // The new side: a commit for `Between`, else the working tree.
+        let to: Option<&str> = match against {
+            Against::Between { to, .. } => Some(to),
+            _ => None,
+        };
+        // What the per-pair answers below are kept under: the commit alone
+        // names a comparison with the working tree.
+        let key = |commit: &str| match to {
+            Some(to) => format!("{commit}..{to}"),
+            None => commit.to_string(),
+        };
+        let changed = match (commit, to) {
+            (Some(from), Some(to)) => Some(changes.between(from, to)),
+            (commit, _) => commit.map(|commit| changes.since(commit)),
+        };
         // The rows of a source file or a schema are placed by the diff's
         // lines, so only the other inputs say the reading moved.
         let changed = match against {
@@ -1338,13 +1366,28 @@ impl<'r> Walks<'r> {
                 return false;
             };
             *version_only
-                .entry((commit.to_string(), change.path.clone()))
-                .or_insert_with(|| manifest_moves_only_version(repo_path, top, commit, change))
+                .entry((key(commit), change.path.clone()))
+                .or_insert_with(|| manifest_moves_only_version(repo_path, top, commit, to, change))
         };
         let keeps_imports = |change: &ChangedPath| {
             let (Some(commit), Some(top)) = (commit, top) else {
                 return false;
             };
+            if let Some(to) = to {
+                // An added test is placed by what this tree resolves, which
+                // need not be the base's: it counts.
+                return change.status != 'A'
+                    && *keeps_imports_of
+                        .entry((key(commit), change.path.clone(), String::new()))
+                        .or_insert_with(|| {
+                            test_edit_keeps_imports(
+                                reads,
+                                &change.path,
+                                crate::git_state::file_at_commit(repo_path, commit, &change.path),
+                                crate::git_state::file_at_commit(repo_path, to, &change.path),
+                            )
+                        });
+            }
             // An edit is read the same whichever service asks; an added test
             // is placed by the aliases of the service that asks.
             let asker = if change.status == 'A' {
@@ -1381,6 +1424,27 @@ impl<'r> Walks<'r> {
             // file beside them does not make the move one this rule cannot
             // read.
             let moved = match against {
+                Against::Between {
+                    to, loads_unread, ..
+                } => {
+                    let moved = package_moves
+                        .entry(key(commit))
+                        .or_insert_with(|| {
+                            dependency_move(repo_path, top, commit, Some(to), paths)
+                                .map(std::sync::Arc::new)
+                        })
+                        .clone();
+                    // A move of no package reaches no service, whatever it
+                    // loads (carrick#3176); what it loads is read on this
+                    // tree, so a pull request that edits it leaves it unread.
+                    return match moved {
+                        Some(moved) if moved.moves_nothing() => DependencyReach::Nothing,
+                        Some(moved) if !loads_unread => moved.reach(inputs, |moved| {
+                            loaded_packages(repo_path, top, service, inputs, reads, moved)
+                        }),
+                        _ => DependencyReach::Unread,
+                    };
+                }
                 Against::Packages(_) => package_moves
                     .entry(commit.to_string())
                     .or_insert_with(|| {
@@ -1398,6 +1462,11 @@ impl<'r> Walks<'r> {
             }
         };
         let gitignore_edit_moves = |gitignore: &str, inputs: &ServiceInputs| {
+            if to.is_some() {
+                // Both sides are commits: only what a service reads under the
+                // ignore file's directory can move.
+                return inputs.reads_the_dir_of(gitignore);
+            }
             let untracked = untracked
                 .get_or_init(|| crate::git_state::untracked_paths(repo_path).ok())
                 .as_deref();
@@ -1447,17 +1516,18 @@ impl<'r> Walks<'r> {
                     _ => scope,
                 }
             }
-            Against::Base(commit) | Against::Inputs(commit) | Against::Packages(commit) => {
-                decide_change(
-                    commit,
-                    changed,
-                    version_only,
-                    gitignore_edit_moves,
-                    keeps_imports,
-                    dependencies,
-                    inputs,
-                )
-            }
+            Against::Base(commit)
+            | Against::Inputs(commit)
+            | Against::Packages(commit)
+            | Against::Between { from: commit, .. } => decide_change(
+                commit,
+                changed,
+                version_only,
+                gitignore_edit_moves,
+                keeps_imports,
+                dependencies,
+                inputs,
+            ),
         }
     }
 }
@@ -1837,12 +1907,14 @@ fn scaffold_config_is_the_stored_one(
 }
 
 /// Whether a modified `package.json` differs from the stored commit's copy in
-/// its top-level `version` alone. Anything else (another file, an added or
-/// deleted manifest, a copy that cannot be read or parsed) is `false`.
+/// its top-level `version` alone, read against commit `to`, or the working
+/// tree when `None`. Anything else (another file, an added or deleted
+/// manifest, a copy that cannot be read or parsed) is `false`.
 fn manifest_moves_only_version(
     repo_path: &str,
     top: &Path,
     commit: &str,
+    to: Option<&str>,
     change: &ChangedPath,
 ) -> bool {
     if change.status != 'M' || change.path.rsplit('/').next() != Some("package.json") {
@@ -1851,7 +1923,11 @@ fn manifest_moves_only_version(
     let Some(stored) = crate::git_state::file_at_commit(repo_path, commit, &change.path) else {
         return false;
     };
-    let Ok(head) = std::fs::read_to_string(top.join(&change.path)) else {
+    let head = match to {
+        Some(to) => crate::git_state::file_at_commit(repo_path, to, &change.path),
+        None => std::fs::read_to_string(top.join(&change.path)).ok(),
+    };
+    let Some(head) = head else {
         return false;
     };
     only_version_differs(&stored, &head)
@@ -2216,87 +2292,82 @@ fn top_relative(top: &Path, path: &Path) -> Option<String> {
     Some(relative.to_string_lossy().replace('\\', "/"))
 }
 
-/// Whether a stored copy of a service differs from the pull request's base,
-/// judged by what that service reads (carrick#2228).
+/// Whether each stored copy of a service differs from the pull request's
+/// base, judged by what that service reads (carrick#2228, F1): the rule that
+/// carries a service across commits on every push scan ([`decide`]), asked of
+/// the copy's commit against the base ([`Against::Between`]). A pull-request
+/// run compares its findings with main's stored copy, and a copy stored at an
+/// older commit than the base is still main's when nothing its service reads
+/// changed in between, whatever else main changed. Documented in
+/// `docs/reference/runner.md`.
 ///
-/// A pull-request run compares its findings with main's stored copy, and a
-/// copy stored at an older commit than the base is still main's when nothing
-/// its service reads changed in between. A service stored alone by a scoped
-/// push leaves the others at older commits, so a whole-tree comparison would
-/// call the copy stale on every pull request.
-///
-/// A copy whose services all sit at one commit was written by one scan of the
-/// whole repository, and is judged by the whole tree as it always was.
-pub struct CopyJudge<'a> {
+/// A service's inputs are computed on the scanned tree, which can differ from
+/// the base's where the pull request itself edits a file outside the
+/// service's roots that the service reads: then, and for a copy whose service
+/// this tree does not configure, the whole trees are compared.
+pub struct CopyAgainstBase<'a> {
     repo_path: &'a str,
     services: &'a [Config],
-    /// Main's copy sits at more than one commit.
-    scoped: bool,
     top: Option<PathBuf>,
     /// The run's one listing of what changed (carrick#3697).
     changes: &'a ChangedSince,
-    /// What the services' closure walks read, shared between the copies.
-    reads: ClosureReads,
-    /// What each (copy commit, base) pair's dependency-only move moved.
-    moved: std::cell::RefCell<MovedByPair>,
+    /// The closure walks, shared between the copies.
+    walks: std::cell::RefCell<Walks<'a>>,
 }
 
-type MovedByPair = HashMap<(String, String), Option<std::rc::Rc<DependencyMove>>>;
-
-impl<'a> CopyJudge<'a> {
-    pub fn new(
-        repo_path: &'a str,
-        services: &'a [Config],
-        main_self: &[CloudRepoData],
-        changes: &'a ChangedSince,
-    ) -> Self {
-        let commits: BTreeSet<&str> = main_self
-            .iter()
-            .map(|copy| copy.commit_hash.as_str())
-            .collect();
+impl<'a> CopyAgainstBase<'a> {
+    pub fn new(repo_path: &'a str, services: &'a [Config], changes: &'a ChangedSince) -> Self {
         Self {
             repo_path,
             services,
-            scoped: commits.len() > 1,
             top: crate::git_state::toplevel(repo_path).ok(),
             changes,
-            reads: ClosureReads::default(),
-            moved: Default::default(),
+            walks: std::cell::RefCell::new(Walks::new(repo_path, changes)),
         }
     }
 
     /// Whether `copy` differs from `base` in anything its service reads.
     /// `None` when git cannot list the paths changed between them.
-    ///
-    /// Its inputs are computed on the scanned tree, which can differ from the
-    /// base's where the pull request itself edits a file outside the
-    /// service's roots that the service reads: then, and for a copy whose
-    /// service this tree does not configure or whose inputs cannot be read
-    /// whole, the whole trees are compared as before. A changed manifest or
-    /// lockfile counts as in [`decide`]: a dependency-only move counts where
-    /// the service loads a moved package.
     pub fn differs(&self, copy: &CloudRepoData, base: &str) -> Option<bool> {
         if copy.commit_hash == base {
             return Some(false);
         }
-        let changed = self.changes.between(&copy.commit_hash, base).ok()?;
-        let whole_tree =
-            || crate::git_state::differs_under(self.repo_path, &copy.commit_hash, base).ok();
-        if !self.scoped {
-            return whole_tree();
-        }
+        self.changes.between(&copy.commit_hash, base).ok()?;
+        let label = copy.service_name.as_deref().unwrap_or("(root)");
+        let whole_tree = |why: &str| {
+            let differs =
+                crate::git_state::differs_under(self.repo_path, &copy.commit_hash, base).ok();
+            if differs == Some(true) {
+                debug!(
+                    "main's copy: {label} at {} is judged by the whole tree ({why}), which \
+                     differs from the base {}",
+                    short(&copy.commit_hash),
+                    short(base)
+                );
+            }
+            differs
+        };
         let (Some(service), Some(top)) = (
             self.services
                 .iter()
                 .find(|service| service.service_name == copy.service_name),
             self.top.as_deref(),
         ) else {
-            return whole_tree();
+            return whole_tree("this tree does not configure it");
         };
-        let inputs = service_inputs(self.repo_path, top, service, &self.reads);
-        if !inputs.unresolved.is_empty() || !inputs.unfollowed_extends.is_empty() {
-            return whole_tree();
+        // Which printed GraphQL schema a service serves is read from its
+        // siblings' code, so its own inputs say nothing of it.
+        if printed_schemas_moved(service, copy).is_some() {
+            debug!(
+                "main's copy: {label} at {} serves another printed GraphQL schema than this run",
+                short(&copy.commit_hash)
+            );
+            return Some(true);
         }
+        let inputs = {
+            let walks = self.walks.borrow();
+            service_inputs(self.repo_path, top, service, &walks.reads)
+        };
         // The pull request's own changes: from where its branch left `base`
         // to the scanned tree. On a checkout of the PR's head, `base` holds
         // main's later commits, which are no edit of the PR's (carrick#3697).
@@ -2311,78 +2382,38 @@ impl<'a> CopyJudge<'a> {
             Err(_) => true,
         };
         if pr_edits_an_outside_input {
-            return whole_tree();
+            return whole_tree("the pull request edits a file it reads outside its roots");
         }
-        // A dependency-only move counts only where the service loads a
-        // moved package (carrick#3115). What it loads is read on this tree,
-        // so a pull request that edits anything it reads, or a repository
-        // input, leaves the move unread. A move of no package (a `version`
-        // rewrite) reaches no service whatever it loads, so the pull
-        // request's own edits do not matter to it: [`decide`] carries a
-        // service across it, and this judge agrees (carrick#3176).
-        let mut moved_dependencies = false;
-        if changed
-            .iter()
-            .any(|change| is_repo_input(&change.path) && !is_gitignore(&change.path))
-        {
-            let pr_edits_what_it_loads = || match pr_changes {
-                Ok(pr_changes) => pr_changes.iter().any(|change| {
-                    is_repo_input(&change.path) || inputs.reads(change, &mut |_| false)
-                }),
-                Err(_) => true,
-            };
-            let reach = match self.moved(&copy.commit_hash, base, &changed, top) {
-                Some(moved) if moved.moves_nothing() => DependencyReach::Nothing,
-                Some(moved) if !pr_edits_what_it_loads() => moved.reach(&inputs, |moved| {
-                    loaded_packages(self.repo_path, top, service, &inputs, &self.reads, moved)
-                }),
-                _ => DependencyReach::Unread,
-            };
-            if reach != DependencyReach::Nothing {
-                return Some(true);
+        // What the service loads is read on this tree, so a pull request that
+        // edits anything it reads, or a repository input, leaves a
+        // dependency-only move unread (carrick#3115).
+        let loads_unread = match pr_changes {
+            Ok(pr_changes) => pr_changes
+                .iter()
+                .any(|change| is_repo_input(&change.path) || inputs.reads(change, &mut |_| false)),
+            Err(_) => true,
+        };
+        let scope = self.walks.borrow_mut().scope(
+            service,
+            Against::Between {
+                from: &copy.commit_hash,
+                to: base,
+                loads_unread,
+            },
+        );
+        match scope {
+            Scope::Carried { .. } => Some(false),
+            Scope::Analysed { reason, detail, .. } => {
+                debug!(
+                    "main's copy: {label} at {} differs from the base {} in what it reads ({}: \
+                     {detail})",
+                    short(&copy.commit_hash),
+                    short(base),
+                    reason.as_str()
+                );
+                Some(true)
             }
-            moved_dependencies = true;
         }
-        Some(changed.iter().any(|change| {
-            if is_gitignore(&change.path) {
-                inputs.reads_the_dir_of(&change.path)
-            } else if moved_dependencies && is_repo_input(&change.path) {
-                inputs.reads_outside_roots(change, &mut |_| false)
-            } else {
-                is_repo_input(&change.path)
-                    || inputs.reads(change, &mut |change| {
-                        test_edit_keeps_imports(
-                            &self.reads,
-                            &change.path,
-                            crate::git_state::file_at_commit(
-                                self.repo_path,
-                                &copy.commit_hash,
-                                &change.path,
-                            ),
-                            crate::git_state::file_at_commit(self.repo_path, base, &change.path),
-                        )
-                    })
-            }
-        }))
-    }
-
-    /// What the manifests and lockfiles moved between `from` and `base`,
-    /// read once for every copy stored at `from`.
-    fn moved(
-        &self,
-        from: &str,
-        base: &str,
-        changed: &[ChangedPath],
-        top: &Path,
-    ) -> Option<std::rc::Rc<DependencyMove>> {
-        self.moved
-            .borrow_mut()
-            .entry((from.to_string(), base.to_string()))
-            .or_insert_with(|| {
-                dependency_move(self.repo_path, top, from, Some(base), changed)
-                    .map(std::rc::Rc::new)
-            })
-            .clone()
     }
 }
 
@@ -3468,14 +3499,25 @@ mod tests {
         main_self: &[CloudRepoData],
         base: &str,
     ) -> MainCopy {
+        stale_services(repo, services, main_self, base).for_all()
+    }
+
+    /// Main's copy judged service by service against `base`, as a pull
+    /// request run judges it (F1).
+    fn stale_services(
+        repo: &Path,
+        services: &[Config],
+        main_self: &[CloudRepoData],
+        base: &str,
+    ) -> crate::pr_baseline::CopyJudgement {
         let repo_path = repo.to_string_lossy();
         let changes = ChangedSince::new(&repo_path, &[], &[]);
-        let judge = CopyJudge::new(&repo_path, services, main_self, &changes);
+        let judge = CopyAgainstBase::new(&repo_path, services, &changes);
         main_copy(
             main_self,
             Some(base),
             |copy, base| judge.differs(copy, base),
-            || panic!("this scanner wrote every copy"),
+            |_| panic!("this scanner wrote every copy"),
         )
     }
 
@@ -3517,9 +3559,9 @@ mod tests {
                 )
                 .ok()
             },
-            || false,
+            |_| false,
         );
-        assert_eq!(whole, MainCopy::Stale);
+        assert_eq!(whole.for_all(), MainCopy::Stale);
     }
 
     /// A change on main to a file `web` imports from `api`'s root leaves
@@ -3596,8 +3638,78 @@ mod tests {
         assert_eq!(judged(dir, &services, &main_self, &base), MainCopy::Current);
     }
 
-    /// A base this clone does not hold, and a copy whose services all sit at
-    /// one commit, get the answer they always got.
+    /// F1: a copy whose services all sit at one commit, as every uploading
+    /// run leaves it, is judged service by service too. Main edited only
+    /// `api`'s own file since: `api` is stale, and `web`, which imports
+    /// another file of `api`, and `worker` are main's at the base. The
+    /// whole-tree judge called every service stale.
+    #[test]
+    fn a_one_commit_copy_is_judged_per_service() {
+        let (repo, a, services) = workspace();
+        let b = commit_edit(
+            repo.path(),
+            "apps/api/src/server.ts",
+            "export const server = 2;\n",
+        );
+        let one_commit = [
+            copy_at("api", &a),
+            copy_at("web", &a),
+            copy_at("worker", &a),
+        ];
+        let judgement = stale_services(repo.path(), &services, &one_commit, &b);
+        assert_eq!(judgement.stale, BTreeSet::from(["api".to_string()]));
+        assert!(!judgement.whole);
+        assert_eq!(
+            judgement.for_sides(&[Some("web"), Some("worker")]),
+            MainCopy::Current
+        );
+        assert_eq!(
+            judgement.for_sides(&[Some("api"), Some("web")]),
+            MainCopy::Stale
+        );
+        // A side the row does not name could be `api`.
+        assert_eq!(judgement.for_sides(&[None]), MainCopy::Stale);
+    }
+
+    /// F1: an import the closure walk cannot place keeps a copy stale only
+    /// for a changed path it could name, the rule that carries a service on
+    /// a push scan (`CouldBe::names`), not the whole tree.
+    #[test]
+    fn an_unresolved_import_judges_the_copy_by_what_it_could_name() {
+        let (repo, _, services) = workspace();
+        // `worker` imports a relative file that is not there yet: the import
+        // could be that file under any extension the resolver tries.
+        let job = "import { x } from \"@fixture/shared\";\nimport { g } from \"./gen/client\";\nexport const job = x + g;\n";
+        let a2 = commit_edit(repo.path(), "apps/worker/src/job.ts", job);
+        let worker = |at: &str| [copy_at("worker", at)];
+        // Main edits `api`, which the alias could not name.
+        let b = commit_edit(
+            repo.path(),
+            "apps/api/src/server.ts",
+            "export const server = 2;\n",
+        );
+        assert_eq!(
+            stale_services(repo.path(), &services, &worker(&a2), &b).stale,
+            BTreeSet::new(),
+            "a change the unplaced import could not name"
+        );
+        // Main adds the file the import could name.
+        std::fs::create_dir_all(repo.path().join("apps/worker/src/gen")).unwrap();
+        let c = commit_edit(
+            repo.path(),
+            "apps/worker/src/gen/client.ts",
+            "export const g = 1;\n",
+        );
+        assert_eq!(
+            stale_services(repo.path(), &services, &worker(&b), &c).stale,
+            BTreeSet::from(["worker".to_string()]),
+            "a change the unplaced import could name"
+        );
+    }
+
+    /// A base this clone does not hold gets the answer it always got. A copy
+    /// whose services all sit at one commit is judged by what each service
+    /// reads (F1): a README edit moves nothing any of them reads.
     #[test]
     fn an_unknown_base_and_a_one_commit_copy_are_judged_as_before() {
         let (repo, a, services) = workspace();
@@ -3618,8 +3730,8 @@ mod tests {
         ];
         assert_eq!(
             judged(repo.path(), &services, &one_commit, &b),
-            MainCopy::Stale,
-            "a README change is a whole-tree difference"
+            MainCopy::Current,
+            "a README change moves nothing a service reads"
         );
     }
 
@@ -5862,7 +5974,7 @@ mod tests {
         ];
         let repo_path = repo.path().to_string_lossy();
         let changes = ChangedSince::new(&repo_path, &[], &[]);
-        let judge = CopyJudge::new(&repo_path, &services, &main_self, &changes);
+        let judge = CopyAgainstBase::new(&repo_path, &services, &changes);
         assert_eq!(judge.differs(&main_self[0], &b), Some(false));
         assert_eq!(judge.differs(&copy_at("worker", &a), &b), Some(true));
     }
@@ -5885,7 +5997,7 @@ mod tests {
         ];
         let repo_path = repo.path().to_string_lossy();
         let changes = ChangedSince::new(&repo_path, &[], &[]);
-        let judge = CopyJudge::new(&repo_path, &services, &main_self, &changes);
+        let judge = CopyAgainstBase::new(&repo_path, &services, &changes);
         assert_eq!(judge.differs(&main_self[0], &b), Some(false));
     }
 
@@ -5905,7 +6017,7 @@ mod tests {
         ];
         let repo_path = repo.path().to_string_lossy();
         let changes = ChangedSince::new(&repo_path, &[], &[]);
-        let judge = CopyJudge::new(&repo_path, &services, &main_self, &changes);
+        let judge = CopyAgainstBase::new(&repo_path, &services, &changes);
         assert_eq!(judge.differs(&main_self[0], &b), Some(true));
     }
 }

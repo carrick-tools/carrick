@@ -204,6 +204,17 @@ fn commit(repo: &Path, message: &str) {
     git(repo, &["commit", "-q", "--allow-empty", "-m", message]);
 }
 
+/// Whether the working tree of `repo` differs from its HEAD.
+fn has_uncommitted_changes(repo: &Path) -> bool {
+    let out = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(repo)
+        .output()
+        .expect("git failed to spawn");
+    assert!(out.status.success(), "git status failed");
+    !out.stdout.is_empty()
+}
+
 /// Rewrite the consumer's verb, with `padding` comment lines above the call
 /// to move its line the way an unrelated edit would.
 fn set_consumer_verb(repo: &Path, verb: &str, padding: usize) {
@@ -2275,7 +2286,28 @@ fn seed_entry(name: &str) -> serde_json::Value {
 /// Apply the edits of seed `name` from the manifest to `repo`: the one
 /// definition of each seed, which the PR-accuracy instrument replays too.
 fn apply_seed(repo: &Path, name: &str) {
-    for op in seed_entry(name)["edits"].as_array().unwrap() {
+    apply_edits(repo, name, &seed_entry(name)["edits"]);
+}
+
+/// Apply the commits main made after its index and before the PR's base
+/// (`main_moves`, `at: before_base`, F1) of seed `name` to `repo`; nothing
+/// for a seed with none.
+fn apply_main_moves(repo: &Path, name: &str) {
+    let entry = seed_entry(name);
+    let moves = &entry["main_moves"];
+    if moves.is_null() {
+        return;
+    }
+    assert_eq!(
+        moves["at"], "before_base",
+        "{name}: main_moves.at is before_base (after_base is not read yet)"
+    );
+    apply_edits(repo, name, &moves["edits"]);
+}
+
+/// Apply the edit ops `edits` of seed `name` to `repo`.
+fn apply_edits(repo: &Path, name: &str, edits: &serde_json::Value) {
+    for op in edits.as_array().unwrap() {
         let field = |key: &str| {
             op[key]
                 .as_str()
@@ -2346,8 +2378,13 @@ async fn manifest_seed_payload(name: &str) -> serde_json::Value {
         "{name} is retired: drop its tests"
     );
     let repo = entry["repo"].as_str().unwrap().to_string();
-    let payload =
-        seed_payload_with(&repo, |dir| apply_seed(dir, name), reach_pair_wanted(name)).await;
+    let payload = seed_payload_moved(
+        &repo,
+        &|dir| apply_main_moves(dir, name),
+        |dir| apply_seed(dir, name),
+        reach_pair_wanted(name),
+    )
+    .await;
     seed_stages::assert_declared_stage(name, &entry, &payload);
     // A seed that declares a known miss is held to its declared stage instead
     // of the quiet check, because the miss is the row the quiet check would
@@ -2391,6 +2428,8 @@ fn every_manifest_seed_applies_to_its_repo() {
         let root = tmp.path().join(name);
         std::fs::create_dir_all(&root).unwrap();
         let repo = seed_repo(&root, repo_name);
+        apply_main_moves(&repo, name);
+        commit(&repo, "main: after its index");
         apply_seed(&repo, name);
     }
 }
@@ -2535,6 +2574,8 @@ struct MainSnapshot {
     parcel_reach: ReachObjects,
     desk_rows: Vec<CloudRepoData>,
     desk_reach: ReachObjects,
+    fleet_rows: Vec<CloudRepoData>,
+    fleet_reach: ReachObjects,
 }
 
 static MAIN: tokio::sync::OnceCell<MainSnapshot> = tokio::sync::OnceCell::const_new();
@@ -2577,6 +2618,8 @@ impl MainSnapshot {
             "parcel_reach": reach(&self.parcel_reach),
             "desk_rows": self.desk_rows,
             "desk_reach": reach(&self.desk_reach),
+            "fleet_rows": self.fleet_rows,
+            "fleet_reach": reach(&self.fleet_reach),
         })
     }
 }
@@ -2621,6 +2664,9 @@ async fn build_snapshot(trees: &Path) -> MainSnapshot {
     scan_seed_repo(&desk_store, &desk_api).await;
     scan_seed_repo(&desk_store, &desk_web).await;
     scan_seed_repo(&desk_store, &desk_api).await;
+    let fleet = seed_repo(trees, "fleet-desk");
+    let fleet_store = Store::default();
+    scan_seed_repo(&fleet_store, &fleet).await;
     MainSnapshot {
         trees: unlinked(trees),
         shared_rows: shared.repos.lock().unwrap().clone(),
@@ -2637,6 +2683,8 @@ async fn build_snapshot(trees: &Path) -> MainSnapshot {
         parcel_reach: parcel_store.type_reach.lock().unwrap().clone(),
         desk_rows: desk_store.repos.lock().unwrap().clone(),
         desk_reach: desk_store.type_reach.lock().unwrap().clone(),
+        fleet_rows: fleet_store.repos.lock().unwrap().clone(),
+        fleet_reach: fleet_store.type_reach.lock().unwrap().clone(),
     }
 }
 
@@ -2688,6 +2736,8 @@ fn read_snapshot(dir: &Path) -> MainSnapshot {
         parcel_reach: reach("parcel_reach"),
         desk_rows: rows("desk_rows"),
         desk_reach: reach("desk_reach"),
+        fleet_rows: rows("fleet_rows"),
+        fleet_reach: reach("fleet_reach"),
     }
 }
 
@@ -2800,6 +2850,7 @@ async fn snapshot_from_cache_equals_fresh_scan() {
         .chain(&cached.jobs_rows)
         .chain(&cached.parcel_rows)
         .chain(&cached.desk_rows)
+        .chain(&cached.fleet_rows)
     {
         assert_eq!(
             head(&cached.trees.join(&row.repo_name)),
@@ -2809,8 +2860,8 @@ async fn snapshot_from_cache_equals_fresh_scan() {
         );
     }
     let change = |repo: &Path| apply_seed(repo, "http-field-rename");
-    let from_cache = seed_payload_from(&cached, "orders-api", &change).await;
-    let from_scan = seed_payload_from(&fresh, "orders-api", &change).await;
+    let from_cache = seed_payload_from(&cached, "orders-api", &main_unmoved, &change).await;
+    let from_scan = seed_payload_from(&fresh, "orders-api", &main_unmoved, &change).await;
     assert_eq!(from_cache, from_scan);
 }
 
@@ -2881,6 +2932,9 @@ async fn seed_payload(repo_name: &str, change: impl Fn(&Path)) -> serde_json::Va
     seed_payload_with(repo_name, change, reach_pair_wanted("")).await
 }
 
+/// Main moves nothing after its index.
+fn main_unmoved(_: &Path) {}
+
 /// As `seed_payload`; with `pair`, the A/B of carrick#3103 too: the PR is
 /// scanned with the type-reach decision off (every service re-typed whole)
 /// and then on, and the two posted results must be the same. The on run is
@@ -2891,14 +2945,25 @@ async fn seed_payload_with(
     change: impl Fn(&Path),
     pair: bool,
 ) -> serde_json::Value {
+    seed_payload_moved(repo_name, &main_unmoved, change, pair).await
+}
+
+/// As `seed_payload_with`, with main moved by `main_moves` after its index
+/// and before the PR's base (F1).
+async fn seed_payload_moved(
+    repo_name: &str,
+    main_moves: &dyn Fn(&Path),
+    change: impl Fn(&Path),
+    pair: bool,
+) -> serde_json::Value {
     if !pair || std::env::var("CARRICK_TYPE_REACH").is_ok_and(|value| value.trim() == "off") {
-        return seed_payload_once(repo_name, &change).await;
+        return seed_payload_once(repo_name, main_moves, &change).await;
     }
     let off = {
         let _off = EnvVar::set("CARRICK_TYPE_REACH", "off");
-        seed_payload_once(repo_name, &change).await
+        seed_payload_once(repo_name, main_moves, &change).await
     };
-    let on = seed_payload_once(repo_name, &change).await;
+    let on = seed_payload_once(repo_name, main_moves, &change).await;
     assert_eq!(
         on, off,
         "the PR result of {repo_name} moved with the type-reach decision on"
@@ -2906,14 +2971,21 @@ async fn seed_payload_with(
     on
 }
 
-async fn seed_payload_once(repo_name: &str, change: &dyn Fn(&Path)) -> serde_json::Value {
-    seed_payload_from(main_snapshot().await, repo_name, change).await
+async fn seed_payload_once(
+    repo_name: &str,
+    main_moves: &dyn Fn(&Path),
+    change: &dyn Fn(&Path),
+) -> serde_json::Value {
+    seed_payload_from(main_snapshot().await, repo_name, main_moves, change).await
 }
 
-/// The PR result of `repo_name` with `change` applied, against `main`.
+/// The PR result of `repo_name` with `change` applied, against `main`. Main's
+/// tree first takes `main_moves` and commits them after its index was
+/// stored: that commit is the PR's base, so main's copy sits behind it.
 async fn seed_payload_from(
     main: &MainSnapshot,
     repo_name: &str,
+    main_moves: &dyn Fn(&Path),
     change: &dyn Fn(&Path),
 ) -> serde_json::Value {
     seed_env();
@@ -2924,6 +2996,10 @@ async fn seed_payload_from(
         &seed_cassettes(&main.trees.join(repo_name)),
         &seed_cassettes(&repo),
     );
+    main_moves(&repo);
+    if has_uncommitted_changes(&repo) {
+        commit(&repo, "main: after its index");
+    }
     let base = head(&repo);
     git(&repo, &["checkout", "-q", "-b", "pr"]);
     change(&repo);
@@ -2936,6 +3012,7 @@ async fn seed_payload_from(
         "jobs-sender" | "jobs-worker" => (&main.jobs_rows, &main.jobs_reach),
         "parcel-desk" => (&main.parcel_rows, &main.parcel_reach),
         "desk-api" | "desk-web" => (&main.desk_rows, &main.desk_reach),
+        "fleet-desk" => (&main.fleet_rows, &main.fleet_reach),
         _ => (&main.shared_rows, &main.shared_reach),
     };
     let store = Store {
@@ -5942,5 +6019,91 @@ async fn jobs_sender_main_types_the_send_payload_at_its_request_slot() {
             .as_str()
             .is_some_and(|text| text.contains("userId") && text.contains("locale")),
         "{entry:#}"
+    );
+}
+
+// ---- Main's index behind the PR's base (F1) -----------------------------
+
+/// Main changed `ops` after its index, and the PR breaks `web`'s read of
+/// `api`'s response. Neither side of the break reads anything main changed,
+/// so main's copy of both is main at the base and the break is the PR's.
+/// A whole-tree judge called the copy stale and posted it as not compared.
+#[tokio::test]
+async fn seed_http_break_main_moved_elsewhere() {
+    let _serial = SERIAL.lock().await;
+    let payload = manifest_seed_payload("http-break-main-moved-elsewhere").await;
+    let finding = seed_finding(
+        &payload,
+        "type_mismatch",
+        "GET",
+        "/api/v1/vehicles/:vehicleId",
+        Some("web/src/mileage.ts:4"),
+    );
+    assert_eq!(finding["on_main"], false, "{finding:#}");
+    assert_eq!(
+        payload["baseline"]["copy"], "stale",
+        "{:#}",
+        payload["baseline"]
+    );
+}
+
+/// The same for a sender `web` renamed: `api`'s listener lost the sender
+/// main paired it with, and main's move in `ops` leaves both comparable.
+#[tokio::test]
+async fn seed_socket_sender_renamed_main_moved_elsewhere() {
+    let _serial = SERIAL.lock().await;
+    let payload = manifest_seed_payload("socket-sender-renamed-main-moved-elsewhere").await;
+    let row = lost_pairing_row(
+        &payload,
+        "orphaned_endpoint",
+        "CLIENT->SERVER",
+        "vehicle:update",
+    );
+    assert_eq!(row["on_main"], false, "{row:#}");
+    assert_eq!(row["removed"]["service"], "web", "{row:#}");
+}
+
+/// F1-D15: main added a route to `ops` after its index whose path also
+/// matches `web`'s call to `api`. This run reads `ops` again and states an
+/// operation its copy lacks, so `web`'s call may pair with another producer
+/// than main's: no finding is compared, though neither side of the break is
+/// stale.
+#[tokio::test]
+async fn a_stale_service_whose_operations_moved_leaves_every_finding_uncompared() {
+    let _serial = SERIAL.lock().await;
+    let name = "http-break-main-moved-elsewhere";
+    let main_moves = |dir: &Path| {
+        let route = dir.join("ops/app/routes/api.v1.vehicles.$vehicleId.ts");
+        std::fs::create_dir_all(route.parent().unwrap()).unwrap();
+        std::fs::write(
+            route,
+            "export async function loader({\n  params,\n}: {\n  params: { vehicleId: string };\n}): Promise<{ id: string }> {\n  return { id: String(params.vehicleId) };\n}\n",
+        )
+        .unwrap();
+    };
+    let payload = seed_payload_moved(
+        "fleet-desk",
+        &main_moves,
+        |dir| apply_seed(dir, name),
+        false,
+    )
+    .await;
+    let findings = findings_of(&payload);
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.get("on_main") != Some(&serde_json::json!(false))),
+        "no finding is the PR's: {findings:#?}"
+    );
+    let finding = seed_finding(
+        &payload,
+        "type_mismatch",
+        "GET",
+        "/api/v1/vehicles/:vehicleId",
+        Some("web/src/mileage.ts:4"),
+    );
+    assert_eq!(
+        finding["on_main_unknown"], "main_index_stale",
+        "{finding:#}"
     );
 }

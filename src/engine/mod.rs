@@ -995,8 +995,9 @@ fn main_copy_against_base(
     services: &[Config],
     main_self: &[CloudRepoData],
     as_uploaded: &[CloudRepoData],
+    peers: &[CloudRepoData],
     changes: Option<&crate::change_scope::ChangedSince>,
-) -> crate::pr_baseline::MainCopy {
+) -> crate::pr_baseline::CopyJudgement {
     let mut reading = None;
     let own;
     let changes = match changes {
@@ -1006,15 +1007,21 @@ fn main_copy_against_base(
             &own
         }
     };
-    // Each stored service by what it reads, so one stored at an older commit
-    // than its siblings is not stale for a change it never reads
-    // (carrick#2228).
-    let judge = crate::change_scope::CopyJudge::new(repo_path, services, main_self, changes);
-    let copy = crate::pr_baseline::main_copy(
+    // Each stored service by what it reads, so one stored before a change on
+    // main it never reads is still main's at the base (carrick#2228, F1).
+    let judge = crate::change_scope::CopyAgainstBase::new(repo_path, services, changes);
+    let mut uncompared: Vec<String> = Vec::new();
+    let mut copy = crate::pr_baseline::main_copy(
         main_self,
         base.as_deref(),
-        |copy, base| judge.differs(copy, base),
-        || {
+        |copy, base| {
+            let differs = judge.differs(copy, base);
+            if differs.is_none() {
+                uncompared.push(crate::pr_baseline::service_id(copy));
+            }
+            differs
+        },
+        |stale| {
             let read = match base.as_deref() {
                 None => crate::pr_baseline::UntouchedReading::Unknown(
                     "this run does not know the PR's base commit".to_string(),
@@ -1025,9 +1032,12 @@ fn main_copy_against_base(
                 // changed after the fork is untouched by the PR but differs
                 // from main's copy, and would read as a scanner difference.
                 Some(base) => match crate::git_state::unchanged_since(repo_path, base) {
-                    Ok(untouched) => {
-                        crate::pr_baseline::untouched_reading(as_uploaded, main_self, &untouched)
-                    }
+                    Ok(untouched) => crate::pr_baseline::untouched_reading(
+                        as_uploaded,
+                        main_self,
+                        &untouched,
+                        stale,
+                    ),
                     Err(reason) => crate::pr_baseline::UntouchedReading::Unknown(format!(
                         "git could not compare this tree with the base: {}",
                         reason.trim()
@@ -1057,7 +1067,29 @@ fn main_copy_against_base(
         })
         .collect();
     let base_named = base.as_deref().unwrap_or("unknown");
-    if copy == crate::pr_baseline::MainCopy::Current
+    copy.peers = peers.iter().map(crate::pr_baseline::service_id).collect();
+    if !copy.stale.is_empty() {
+        let names: Vec<&str> = copy.stale.iter().map(String::as_str).collect();
+        info!(
+            "Main's index ({}) differs from this PR's base ({base_named}) in what {} of {} \
+             services read ({}). Findings naming those services are posted as not compared.",
+            scanned.join(", "),
+            copy.stale.len(),
+            copy.ours.len(),
+            names.join(", ")
+        );
+        // A stale service this run read again can make another service's
+        // call pair with another producer than main's (F1-D15).
+        if let Some(moved) = pr_removals::moved_surface(as_uploaded, main_self, &copy.stale) {
+            info!(
+                "Routes or events in {moved} differ from main's index, so a call may pair \
+                 with a different producer than on main. Every finding is posted as not \
+                 compared."
+            );
+            copy.whole = true;
+        }
+    }
+    if !copy.other_scanner
         && let Some(reading) = reading.as_ref().filter(|reading| reading.alike())
     {
         info!(
@@ -1068,13 +1100,8 @@ fn main_copy_against_base(
             untouched_reading_clause(reading)
         );
     }
-    match copy {
-        crate::pr_baseline::MainCopy::Stale => info!(
-            "Main's index ({}) is not main as this PR's base ({base_named}) has it, so a \
-             finding it lacks is posted as not compared",
-            scanned.join(", ")
-        ),
-        crate::pr_baseline::MainCopy::OtherScanner => info!(
+    if copy.other_scanner {
+        info!(
             "Main's index ({}) was written by another Carrick version than this run's ({}), \
              and {}, so a finding it lacks is posted as not compared",
             scanned.join(", "),
@@ -1083,21 +1110,15 @@ fn main_copy_against_base(
                 || "nothing was compared".to_string(),
                 untouched_reading_clause
             )
-        ),
-        crate::pr_baseline::MainCopy::Current
-            if main_self
-                .iter()
-                .any(|repo| Some(repo.commit_hash.as_str()) != base.as_deref())
-                && base.is_some() =>
-        {
-            info!(
-                "Main's index ({}) is not at this PR's base ({base_named}), and this clone \
-                 does not hold that commit to compare, so the run compares with it as main's \
-                 latest index",
-                scanned.join(", ")
-            )
-        }
-        crate::pr_baseline::MainCopy::Current => {}
+        );
+    }
+    if !uncompared.is_empty() {
+        info!(
+            "Main's index ({}) is not at this PR's base ({base_named}), and this clone lacks \
+             the commit {} were indexed at. The run compares with that index as main's latest.",
+            scanned.join(", "),
+            uncompared.join(", ")
+        );
     }
     copy
 }
@@ -2606,6 +2627,8 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 &services,
                 &main_self_data,
                 &as_uploaded,
+                // The peers alone: this repo's own rows were split off above.
+                &all_repo_data,
                 pr_changes.as_deref(),
             );
             let removals = if surface_unchanged {
@@ -2631,7 +2654,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 dependencies: crate::pr_baseline::DependencyBaseline {
                     pr: crate::pr_baseline::service_packages(&current_services_data),
                     main: crate::pr_baseline::service_packages(&main_self_data),
-                    copy,
+                    copy: copy.clone(),
                 },
                 main_self: main_self_data,
                 surface_unchanged,
@@ -2733,7 +2756,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         PrEvidence {
             baseline: crate::findings::Baseline {
                 base_sha: pr_base.clone(),
-                copy: crate::pr_baseline::baseline_copy(baseline.map(|input| input.copy)),
+                copy: crate::pr_baseline::baseline_copy(baseline.map(|input| &input.copy)),
                 main_index: if baseline.is_some() {
                     main_index
                 } else {
@@ -17159,7 +17182,7 @@ struct MainBaselineInput {
     untouched: Option<PrChange>,
     /// Whether main's copy is main as this PR's base has it
     /// (carrick-cloud#1408).
-    copy: crate::pr_baseline::MainCopy,
+    copy: crate::pr_baseline::CopyJudgement,
     /// What the PR removed of main's copy, each placed in its diff or not
     /// (carrick#3092). Empty when the surface is unchanged.
     removals: pr_removals::Removals,
@@ -17282,7 +17305,7 @@ async fn mark_findings_on_main(
         return 0;
     }
 
-    let copy = input.copy;
+    let copy = input.copy.clone();
     let mut input = input;
     let removals = std::mem::take(&mut input.removals);
     let placed_removals = removals.placed();
@@ -17307,7 +17330,7 @@ async fn mark_findings_on_main(
     let failure = match outcome {
         Ok(Ok(Ok(main))) => {
             if mismatches {
-                crate::pr_baseline::mark_on_main(findings, &main, copy);
+                crate::pr_baseline::mark_on_main(findings, &main, &copy);
             }
             if !removals.is_empty() {
                 let marked = crate::pr_baseline::mark_lost_pairings(
@@ -17319,7 +17342,7 @@ async fn mark_findings_on_main(
                         added: removals.added,
                     },
                     unpaired,
-                    copy,
+                    &copy,
                     main.untouched.as_ref(),
                 );
                 info!(
@@ -22134,8 +22157,10 @@ unfollowed_member_calls_total: 0,
                 &[],
                 &main_self,
                 &ours,
+                &[],
                 Some(&changes)
-            ),
+            )
+            .for_all(),
             crate::pr_baseline::MainCopy::Current
         );
     }
