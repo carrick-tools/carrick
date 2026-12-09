@@ -292,16 +292,17 @@ one `rescan-drift` line in the debug log (on stderr when
 `CARRICK_RECHECK_DRIFT` is set). A mount edit that removes a router's routes,
 rather than moving them, reads the same as drift and is not listed. Neither is
 a call that a handler-less route table still documenting the old path keeps
-matched. An operation the edited file served and no longer serves under the
-same name lists every call the index paired with it, wherever it is, unless
-the re-join still pairs that call with a route (a renamed path parameter).
-This covers a changed HTTP method or path, a renamed GraphQL field, socket
-event or pub/sub topic, and a deleted file. A renamed RPC procedure is listed
-only when the rename changes the route's key. The pairing is read
-from the route's row, so a call whose own row names no producer is listed too.
-Its `reason` names the old operation and, when the same line still holds a
-route, what it serves now. The rows of the edited file itself are `items`, not
-here.
+matched.
+The broken-callers list holds every call, in any repo, that the index paired
+with an operation the edited file served and no longer serves under the same
+name. A call is omitted if the re-join still pairs it with a route, as with a
+renamed path parameter. Covered changes are a changed HTTP method or path, a
+renamed GraphQL field, socket event or pub/sub topic, and a deleted file. A
+renamed RPC procedure is listed only when the rename changes the route's key.
+Pairing is read from the route's row, so a call whose own row names no
+producer is listed too. `reason` names the old operation and, if the same line
+still holds a route, what it serves now. The rows of the edited file itself go
+in `items`, not here.
 
 | field | type | meaning |
 |---|---|---|
@@ -748,11 +749,12 @@ cases. All three are marked `outside_the_change` and never add to `routes`,
 
 - A call in any repo that the index paired with an operation a changed file
   served, when that file no longer serves the operation under the same name
-  and the re-join pairs the call with no route. This is the list of consumers
-  `get_operation` gives for the old operation: a changed HTTP method or path, a
-  renamed GraphQL field, socket event or pub/sub topic, or a deleted file. A
-  renamed RPC procedure is listed only when the rename changes the route's
-  key. It fails when both rows are facts.
+  and the re-join pairs the call with no route. These are the consumers
+  `get_operation` lists for the old operation, covering a changed HTTP method
+  or path, a renamed GraphQL field, socket event or pub/sub topic, and a
+  deleted file. A renamed RPC procedure is listed only when the rename changes
+  the route's key. The call fails the check only when both its row and the
+  route's row are facts.
 - A call that the index matched, whose old producer sits in a file changed
   since the index or is still read at the same line under another path (a
   mount on its chain moved it), that now reaches no route. It is listed when it
