@@ -243,9 +243,30 @@ impl OwedWork {
     /// Whether another try in this run could change anything. A budget that
     /// refused the model will refuse it again a few minutes later, and a file
     /// whose answer the cloud called final gets that answer again
-    /// (carrick#1897).
+    /// (carrick#1897). So does an intent a limit refused (carrick#2558): a
+    /// service that owes only those is not analysed a second time.
     pub fn worth_retrying(&self) -> bool {
-        !self.is_empty() && !self.deferred_by_refusal() && !self.owes_only_final_files()
+        if self.is_empty() || self.deferred_by_refusal() {
+            return false;
+        }
+        self.deferred.is_some()
+            || self.retry_error.is_some()
+            || self.losses.files > self.losses.final_files
+            || self.losses.intents > self.losses.refused_intents
+    }
+
+    /// The line the run logs for a service it does not ask again because a
+    /// limit refused what it owes, or `None` when that is not why. Read
+    /// beside [`Self::worth_retrying`] being false.
+    pub fn not_retried_for_refusal_line(&self, label: &str) -> Option<String> {
+        if self.worth_retrying() || self.losses.refused_intents == 0 {
+            return None;
+        }
+        Some(format!(
+            "Not retrying {label}: a usage limit refused its {} function description(s) and \
+             would refuse them again in this run.",
+            self.losses.refused_intents
+        ))
     }
 
     /// Whether all this service owes is files whose answer the cloud called
@@ -1065,6 +1086,50 @@ mod tests {
             ..lost_with_final(1, 1)
         };
         assert!(deferred.worth_retrying());
+    }
+
+    /// carrick#2558: a service whose missing intents a limit refused
+    /// (`llm_disabled`, `retriable: false`) is not analysed again in the run,
+    /// and says so in one line. Anything else owed beside them is retried as
+    /// it always was.
+    #[test]
+    fn a_service_that_owes_only_refused_intents_is_not_retried() {
+        let refused = |intents: usize, refused_intents: usize| OwedWork {
+            losses: ServiceLosses {
+                intents,
+                refused_intents,
+                ..ServiceLosses::default()
+            },
+            ..OwedWork::default()
+        };
+        let only_refused = refused(50, 50);
+        assert!(!only_refused.worth_retrying());
+        assert!(!only_refused.thins_the_index());
+        assert_eq!(
+            only_refused.not_retried_for_refusal_line("api").as_deref(),
+            Some(
+                "Not retrying api: a usage limit refused its 50 function description(s) and \
+                 would refuse them again in this run."
+            )
+        );
+
+        // An intent the model did not answer for is still asked again.
+        assert!(refused(50, 49).worth_retrying());
+        assert_eq!(refused(50, 49).not_retried_for_refusal_line("api"), None);
+        // So is a file a re-run can mend.
+        let with_a_file = OwedWork {
+            losses: ServiceLosses {
+                files: 1,
+                ..refused(3, 3).losses
+            },
+            ..OwedWork::default()
+        };
+        assert!(with_a_file.worth_retrying());
+        // Nothing refused, nothing to say.
+        assert_eq!(
+            lost_with_final(2, 2).not_retried_for_refusal_line("api"),
+            None
+        );
     }
 
     /// A service whose only losses are final lands in CI with an index; one

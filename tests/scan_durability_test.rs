@@ -513,6 +513,84 @@ async fn a_budget_refusal_keeps_the_first_index_open() {
     assert!(storage.scan_failed.lock().unwrap().is_empty());
 }
 
+/// Only beta's `quota.ts` holds this function, and nothing calls it, so it
+/// is the needle that refuses one function's description and no other.
+const BETA_ONLY_FUNCTION: &str = "betaQuotaFor";
+
+/// The `/generate-intent` requests one first index of the three-service repo
+/// makes, beta holding one more function, with each function its own
+/// request. `refuse` has a limit refuse that function's description once.
+async fn intent_requests_of_a_first_index(refuse: bool) -> (usize, StubStorage) {
+    offline_env();
+    // SAFETY: `#[serial]`, as in `offline_env`.
+    unsafe {
+        std::env::remove_var("CARRICK_SKIP_INTENTS");
+        std::env::set_var("CARRICK_INTENT_BATCH_SIZE", "1");
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = three_service_repo(tmp.path());
+    write(
+        &repo,
+        "services/beta/src/quota.ts",
+        &format!(
+            "export function {BETA_ONLY_FUNCTION}(limit: number): number {{\n  \
+             const doubled = limit * 2;\n  \
+             return doubled + 1;\n}}\n"
+        ),
+    );
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "quota"]);
+    let storage = StubStorage::laptop_on_current_cloud(&[]);
+    if refuse {
+        // Once: a second ask, if the run made one, would be answered.
+        carrick::agent_service::inject_mock_budget_refusal(
+            "/generate-intent",
+            BETA_ONLY_FUNCTION,
+            1,
+            REFUSAL_SENTENCE,
+        );
+    }
+    let before = requests_to("/generate-intent");
+    let outcome =
+        run_analysis_engine_with_sidecar(storage.clone(), repo.to_str().unwrap(), None, false)
+            .await;
+    let asked = requests_to("/generate-intent") - before;
+    offline_env();
+    // SAFETY: `#[serial]`, as in `offline_env`.
+    unsafe {
+        std::env::remove_var("CARRICK_INTENT_BATCH_SIZE");
+    }
+    outcome.expect("a refused description does not fail a laptop run");
+    (asked, storage)
+}
+
+/// carrick#2558: a description a limit refused (`llm_disabled`, `retriable:
+/// false`) is not asked again in the same run. The service that owes only
+/// that is not analysed a second time; it lands, and the next scan asks.
+#[tokio::test]
+#[serial]
+async fn a_description_a_limit_refused_is_not_asked_again_in_the_run() {
+    let (unrefused, _) = intent_requests_of_a_first_index(false).await;
+    let (refused, storage) = intent_requests_of_a_first_index(true).await;
+
+    let losses = carrick::scan_health::service_losses(Some("beta"));
+    // The run's losses are the process's: what this scan leaves on beta
+    // would be owed by beta in every later scan of this binary.
+    carrick::scan_health::forget_service_losses(Some("beta"));
+    assert!(unrefused > 0, "the repo's functions are described");
+    assert_eq!(
+        refused, unrefused,
+        "the refused description is asked once, and beta is not analysed again"
+    );
+    assert_eq!(
+        (losses.intents, losses.refused_intents),
+        (1, 1),
+        "{losses:?}"
+    );
+    assert_eq!(storage.uploaded_services(), ["alpha", "beta", "gamma"]);
+    assert!(storage.scan_failed.lock().unwrap().is_empty());
+}
+
 /// Only beta's `server.ts` holds this, so it is the needle that refuses one
 /// file's analysis and no other.
 const BETA_ONLY_ROUTE: &str = "/beta/status";

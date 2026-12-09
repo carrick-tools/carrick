@@ -88,11 +88,10 @@ struct Registry {
     attempted: usize,
     /// One entry per file the analyzer never answered for.
     lost: Vec<LostFile>,
-    /// Function intents that failed after their retries, per service: how
-    /// many, and how many of those the model refused for capacity. Not a
-    /// reason to hold a service back (a missing intent never was), only a
-    /// reason to retry it before the run ends.
-    intents_failed: Vec<(Scope, usize, usize)>,
+    /// Function intents that failed after their retries, per service, and
+    /// why ([`IntentsFailed`]). Not a reason to hold a service back (a missing
+    /// intent never was), only a reason to retry it before the run ends.
+    intents_failed: Vec<(Scope, IntentsFailed)>,
     /// One entry per file the model was deliberately not asked about, because
     /// a budget refused the call. Not a loss the scan can fix by re-running,
     /// and not a reason to fail: the file keeps its deterministic rows and its
@@ -277,6 +276,10 @@ pub struct ServiceLosses {
     pub capacity_files: usize,
     /// How many of `intents` ended the same way.
     pub capacity_intents: usize,
+    /// How many of `intents` a limit of the cloud's refused (`llm_disabled`,
+    /// `retriable: false`). Owed, like the rest, but no ask in this run can
+    /// mend them: the limit refuses it again (carrick#2558).
+    pub refused_intents: usize,
     /// How many of `files` ended on an answer the cloud called final
     /// ([`LossReason::is_final`]). They have no analysis, like the rest, and
     /// no further ask changes that.
@@ -334,34 +337,33 @@ impl Registry {
             .unwrap_or_default()
     }
 
-    /// Records that `count` intents of `scope` failed, `for_capacity` of them
-    /// because the model refused for capacity.
-    fn record_intents_failed(&mut self, scope: &Scope, count: usize, for_capacity: usize) {
-        if count == 0 {
+    /// Records that `failed.count` intents of `scope` failed, and why.
+    fn record_intents_failed(&mut self, scope: &Scope, failed: IntentsFailed) {
+        if failed.count == 0 {
             return;
         }
-        match self.intents_failed.iter_mut().find(|(s, _, _)| s == scope) {
-            Some((_, total, total_for_capacity)) => {
-                *total += count;
-                *total_for_capacity += for_capacity;
+        match self.intents_failed.iter_mut().find(|(s, _)| s == scope) {
+            Some((_, total)) => {
+                total.count += failed.count;
+                total.for_capacity += failed.for_capacity;
+                total.refused += failed.refused;
             }
-            None => self
-                .intents_failed
-                .push((scope.clone(), count, for_capacity)),
+            None => self.intents_failed.push((scope.clone(), failed)),
         }
     }
 
     fn service_losses(&self, scope: &Scope) -> ServiceLosses {
         let files = self.lost.iter().filter(|l| l.scope == *scope);
-        let intents = self.intents_failed.iter().filter(|(s, _, _)| s == scope);
+        let intents = self.intents_failed.iter().filter(|(s, _)| s == scope);
         ServiceLosses {
             files: files.clone().count(),
-            intents: intents.clone().map(|(_, n, _)| *n).sum(),
+            intents: intents.clone().map(|(_, failed)| failed.count).sum(),
             capacity_files: files
                 .clone()
                 .filter(|l| crate::agent_service::is_capacity_code(&l.reason.code))
                 .count(),
-            capacity_intents: intents.map(|(_, _, for_capacity)| *for_capacity).sum(),
+            capacity_intents: intents.clone().map(|(_, failed)| failed.for_capacity).sum(),
+            refused_intents: intents.map(|(_, failed)| failed.refused).sum(),
             final_files: files.filter(|l| l.reason.is_final).count(),
         }
     }
@@ -375,7 +377,7 @@ impl Registry {
         let before = self.lost.len();
         self.lost.retain(|l| l.scope != *scope);
         self.attempted = self.attempted.saturating_sub(before - self.lost.len());
-        self.intents_failed.retain(|(s, _, _)| s != scope);
+        self.intents_failed.retain(|(s, _)| s != scope);
         self.time_limits.remove(scope);
         self.library_pending.remove(scope);
         self.library_ask_failed.remove(scope);
@@ -912,14 +914,26 @@ pub fn in_process_pubsub_line() -> Option<String> {
         .in_process_pubsub_line()
 }
 
-/// Records that `count` of the current service's function intents failed
-/// after their retries, `for_capacity` of them because the model refused for
-/// capacity.
-pub fn record_intents_failed(count: usize, for_capacity: usize) {
+/// How many function intents failed after their retries, and why.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IntentsFailed {
+    /// Every intent that failed.
+    pub count: usize,
+    /// Of `count`, the ones the model refused for capacity
+    /// ([`crate::agent_service::AgentCallError::is_capacity_refusal`]).
+    pub for_capacity: usize,
+    /// Of `count`, the ones a limit of the cloud's refused
+    /// ([`crate::agent_service::AgentCallError::is_budget_refusal`]).
+    pub refused: usize,
+}
+
+/// Records the current service's function intents that failed after their
+/// retries.
+pub fn record_intents_failed(failed: IntentsFailed) {
     registry()
         .lock()
         .expect("scan health lock")
-        .record_intents_failed(&crate::current_service::name(), count, for_capacity);
+        .record_intents_failed(&crate::current_service::name(), failed);
 }
 
 /// What `service` still owes the model.
@@ -1175,6 +1189,15 @@ mod tests {
     /// Every test owns its counters. Nothing here reads the process-global, so
     /// two of these running at once cannot see each other's numbers — which is
     /// the race #683 fixed, and the reason there is no `reset()` to call.
+    /// `count` failed intents, `for_capacity` of them refused for capacity.
+    fn intents_failed(count: usize, for_capacity: usize) -> IntentsFailed {
+        IntentsFailed {
+            count,
+            for_capacity,
+            refused: 0,
+        }
+    }
+
     fn run() -> Registry {
         Registry::default()
     }
@@ -1511,7 +1534,7 @@ mod tests {
             "billing/src/b.ts",
             &LossReason::owed("gateway_error"),
         );
-        run.record_intents_failed(&billing, 3, 0);
+        run.record_intents_failed(&billing, intents_failed(3, 0));
 
         assert_eq!(run.service_losses(&api).files, 1);
         assert_eq!(run.service_losses(&api).intents, 0);
@@ -1545,9 +1568,11 @@ mod tests {
                     tokio::task::yield_now().await;
                     record_unanalysed_file(&format!("{service}/{n}.ts"), &LossReason::owed("x"));
                 }
-                crate::current_service::spawn(async move { record_intents_failed(intents, 0) })
-                    .await
-                    .unwrap();
+                crate::current_service::spawn(async move {
+                    record_intents_failed(intents_failed(intents, 0))
+                })
+                .await
+                .unwrap();
             })
         };
         tokio::join!(analyse(LEFT, 3, 5), analyse(RIGHT, 1, 2));
@@ -1576,7 +1601,7 @@ mod tests {
             "api/src/c.ts",
             &LossReason::owed("analysis_in_flight"),
         );
-        run.record_intents_failed(&api, 4, 0);
+        run.record_intents_failed(&api, intents_failed(4, 0));
         run.record_unanalysed_file(
             &billing,
             "billing/src/a.ts",
@@ -1587,8 +1612,8 @@ mod tests {
             "billing/src/b.ts",
             &LossReason::owed("gateway_error"),
         );
-        run.record_intents_failed(&billing, 5, 2);
-        run.record_intents_failed(&billing, 1, 1);
+        run.record_intents_failed(&billing, intents_failed(5, 2));
+        run.record_intents_failed(&billing, intents_failed(1, 1));
 
         assert_eq!(
             run.service_losses(&api),
@@ -1597,6 +1622,7 @@ mod tests {
                 intents: 4,
                 capacity_files: 0,
                 capacity_intents: 0,
+                refused_intents: 0,
                 final_files: 0,
             }
         );
@@ -1607,6 +1633,7 @@ mod tests {
                 intents: 6,
                 capacity_files: 1,
                 capacity_intents: 3,
+                refused_intents: 0,
                 final_files: 0,
             }
         );
@@ -1655,6 +1682,7 @@ mod tests {
                 intents: 0,
                 capacity_files: 3,
                 capacity_intents: 0,
+                refused_intents: 0,
                 final_files: 0,
             }
         );

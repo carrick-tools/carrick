@@ -972,6 +972,9 @@ async fn describe_functions<S, SFut>(
         // Of the failed, the ones the model refused for capacity: what the
         // run's retry waits for before it asks again (carrick#1896).
         let mut failed_for_capacity = 0usize;
+        // Of the failed, the ones a limit of the cloud's refused: the retry
+        // never asks for them again in this run (carrick#2558).
+        let mut failed_refused = 0usize;
 
         for (pending, result) in outcomes {
             describing.item();
@@ -1011,6 +1014,9 @@ async fn describe_functions<S, SFut>(
                     if e.is_capacity_refusal() {
                         failed_for_capacity += 1;
                     }
+                    if e.is_budget_refusal() {
+                        failed_refused += 1;
+                    }
                 }
             }
         }
@@ -1027,7 +1033,11 @@ async fn describe_functions<S, SFut>(
         );
         // Counted against the service being analysed, so the engine can give
         // it one more try before the run ends.
-        crate::scan_health::record_intents_failed(failed, failed_for_capacity);
+        crate::scan_health::record_intents_failed(crate::scan_health::IntentsFailed {
+            count: failed,
+            for_capacity: failed_for_capacity,
+            refused: failed_refused,
+        });
         if failed > 0 {
             warn!("{}", summary);
         } else {
