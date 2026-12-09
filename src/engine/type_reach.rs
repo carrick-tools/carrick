@@ -481,6 +481,13 @@ impl FileReach {
                 would_reach,
                 nodes,
             } => {
+                // A person reading the scan is never told which scope reason
+                // analysed a service again; the debug line carries it.
+                let reason = if reason.starts_with("scope_") {
+                    "scope"
+                } else {
+                    reason
+                };
                 let mut line = match whole_by {
                     Some(by) => format!("reach: {service} whole ({reason}: {by})"),
                     None => format!("reach: {service} whole ({reason})"),
@@ -995,11 +1002,15 @@ pub(crate) fn decide_files(
     let gate = gate_of(context, facts, config_json.as_deref());
     let files = file_reach(&gate, &context.run.changed(commit), &walker);
     context.run.answer(service_reach(&gate, &files, facts));
-    log_reach_line(&format!(
-        "{} in {} ms",
-        context.run.reach_line(&files, facts.label),
-        started.elapsed().as_millis()
-    ));
+    log_reach_line(
+        &files,
+        facts.label,
+        &format!(
+            "{} in {} ms",
+            context.run.reach_line(&files, facts.label),
+            started.elapsed().as_millis()
+        ),
+    );
     files
 }
 
@@ -1018,7 +1029,16 @@ fn input_origin(top: &str, own: &Result<Vec<String>, String>) -> &'static str {
 /// Say one service's reach where the runner's log reads it: at info, since
 /// the runner log is the only record of why a service was read whole and of
 /// what the change would have reached (carrick#5344).
-fn log_reach_line(line: &str) {
+///
+/// The scope reason behind a `scope` whole is not for a person reading the
+/// scan (`changed_only_test::assert_reason_only_in_the_log`): it goes to the
+/// debug line, which the run log keeps.
+fn log_reach_line(files: &FileReach, service: &str, line: &str) {
+    if let FileReach::Whole { reason, .. } = files
+        && reason.starts_with("scope_")
+    {
+        tracing::debug!("reach: {service} scope reason {reason}");
+    }
     tracing::info!("{line}");
 }
 
@@ -1028,8 +1048,8 @@ pub(crate) fn log_whole_files(context: ReachContext<'_>, facts: &ServiceFacts<'_
     let config_json = serde_json::to_string(facts.config).ok();
     let gate = gate_of(context, facts, config_json.as_deref());
     let reason = gate_reason_of(&gate, false).unwrap_or_else(|| "changes_unread".to_string());
-    log_reach_line(&FileReach::whole(reason.clone()).line(facts.label));
     let files = FileReach::whole(reason);
+    log_reach_line(&files, facts.label, &files.line(facts.label));
     context.run.answer(service_reach(&gate, &files, facts));
 }
 
@@ -1842,12 +1862,20 @@ mod tests {
     }
 
     #[test]
-    fn the_reach_line_is_written_at_info() {
-        let (terminal, file) = crate::logging::written_by(|| {
-            log_reach_line("reach: api whole (scope_unresolved_import)")
-        });
-        assert!(terminal.contains("reach: api whole (scope_unresolved_import)"));
-        assert!(file.contains("reach: api whole (scope_unresolved_import)"));
+    fn the_reach_line_is_written_at_info_without_a_scope_reason() {
+        let whole = FileReach::whole("scope_stored_incomplete");
+        let (terminal, file) =
+            crate::logging::written_by(|| log_reach_line(&whole, "api", &whole.line("api")));
+        assert!(terminal.contains("reach: api whole (scope)"), "{terminal}");
+        assert!(!terminal.contains("stored_incomplete"), "{terminal}");
+        assert!(file.contains("reach: api scope reason scope_stored_incomplete"));
+        let plain = FileReach::whole("repo_input");
+        let (terminal, _) =
+            crate::logging::written_by(|| log_reach_line(&plain, "api", &plain.line("api")));
+        assert!(
+            terminal.contains("reach: api whole (repo_input)"),
+            "{terminal}"
+        );
     }
 
     #[test]
