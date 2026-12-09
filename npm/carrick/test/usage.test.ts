@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fakeEnv, fixturePath, makeWorkspace, runHook } from "./helpers.ts";
-import { readTimings, MAX_LINES } from "../src/hook/timings.ts";
+import { appendTiming, pruneTally, readTally, readTimings, tallyDir, MAX_LINES } from "../src/hook/timings.ts";
 import type { TimingRecord } from "../src/hook/timings.ts";
 import { buildDayUsage, sendUsage, startUsageSend, usageGate, writeTelemetry } from "../src/hook/usage.ts";
 import type { UsageRequest } from "../src/hook/usage.ts";
@@ -87,6 +87,57 @@ test("1b. a day that begins after midnight in a full file is not complete", () =
   }));
   assert.equal(buildDayUsage(rows, "2026-11-23", 0)?.complete, false);
   assert.equal(buildDayUsage(rows.slice(1), "2026-11-23", 0)?.complete, true);
+});
+
+/** `n` runs on 2026-11-23, every third one printed, appended the way the hooks do. */
+function busyDay(root: string, n: number): number {
+  let printed = 0;
+  for (let i = 0; i < n; i += 1) {
+    const outcome = i % 3 === 0 ? "printed" : "silent";
+    if (outcome === "printed") printed += 1;
+    appendTiming(root, {
+      hook: "post-bash",
+      start: new Date(Date.parse("2026-11-23T00:00:00Z") + i * 1000).toISOString(),
+      duration_ms: 10 + (i % 50),
+      waited_ms: 0,
+      outcome,
+    });
+  }
+  return printed;
+}
+
+test("1c. more than 2,000 runs in one day: the day reports every run and every printed one", () => {
+  const { root } = setup();
+  const printed = busyDay(root, 2600);
+  const rows = readTimings(root);
+  assert.equal(rows.length, MAX_LINES);
+  const day = buildDayUsage(rows, "2026-11-23", 0, readTally(root, "2026-11-23"));
+  assert.equal(day?.hooks["post-bash"]?.runs, 2600);
+  assert.equal(day?.hooks["post-bash"]?.printed, printed);
+  assert.equal(day?.hooks["post-bash"]?.silent, 2600 - printed);
+  assert.equal(day?.hooks["post-bash"]?.error, 0);
+});
+
+test("1d. a day after the trim still reports its full total, and complete keeps its meaning", () => {
+  const { root } = setup();
+  busyDay(root, 2300);
+  const rows = readTimings(root);
+  const day = buildDayUsage(rows, "2026-11-23", 0, readTally(root, "2026-11-23"));
+  assert.equal(day?.hooks["post-bash"]?.runs, 2300);
+  assert.equal(day?.complete, false);
+  // Runs before the machine was told are not counted, tally or not.
+  const since = Date.parse("2026-11-23T00:30:00Z");
+  assert.equal(buildDayUsage(rows, "2026-11-23", since, readTally(root, "2026-11-23"))?.hooks["post-bash"]?.runs, 2300 - 1800);
+});
+
+test("1e. an old tally is removed after the days it is kept for", () => {
+  const { root } = setup();
+  fs.mkdirSync(tallyDir(root), { recursive: true });
+  for (const day of ["2026-11-19", "2026-11-20", "2026-11-21", "2026-11-22", "2026-11-23"]) {
+    fs.writeFileSync(path.join(tallyDir(root), `${day}.log`), `${Date.parse(`${day}T01:00:00Z`)} stop p\n`);
+  }
+  pruneTally(root, Date.parse("2026-11-23T10:00:00Z"));
+  assert.deepEqual(fs.readdirSync(tallyDir(root)).sort(), ["2026-11-21.log", "2026-11-22.log", "2026-11-23.log"]);
 });
 
 const SCHEMA = {

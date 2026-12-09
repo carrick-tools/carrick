@@ -26,8 +26,8 @@ import { currentVersion } from "../update.ts";
 import { ensureInstallId, INSTALL_ID_PATTERN, readInstallId } from "../init/install-id.ts";
 import { claimedAt, claimRefresh, markerPath, scriptBeside, startDetached } from "./refresh.ts";
 import { writeAtomic } from "./reuse.ts";
-import { MAX_LINES, percentile, readTimings } from "./timings.ts";
-import type { Outcome, TimedHook, TimingRecord } from "./timings.ts";
+import { MAX_LINES, percentile, pruneTally, readTally, readTimings } from "./timings.ts";
+import type { Outcome, TallyRun, TimedHook, TimingRecord } from "./timings.ts";
 
 const log = createLogger("carrick-usage");
 
@@ -156,8 +156,14 @@ function count(values: number[], p: number): number {
   return values.length === 0 ? 0 : Math.round(percentile(values, p));
 }
 
-/** The day's counts from `rows`, or null when no row of that day started at or after `since`. Allowlist-built. */
-export function buildDayUsage(rows: TimingRecord[], day: string, since: number): DayUsage | null {
+/**
+ * The day's counts, or null when no run of that day started at or after `since`. Allowlist-built.
+ * Runs and outcomes come from `tally` (never trimmed, carrick#5363); the
+ * durations come from `rows`, which the timings file may have trimmed. A day
+ * the tally does not cover whole (it began on the day of an upgrade) is counted
+ * from `rows` when they hold more runs.
+ */
+export function buildDayUsage(rows: TimingRecord[], day: string, since: number, tally: TallyRun[] = []): DayUsage | null {
   const from = Date.parse(`${day}T00:00:00Z`);
   const to = from + DAY_MS;
   const known = new Set<string>(USAGE_HOOKS);
@@ -167,16 +173,28 @@ export function buildDayUsage(rows: TimingRecord[], day: string, since: number):
     if (!Number.isFinite(at) || at < from || at >= to || at < since || !known.has(row.hook)) continue;
     byHook.set(row.hook, [...(byHook.get(row.hook) ?? []), row]);
   }
-  if (byHook.size === 0) return null;
+  const tallied = new Map<TimedHook, Record<Outcome, number>>();
+  let talliedRuns = 0;
+  for (const run of tally) {
+    if (run.at < from || run.at >= to || run.at < since || !known.has(run.hook)) continue;
+    const counts = tallied.get(run.hook as TimedHook) ?? { printed: 0, silent: 0, error: 0 };
+    counts[run.outcome] += 1;
+    tallied.set(run.hook as TimedHook, counts);
+    talliedRuns += 1;
+  }
+  const rowRuns = [...byHook.values()].reduce((sum, list) => sum + list.length, 0);
+  const useTally = talliedRuns >= rowRuns && talliedRuns > 0;
+  if (rowRuns === 0 && talliedRuns === 0) return null;
   const hooks: Partial<Record<TimedHook, HookUsage>> = {};
   for (const hook of USAGE_HOOKS) {
-    const list = byHook.get(hook);
-    if (!list) continue;
-    const outcomes = (outcome: Outcome) => list.filter((row) => row.outcome === outcome).length;
+    const list = byHook.get(hook) ?? [];
+    const counts = useTally ? tallied.get(hook) : undefined;
+    if (useTally ? !counts : list.length === 0) continue;
+    const outcomes = (outcome: Outcome) => (counts ? counts[outcome] : list.filter((row) => row.outcome === outcome).length);
     const waited = list.map((row) => (Number.isFinite(row.waited_ms) && row.waited_ms > 0 ? row.waited_ms : 0));
     const durations = list.map((row) => Math.max(0, row.duration_ms));
     hooks[hook] = {
-      runs: list.length,
+      runs: counts ? counts.printed + counts.silent + counts.error : list.length,
       printed: outcomes("printed"),
       silent: outcomes("silent"),
       error: outcomes("error"),
@@ -270,11 +288,12 @@ export async function sendUsage(root: string, options: SendOptions = {}): Promis
     const today = dayOf(now);
     const yesterday = dayOf(now - DAY_MS);
     const rows = readTimings(root);
+    pruneTally(root, now);
     const final = readFinalDay(root);
     const days: DayUsage[] = [];
-    const earlier = final < yesterday ? buildDayUsage(rows, yesterday, gate.since) : null;
+    const earlier = final < yesterday ? buildDayUsage(rows, yesterday, gate.since, readTally(root, yesterday)) : null;
     if (earlier) days.push(earlier);
-    const latest = buildDayUsage(rows, today, gate.since);
+    const latest = buildDayUsage(rows, today, gate.since, readTally(root, today));
     if (latest) days.push(latest);
     if (days.length === 0) return "none";
     const body: UsageBody = {

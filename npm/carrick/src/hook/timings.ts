@@ -4,7 +4,7 @@
 // which hook, when it started, how long it ran, how much of that it spent
 // blocking on a check, and what it did. No code, no file contents, no path
 // beyond the workspace-relative edited file. The file keeps its last
-// `MAX_LINES` lines. `carrick status` prints the p50/p90 per hook from it, and
+// `MAX_LINES` lines, and a per-day tally of runs by outcome (`hook-tally/`) the trim does not touch, so a busy day is counted whole. `carrick status` prints the p50/p90 per hook from it, and
 // the session start names a hook whose p90 over the last 7 days is above
 // `SLOW_HOOK_MS`.
 //
@@ -115,11 +115,71 @@ export function engineReadyOf(result: { recheck?: { engine_ready?: boolean } } |
   return typeof ready === "boolean" ? ready : undefined;
 }
 
-/** Append `record` to the file under `root` and trim it to `MAX_LINES`. Never throws. */
+/** Per-day run tally, one small file a UTC day, kept beside the timings file (carrick#5363). */
+export function tallyDir(root: string): string {
+  return path.join(root, ".carrick", "hook-tally");
+}
+
+/** Days of tally files kept: the send reads today and yesterday, one spare for a late retry. */
+export const TALLY_KEEP_DAYS = 3;
+
+const TALLY_CODE: Record<Outcome, string> = { printed: "p", silent: "s", error: "e" };
+const TALLY_OUTCOME: Record<string, Outcome> = { p: "printed", s: "silent", e: "error" };
+
+/** One run as the tally holds it: when it started, which hook, what it did. */
+export type TallyRun = { at: number; hook: string; outcome: Outcome };
+
+/**
+ * Add one line, `<start ms> <hook> <p|s|e>`, to the file of the record's UTC day.
+ * One small append and no read, so it costs the hook next to nothing, and the
+ * trim of the timings file never reaches it. The send reads the lines and
+ * `pruneTally` removes the old days, off the hook's path.
+ */
+function appendTally(root: string, record: TimingRecord): void {
+  const at = Date.parse(record.start);
+  if (!Number.isFinite(at)) return;
+  const dir = tallyDir(root);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.appendFileSync(path.join(dir, `${new Date(at).toISOString().slice(0, 10)}.log`), `${at} ${record.hook} ${TALLY_CODE[record.outcome]}\n`);
+}
+
+/** The runs tallied for UTC `day`; a torn or unknown line is skipped. */
+export function readTally(root: string, day: string): TallyRun[] {
+  let text: string;
+  try {
+    text = fs.readFileSync(path.join(tallyDir(root), `${day}.log`), "utf8");
+  } catch {
+    return [];
+  }
+  const out: TallyRun[] = [];
+  for (const line of text.split("\n")) {
+    const [at, hook, code] = line.split(" ");
+    const outcome = code === undefined ? undefined : TALLY_OUTCOME[code];
+    if (!at || !hook || !outcome || !/^\d+$/.test(at)) continue;
+    out.push({ at: Number(at), hook, outcome });
+  }
+  return out;
+}
+
+/** Delete the tally files of days older than `TALLY_KEEP_DAYS` before `now`. Never throws. */
+export function pruneTally(root: string, now: number = Date.now()): void {
+  try {
+    const oldest = new Date(now - (TALLY_KEEP_DAYS - 1) * 86_400_000).toISOString().slice(0, 10);
+    for (const name of fs.readdirSync(tallyDir(root))) {
+      const match = /^(\d{4}-\d{2}-\d{2})\.log$/.exec(name);
+      if (match && match[1]! < oldest) fs.rmSync(path.join(tallyDir(root), name), { force: true });
+    }
+  } catch {
+    // Nothing to prune.
+  }
+}
+
+/** Append `record` to the file under `root` and trim it to `MAX_LINES`; tally the run first. Never throws. */
 export function appendTiming(root: string, record: TimingRecord): void {
   const file = timingsPath(root);
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
+    appendTally(root, record);
     fs.appendFileSync(file, `${JSON.stringify(record)}\n`);
     const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean);
     if (lines.length > MAX_LINES) writeAtomic(file, `${lines.slice(-MAX_LINES).join("\n")}\n`);
