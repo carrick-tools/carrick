@@ -111,6 +111,11 @@ enum Reason {
 }
 
 impl Reason {
+    /// Whether main's own commits, not the PR, are why a row was left out.
+    fn is_main(self) -> bool {
+        matches!(self, Reason::MainMoved | Reason::MainEditedFile)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Reason::EditedFile => "edited_file",
@@ -174,6 +179,11 @@ pub struct Anchored<T> {
     /// file this scan could not read. Not listed, and counted in
     /// `left_out` as before; the delta names their files instead.
     pub lost: Vec<Candidate<T>>,
+    /// The removed candidates every row of which was left out as main's own
+    /// change (`main_moved`, `main_edited_file`): main's commits between its
+    /// index and the merge base placed the removal, never the PR. Also
+    /// counted in `left_out`, never listed.
+    pub placed_by_main: Vec<T>,
     /// Of the source files this scan could not read that the caller named,
     /// those the PR added or edited (carrick#3233).
     pub unread_changed: Vec<Place>,
@@ -421,6 +431,7 @@ pub fn anchor<T>(
         }
     }
     let mut listed_removed = Vec::new();
+    let mut placed_by_main = Vec::new();
     for candidate in removed {
         let rows: Vec<MainRow> = candidate
             .places
@@ -439,14 +450,19 @@ pub fn anchor<T>(
             })
             .collect();
         let mut verdict = Err(Reason::UntouchedFile);
+        let mut all_main = !rows.is_empty();
         for (index, row) in rows.iter().enumerate() {
             match context.judge_removed(row) {
                 Ok(()) => {
                     verdict = Ok(());
                     break;
                 }
-                Err(reason) if index == 0 => verdict = Err(reason),
-                Err(_) => {}
+                Err(reason) => {
+                    all_main &= reason.is_main();
+                    if index == 0 {
+                        verdict = Err(reason);
+                    }
+                }
             }
         }
         match verdict {
@@ -473,6 +489,8 @@ pub fn anchor<T>(
                     .is_some_and(|row| is_lost(row, reason, reading_moved))
                 {
                     lost.push(candidate);
+                } else if all_main {
+                    placed_by_main.push(candidate.item);
                 }
             }
         }
@@ -483,6 +501,7 @@ pub fn anchor<T>(
         left_out,
         unread_written,
         lost,
+        placed_by_main,
         unread_changed,
     }
 }
@@ -1083,6 +1102,64 @@ mod tests {
         assert_eq!(out.main_moved, 1);
     }
 
+    /// F1-D11: a removal whose every row main's own commits placed is
+    /// reported as main's; one row main moved and one the PR left alone is
+    /// not, nor is a row the PR's own diff leaves out.
+    #[test]
+    fn a_removal_only_main_moved_is_placed_by_main() {
+        const OTHER: &str = "src/other.ts";
+        let none = BTreeSet::new();
+        let run_of = |rows: &[MainRow], places: &[(&str, u32)]| {
+            anchor(
+                vec![],
+                vec![candidate("gone", places)],
+                &[],
+                rows,
+                &Diff::default(),
+                &none,
+                &[],
+                &[],
+            )
+        };
+        let only = run_of(&[main_row(ROUTES, 5, AtBase::Moved)], &[(ROUTES, 5)]);
+        assert_eq!(only.placed_by_main, vec!["gone"]);
+        assert!(only.removed.is_empty());
+        assert_eq!(only.left_out.main_moved, 1);
+        let mixed = run_of(
+            &[
+                main_row(ROUTES, 5, AtBase::Moved),
+                main_row(OTHER, 7, AtBase::At(7)),
+            ],
+            &[(ROUTES, 5), (OTHER, 7)],
+        );
+        assert!(mixed.placed_by_main.is_empty());
+        let untouched = run_of(&[main_row(ROUTES, 5, AtBase::At(5))], &[(ROUTES, 5)]);
+        assert!(untouched.placed_by_main.is_empty());
+    }
+
+    /// The same-place pass closed on a file main edited after its index: the
+    /// removal is main's too.
+    #[test]
+    fn a_removal_in_a_file_main_edited_is_placed_by_main() {
+        let row = MainRow {
+            main_edited_file: true,
+            ..main_row(ROUTES, 5, AtBase::At(5))
+        };
+        // The PR leaves the file alone and this scan holds a row where it sits.
+        let anchored = anchor(
+            vec![],
+            vec![candidate("gone", &[(ROUTES, 5)])],
+            &[place(ROUTES, 5)],
+            &[row],
+            &Diff::default(),
+            &BTreeSet::new(),
+            &[],
+            &[],
+        );
+        assert_eq!(anchored.placed_by_main, vec!["gone"]);
+        assert_eq!(anchored.left_out.main_edited_file, 1);
+    }
+
     #[test]
     fn a_row_git_cannot_read_at_mains_commit_is_placed_by_its_file() {
         let modified = diff(vec![(ROUTES, FileDiff::Modified(vec![hunk(40, 1, 40, 1)]))]);
@@ -1196,6 +1273,7 @@ mod tests {
             },
             unread_written: Vec::new(),
             lost: Vec::new(),
+            placed_by_main: Vec::new(),
             unread_changed: Vec::new(),
         };
         assert_eq!(
@@ -1617,6 +1695,7 @@ mod tests {
             },
             unread_written: Vec::new(),
             lost: Vec::new(),
+            placed_by_main: Vec::new(),
             unread_changed: Vec::new(),
         };
         assert!(

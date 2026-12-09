@@ -190,18 +190,20 @@ struct Removed<R> {
 }
 
 trait Placeable {
-    fn set_placed(&mut self, placed: bool);
+    fn set_placed(&mut self, placed: bool, by_main: bool);
 }
 
 impl Placeable for RemovedOperation {
-    fn set_placed(&mut self, placed: bool) {
+    fn set_placed(&mut self, placed: bool, by_main: bool) {
         self.placed = placed;
+        self.placed_by_main = by_main;
     }
 }
 
 impl Placeable for RemovedSend {
-    fn set_placed(&mut self, placed: bool) {
+    fn set_placed(&mut self, placed: bool, by_main: bool) {
         self.placed = placed;
+        self.placed_by_main = by_main;
     }
 }
 
@@ -266,6 +268,7 @@ fn place<R: Placeable>(
     ) {
         Ok(anchored) => {
             let listed: HashSet<usize> = anchored.removed.into_iter().collect();
+            let by_main: HashSet<usize> = anchored.placed_by_main.into_iter().collect();
             info!(
                 "Removed {what}s against main: {} placed in the PR's diff, {} not",
                 listed.len(),
@@ -273,7 +276,7 @@ fn place<R: Placeable>(
             );
             for (index, removal) in removed.iter_mut().enumerate() {
                 for row in &mut removal.rows {
-                    row.set_placed(listed.contains(&index));
+                    row.set_placed(listed.contains(&index), by_main.contains(&index));
                 }
             }
             anchored.unread_written
@@ -356,6 +359,7 @@ fn removed_operations(
                         path: path.clone(),
                         place,
                         placed: false,
+                        placed_by_main: false,
                         unread_registration: false,
                         source,
                     })
@@ -427,6 +431,7 @@ fn removed_sends(
                 path,
                 place,
                 placed: false,
+                placed_by_main: false,
                 source: row.resolution_source,
             });
         }
