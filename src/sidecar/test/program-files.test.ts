@@ -74,6 +74,20 @@ after(async () => {
   for (const root of roots) fs.rmSync(root, { recursive: true, force: true });
 });
 
+/** The `program built in` lines a process logged, parsed. */
+function parseBuildLines(stderr: string) {
+  const re =
+    /program built in (\d+) ms \((\d+) files; project (\d+) ms, compiler program (\d+) ms, checker (\d+) ms\)/g;
+  return [...stderr.matchAll(re)].map((m) => ({
+    raw: m[0],
+    total: Number(m[1]),
+    files: Number(m[2]),
+    project: Number(m[3]),
+    program: Number(m[4]),
+    checker: Number(m[5]),
+  }));
+}
+
 /** The tree in a directory of its own, by its real path. */
 function writeTree(files: Record<string, string>): string {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-2027-')));
@@ -224,6 +238,25 @@ describe('list_program_files and add_program_files (carrick#2027)', () => {
     const listed = await list(client);
     assert.ok(listed.includes(path.join(root, 'src/index.ts')), listed.join('\n'));
     assert.ok(listed.includes(path.join(root, KENNEL.file)), listed.join('\n'));
+  });
+
+  it('logs the whole build once the checker exists: project, compiler program and checker', async () => {
+    const pkg = JSON.stringify({ name: 'widget', version: '1.0.0', types: 'index.d.ts' });
+    const root = writeTree({
+      ...FILES,
+      'node_modules/widget/package.json': pkg,
+      'node_modules/widget/index.d.ts': 'export interface Widget {\n  size: number;\n}\n',
+      'src/index.ts': "import type { Widget } from 'widget';\nexport const w = (x: Widget) => x.size;\n",
+    });
+    const client = await processFor(root);
+    assert.strictEqual(parseBuildLines(client.stderr()).length, 0, 'nothing is built before a request');
+    await ask(client, root, [KENNEL]);
+    const lines = parseBuildLines(client.stderr());
+    assert.strictEqual(lines.length, 1, client.stderr());
+    const line = lines[0];
+    assert.ok(line.files > 0, 'counts the compiler program files');
+    assert.ok(line.program > 0, `compiler program time is read off the program build: ${line.raw}`);
+    assert.ok(line.total >= line.project + line.program + line.checker - 3, line.raw);
   });
 
   it('builds the program a process built, not a larger one, where a package is installed twice', async () => {

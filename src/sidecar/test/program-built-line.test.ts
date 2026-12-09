@@ -1,6 +1,7 @@
 /**
  * One info line per compiler process, from the request that builds its
- * program: `program built in <ms> ms (<n> files)`. The scan logs carry it so
+ * program: `program built in <ms> ms (<n> files; project <a> ms, compiler program
+ * <b> ms, checker <c> ms)`, logged when the checker first exists. The scan logs carry it so
  * the time a program build costs is read from a log, not guessed. A process
  * that has not been asked anything builds nothing and prints nothing.
  */
@@ -12,7 +13,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { SidecarClient } from './helpers.js';
 
-const LINE = /program built in (\d+) ms \((\d+) files\)/g;
+const LINE = /program built in (\d+) ms \((\d+) files; project (\d+) ms, compiler program (\d+) ms, checker (\d+) ms\)/g;
 const SOURCE = 'export function total(a: number, b: number) {\n  return a + b;\n}\n';
 
 const roots: string[] = [];
@@ -60,6 +61,7 @@ describe('program built line', () => {
     const lines = [...client.stderr().matchAll(LINE)];
     assert.strictEqual(lines.length, 1, `one line per process, not per request:\n${client.stderr()}`);
     assert.ok(Number(lines[0][1]) >= 0);
-    assert.strictEqual(Number(lines[0][2]), 2, 'both files of the tsconfig');
+    assert.ok(Number(lines[0][2]) >= 2, 'the compiler program holds both files of the tsconfig and the library files');
+    assert.ok(Number(lines[0][1]) >= Number(lines[0][3]) + Number(lines[0][4]) + Number(lines[0][5]) - 3, lines[0][0]);
   });
 });
