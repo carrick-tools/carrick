@@ -1,14 +1,18 @@
 // A function the edit added whose name is already declared in another file
-// (`k: "name"` rows). Lookup only: the same name, never a likeness.
+// (`k: "name"` rows). Lookup only: the same name, never a likeness. Whether
+// the two do the same job is not decided here: every line found is pending,
+// and the edit hook says it only when the re-check's similar-function answer
+// for the new function lists that declaration (`hook/same-name-gate.ts`).
 //
 // A name is added when the file now declares it exactly once and the file
 // before the edit did not declare it at all. The file before is rebuilt from
 // the file now and the patch (its added lines dropped, its removed text put
 // back); a file the call created had nothing before. With neither, nothing is
 // said. A name shorter than 4 characters, or with a row in this very file,
-// says nothing; otherwise the first of up to 3 rows by (repo, file) whose file
-// still scans cleanly and declares exactly that name on the stated line
-// prints. A row in a repo not checked out here is silent (R40.2).
+// says nothing; otherwise each row, in (repo, file) order, is a pending line
+// whose check passes when its file still scans cleanly and declares exactly
+// that name on the stated line. A row in a repo not checked out here is
+// silent (R40.2).
 
 import path from "node:path";
 import type { Candidate, StopWord } from "../lines.ts";
@@ -22,9 +26,6 @@ import type { LocalCheckouts } from "../peers.ts";
 
 /** A name shorter than this (its last dotted part) is too common to say anything about. */
 export const MIN_NAME_LENGTH = 4;
-
-/** At most this many other declarations of one name are tried, in (repo, file) order. */
-const MAX_NAME_ROWS = 3;
 
 /** The edit as `facts/lines.ts` holds it, for this rule. */
 type Change = { lines?: number[] | null; removed?: number[] | null; removedText?: string[] | null; whole?: boolean };
@@ -84,7 +85,15 @@ function addedNames(names: readonly string[], text: string, change: Change, jsx:
   return names.filter((name) => !before.has(name) && !holdsWord(old, name.slice(name.lastIndexOf(".") + 1)));
 }
 
-/** The `name` lines for one edited file: at most one per added name. */
+/**
+ * A pending `name` line: the declaration it names (`repo` as the fact file
+ * names it, `top` where that repo is checked out here, `file` repo-relative),
+ * the added function's `name`, and `edited`, the edited file as the caller
+ * gave it.
+ */
+export type NameCandidate = Candidate & { name: string; repo: string; top: string; file: string; edited: string };
+
+/** The pending `name` lines for one edited file (`edited`, as the caller gave it), every declaration of each added name. */
 export function sameNameLines(
   store: FactStore,
   at: { repo: string; rel: string; top: string },
@@ -94,7 +103,8 @@ export function sameNameLines(
   change: Change,
   jsx: boolean,
   memo: FileMemo,
-): Candidate[] {
+  edited: string,
+): NameCandidate[] {
   // First the store (R33.5): the names declared once in the file now that
   // another file declares. Only when some remain is the text before the edit
   // rebuilt and scanned.
@@ -112,11 +122,11 @@ export function sameNameLines(
   if (rowsOf.size === 0) return [];
   const names = addedNames([...rowsOf.keys()], text, change, jsx);
   if (names === null) return [];
-  const out: Candidate[] = [];
+  const out: NameCandidate[] = [];
   for (const name of names) {
-    // Up to `MAX_NAME_ROWS` rows in (repo, file) order, under one key: the
-    // first whose check passes prints, and the rest are skipped (R33.7, F8).
-    for (const row of rowsOf.get(name)!.slice(0, MAX_NAME_ROWS)) {
+    // Every row in (repo, file) order, under one key: the gate says at most
+    // one, the first the similar answer lists whose check passes (R33.7, F8).
+    for (const row of rowsOf.get(name)!) {
       // A row path that leaves its repo is never read (R36.6).
       const file = inRepo(row.file);
       if (file === null) continue;
@@ -131,7 +141,7 @@ export function sameNameLines(
       // Checked only for a line about to print.
       const holds = (): StopWord | null =>
         memo.scanned(other)?.scan.spans.some((span) => span.name === name && span.nameLine === row.line) ? null : "peer_changed";
-      out.push({ key: `name::${name}`, text: row.text, named: [other], holds });
+      out.push({ key: `name::${name}`, text: row.text, named: [other], holds, name, repo: row.repo, top: place.top, file, edited });
     }
   }
   return out;

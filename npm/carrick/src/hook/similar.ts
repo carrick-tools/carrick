@@ -12,9 +12,11 @@ import type { Added } from "./added.ts";
 /**
  * One new function's block: its text, the session key to claim on delivery,
  * its name, and the edited file as the agent's `cwd` sees it (for the
- * left-out sentence).
+ * left-out sentence). `sameName`: the `name` lines this block's same-named
+ * rows say in its place (`same-name-gate.ts`), printed only when the size
+ * cap leaves the block out.
  */
-export type SimilarBlock = { text: string; key: string; name: string; file: string };
+export type SimilarBlock = { text: string; key: string; name: string; file: string; sameName?: string[] };
 
 /** What one answer's similar blocks need to print. */
 export type SimilarLines = { blocks: SimilarBlock[] };
@@ -60,7 +62,13 @@ export function fitHookText(parts: readonly HookPart[], log: (...parts: string[]
   const words = parts.filter((part): part is string => typeof part === "string");
   const blocks = parts.filter((part): part is SimilarBlock => typeof part !== "string");
   const join = (kept: readonly SimilarBlock[], left: readonly SimilarBlock[]): string =>
-    [...words, ...kept.map((block) => block.text), ...(left.length > 0 ? [leftOutSentence(left)] : [])].join("\n\n");
+    [
+      ...words,
+      ...kept.map((block) => block.text),
+      // A block left out takes its same-name rows with it: their `name` lines stand in.
+      ...left.flatMap((block) => block.sameName ?? []),
+      ...(left.length > 0 ? [leftOutSentence(left)] : []),
+    ].join("\n\n");
   let text = join(blocks, []);
   if (blocks.length === 0 || bytes(text) <= HOOK_TEXT_CAP_BYTES) return text;
   for (let kept = blocks.length - 1; kept >= 0; kept--) {
@@ -73,7 +81,7 @@ export function fitHookText(parts: readonly HookPart[], log: (...parts: string[]
 
 /** Longest signature and intent a row prints. */
 const SIGNATURE_CAP = 160;
-const INTENT_CAP = 200;
+export const INTENT_CAP = 200;
 
 /** The session key of a new function: the edited file and its name. */
 export function similarKey(result: CheckResult, relative: string, name: string): string {
@@ -101,16 +109,17 @@ function where(row: SimilarFunction, ownRepo: string | null, ownRoot: string | n
  * the first `cap` characters, never splitting a surrogate pair; a cut text ends
  * in "...".
  */
-function cut(text: string, cap: number): string {
+export function cut(text: string, cap: number): string {
   const chars = [...text.replace(/\s+/g, " ").trim()];
   return chars.length <= cap ? chars.join("") : `${chars.slice(0, cap).join("")}...`;
 }
 
-function row(position: number, found: SimilarFunction, place: string): string {
+/** One row; `sameName` marks a row named exactly as the new function (it stands for the `name` line). */
+function row(position: number, found: SimilarFunction, place: string, sameName: boolean): string {
   const signature = found.signature ? cut(found.signature, SIGNATURE_CAP) : "";
   const first =
     `${position}. \`${found.name}${signature}\` at ${place} ` +
-    `(${found.exported ? "exported" : "not exported"}; called from ${found.called_from} other files)`;
+    `(${found.exported ? "exported" : "not exported"}; called from ${found.called_from} other files${sameName ? "; same name" : ""})`;
   return found.intent ? `${first}\n   ${cut(found.intent, INTENT_CAP)}` : first;
 }
 
@@ -151,7 +160,7 @@ export function similarLines(
     const text = (
       [
         `Carrick: \`${made.name}\` may already exist. Existing functions that could do this job:`,
-        ...rows.map((found, at) => row(at + 1, found, where(found, ownRepo, ownRoot, cwd))),
+        ...rows.map((found, at) => row(at + 1, found, where(found, ownRepo, ownRoot, cwd), found.name === made.name)),
         "If one does the job, call it (export or move it if needed) and delete yours. If none does, keep yours.",
       ].join("\n")
     );

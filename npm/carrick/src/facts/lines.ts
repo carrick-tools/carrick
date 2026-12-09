@@ -31,6 +31,7 @@ import { textAtCommit } from "./diff.ts";
 import { commitsOf, indexedCommit, localCheckouts, MAX_PLACE_DIFFS, peersProven, placedAt } from "./peers.ts";
 import type { PeerContext, PeerStop } from "./peers.ts";
 import { holdsWord, sameNameLines } from "./rules/same-name.ts";
+import type { NameCandidate } from "./rules/same-name.ts";
 import { isManifest, packageLines } from "./rules/packages.ts";
 
 const log = createLogger("carrick-facts");
@@ -39,7 +40,7 @@ const log = createLogger("carrick-facts");
 export const MAX_FACT_LINES = 3;
 
 /** The name kind stops after this many lines whose other file failed its check (R33.5). */
-const MAX_NAME_FAILURES = 3;
+export const MAX_NAME_FAILURES = 3;
 
 /** The most `matched` lines one edit prints (SD-D8). */
 export const MAX_MATCHED_LINES = 2;
@@ -120,6 +121,13 @@ export type FactOutcome = {
    * and row, never once per peer file. Written to the timing row as `facts_stops`.
    */
   stops: Record<string, number>;
+  /**
+   * The `name` lines found, none said yet and none checked: each is said only
+   * when the re-check's similar answer for the added function lists its
+   * declaration (`hook/same-name-gate.ts`), and is claimed then. A key said
+   * earlier in this session or in `options.exclude` is left out.
+   */
+  sameName: NameCandidate[];
 };
 
 /**
@@ -493,7 +501,8 @@ export async function factLines(
   const stopped = (word: StopWord): void => {
     stops[word] = (stops[word] ?? 0) + 1;
   };
-  const done = (): FactOutcome => ({ lines, used, claims, stale, callersRead, present, answered, stops, ms: Math.round((performance.now() - started) * 10) / 10 });
+  const sameName: NameCandidate[] = [];
+  const done = (): FactOutcome => ({ lines, used, claims, stale, callersRead, present, answered, stops, sameName, ms: Math.round((performance.now() - started) * 10) / 10 });
   let store: FactStore | null = null;
   const found: Record<Exclude<Kind, "contract">, Candidate[]> = { op: [], matched: [], fn: [], name: [], pkg: [] };
   // The contract kind, by tier, joined after the loop: every tier-1 line
@@ -969,7 +978,7 @@ export async function factLines(
         }
         continue;
       }
-      isolated("name", () => sameNameLines(facts, at, checkouts, text, scan, edit, isJsx(edit.file), memo));
+      isolated("name", () => sameNameLines(facts, at, checkouts, text, scan, edit, isJsx(edit.file), memo, edit.file));
     }
     for (const one of chained) {
       try {
@@ -987,7 +996,11 @@ export async function factLines(
         stopped("rule_failed");
       }
     }
-    const picked = pickLines({ ...found, contract: tiers.flat() }, said, claims, now, { limit: options.limit, exclude: options.exclude, stops });
+    // The name kind waits for the similar answer (`sameName`): never picked here.
+    const picked = pickLines({ ...found, name: [], contract: tiers.flat() }, said, claims, now, { limit: options.limit, exclude: options.exclude, stops });
+    for (const candidate of found.name as NameCandidate[]) {
+      if (!said.has(candidate.key) && options.exclude?.has(candidate.key) !== true) sameName.push(candidate);
+    }
     lines.push(...picked.lines);
     used.push(...picked.used);
     // A file's callers are answered only where its fn line printed now or

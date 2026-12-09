@@ -1,0 +1,46 @@
+{
+  "schema": "carrick.check/0",
+  "file": "src/hook.ts",
+  "service": "api",
+  "index_commit": "6a1b2c3d4e5f60718293a4b5c6d7e8f900112233",
+  "changed_since_index": 1,
+  "stale": true,
+  "items": [],
+  "boundary": null,
+  "recheck": {
+    "ran": "none",
+    "elapsed_ms": 40,
+    "reason": "this edit needs a re-scan, which this call was asked not to start",
+    "deferred": true,
+    "new_functions": [
+      {
+        "name": "readStdin",
+        "line": 6,
+        "similar": [
+          {
+            "name": "readStdin",
+            "repo": "web",
+            "file": "src/stdin.ts",
+            "line": 3,
+            "end_line": 5,
+            "score": 0.9,
+            "signature": "() => string",
+            "exported": true,
+            "called_from": 1,
+            "intent": "Reads all of standard input as text."
+          },
+          {
+            "name": "readAll",
+            "repo": "web",
+            "file": "src/all.ts",
+            "line": 1,
+            "end_line": 3,
+            "score": 0.5,
+            "exported": false,
+            "called_from": 0
+          }
+        ]
+      }
+    ]
+  }
+}

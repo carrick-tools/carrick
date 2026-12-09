@@ -42,10 +42,19 @@ Carrick: user-service/src/routes/users.ts is gone from disk and the index still 
 ### check-not-indexed.json :: renderPostToolUse
 (silent)
 
+### check-other-job.json :: renderPostToolUse
+(silent)
+
 ### check-pre-rendered-boundary.json :: renderPostToolUse
 (silent)
 
 ### check-rebuilding.json :: renderPostToolUse
+(silent)
+
+### check-same-job-block.json :: renderPostToolUse
+(silent)
+
+### check-same-job.json :: renderPostToolUse
 (silent)
 
 ### check-silent.json :: renderPostToolUse

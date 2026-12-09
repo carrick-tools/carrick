@@ -102,7 +102,7 @@ async function additionalContext(fn: () => Promise<void>): Promise<string> {
 test("a Write of a new file with twenty candidate-bearing functions stays under the cap, fact line first, with the left-out sentence last", async (t) => {
   const { root } = scratch(t);
   const file = path.join(root, "a.ts");
-  const outcome: FactOutcome = { lines: [FACT_LINE], used: [], claims: {}, stale: false, callersRead: [], present: true, answered: [], stops: {}, ms: 1 };
+  const outcome: FactOutcome = { lines: [FACT_LINE], used: [], claims: {}, stale: false, callersRead: [], present: true, answered: [], stops: {}, sameName: [], ms: 1 };
   const run = {
     openFacts: async () => ({ close() {} }) as unknown as FactStore,
     factLines: async () => outcome,
@@ -197,4 +197,17 @@ test("a late answer carrying twenty blocks, printed alone, stays under the cap a
   assert.ok(bytes(text) <= HOOK_TEXT_CAP_BYTES, `${bytes(text)} bytes`);
   assert.match(text, /Carrick: \d+ more new functions in a\.ts may already exist: `made\d+`/);
   assert.deepEqual(deliverLate("cap-late", Date.now(), new Set(), home), [], "a left-out block stays claimed: it is not offered again");
+});
+
+test("fitHookText (F1): a block the cap leaves out has its same-name line printed in its place; a kept block's is not", () => {
+  const words = "w".repeat(4_000);
+  const blocks = Array.from({ length: 4 }, (_, i) => ({ ...block(`f${i}`, 2_200), sameName: [`a function named f${i} is declared at web/src/f${i}.ts:3; it may do the same job`] }));
+  const text = fitHookText([words, ...blocks]);
+  assert.ok(bytes(text) <= HOOK_TEXT_CAP_BYTES);
+  const kept = blocks.filter((one) => text.includes(one.text));
+  assert.ok(kept.length > 0 && kept.length < blocks.length);
+  for (const one of blocks) {
+    const said = text.includes(one.sameName[0]!);
+    assert.equal(said, !kept.includes(one), one.name);
+  }
 });

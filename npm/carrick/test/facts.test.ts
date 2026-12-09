@@ -148,12 +148,16 @@ test("the pinned fixture's fn row: an edit in formatPrice names its callers", as
   ]);
 });
 
-test("the pinned fixture's name rows: a new file declaring slugify names the first other declaration", async (t) => {
+test("the pinned fixture's name rows: a new file declaring slugify holds every other declaration pending, first by (repo, file)", async (t) => {
   const ws = await factsWorkspace(t);
   const file = ws.at("gateway/src/slug.ts");
   fs.writeFileSync(file, "export function slugify(text: string): string {\n  return text;\n}\n");
-  assert.deepEqual((await factLines(ws.root, [{ file, whole: true }], undefined)).lines, [
+  // Said only through the similar answer's gate (`hook/same-name-gate.ts`), never as a line here.
+  const outcome = await factLines(ws.root, [{ file, whole: true }], undefined);
+  assert.deepEqual(outcome.lines, []);
+  assert.deepEqual(outcome.sameName.map((candidate) => candidate.text), [
     "a function named slugify is declared at orders-api/src/util/slug.ts:1",
+    "a function named slugify is declared at web-app/src/lib/slug.ts:2",
   ]);
 });
 
