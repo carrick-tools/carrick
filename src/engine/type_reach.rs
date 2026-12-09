@@ -705,6 +705,9 @@ pub(crate) struct ReachRun {
     /// The scan root relative to the repository's top level (`""` when they
     /// are one), or `None` when git named no top level.
     pub scan_prefix: Option<String>,
+    /// Each service's file-level answer, by id, for the file
+    /// [`TYPE_REACH_ANSWER_ENV`] names (carrick#5343).
+    answers: std::sync::Mutex<BTreeMap<String, ServiceReach>>,
 }
 
 impl ReachRun {
@@ -729,6 +732,7 @@ impl ReachRun {
             changes,
             pr_run,
             scan_prefix,
+            answers: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -895,11 +899,9 @@ pub(crate) fn decide_files(
         commit,
         changes: &context.run.changes,
     };
-    let files = file_reach(
-        &gate_of(context, facts, config_json.as_deref()),
-        &context.run.changed(commit),
-        &walker,
-    );
+    let gate = gate_of(context, facts, config_json.as_deref());
+    let files = file_reach(&gate, &context.run.changed(commit), &walker);
+    context.run.answer(service_reach(&gate, &files, facts));
     // Debug: the run log keeps it, the terminal never shows a scope reason.
     tracing::debug!(
         "{} in {} ms",
@@ -913,9 +915,11 @@ pub(crate) fn decide_files(
 /// generation of this build: whole, for the gate's reason.
 pub(crate) fn log_whole_files(context: ReachContext<'_>, facts: &ServiceFacts<'_>) {
     let config_json = serde_json::to_string(facts.config).ok();
-    let reason = gate_reason_of(&gate_of(context, facts, config_json.as_deref()), false)
-        .unwrap_or_else(|| "changes_unread".to_string());
-    tracing::debug!("{}", FileReach::whole(reason).line(facts.label));
+    let gate = gate_of(context, facts, config_json.as_deref());
+    let reason = gate_reason_of(&gate, false).unwrap_or_else(|| "changes_unread".to_string());
+    tracing::debug!("{}", FileReach::whole(reason.clone()).line(facts.label));
+    let files = FileReach::whole(reason);
+    context.run.answer(service_reach(&gate, &files, facts));
 }
 
 /// The decision of a service whose analysis does not reach the point
@@ -1043,6 +1047,184 @@ pub(crate) fn total_line(
         decisions.len(),
         decisions.len() - whole
     ))
+}
+
+// ===========================================================================
+// The reach answer the model pass reads (carrick#5343)
+// ===========================================================================
+
+/// A file path: the scan writes every service's file-level reach there, for
+/// `carrick __matched-pass --reach` to keep the types a change cannot reach.
+pub(crate) const TYPE_REACH_ANSWER_ENV: &str = "CARRICK_TYPE_REACH_ANSWER";
+
+/// The answer file's shape. Written and read only by this binary.
+pub(crate) const REACH_ANSWER_VERSION: u32 = 1;
+
+/// Every service's file-level reach on one run, from its stored generation's
+/// commit (`base`) to `head`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ReachAnswerFile {
+    pub version: u32,
+    pub scanner_version: String,
+    pub head: String,
+    pub services: Vec<ServiceReach>,
+}
+
+/// One service's file-level reach: a whole-service reason, or the files of
+/// its graph (`nodes`) and the ones the change reaches (`reached`), every
+/// path relative to the scan root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct ServiceReach {
+    pub id: String,
+    /// The service's directory relative to the scan root ([`root_key`]).
+    pub root: String,
+    pub tsconfig: Option<String>,
+    pub base: String,
+    /// An open word: any reason is whole.
+    pub whole: Option<String>,
+    pub nodes: Vec<String>,
+    pub reached: Vec<String>,
+}
+
+impl ServiceReach {
+    /// Whether the change from `base` cannot reach `file`: no whole reason,
+    /// the same base, a file of the service's graph and not a reached one.
+    /// Anything else is reached.
+    pub fn leaves(&self, base: &str, file: &str) -> bool {
+        self.whole.is_none()
+            && self.base == base
+            && self.nodes.iter().any(|node| node == file)
+            && !self.reached.iter().any(|reached| reached == file)
+    }
+
+    fn whole(facts: &ServiceFacts<'_>, base: String, reason: String) -> Self {
+        ServiceReach {
+            id: facts.id.to_string(),
+            root: root_key(facts.repo_path, facts.config),
+            tsconfig: facts.config.tsconfig.clone(),
+            base,
+            whole: Some(reason),
+            nodes: Vec::new(),
+            reached: Vec::new(),
+        }
+    }
+}
+
+/// A service's directory relative to the scan root, `""` for the root: the
+/// key the scan's answer and the pass's service are matched on.
+pub(crate) fn root_key(repo_path: &str, config: &crate::config::Config) -> String {
+    let canonical =
+        std::fs::canonicalize(repo_path).unwrap_or_else(|_| std::path::PathBuf::from(repo_path));
+    let root = crate::engine::service_sidecar_root(repo_path, config);
+    root.strip_prefix(&canonical)
+        .map(|rest| rest.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| root.to_string_lossy().replace('\\', "/"))
+}
+
+/// The answer for one service: the gate's whole reason, else the reached
+/// files. `types_degraded` stays whole: the stored types, and so possibly
+/// the graph the walk read, were not all read. `no_types` does not: main
+/// stored no type rows, which says nothing of what the change reaches, and
+/// the model pass reads its own types (the record's own checks follow in
+/// [`file_reach`]).
+fn service_reach(gate: &Gate<'_>, files: &FileReach, facts: &ServiceFacts<'_>) -> ServiceReach {
+    let base = facts
+        .stored
+        .map(|stored| stored.commit_hash.clone())
+        .unwrap_or_default();
+    if let Some(reason) = gate_reason(gate).filter(|reason| reason != "no_types") {
+        return ServiceReach::whole(facts, base, reason);
+    }
+    match files {
+        FileReach::Whole { reason, .. } => ServiceReach::whole(facts, base, reason.clone()),
+        FileReach::Reached { files, .. } => {
+            let Some(nodes) = gate.record.and_then(|record| graph_nodes(&record.graph)) else {
+                return ServiceReach::whole(facts, base, "no_record".to_string());
+            };
+            ServiceReach {
+                whole: None,
+                nodes: nodes.into_iter().collect(),
+                reached: files.iter().cloned().collect(),
+                ..ServiceReach::whole(facts, base, String::new())
+            }
+        }
+    }
+}
+
+impl ReachRun {
+    /// Keep a service's answer for the file the run writes.
+    fn answer(&self, reach: ServiceReach) {
+        self.answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(reach.id.clone(), reach);
+    }
+
+    /// The answer kept for an analysed service, `whole: setup_differs` when
+    /// this run's setup differs from the stored one's and nothing earlier
+    /// already made it whole.
+    pub fn analysed_answer(&self, id: &str, setup_differs: bool) -> Option<ServiceReach> {
+        let mut reach = self
+            .answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id)?;
+        if setup_differs && reach.whole.is_none() {
+            reach.whole = Some("setup_differs".to_string());
+            reach.nodes.clear();
+            reach.reached.clear();
+        }
+        Some(reach)
+    }
+}
+
+/// The walker of a carried service: the scope plan ruled that no input of
+/// it changed, so there is nothing to read or walk.
+struct NoChange;
+
+impl Walker for NoChange {
+    fn before(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn after(&self, _: &str) -> String {
+        String::new()
+    }
+    fn moves_no_package(&self) -> bool {
+        false
+    }
+    fn walk(&self, _: &serde_json::Value, _: &[ReachChange]) -> Result<ReachAnswer, String> {
+        Err("a carried service has no change to walk".to_string())
+    }
+}
+
+/// A carried service's answer: the same gate as an analysed one, and no
+/// change, so nothing of its stored graph is reached.
+pub(crate) fn carried_reach(run: &ReachRun, facts: &ServiceFacts<'_>) -> ServiceReach {
+    let config_json = serde_json::to_string(facts.config).ok();
+    let gate = gate_of(
+        ReachContext { run, scope: None },
+        facts,
+        config_json.as_deref(),
+    );
+    let files = file_reach(&gate, &Ok(Vec::new()), &NoChange);
+    service_reach(&gate, &files, facts)
+}
+
+/// Write the answer to `path`. `services` is empty when the run decided no
+/// reach (no change listing, a dirty tree): the pass then reads every end.
+pub(crate) fn write_answer(
+    path: &std::path::Path,
+    head: &str,
+    services: Vec<ServiceReach>,
+) -> std::io::Result<()> {
+    let answer = ReachAnswerFile {
+        version: REACH_ANSWER_VERSION,
+        scanner_version: env!("CARGO_PKG_VERSION").to_string(),
+        head: head.to_string(),
+        services,
+    };
+    let text = serde_json::to_string(&answer).expect("the answer serializes");
+    std::fs::write(path, text + "\n")
 }
 
 #[cfg(test)]

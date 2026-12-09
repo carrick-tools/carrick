@@ -1073,6 +1073,77 @@ fn changed_only_with_no_cache_is_a_usage_error() {
     );
 }
 
+/// carrick#5343: a push re-scan writes every service's file-level reach to
+/// the file `CARRICK_TYPE_REACH_ANSWER` names, for the model pass. The
+/// analysed service names what its change reaches; a carried one reaches
+/// nothing of its stored graph; both from the stored commit to HEAD.
+#[test]
+fn a_push_rescan_writes_each_services_reach_for_the_model_pass() {
+    let workspace = case();
+    let base = run_git(&workspace.repo, &["rev-parse", "HEAD"]);
+    workspace.edit(
+        "apps/api/src/types.ts",
+        "export interface Order {\n  id: string;\n  total?: number;\n}\n",
+    );
+    let head = workspace.commit("B");
+    let answer_path = workspace.repo.parent().unwrap().join("reach-answer.json");
+    let scan = workspace.scan_with(
+        &workspace.store,
+        &["--changed-only"],
+        &[("CARRICK_TYPE_REACH_ANSWER", answer_path.to_str().unwrap())],
+    );
+    assert_eq!(scan.code, Some(0), "{}", scan.output);
+    let answer: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&answer_path).expect("the answer is written"))
+            .unwrap();
+    assert_eq!(answer["version"], 1, "{answer:#}");
+    assert_eq!(answer["scanner_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(answer["head"], head.as_str());
+    let service = |id: &str| {
+        answer["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|service| service["id"] == id)
+            .unwrap_or_else(|| panic!("no answer for {id}: {answer:#}"))
+            .clone()
+    };
+    let strings = |value: &serde_json::Value| -> Vec<String> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect()
+    };
+    let api = service("api");
+    assert_eq!(api["root"], "apps/api", "{api:#}");
+    assert_eq!(api["base"], base.as_str(), "{api:#}");
+    assert!(api["whole"].is_null(), "{api:#}");
+    let reached = strings(&api["reached"]);
+    assert!(
+        reached.contains(&"apps/api/src/types.ts".to_string()),
+        "{api:#}"
+    );
+    let nodes = strings(&api["nodes"]);
+    assert!(
+        nodes.iter().any(|node| !reached.contains(node)),
+        "some file of api is not reached: {api:#}"
+    );
+    // A carried service: nothing of its graph is reached.
+    let carried: Vec<serde_json::Value> = ["web", "worker"]
+        .into_iter()
+        .map(service)
+        .filter(|service| service["reached"].as_array().unwrap().is_empty())
+        .collect();
+    assert!(!carried.is_empty(), "{answer:#}");
+    for service in carried {
+        assert!(service["whole"].is_null(), "{service:#}");
+        assert_eq!(service["base"], base.as_str(), "{service:#}");
+        assert!(!strings(&service["nodes"]).is_empty(), "{service:#}");
+    }
+}
+
 /// carrick#5344: a push re-scan decides which files its change reaches, once
 /// per analysed service, and says so in the run log. The line is the only
 /// difference: the blobs equal those of the same scan with the decision off.
