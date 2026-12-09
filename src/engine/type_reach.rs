@@ -2049,6 +2049,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn a_changed_json_module_reaches_its_importers() {
         let mut record = record();
         // a.ts imports strings.json; c.ts imports a.ts; b.ts imports nothing.
