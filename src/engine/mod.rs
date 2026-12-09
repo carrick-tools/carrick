@@ -1622,6 +1622,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 analysed_scopes,
                 changes,
                 pr_run,
+                pr_run.then(|| pr_base_commit(repo_path)).flatten(),
             ))
         }
         None => None,

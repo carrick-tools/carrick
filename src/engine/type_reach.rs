@@ -790,6 +790,9 @@ pub(crate) struct ReachRun {
     /// type stage's alias decision). A push run decides and logs it
     /// (carrick#5344).
     pub pr_run: bool,
+    /// The commit a pull request run's tree is based on, for the reach line's
+    /// "own diff or only the gap" note; `None` on a push run.
+    pub pr_base: Option<String>,
     /// The scan root relative to the repository's top level (`""` when they
     /// are one), or `None` when git named no top level.
     pub scan_prefix: Option<String>,
@@ -805,6 +808,7 @@ impl ReachRun {
         scopes: Vec<Option<Scope>>,
         changes: std::sync::Arc<crate::change_scope::ChangedSince>,
         pr_run: bool,
+        pr_base: Option<String>,
     ) -> Self {
         let scan_prefix = crate::git_state::toplevel(repo_path).ok().and_then(|top| {
             let top = top.canonicalize().unwrap_or(top);
@@ -819,6 +823,7 @@ impl ReachRun {
             scopes,
             changes,
             pr_run,
+            pr_base,
             scan_prefix,
             answers: std::sync::Mutex::new(BTreeMap::new()),
         }
@@ -990,13 +995,31 @@ pub(crate) fn decide_files(
     let gate = gate_of(context, facts, config_json.as_deref());
     let files = file_reach(&gate, &context.run.changed(commit), &walker);
     context.run.answer(service_reach(&gate, &files, facts));
-    // Debug: the run log keeps it, the terminal never shows a scope reason.
-    tracing::debug!(
+    log_reach_line(&format!(
         "{} in {} ms",
-        files.line(facts.label),
+        context.run.reach_line(&files, facts.label),
         started.elapsed().as_millis()
-    );
+    ));
     files
+}
+
+/// Where a changed repo input (`top`, relative to the repository's top level)
+/// moved: in the pull request's own diff (`own`, the paths changed since its
+/// fork point), or only in main's commits between the stored copy and the
+/// merge tree.
+fn input_origin(top: &str, own: &Result<Vec<String>, String>) -> &'static str {
+    match own {
+        Ok(paths) if paths.iter().any(|path| path == top) => "moved in the pull request's own diff",
+        Ok(_) => "moved only in main's commits since the copy",
+        Err(_) => "moved, the pull request's own diff unread",
+    }
+}
+
+/// Say one service's reach where the runner's log reads it: at info, since
+/// the runner log is the only record of why a service was read whole and of
+/// what the change would have reached (carrick#5344).
+fn log_reach_line(line: &str) {
+    tracing::info!("{line}");
 }
 
 /// The reach line of a service whose analysis never reads a stored
@@ -1005,7 +1028,7 @@ pub(crate) fn log_whole_files(context: ReachContext<'_>, facts: &ServiceFacts<'_
     let config_json = serde_json::to_string(facts.config).ok();
     let gate = gate_of(context, facts, config_json.as_deref());
     let reason = gate_reason_of(&gate, false).unwrap_or_else(|| "changes_unread".to_string());
-    tracing::debug!("{}", FileReach::whole(reason.clone()).line(facts.label));
+    log_reach_line(&FileReach::whole(reason.clone()).line(facts.label));
     let files = FileReach::whole(reason);
     context.run.answer(service_reach(&gate, &files, facts));
 }
@@ -1240,6 +1263,33 @@ fn service_reach(gate: &Gate<'_>, files: &FileReach, facts: &ServiceFacts<'_>) -
 }
 
 impl ReachRun {
+    /// The service's reach line, with where its deciding repo input moved
+    /// when this is a pull request run: in the PR's own diff, or only in
+    /// main's commits since the stored copy.
+    fn reach_line(&self, files: &FileReach, service: &str) -> String {
+        let line = files.line(service);
+        let (
+            Some(base),
+            FileReach::Whole {
+                reason,
+                whole_by: Some(input),
+                ..
+            },
+        ) = (self.pr_base.as_deref(), files)
+        else {
+            return line;
+        };
+        if reason != "repo_input" {
+            return line;
+        }
+        let own = self.changes.fork_point(base).and_then(|fork| {
+            self.changes
+                .since(&fork)
+                .map(|paths| paths.into_iter().map(|change| change.path).collect())
+        });
+        format!("{line}; {input} {}", input_origin(input, &own))
+    }
+
     /// Keep a service's answer for the file the run writes.
     fn answer(&self, reach: ServiceReach) {
         self.answers
@@ -1788,6 +1838,51 @@ mod tests {
         assert_eq!(
             case.reason(&Fake::reaching(&["src/a.ts"])),
             "scope_unresolved_import"
+        );
+    }
+
+    #[test]
+    fn the_reach_line_is_written_at_info() {
+        let (terminal, file) = crate::logging::written_by(|| {
+            log_reach_line("reach: api whole (scope_unresolved_import)")
+        });
+        assert!(terminal.contains("reach: api whole (scope_unresolved_import)"));
+        assert!(file.contains("reach: api whole (scope_unresolved_import)"));
+    }
+
+    #[test]
+    fn a_whole_repo_input_line_says_where_the_input_moved() {
+        let own = Ok(vec!["package.json".to_string()]);
+        assert_eq!(
+            input_origin("package.json", &own),
+            "moved in the pull request's own diff"
+        );
+        assert_eq!(
+            input_origin("schema.graphql", &own),
+            "moved only in main's commits since the copy"
+        );
+        assert_eq!(
+            input_origin("package.json", &Err("no fork".to_string())),
+            "moved, the pull request's own diff unread"
+        );
+        // A push run has no base: the line is the plain one.
+        let run = ReachRun::new(
+            "/repo",
+            Default::default(),
+            Vec::new(),
+            std::sync::Arc::new(crate::change_scope::ChangedSince::new("/repo", &[], &[])),
+            false,
+            None,
+        );
+        let whole = FileReach::Whole {
+            reason: "repo_input".to_string(),
+            whole_by: Some("package.json".to_string()),
+            would_reach: Some(3),
+            nodes: Some(40),
+        };
+        assert_eq!(
+            run.reach_line(&whole, "api"),
+            "reach: api whole (repo_input: package.json); the change reaches 3 of 40 files (not acted on)"
         );
     }
 
