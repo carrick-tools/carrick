@@ -22,8 +22,8 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 
 use crate::cloud_storage::{
-    AwsStorage, CloudRepoData, CloudStorage, LocalDirStorage, RunContext, RunStart, StorageError,
-    TypeReachObject, TypeReachRecord, UploadOutcome,
+    AwsStorage, CloudRepoData, CloudStorage, LocalDirStorage, PositionRowsObject, RunContext,
+    RunStart, StorageError, TypeReachObject, TypeReachRecord, UploadOutcome,
 };
 
 /// Set to `1` alongside `CARRICK_LOCAL_STORAGE_DIR` to make a local-index scan
@@ -76,19 +76,21 @@ impl CloudStorage for TeeStorage {
         data: &CloudRepoData,
         final_in_run: bool,
     ) -> Result<UploadOutcome, StorageError> {
-        self.upload_repo_data_with_reach(data, None, final_in_run)
+        self.upload_repo_data_with_records(data, None, None, final_in_run)
             .await
     }
 
-    /// Both halves keep the record beside their own blob (carrick#3101).
-    async fn upload_repo_data_with_reach(
+    /// Both halves keep the records beside their own blob (carrick#3101,
+    /// carrick#3086).
+    async fn upload_repo_data_with_records(
         &self,
         data: &CloudRepoData,
         type_reach: Option<&TypeReachObject>,
+        position_rows: Option<&PositionRowsObject>,
         final_in_run: bool,
     ) -> Result<UploadOutcome, StorageError> {
         self.local
-            .upload_repo_data_with_reach(data, type_reach, final_in_run)
+            .upload_repo_data_with_records(data, type_reach, position_rows, final_in_run)
             .await?;
         // A resume finishing at an older commit than the one the cloud already
         // serves writes the local half and stops there (carrick#1229). Local
@@ -117,7 +119,7 @@ impl CloudStorage for TeeStorage {
             return Ok(UploadOutcome::default());
         }
         self.cloud
-            .upload_repo_data_with_reach(data, type_reach, final_in_run)
+            .upload_repo_data_with_records(data, type_reach, position_rows, final_in_run)
             .await
     }
 
@@ -129,6 +131,10 @@ impl CloudStorage for TeeStorage {
         stored: &[CloudRepoData],
     ) -> HashMap<String, TypeReachRecord> {
         self.local.type_reach_records(stored).await
+    }
+
+    async fn position_rows_records(&self, stored: &[CloudRepoData]) -> HashMap<String, Vec<u8>> {
+        self.local.position_rows_records(stored).await
     }
 
     async fn begin_run(&self, run: &RunContext) -> Result<RunStart, StorageError> {

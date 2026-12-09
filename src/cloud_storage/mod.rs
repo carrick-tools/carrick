@@ -36,6 +36,11 @@ pub use pair_outcomes::{
     PAIR_OUTCOMES_CAP_BYTES, PAIR_OUTCOMES_VERSION, StoredPairOutcome, StoredPairOutcomes,
     attach_pair_outcomes,
 };
+mod position_rows_record;
+pub use position_rows_record::{
+    NotSent as PositionRowsNotSent, POSITION_ROWS_CAP_BYTES, PositionRowsObject, PositionRowsRef,
+    position_rows_match,
+};
 mod type_reach;
 pub use type_reach::{
     TYPE_REACH_CAP_BYTES, TYPE_REACH_RECORD_VERSION, TypeReachObject, TypeReachRecord,
@@ -1072,6 +1077,13 @@ pub struct CloudRepoData {
     /// a blob without it makes a PR scan re-type the service whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_reach: Option<TypeReachRef>,
+    /// The service's position-rows record, stored as its own object beside
+    /// this blob (carrick#3086): the gzipped walk file's digest and length,
+    /// and the two strings that say what walked it. Set by the store like
+    /// [`Self::type_reach`], never by the scan, and never carried forward by
+    /// the cloud. A blob without it makes a scan walk the service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_rows: Option<PositionRowsRef>,
     /// The service's final pair outcomes as a consumer, written by a main
     /// scan (carrick#3104): a pull request scan takes main's outcome for a
     /// pair its change cannot reach. Set from the run on every payload a
@@ -1307,6 +1319,7 @@ impl CloudRepoData {
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         }
     }
@@ -1667,20 +1680,22 @@ pub trait CloudStorage {
         final_in_run: bool,
     ) -> Result<UploadOutcome, StorageError>;
 
-    /// Upload one service's payload with its type-reach record beside it
-    /// (carrick#3101), in the same write: the cloud stamps the blob's
-    /// `type_reach` only on the write that names the object it checked.
+    /// Upload one service's payload with its records beside it, in the same
+    /// write: the type-reach record (carrick#3101) and the position-rows
+    /// record (carrick#3086). The cloud stamps the blob's `type_reach` and
+    /// `position_rows` only on the write that names the object it checked.
     ///
-    /// The record is best-effort. A store that cannot keep it, or a cloud
-    /// that offers no place for it, stores the blob without it, and a PR
-    /// scan then re-types that service whole. The engine calls this for
-    /// every write; the default stores the blob alone, which is what a test
-    /// store that does not model records wants. A store that keeps records
-    /// overrides it, and one that wraps another forwards it.
-    async fn upload_repo_data_with_reach(
+    /// Records are best-effort. A store that cannot keep one, or a cloud
+    /// that offers no place for it, stores the blob without it: a PR scan
+    /// then re-types that service whole, or walks it. The engine calls this
+    /// for every write; the default stores the blob alone, which is what a
+    /// test store that does not model records wants. A store that keeps
+    /// records overrides it, and one that wraps another forwards it.
+    async fn upload_repo_data_with_records(
         &self,
         data: &CloudRepoData,
         _type_reach: Option<&TypeReachObject>,
+        _position_rows: Option<&PositionRowsObject>,
         final_in_run: bool,
     ) -> Result<UploadOutcome, StorageError> {
         self.upload_repo_data(data, final_in_run).await
@@ -1703,6 +1718,19 @@ pub trait CloudStorage {
         &self,
         _stored: &[CloudRepoData],
     ) -> HashMap<String, TypeReachRecord> {
+        HashMap::new()
+    }
+
+    /// The stored position-rows bytes of each of `stored` that names a
+    /// record, keyed by service id ([`type_reach::service_id`]), each
+    /// checked against its blob's digest and length (carrick#3086). The
+    /// general fetch: the caller decides where the bytes go.
+    ///
+    /// `stored` is ONE repo's blobs, as for [`Self::type_reach_records`].
+    /// Best-effort and never an error: a service whose record cannot be
+    /// fetched or does not match is absent from the answer. A blob without
+    /// `position_rows` is never asked about. The default holds none.
+    async fn position_rows_records(&self, _stored: &[CloudRepoData]) -> HashMap<String, Vec<u8>> {
         HashMap::new()
     }
 
@@ -2181,6 +2209,36 @@ pub fn get_current_commit_hash(repo_path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// carrick#3086: a blob written before the record reads, and one that
+    /// names none writes no key.
+    #[test]
+    fn a_blob_without_position_rows_reads_and_one_with_none_writes_no_key() {
+        let json = serde_json::json!({
+            "repo_name": "orders",
+            "endpoints": [], "calls": [], "mounts": [], "apps": {},
+            "imported_handlers": [], "function_definitions": {},
+            "last_updated": "2026-10-31T00:00:00Z",
+            "commit_hash": "4f2a1c9"
+        });
+        let mut blob: CloudRepoData = serde_json::from_value(json).unwrap();
+        assert_eq!(blob.position_rows, None);
+        assert!(
+            serde_json::to_value(&blob)
+                .unwrap()
+                .get("position_rows")
+                .is_none()
+        );
+        blob.position_rows = Some(PositionRowsRef {
+            sha256: "ab".repeat(32),
+            bytes: 7,
+            walked_by: "0.3.198 abc".to_string(),
+            walked_at: "b".repeat(40),
+        });
+        let round: CloudRepoData =
+            serde_json::from_value(serde_json::to_value(&blob).unwrap()).unwrap();
+        assert_eq!(round.position_rows, blob.position_rows);
+    }
     use super::*;
     use crate::services::type_sidecar::InferKind;
 
@@ -2943,6 +3001,7 @@ mod tests {
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         }
     }

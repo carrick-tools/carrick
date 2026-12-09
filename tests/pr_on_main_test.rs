@@ -66,10 +66,11 @@ impl CloudStorage for Store {
     }
     // The record is kept beside the blob and the blob names it, as the
     // cloud stamps it (carrick#3101), so a PR run reads main's.
-    async fn upload_repo_data_with_reach(
+    async fn upload_repo_data_with_records(
         &self,
         data: &CloudRepoData,
         type_reach: Option<&TypeReachObject>,
+        _position_rows: Option<&carrick::cloud_storage::PositionRowsObject>,
         final_in_run: bool,
     ) -> Result<UploadOutcome, StorageError> {
         let Some(object) = type_reach else {

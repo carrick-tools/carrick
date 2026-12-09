@@ -1936,6 +1936,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                     storage,
                     &payloads,
                     &type_reach_objects(&runs),
+                    &PositionRowsObjects::new(),
                     no_cache,
                     false,
                     &boundary,
@@ -2497,6 +2498,11 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     // Each analysed service's type-reach record, for its store to keep beside
     // the payload above (carrick#3101).
     let mut type_reach = type_reach_objects(&runs);
+    let mut position_rows = position_rows_objects(
+        &runs,
+        &walk_slots,
+        crate::cloud_storage::ScannerBuild::current().as_ref(),
+    );
 
     // On a PR run, read what this repo's last uploaded index (main) says
     // before it is removed below, so the delta can surface what this change
@@ -2879,6 +2885,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                     storage,
                     payloads,
                     &type_reach,
+                    &position_rows,
                     no_cache,
                     !incomplete,
                     &boundary,
@@ -3040,6 +3047,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         // differs from its stored blob, and on a run that writes the hosted
         // index whenever its stored blob is at another commit
         // (carrick-cloud#4182), stamped as this run's.
+        let build = crate::cloud_storage::ScannerBuild::current();
         let carried: Vec<CarriedWrite> = payloads
             .split_off(carried_from)
             .into_iter()
@@ -3061,6 +3069,12 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                             service.service_name.as_deref().unwrap_or("(root)") == run.label
                         })
                         .and_then(|service| head_manifest_projection(repo_path, service)),
+                    walked: position_rows_of_walk(
+                        &run.label,
+                        &walk_slots,
+                        run.data.service_name.as_deref(),
+                        build.as_ref(),
+                    ),
                 }
             })
             .collect();
@@ -3072,6 +3086,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 git_state.dirty,
                 uploads_to_hosted_index(),
                 &mut type_reach,
+                &mut position_rows,
             )
             .await,
         );
@@ -3112,6 +3127,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 storage,
                 &payloads,
                 &type_reach,
+                &position_rows,
                 no_cache,
                 closes_run,
                 &boundary,
@@ -4482,6 +4498,11 @@ async fn dispatch_analysis_job<T: CloudStorage + Sync>(
 /// names (carrick#3101).
 type TypeReachObjects = HashMap<(String, Option<String>), crate::cloud_storage::TypeReachObject>;
 
+/// Each service's position-rows record, keyed as [`TypeReachObjects`]
+/// (carrick#3086).
+type PositionRowsObjects =
+    HashMap<(String, Option<String>), crate::cloud_storage::PositionRowsObject>;
+
 /// The records the run's analysed services read. A carried service has none:
 /// its stored generation stands in for it and nothing typed it this run.
 /// Drop the synthetic type names no manifest entry holds, once every pass
@@ -4605,12 +4626,16 @@ struct CarriedWrite<'a> {
     label: &'a str,
     sdk_unresolved: Vec<crate::cloud_storage::SdkUnresolved>,
     head_manifest: Option<crate::change_scope::ManifestProjection>,
+    /// The rows of this run's own walk of the service, when it walked or
+    /// reused one: sent in place of the stored object (carrick#3086).
+    walked: Option<crate::cloud_storage::PositionRowsObject>,
 }
 
 /// The carried services this run writes, each stamped at `head`
 /// ([`crate::change_scope::refreshed_carried`]). On a run that writes the
 /// hosted index (`hosted`), each one's stored type-reach record goes into
-/// `type_reach` to ride with its write ([`carry_type_reach_records`]).
+/// `type_reach` to ride with its write ([`carry_type_reach_records`]), and
+/// its position rows into `position_rows` ([`carry_position_rows`]).
 async fn written_carried<T: CloudStorage + Sync>(
     storage: &T,
     carried: Vec<CarriedWrite<'_>>,
@@ -4618,10 +4643,15 @@ async fn written_carried<T: CloudStorage + Sync>(
     dirty: bool,
     hosted: bool,
     type_reach: &mut TypeReachObjects,
+    position_rows: &mut PositionRowsObjects,
 ) -> Vec<CloudRepoData> {
     let mut written = Vec::new();
     // The stored blob of each carried service written to the hosted index.
     let mut with_record: Vec<CloudRepoData> = Vec::new();
+    let mut with_rows: Vec<(
+        CloudRepoData,
+        Option<crate::cloud_storage::PositionRowsObject>,
+    )> = Vec::new();
     for carry in carried {
         let restamp = hosted && carry.stored.commit_hash != head;
         let Some(refreshed) = crate::change_scope::refreshed_carried(
@@ -4650,10 +4680,123 @@ async fn written_carried<T: CloudStorage + Sync>(
         if hosted && carry.stored.type_reach.is_some() {
             with_record.push(carry.stored.clone());
         }
+        if hosted && restamp {
+            with_rows.push((carry.stored.clone(), carry.walked));
+        }
         written.push(refreshed);
     }
     carry_type_reach_records(storage, &with_record, type_reach).await;
+    carry_position_rows(storage, with_rows, position_rows).await;
     written
+}
+
+/// The position rows of each carried service a hosted upload restamps,
+/// re-sent with its write (carrick#3086), as [`carry_type_reach_records`]
+/// does the type-reach record. The cloud keys the object by the written
+/// commit, so a service restamped at HEAD without it would have none there.
+///
+/// Source order: this run's own walk of the service when it has one, else
+/// the stored object read back with its stored `walked_by` and `walked_at`
+/// (the claim "this service's inputs did not change" is the restamp's own),
+/// else none, named in one warn line. `stored` are the blobs as stored. One
+/// info line says how long the whole move took.
+async fn carry_position_rows<T: CloudStorage + Sync>(
+    storage: &T,
+    stored: Vec<(
+        CloudRepoData,
+        Option<crate::cloud_storage::PositionRowsObject>,
+    )>,
+    position_rows: &mut PositionRowsObjects,
+) {
+    if stored.is_empty() {
+        return;
+    }
+    let started = Instant::now();
+    let key = |data: &CloudRepoData| (data.repo_name.clone(), data.service_name.clone());
+    let mut unread: Vec<CloudRepoData> = Vec::new();
+    for (data, walked) in stored {
+        match walked {
+            Some(object) => {
+                position_rows.insert(key(&data), object);
+            }
+            None if data.position_rows.is_some() => unread.push(data),
+            None => warn!(
+                "scope: {} written without position rows: neither this run nor its stored \
+                 index has any; a pull request scan walks it until its next analysis",
+                crate::cloud_storage::type_reach_service_id(&data)
+            ),
+        }
+    }
+    let mut records = if unread.is_empty() {
+        HashMap::new()
+    } else {
+        storage.position_rows_records(&unread).await
+    };
+    for data in &unread {
+        let id = crate::cloud_storage::type_reach_service_id(data);
+        match (records.remove(id), data.position_rows.as_ref()) {
+            (Some(bytes), Some(reference)) => {
+                position_rows.insert(
+                    key(data),
+                    crate::cloud_storage::PositionRowsObject::from_stored(bytes, reference),
+                );
+            }
+            _ => warn!(
+                "scope: {id} written without its stored position rows (not read); a pull \
+                 request scan walks it until its next analysis"
+            ),
+        }
+    }
+    info!(
+        "scope: moved the position rows of {} service(s) in {} ms",
+        position_rows.len(),
+        started.elapsed().as_millis()
+    );
+}
+
+/// The record each analysed service of this run sends: the rows its own
+/// walk wrote and the `.at` record beside them (carrick#3086). A service
+/// whose walk wrote no rows or no record sends none; one over the cap says so
+/// once.
+fn position_rows_objects(
+    runs: &[ServiceRun],
+    slots: &walk_lane::Slots,
+    build: Option<&crate::cloud_storage::ScannerBuild>,
+) -> PositionRowsObjects {
+    runs.iter()
+        .filter(|run| !run.carried)
+        .filter_map(|run| {
+            let object =
+                position_rows_of_walk(&run.label, slots, run.data.service_name.as_deref(), build)?;
+            Some((
+                (run.data.repo_name.clone(), run.data.service_name.clone()),
+                object,
+            ))
+        })
+        .collect()
+}
+
+/// One service's record from the walk the run kept for it, `None` with one
+/// info line when it is over the cap.
+fn position_rows_of_walk(
+    label: &str,
+    slots: &walk_lane::Slots,
+    service_name: Option<&str>,
+    build: Option<&crate::cloud_storage::ScannerBuild>,
+) -> Option<crate::cloud_storage::PositionRowsObject> {
+    let rows = slots.walk_named(service_name)?.rows_path()?;
+    match crate::cloud_storage::PositionRowsObject::from_walk(rows, build) {
+        Ok(object) => Some(object),
+        Err(crate::cloud_storage::PositionRowsNotSent::OverCap(bytes)) => {
+            info!(
+                "The position rows of {label} are {bytes} B gz, over the {} B a record holds; \
+                 sending none",
+                crate::cloud_storage::POSITION_ROWS_CAP_BYTES
+            );
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 /// The stored type-reach record of each carried service a hosted upload
@@ -5208,6 +5351,7 @@ async fn upload_service_payloads<T: CloudStorage + Sync>(
     storage: &T,
     payloads: &[CloudRepoData],
     type_reach: &TypeReachObjects,
+    position_rows: &PositionRowsObjects,
     forced: bool,
     // Whether the last write closes the scan. False when the run leaves a
     // service incomplete, which is closed by its fail marker instead.
@@ -5263,9 +5407,14 @@ async fn upload_service_payloads<T: CloudStorage + Sync>(
         let scrubbed = boundary.scrub(payload, service);
         let outgoing = scrubbed.as_ref().unwrap_or(payload);
         // The record passed the same boundary when it was built.
-        let record = type_reach.get(&(payload.repo_name.clone(), payload.service_name.clone()));
+        let key = (payload.repo_name.clone(), payload.service_name.clone());
         match storage
-            .upload_repo_data_with_reach(outgoing, record, final_in_run)
+            .upload_repo_data_with_records(
+                outgoing,
+                type_reach.get(&key),
+                position_rows.get(&key),
+                final_in_run,
+            )
             .await
         {
             Ok(outcome) => {
@@ -12924,6 +13073,7 @@ fn build_cloud_data_from_mount_graph(
         unfollowed_member_calls: Vec::new(),
         unfollowed_member_calls_total: 0,
         type_reach: None,
+        position_rows: None,
         pair_outcomes: None,
     }
 }
@@ -19821,6 +19971,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         }
     }
@@ -19846,7 +19997,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         let mut stored = service_data("mono", Some("api"));
         stored.commit_hash = "a".repeat(40);
         storage
-            .upload_repo_data_with_reach(&stored, Some(&object), true)
+            .upload_repo_data_with_records(&stored, Some(&object), None, true)
             .await
             .unwrap();
         stored.type_reach = Some(object.reference().clone());
@@ -19859,7 +20010,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         // Written without the record, the blob at HEAD names nothing held.
         let mut reach = TypeReachObjects::new();
         storage
-            .upload_repo_data_with_reach(&restamped, reach.get(&key_of(&restamped)), true)
+            .upload_repo_data_with_records(&restamped, reach.get(&key_of(&restamped)), None, true)
             .await
             .unwrap();
         assert_eq!(read_at_head(restamped.clone()).await, None);
@@ -19869,7 +20020,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             .get(&key_of(&restamped))
             .expect("the stored record is carried");
         storage
-            .upload_repo_data_with_reach(&restamped, Some(carried), true)
+            .upload_repo_data_with_records(&restamped, Some(carried), None, true)
             .await
             .unwrap();
         let mut at_head = restamped.clone();
@@ -19898,11 +20049,21 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             let object = TypeReachObject::encode(&serde_json::to_value(&record).unwrap()).unwrap();
             let mut blob = service_data("mono", Some(service));
             blob.commit_hash = a.clone();
+            let rows_object = crate::cloud_storage::PositionRowsObject::from_stored(
+                format!("rows of {service}").into_bytes(),
+                &crate::cloud_storage::PositionRowsRef {
+                    sha256: String::new(),
+                    bytes: 0,
+                    walked_by: "0.3.198 abc".to_string(),
+                    walked_at: a.clone(),
+                },
+            );
             storage
-                .upload_repo_data_with_reach(&blob, Some(&object), false)
+                .upload_repo_data_with_records(&blob, Some(&object), Some(&rows_object), false)
                 .await
                 .unwrap();
             blob.type_reach = Some(object.reference().clone());
+            blob.position_rows = Some(rows_object.reference().clone());
             stored.push((blob, record));
         }
         let carried = || -> Vec<CarriedWrite<'_>> {
@@ -19914,20 +20075,34 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                     label: blob.service_name.as_deref().unwrap(),
                     sdk_unresolved: Vec::new(),
                     head_manifest: None,
+                    walked: None,
                 })
                 .collect()
         };
 
         let mut local_reach = TypeReachObjects::new();
-        let local = written_carried(&storage, carried(), &b, false, false, &mut local_reach).await;
+        let mut local_rows = PositionRowsObjects::new();
+        let local = written_carried(
+            &storage,
+            carried(),
+            &b,
+            false,
+            false,
+            &mut local_reach,
+            &mut local_rows,
+        )
+        .await;
         assert!(
             local.is_empty(),
             "a local run leaves unmoved carried services"
         );
         assert!(local_reach.is_empty());
+        assert!(local_rows.is_empty());
 
         let mut reach = TypeReachObjects::new();
-        let written = written_carried(&storage, carried(), &b, false, true, &mut reach).await;
+        let mut rows = PositionRowsObjects::new();
+        let written =
+            written_carried(&storage, carried(), &b, false, true, &mut reach, &mut rows).await;
         assert_eq!(written.len(), 2);
         for (blob, (_, record)) in written.iter().zip(&stored) {
             assert_eq!(blob.commit_hash, b);
@@ -19935,7 +20110,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 .get(&key_of(blob))
                 .expect("its record rides with the write");
             storage
-                .upload_repo_data_with_reach(blob, Some(object), false)
+                .upload_repo_data_with_records(blob, Some(object), None, false)
                 .await
                 .unwrap();
             let mut at_head = blob.clone();
@@ -19945,7 +20120,172 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 storage.type_reach_records(&[at_head]).await.remove(&id),
                 Some(record.clone())
             );
+            // The rows object rides the same write with the stored strings.
+            let rows_object = rows
+                .get(&key_of(blob))
+                .expect("its position rows ride with the write");
+            let stored_ref = stored
+                .iter()
+                .find(|(s, _)| s.service_name == blob.service_name)
+                .and_then(|(s, _)| s.position_rows.clone())
+                .unwrap();
+            assert_eq!(rows_object.reference(), &stored_ref);
+            assert_eq!(rows_object.reference().walked_at, a);
         }
+    }
+
+    /// A rows file for `tree`'s `src/a.ts`, with the `.at` record a walk of
+    /// commit `at` writes, and the record a clean stamped build sends for it.
+    fn walked_rows(
+        dir: &std::path::Path,
+        tree: &std::path::Path,
+        at: &str,
+    ) -> crate::cloud_storage::PositionRowsObject {
+        use std::io::Write;
+        let source = std::fs::read(tree.join("src/a.ts")).unwrap();
+        let rows = dir.join("walk.jsonl.gz");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let file = crate::position_rows::FileRows {
+            f: "src/a.ts".to_string(),
+            h: Some(crate::position_rows::content_hash(&source)),
+            skip: None,
+            r: Vec::new(),
+        };
+        writeln!(
+            encoder,
+            r#"{{"v":{},"typescript":"5.0.0","service":"api","files":1}}"#,
+            crate::position_rows::FORMAT_VERSION
+        )
+        .unwrap();
+        writeln!(encoder, "{}", serde_json::to_string(&file).unwrap()).unwrap();
+        std::fs::write(&rows, encoder.finish().unwrap()).unwrap();
+        crate::position_rows::record_walked_at(&rows, Some(at));
+        let build = crate::cloud_storage::ScannerBuild {
+            commit: "c".repeat(40),
+            dirty: false,
+        };
+        crate::cloud_storage::PositionRowsObject::from_walk(&rows, Some(&build)).unwrap()
+    }
+
+    /// carrick#3086, the whole chain on a hosted store: a service analysed
+    /// at X stores its rows; a push at Y carries and restamps it, and the
+    /// object is stored at Y with X's strings; the read at Y returns X's
+    /// bytes, and they are what a walk would write for the same files.
+    #[tokio::test]
+    async fn a_restamped_carried_service_keeps_its_position_rows_through_a_push() {
+        let (x, y) = ("a".repeat(40), "b".repeat(40));
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::write(tree.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        let object = walked_rows(dir.path(), &tree, &x);
+
+        // 1. Analysed at X: the object is stored and the blob names it.
+        let storage = crate::cloud_storage::MockStorage::new();
+        let mut stored = service_data("mono", Some("api"));
+        stored.commit_hash = x.clone();
+        storage
+            .upload_repo_data_with_records(&stored, None, Some(&object), true)
+            .await
+            .unwrap();
+        stored.position_rows = Some(object.reference().clone());
+
+        // 2. A push at Y carries it and restamps it.
+        let mut rows = PositionRowsObjects::new();
+        let mut reach = TypeReachObjects::new();
+        let written = written_carried(
+            &storage,
+            vec![CarriedWrite {
+                payload: stored.clone(),
+                stored: &stored,
+                label: "api",
+                sdk_unresolved: Vec::new(),
+                head_manifest: None,
+                walked: None,
+            }],
+            &y,
+            false,
+            true,
+            &mut reach,
+            &mut rows,
+        )
+        .await;
+        assert_eq!(written[0].commit_hash, y);
+        let carried = rows.get(&key_of(&written[0])).expect("the rows move");
+        assert_eq!(carried.reference(), object.reference());
+        storage
+            .upload_repo_data_with_records(&written[0], None, Some(carried), true)
+            .await
+            .unwrap();
+        let mut at_head = written[0].clone();
+        at_head.position_rows = Some(carried.reference().clone());
+
+        // 3. The read at Y returns X's bytes, which pass the walk's own check
+        // against the files on disk.
+        let read = storage.position_rows_records(&[at_head]).await;
+        let bytes = read.get("api").expect("read at Y");
+        assert_eq!(bytes.as_slice(), object.gz());
+        let kept = dir.path().join("kept.jsonl.gz");
+        std::fs::write(&kept, bytes).unwrap();
+        let reference = carried.reference();
+        std::fs::write(
+            crate::position_rows::walked_at_path(&kept),
+            format!("{}\n{}\n", reference.walked_by, reference.walked_at),
+        )
+        .unwrap();
+        let files = [tree.join("src/a.ts")];
+        assert_eq!(
+            crate::position_rows::kept_rows(&kept, &x, &tree, &files),
+            Ok(())
+        );
+    }
+
+    /// A restamped service this run walked itself sends its fresh rows, not
+    /// the stored object, and one with neither sends none.
+    #[tokio::test]
+    async fn a_restamp_prefers_this_runs_walk_and_sends_none_with_neither() {
+        let (x, y) = ("a".repeat(40), "b".repeat(40));
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::write(tree.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        let fresh = walked_rows(dir.path(), &tree, &y);
+        let storage = crate::cloud_storage::MockStorage::new();
+        let mut stored = service_data("mono", Some("api"));
+        stored.commit_hash = x;
+        let mut rows = PositionRowsObjects::new();
+        let mut reach = TypeReachObjects::new();
+        let carry = |walked| CarriedWrite {
+            payload: stored.clone(),
+            stored: &stored,
+            label: "api",
+            sdk_unresolved: Vec::new(),
+            head_manifest: None,
+            walked,
+        };
+        written_carried(
+            &storage,
+            vec![carry(Some(fresh.clone()))],
+            &y,
+            false,
+            true,
+            &mut reach,
+            &mut rows,
+        )
+        .await;
+        assert_eq!(rows.get(&key_of(&stored)), Some(&fresh));
+        rows.clear();
+        written_carried(
+            &storage,
+            vec![carry(None)],
+            &y,
+            false,
+            true,
+            &mut reach,
+            &mut rows,
+        )
+        .await;
+        assert!(rows.is_empty());
     }
 
     fn key_of(data: &CloudRepoData) -> (String, Option<String>) {
@@ -20159,6 +20499,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             &storage,
             &payloads,
             &TypeReachObjects::new(),
+            &PositionRowsObjects::new(),
             false,
             true,
             &upload_boundary::UploadBoundary::new(root, Some(home)),
@@ -20220,6 +20561,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             &storage,
             &payloads,
             &TypeReachObjects::new(),
+            &PositionRowsObjects::new(),
             false,
             true,
             &upload_boundary::UploadBoundary::new(root, Some(home)),
@@ -20291,6 +20633,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 analyzed_service("billing", 3),
             ],
             &TypeReachObjects::new(),
+            &PositionRowsObjects::new(),
             false,
             true,
             &no_boundary(),
@@ -20322,6 +20665,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 analyzed_service("billing", 0),
             ],
             &TypeReachObjects::new(),
+            &PositionRowsObjects::new(),
             false,
             true,
             &no_boundary(),
@@ -20346,6 +20690,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             &storage,
             &two_services(),
             &TypeReachObjects::new(),
+            &PositionRowsObjects::new(),
             false,
             true,
             &no_boundary(),
@@ -20371,6 +20716,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             &storage,
             &two_services(),
             &TypeReachObjects::new(),
+            &PositionRowsObjects::new(),
             false,
             true,
             &no_boundary(),
@@ -20402,6 +20748,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             &storage,
             &two_services(),
             &TypeReachObjects::new(),
+            &PositionRowsObjects::new(),
             false,
             true,
             &no_boundary(),
@@ -20432,6 +20779,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             &storage,
             &two_services(),
             &TypeReachObjects::new(),
+            &PositionRowsObjects::new(),
             false,
             true,
             &no_boundary(),
@@ -20456,6 +20804,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             &storage,
             &two_services()[..1],
             &TypeReachObjects::new(),
+            &PositionRowsObjects::new(),
             false,
             true,
             &no_boundary(),
@@ -20959,6 +21308,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
 unfollowed_member_calls: Vec::new(),
 unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         };
 
@@ -21176,6 +21526,7 @@ unfollowed_member_calls_total: 0,
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         };
 
@@ -21242,6 +21593,7 @@ unfollowed_member_calls_total: 0,
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         }];
 
@@ -21340,6 +21692,7 @@ unfollowed_member_calls_total: 0,
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         }];
 
@@ -22256,6 +22609,7 @@ unfollowed_member_calls_total: 0,
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         };
 
@@ -22327,6 +22681,7 @@ unfollowed_member_calls_total: 0,
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         };
 
@@ -22411,6 +22766,7 @@ unfollowed_member_calls_total: 0,
                 unfollowed_member_calls: Vec::new(),
                 unfollowed_member_calls_total: 0,
                 type_reach: None,
+                position_rows: None,
                 pair_outcomes: None,
             }
         }
@@ -22504,6 +22860,7 @@ unfollowed_member_calls_total: 0,
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         };
 
@@ -22745,6 +23102,7 @@ unfollowed_member_calls_total: 0,
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         };
 
@@ -22985,6 +23343,7 @@ unfollowed_member_calls_total: 0,
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         };
 
@@ -23135,6 +23494,7 @@ unfollowed_member_calls_total: 0,
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         };
 
@@ -23268,6 +23628,7 @@ unfollowed_member_calls_total: 0,
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         };
 
@@ -40369,6 +40730,7 @@ io.on("bare:in", (event) => {});
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         }
     }
