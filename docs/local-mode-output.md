@@ -296,7 +296,8 @@ matched. An operation the edited file served and no longer serves under the
 same name lists every call the index paired with it, wherever it is, unless
 the re-join still pairs that call with a route (a renamed path parameter).
 This covers a changed HTTP method or path, a renamed GraphQL field, socket
-event, pub/sub topic or RPC procedure, and a deleted file. The pairing is read
+event or pub/sub topic, and a deleted file. A renamed RPC procedure is listed
+only when the rename changes the route's key. The pairing is read
 from the route's row, so a call whose own row names no producer is listed too.
 Its `reason` names the old operation and, when the same line still holds a
 route, what it serves now. The rows of the edited file itself are `items`, not
@@ -749,8 +750,9 @@ cases. All three are marked `outside_the_change` and never add to `routes`,
   served, when that file no longer serves the operation under the same name
   and the re-join pairs the call with no route. This is the list of consumers
   `get_operation` gives for the old operation: a changed HTTP method or path, a
-  renamed GraphQL field, socket event, pub/sub topic or RPC procedure, or a
-  deleted file. It fails when both rows are facts.
+  renamed GraphQL field, socket event or pub/sub topic, or a deleted file. A
+  renamed RPC procedure is listed only when the rename changes the route's
+  key. It fails when both rows are facts.
 - A call that the index matched, whose old producer sits in a file changed
   since the index or is still read at the same line under another path (a
   mount on its chain moved it), that now reaches no route. It is listed when it
