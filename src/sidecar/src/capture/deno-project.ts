@@ -213,6 +213,13 @@ export class DenoProject {
   private readonly edges = new Map<string, Map<string, Resolution>>();
   private readonly redirects: Record<string, string>;
   private readonly npmPackages: Record<string, NpmPackage>;
+  /** The package table indexed once (it never changes after construction), in
+   * `Object.values` order: every package, those of one name, and the first
+   * package at each cache directory with its place in that order. Host calls
+   * run per file lookup of every program build, so none scans the table. */
+  private readonly allPackages: NpmPackage[];
+  private readonly packagesByName = new Map<string, NpmPackage[]>();
+  private readonly packagesByDirectory = new Map<string, { pkg: NpmPackage; order: number }>();
   private readonly externalNames = new Map<string, string>();
   /** Under CARRICK_UNTRUSTED_TREE, the npm package directories this graph
    * resolved (`npmReadRoots`); empty otherwise. */
@@ -300,6 +307,12 @@ export class DenoProject {
         throw new Error(`Deno npm graph lacks localPath for ${id}. Use Deno 2.9.4 and run deno install --frozen --node-modules-dir=none before scanning.`);
       }
     }
+    this.allPackages = Object.values(this.npmPackages);
+    this.allPackages.forEach((pkg, order) => {
+      const named = this.packagesByName.get(pkg.name);
+      if (named) named.push(pkg); else this.packagesByName.set(pkg.name, [pkg]);
+      if (pkg.localPath && !this.packagesByDirectory.has(pkg.localPath)) this.packagesByDirectory.set(pkg.localPath, { pkg, order });
+    });
     this.readRoots = untrustedTree() ? npmReadRoots(this.npmPackages, denoNpmCache()) : [];
     for (const module of graph.modules) {
       this.modules.set(module.specifier, module);
@@ -397,8 +410,16 @@ export class DenoProject {
 
   private npmOwner(file: string): NpmPackage | undefined {
     const target = path.normalize(file);
-    return Object.values(this.npmPackages).find(pkg => pkg.localPath &&
-      (target === pkg.localPath || target.startsWith(pkg.localPath + path.sep)));
+    // The first package in table order whose directory is the file or one of
+    // its ancestors; directories nest only in odd graphs, but the order rule
+    // is kept.
+    let best = this.packagesByDirectory.get(target);
+    for (let dir = path.dirname(target); ; dir = path.dirname(dir)) {
+      const hit = this.packagesByDirectory.get(dir);
+      if (hit && (!best || hit.order < best.order)) best = hit;
+      if (path.dirname(dir) === dir) break;
+    }
+    return best?.pkg;
   }
 
   /** Which registry package a resolved file belongs to (carrick#1260).
@@ -439,8 +460,8 @@ export class DenoProject {
     const owner = this.npmOwner(from);
     const candidates = exact ? [exact] : owner
       ? [owner, ...owner.dependencies.map(id => this.npmPackages[id]).filter((pkg): pkg is NpmPackage => !!pkg)]
-      : Object.values(this.npmPackages);
-    const matches = candidates.filter(pkg => pkg.name === name);
+      : this.allPackages;
+    const matches = candidates === this.allPackages ? this.packagesByName.get(name) ?? [] : candidates.filter(pkg => pkg.name === name);
     // Never select an arbitrary version outside a recorded graph edge.
     const pkg = matches.length === 1 ? matches[0] : matches.find(p => p.version === this.pinned[name]);
     if (!pkg?.localPath) return undefined;
@@ -460,7 +481,7 @@ export class DenoProject {
       if (!file.startsWith(virtualModules + path.sep)) return file;
       const relative = file.slice(virtualModules.length + 1).split(path.sep);
       const packageName = relative.slice(0, relative[0].startsWith('@') ? 2 : 1).join('/');
-      const alternatives = Object.values(this.npmPackages).filter(p => p.name === packageName);
+      const alternatives = this.packagesByName.get(packageName) ?? [];
       const selected = packageName === name ? pkg : scopedTypes.find(p => p.name === packageName)
         ?? (owner ? candidates.find(p => p.name === packageName) : undefined)
         ?? alternatives.find(p => p.version === this.pinned[packageName])
