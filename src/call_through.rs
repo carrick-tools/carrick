@@ -4667,6 +4667,7 @@ mod tests {
                 line_number: line,
                 call_site_line: at,
                 call_count: 1,
+                possible_through: None,
             }];
         }
         definition
@@ -4869,6 +4870,7 @@ mod tests {
                 line_number: *line,
                 call_site_line: *at,
                 call_count: 1,
+                possible_through: None,
             })
             .collect();
         definition

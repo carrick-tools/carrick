@@ -279,6 +279,15 @@ pub struct Entered {
     pub hi: u32,
     pub line: u32,
     pub targets: BTreeSet<EnteredTarget>,
+    /// Whether the walk proved the call's callee, a value, is the one
+    /// function its [`EnteredKind::Value`] target names (carrick-cloud#4322):
+    /// every value it may hold, read at every caller, is that function, and
+    /// none read as nothing, a stop, a callback or a function written where
+    /// no caller here fills it. A local written `opts.x ?? fallback` whose
+    /// option no caller sets holds `fallback` as one of two values, not as
+    /// the one; a parameter two callers fill with two functions holds
+    /// either. `true` for a call that entered no value.
+    pub value_proven: bool,
 }
 
 /// A function of the repository a call entered, and how the walk reached it.
@@ -1916,12 +1925,26 @@ struct Walker<'a> {
     /// What each call of the service's own files entered, by file and span
     /// ([`Discovery::entered`]).
     entered: BTreeMap<(PathBuf, u32, u32), EnteredAt>,
+    /// The calls whose callee's values held something besides the
+    /// functions the walk entered: a stop, a callback, or a parameter no
+    /// caller here fills ([`Entered::value_proven`]).
+    unproven: HashSet<(PathBuf, u32, u32)>,
 }
 
 /// A call's line and what it entered ([`Walker::entered`]).
 type EnteredAt = (u32, BTreeSet<EnteredTarget>);
 
 impl<'a> Walker<'a> {
+    /// Note that the values `invoke`'s callee may hold are not all
+    /// functions the walk entered ([`Entered::value_proven`]).
+    fn not_proven(&mut self, invoke: Invoke<'a>) {
+        self.unproven.insert((
+            invoke.file.to_path_buf(),
+            invoke.call.site.lo,
+            invoke.call.site.hi,
+        ));
+    }
+
     /// Note that `call` in `file` entered `function` of `target`, when the
     /// call is written in one of the service's own files.
     fn enter(
@@ -3897,7 +3920,10 @@ impl<'a> Walker<'a> {
                             (Held::Param(depth, index, keys), Some(out)) => {
                                 Held::Param(depth.saturating_add(out), index, keys)
                             }
-                            (Held::Param(..), None) => Held::Reached(Outcome::default()),
+                            (Held::Param(..), None) => {
+                                self.not_proven(open.invoke);
+                                Held::Reached(Outcome::default())
+                            }
                             (other, _) => other,
                         });
                     }
@@ -3906,6 +3932,7 @@ impl<'a> Walker<'a> {
                 if depth != 0 {
                     // A parameter of the function the callee is written in:
                     // the callee's own caller does not fill it.
+                    self.not_proven(open.invoke);
                     values.push(Held::Reached(Outcome::default()));
                     continue;
                 }
@@ -3988,6 +4015,14 @@ impl<'a> Walker<'a> {
                 }],
                 ..Outcome::default()
             };
+        }
+        // A value the walk read as a stop or a callback is one the call
+        // may run that no entered function is ([`Entered::value_proven`]).
+        if known
+            .iter()
+            .any(|value| matches!(value, Held::Stop(_) | Held::Callback))
+        {
+            self.not_proven(invoke);
         }
         if known.is_empty() {
             return Outcome::stopped(Stop::ValueNeverBound, invoke.file).below(&chain);
@@ -4284,6 +4319,7 @@ pub fn discover_with(
         declarations_unanswered: std::cell::RefCell::new(BTreeSet::new()),
         through_listed: std::cell::RefCell::new(BTreeSet::new()),
         entered: BTreeMap::new(),
+        unproven: HashSet::new(),
     };
     let mut paths: Vec<&PathBuf> = inputs.files.keys().collect();
     paths.sort();
@@ -4317,14 +4353,27 @@ pub fn discover_with(
         );
     }
     walker.note_unread_implementations();
+    let unproven = std::mem::take(&mut walker.unproven);
     discovery.entered = std::mem::take(&mut walker.entered)
         .into_iter()
-        .map(|((file, lo, hi), (line, targets))| Entered {
-            file,
-            lo,
-            hi,
-            line,
-            targets,
+        .map(|((file, lo, hi), (line, targets))| {
+            let functions: BTreeSet<(&PathBuf, &EnteredFunction)> = targets
+                .iter()
+                .filter(|target| target.kind == EnteredKind::Value)
+                .map(|target| (&target.file, &target.function))
+                .collect();
+            let value_proven = functions.is_empty()
+                || (functions.len() == 1
+                    && !unproven.contains(&(file.clone(), lo, hi))
+                    && !values.held_nothing_at(&file, lo, hi));
+            Entered {
+                file,
+                lo,
+                hi,
+                line,
+                targets,
+                value_proven,
+            }
         })
         .collect();
     discovery.declarations_unanswered = walker.declarations_unanswered.take();

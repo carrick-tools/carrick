@@ -1598,6 +1598,7 @@ mod tests {
             line_number: callee.line_number,
             call_site_line: caller.line_number + 1,
             call_count: 1,
+            possible_through: None,
         });
         caller
     }

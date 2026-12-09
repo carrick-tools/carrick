@@ -269,6 +269,13 @@ pub struct FunctionCallRef {
     /// case, and read as 1 from an index written before the field existed.
     #[serde(default = "one_u32", skip_serializing_if = "is_one_u32")]
     pub call_count: u32,
+    /// The callee as the call writes it (`normalize`, `deps.get`), where the
+    /// call goes through a value (a parameter, a local, a key) the walk did
+    /// not prove is this function: a possible caller, not a proven one
+    /// (carrick-cloud#4322). The value may hold this function, or another
+    /// the walk could not read. Absent on a proven edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub possible_through: Option<String>,
 }
 
 fn one_u32() -> u32 {
