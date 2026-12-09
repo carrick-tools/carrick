@@ -269,6 +269,81 @@ pub enum MainCopy {
     OtherScanner,
 }
 
+/// Whether main's copy of each service of this repo is that service as the
+/// PR's base has it ([`main_copy`], F1). Each reader asks it of the services
+/// its row names ([`CopyJudgement::for_sides`]): a copy main moved in one
+/// service leaves rows about the others comparable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CopyJudgement {
+    /// The services of this repo, by id (`service_name`, else the repo),
+    /// whose copy is provably not main at the base: see
+    /// [`OnMainUnknown::MainIndexStale`].
+    pub stale: BTreeSet<String>,
+    /// Every service of this repo main's copy holds, by id.
+    pub ours: BTreeSet<String>,
+    /// Every peer service, by id. A peer is never this repo's copy.
+    pub peers: BTreeSet<String>,
+    /// A copy that is not stale was written by another scanner version that
+    /// did not read the files the PR left alone as this run did: see
+    /// [`OnMainUnknown::MainIndexOtherScanner`].
+    pub other_scanner: bool,
+    /// Every row is judged as against a stale copy, whatever it names: a
+    /// stale service this run read again states other operations than its
+    /// copy, so any call may pair with another producer than main's
+    /// (F1-D15).
+    pub whole: bool,
+    /// Main's copy was stored at another commit than the PR's base. A
+    /// service of this run that neither the copy nor the peers hold may be
+    /// one main added since its index, so a row naming it is not main's to
+    /// compare (F1). The cheap rule; whether the gap touches the service's
+    /// roots is tracked as a follow-up.
+    pub base_moved: bool,
+}
+
+impl CopyJudgement {
+    /// The judgement every service of the copy shares, for a run with one
+    /// answer for all of them.
+    pub fn all(copy: MainCopy) -> Self {
+        Self {
+            whole: copy == MainCopy::Stale,
+            other_scanner: copy == MainCopy::OtherScanner,
+            ..Self::default()
+        }
+    }
+
+    /// Whether any row of the run can be judged against a stale copy: the
+    /// wire's `baseline.copy` is `stale` exactly then.
+    pub fn any_stale(&self) -> bool {
+        self.whole || !self.stale.is_empty()
+    }
+
+    /// The copy a row naming `sides` is judged against. A side names a
+    /// service by id; `None`, or an id that is neither this repo's nor a
+    /// peer's, could be any service of this repo.
+    pub fn for_sides(&self, sides: &[Option<&str>]) -> MainCopy {
+        let any = self.any_stale();
+        let stale = |side: &Option<&str>| match side {
+            _ if self.whole => true,
+            Some(id) if self.stale.contains(*id) => true,
+            Some(id) if self.ours.contains(*id) || self.peers.contains(*id) => false,
+            Some(_) => any || self.base_moved,
+            None => any,
+        };
+        if sides.iter().any(stale) {
+            MainCopy::Stale
+        } else if self.other_scanner {
+            MainCopy::OtherScanner
+        } else {
+            MainCopy::Current
+        }
+    }
+
+    /// The copy the whole repo is judged against: stale when any service is.
+    pub fn for_all(&self) -> MainCopy {
+        self.for_sides(&[None])
+    }
+}
+
 /// Mark each pairing-carrying finding in `pr` with whether main has it.
 ///
 /// `true` when, for every site group the finding counts in, main has at least
@@ -292,7 +367,11 @@ pub enum MainCopy {
 /// as they are now and replaces the stored one: a producer that fixed the
 /// contract since main's last scan makes main's stored mismatch history, and a
 /// PR that breaks the call again introduces the break.
-pub fn mark_on_main(pr: &mut [Finding], main: &MainSide, copy: MainCopy) {
+///
+/// The copy a finding is judged against is that of the services it names
+/// ([`CopyJudgement::for_sides`]): a copy main moved in another service
+/// leaves it comparable (F1).
+pub fn mark_on_main(pr: &mut [Finding], main: &MainSide, judgement: &CopyJudgement) {
     let fresh: HashSet<(&str, String)> = main
         .recomputed
         .iter()
@@ -329,6 +408,8 @@ pub fn mark_on_main(pr: &mut [Finding], main: &MainSide, copy: MainCopy) {
             .iter()
             .filter(|group| count(&ours, group) > count(&theirs, group))
             .collect();
+        let (producer, consumer) = pair_services(finding);
+        let copy = judgement.for_sides(&[producer, consumer]);
         if short.is_empty() {
             finding.set_on_main(Some(true));
         } else if copy == MainCopy::Stale {
@@ -430,19 +511,20 @@ pub struct DependencyBaseline {
     pub pr: ServicePackages,
     /// What main's copy of them declares.
     pub main: ServicePackages,
-    pub copy: MainCopy,
+    pub copy: CopyJudgement,
 }
 
 impl DependencyBaseline {
     /// The services whose written specifier for `package` the PR changed.
-    /// Empty unless the copy is main as the PR's base has it, and a service
-    /// only one side holds is never named: see [`mark_dependency_conflicts`].
+    /// A service is named only when its copy is main as the PR's base has
+    /// it, and a service only one side holds is never named: see
+    /// [`mark_dependency_conflicts`].
     fn changes(&self, package: &str) -> Vec<SpecChange> {
-        if self.copy != MainCopy::Current {
-            return Vec::new();
-        }
         self.pr
             .iter()
+            .filter(|(service, _)| {
+                self.copy.for_sides(&[Some(service.as_str())]) == MainCopy::Current
+            })
             .filter_map(|(service, pr)| {
                 let main = self.main.get(service)?;
                 spec_change(
@@ -456,10 +538,10 @@ impl DependencyBaseline {
 
     /// How many packages the PR changed the written specifier of in a service
     /// of this repo (carrick#2284), by the comparison [`Self::changes`] makes.
-    /// `None` when the copy is not main as the PR's base has it: a count
-    /// against it would be a guess, and zero a false claim.
+    /// `None` when the copy of any service is not main as the PR's base has
+    /// it: a count against it would be a guess, and zero a false claim.
     pub fn changed_packages(&self) -> Option<usize> {
-        (self.copy == MainCopy::Current).then(|| {
+        (self.copy.for_all() == MainCopy::Current).then(|| {
             let declared: BTreeSet<&String> = self
                 .pr
                 .values()
@@ -531,9 +613,10 @@ pub fn peer_indexes(peers: &[CloudRepoData]) -> PeerIndexes {
     }
 }
 
-/// The wire word for main's copy, `None` being no index of this repo on main.
-pub fn baseline_copy(copy: Option<MainCopy>) -> BaselineCopy {
-    match copy {
+/// The wire word for main's copy, `None` being no index of this repo on main:
+/// `stale` when any service's copy is ([`CopyJudgement::for_all`]).
+pub fn baseline_copy(copy: Option<&CopyJudgement>) -> BaselineCopy {
+    match copy.map(CopyJudgement::for_all) {
         Some(MainCopy::Current) => BaselineCopy::Current,
         Some(MainCopy::Stale) => BaselineCopy::Stale,
         Some(MainCopy::OtherScanner) => BaselineCopy::OtherScanner,
@@ -767,7 +850,17 @@ pub fn mark_dependency_conflicts(pr: &mut [Finding], baseline: Option<&Dependenc
         }
         let on_main = Analyzer::conflict_tier(&mains) == Some(tier.as_str());
         *changed_by_pr = baseline.changes(package_name);
-        match (on_main, baseline.copy) {
+        // Judged against the copies of the services of this repo it names.
+        let mut named: Vec<Option<&str>> = versions
+            .iter()
+            .filter(|entry| ours.contains(&entry.repo))
+            .map(|entry| Some(entry.repo.as_str()))
+            .collect();
+        if named.is_empty() {
+            named.push(None);
+        }
+        let copy = baseline.copy.for_sides(&named);
+        match (on_main, copy) {
             (true, _) => finding.set_on_main(Some(true)),
             (false, MainCopy::Current) if unplaced => {
                 finding.set_on_main_unknown(OnMainUnknown::NoMainIndex)
@@ -857,42 +950,59 @@ fn stored_site(pair: String, site: String, answer: &DirectionVerdict) -> MainTyp
     }
 }
 
-/// Whether main's copy is provably not main as this PR's base has it.
+/// The id a stored or scanned service of this repo is named by in a pairing
+/// and a dependency conflict: `service_name`, else the repo.
+pub fn service_id(data: &CloudRepoData) -> String {
+    data.service_name
+        .clone()
+        .unwrap_or_else(|| data.repo_name.clone())
+}
+
+/// Which services of main's copy are provably not main as this PR's base has
+/// it, service by service (F1).
 ///
-/// Stale when a stored service was scanned from a working tree with
-/// uncommitted changes, or at a commit `differs` says has changes against the
-/// base. `differs` is asked about each stored service, so services stored at
-/// different commits are each judged by what that service reads
-/// (carrick#2228). A copy at another commit this clone cannot compare, such as the head
-/// of a squash-merged branch that a laptop index scanned, is not shown to
-/// differ and counts as current: its verdicts are still main's latest answer.
+/// A service is stale when it was stored from a working tree with
+/// uncommitted changes, or at a commit `differs` says has changes against
+/// the base in what that service reads ([`crate::change_scope::CopyAgainstBase`]).
+/// A copy at another commit this clone cannot compare, such as the head of a
+/// squash-merged branch that a laptop index scanned, is not shown to differ
+/// and counts as current: its verdicts are still main's latest answer.
 ///
-/// Otherwise, a copy another scanner version wrote counts as current only when
-/// `read_alike` says that scanner read the files this PR left alone as this
-/// run did ([`untouched_reading`], carrick#1530). Its extraction and type check
-/// may differ from this run's, and the files both scanners read unchanged are
-/// the evidence of whether they do. It is asked only for such a copy.
+/// Otherwise, a copy another scanner version wrote counts as current only
+/// when `read_alike` says that scanner read the files this PR left alone as
+/// this run did, in every service that is not stale ([`untouched_reading`],
+/// carrick#1530). Its extraction and type check may differ from this run's,
+/// and the files both scanners read unchanged are the evidence of whether
+/// they do. It is asked only for such a copy, with the stale services, whose
+/// untouched files hold bytes main changed since.
 pub fn main_copy(
     main_self: &[CloudRepoData],
     base: Option<&str>,
-    differs: impl Fn(&CloudRepoData, &str) -> Option<bool>,
-    read_alike: impl FnOnce() -> bool,
-) -> MainCopy {
-    let stale = main_self.iter().any(|repo| {
-        repo.dirty == Some(true)
-            || base
-                .is_some_and(|base| repo.commit_hash != base && differs(repo, base) == Some(true))
-    });
+    mut differs: impl FnMut(&CloudRepoData, &str) -> Option<bool>,
+    read_alike: impl FnOnce(&BTreeSet<String>) -> bool,
+) -> CopyJudgement {
+    let stale: BTreeSet<String> = main_self
+        .iter()
+        .filter(|repo| {
+            repo.dirty == Some(true)
+                || base.is_some_and(|base| {
+                    repo.commit_hash != base && differs(repo, base) == Some(true)
+                })
+        })
+        .map(service_id)
+        .collect();
     let this_version = env!("CARGO_PKG_VERSION");
     let other_scanner = main_self
         .iter()
-        .any(|repo| repo.scanner_version.as_deref() != Some(this_version));
-    if stale {
-        MainCopy::Stale
-    } else if other_scanner && !read_alike() {
-        MainCopy::OtherScanner
-    } else {
-        MainCopy::Current
+        .filter(|repo| !stale.contains(&service_id(repo)))
+        .any(|repo| repo.scanner_version.as_deref() != Some(this_version))
+        && !read_alike(&stale);
+    CopyJudgement {
+        ours: main_self.iter().map(service_id).collect(),
+        base_moved: base.is_some_and(|base| main_self.iter().any(|repo| repo.commit_hash != base)),
+        stale,
+        other_scanner,
+        ..CopyJudgement::default()
     }
 }
 
@@ -1203,10 +1313,13 @@ fn declarations_by_name(text: &str) -> Option<Vec<(String, String)>> {
 /// Whether the other scanner that wrote `main` read the files in `untouched`
 /// (the files this PR left alone, repo-relative) as this run did, service for
 /// service. `current` is this run's services in the form they upload in.
+/// A service in `stale` is not compared: main changed what it reads since
+/// its copy, so its untouched files hold other bytes than its copy read.
 pub fn untouched_reading(
     current: &[CloudRepoData],
     main: &[CloudRepoData],
     untouched: &HashSet<String>,
+    stale: &BTreeSet<String>,
 ) -> UntouchedReading {
     let services = |repos: &[CloudRepoData]| {
         let mut names: Vec<Option<String>> =
@@ -1230,6 +1343,9 @@ pub fn untouched_reading(
         else {
             continue;
         };
+        if stale.contains(&service_id(theirs)) {
+            continue;
+        }
         let ours_read = untouched_reading_of(ours, untouched);
         let theirs_read = untouched_reading_of(theirs, untouched);
         if let Some((file, part)) = ours_read.first_difference(&theirs_read) {
@@ -1451,7 +1567,7 @@ mod tests {
     fn a_finding_whose_line_moved_is_on_main() {
         let main = main_side(vec![type_mismatch(ORDERS, "src/checkout.ts:40")]);
         let mut pr = vec![type_mismatch(ORDERS, "src/checkout.ts:52")];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(on_main(&pr[0]), Some(true));
     }
 
@@ -1472,7 +1588,7 @@ mod tests {
 
     fn marked(finding: Finding, main: &MainSide) -> Option<bool> {
         let mut pr = vec![finding];
-        mark_on_main(&mut pr, main, MainCopy::Current);
+        mark_on_main(&mut pr, main, &CopyJudgement::default());
         on_main(&pr[0])
     }
 
@@ -1580,7 +1696,7 @@ mod tests {
 
     fn marked_unknown(finding: Finding, main: &MainSide) -> (Option<bool>, Option<OnMainUnknown>) {
         let mut pr = vec![finding];
-        mark_on_main(&mut pr, main, MainCopy::Current);
+        mark_on_main(&mut pr, main, &CopyJudgement::default());
         (on_main(&pr[0]), unknown(&pr[0]))
     }
 
@@ -1635,7 +1751,7 @@ mod tests {
             ..moved.clone()
         };
         let mut pr = vec![type_mismatch(ORDERS, "src/checkout.ts:52")];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(on_main(&pr[0]), Some(true));
         assert_eq!(unknown(&pr[0]), None);
         for (copy, reason) in [
@@ -1643,7 +1759,7 @@ mod tests {
             (MainCopy::OtherScanner, OnMainUnknown::MainIndexOtherScanner),
         ] {
             let mut pr = vec![type_mismatch(ORDERS, "src/checkout.ts:40")];
-            mark_on_main(&mut pr, &moved, copy);
+            mark_on_main(&mut pr, &moved, &CopyJudgement::all(copy));
             assert_eq!(unknown(&pr[0]), Some(reason));
         }
     }
@@ -1702,7 +1818,7 @@ mod tests {
             type_mismatch(ORDERS, "src/checkout.ts:40"),
             type_mismatch(other, "src/cart.ts:9"),
         ];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(on_main(&pr[0]), Some(true));
         assert_eq!(on_main(&pr[1]), Some(false));
     }
@@ -1713,7 +1829,7 @@ mod tests {
     fn the_kind_is_part_of_the_identity() {
         let main = main_side(vec![method_mismatch(ORDERS, &["src/checkout.ts:40"])]);
         let mut pr = vec![type_mismatch(ORDERS, "src/checkout.ts:40")];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(on_main(&pr[0]), Some(false));
     }
 
@@ -1727,7 +1843,7 @@ mod tests {
             type_mismatch(ORDERS, "src/checkout.ts:40"),
             type_mismatch(ORDERS, "src/checkout.ts:88"),
         ];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(on_main(&pr[0]), Some(false));
         assert_eq!(on_main(&pr[1]), Some(false));
     }
@@ -1739,11 +1855,11 @@ mod tests {
         let pair = "POST /orders/:id~PUT";
         let main = main_side(vec![method_mismatch(pair, &["src/a.ts:3"])]);
         let mut same = vec![method_mismatch(pair, &["src/a.ts:7"])];
-        mark_on_main(&mut same, &main, MainCopy::Current);
+        mark_on_main(&mut same, &main, &CopyJudgement::default());
         assert_eq!(on_main(&same[0]), Some(true));
 
         let mut grew = vec![method_mismatch(pair, &["src/a.ts:7", "src/b.ts:1"])];
-        mark_on_main(&mut grew, &main, MainCopy::Current);
+        mark_on_main(&mut grew, &main, &CopyJudgement::default());
         assert_eq!(on_main(&grew[0]), Some(false));
     }
 
@@ -1754,7 +1870,7 @@ mod tests {
             Finding::type_mismatch("POST", "/orders", None, vec![], "A", "B", "x"),
             Finding::missing_endpoint("GET", "/gone", None, vec!["src/x.ts:1".into()]),
         ];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(on_main(&pr[0]), None);
         assert_eq!(unknown(&pr[0]), None);
         let wire = serde_json::to_value(&pr[1]).unwrap();
@@ -1778,7 +1894,7 @@ mod tests {
             type_mismatch(ORDERS, "src/checkout.ts:40"),
             method_mismatch(pair, &["src/a.ts:3"]),
         ];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(on_main(&pr[0]), None);
         assert_eq!(unknown(&pr[0]), Some(OnMainUnknown::MainTypesUnjudged));
         assert_eq!(on_main(&pr[1]), Some(true));
@@ -1862,7 +1978,7 @@ mod tests {
         let site = "src/screens/rules.tsx:184";
         let main = main_with_stored(&main_copy_with(site, "incompatible", true), site);
         let mut pr = vec![retyped(site)];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(on_main(&pr[0]), Some(true));
 
         // Without main's stored answer the recomputation alone cannot judge
@@ -1873,7 +1989,7 @@ mod tests {
             ..MainSide::default()
         };
         let mut pr = vec![retyped(site)];
-        mark_on_main(&mut pr, &recomputed_only, MainCopy::Current);
+        mark_on_main(&mut pr, &recomputed_only, &CopyJudgement::default());
         assert_eq!(on_main(&pr[0]), None);
         assert_eq!(unknown(&pr[0]), Some(OnMainUnknown::MainTypesUnjudged));
     }
@@ -1895,7 +2011,7 @@ mod tests {
         };
         let mark = |finding: Finding, main: &MainSide, copy: MainCopy| {
             let mut pr = vec![finding];
-            mark_on_main(&mut pr, main, copy);
+            mark_on_main(&mut pr, main, &CopyJudgement::all(copy));
             pr.pop().unwrap()
         };
 
@@ -1956,7 +2072,7 @@ mod tests {
         let site = "src/screens/rules.tsx:259";
         let main = main_with_stored(&main_copy_with(site, "compatible", true), site);
         let mut pr = vec![retyped(site)];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(on_main(&pr[0]), Some(false));
     }
 
@@ -1968,7 +2084,7 @@ mod tests {
         let site = "src/screens/rules.tsx:75";
         let main = main_with_stored(&main_copy_with(site, "unverifiable", false), site);
         let mut pr = vec![retyped(site)];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(unknown(&pr[0]), Some(OnMainUnknown::MainTypesUnjudged));
     }
 
@@ -1983,7 +2099,7 @@ mod tests {
         let mut main = main_with_stored(&main_copy_with(site, "incompatible", true), site);
         main.recomputed[0].resolved = true;
         let mut pr = vec![retyped(site)];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(on_main(&pr[0]), Some(false));
     }
 
@@ -1997,7 +2113,7 @@ mod tests {
         let mut main = main_with_stored(&main_copy_with(judged, "compatible", true), judged);
         main.recomputed.push(recomputed_unresolved(unjudged));
         let mut pr = vec![retyped(judged), retyped(unjudged)];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(unknown(&pr[0]), Some(OnMainUnknown::MainTypesUnjudged));
         assert_eq!(unknown(&pr[1]), Some(OnMainUnknown::MainTypesUnjudged));
 
@@ -2010,7 +2126,7 @@ mod tests {
             ..MainSide::default()
         };
         let mut pr = vec![retyped(judged)];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(unknown(&pr[0]), Some(OnMainUnknown::MainTypesUnjudged));
     }
 
@@ -2033,13 +2149,13 @@ mod tests {
         });
         // Counted twice, main would have two sites to the PR's two.
         let mut pr = vec![retyped(site), retyped(added)];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(on_main(&pr[0]), Some(false));
         assert_eq!(on_main(&pr[1]), Some(false));
 
         // Without the added call, the one site counts once on each side.
         let mut pr = vec![retyped(site)];
-        mark_on_main(&mut pr, &main, MainCopy::Current);
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
         assert_eq!(on_main(&pr[0]), Some(true));
     }
 
@@ -2059,10 +2175,105 @@ mod tests {
                 retyped(site),
                 retyped("src/screens/other.tsx:9").with_pair(Some(other.to_string())),
             ];
-            mark_on_main(&mut pr, &main, copy);
+            mark_on_main(&mut pr, &main, &CopyJudgement::all(copy));
             assert_eq!(on_main(&pr[0]), Some(true));
             assert_eq!(unknown(&pr[1]), Some(reason));
         }
+    }
+
+    /// A judgement whose copy is stale for `stale` among this repo's `ours`.
+    fn judgement_stale_for(stale: &[&str], ours: &[&str]) -> CopyJudgement {
+        CopyJudgement {
+            stale: stale.iter().map(|id| id.to_string()).collect(),
+            ours: ours.iter().map(|id| id.to_string()).collect(),
+            ..CopyJudgement::default()
+        }
+    }
+
+    /// F1: main's copy is stale for `web` alone. A finding between
+    /// `orders-api` and a peer is compared and is the PR's; one naming
+    /// `web` on either side is not compared, whatever its kind.
+    #[test]
+    fn a_copy_stale_for_one_service_leaves_the_others_compared() {
+        let copy = CopyJudgement {
+            peers: ["billing".to_string()].into_iter().collect(),
+            ..judgement_stale_for(&["web"], &["orders-api", "web"])
+        };
+        let to_peer = "orders-api|POST|/orders~billing|src/pay.ts|request";
+        let mut pr = vec![
+            type_mismatch(to_peer, "src/pay.ts:3"),
+            type_mismatch(ORDERS, "src/checkout.ts:52"),
+            method_mismatch(ORDERS, &["src/checkout.ts:52"]),
+        ];
+        mark_on_main(&mut pr, &main_side(Vec::new()), &copy);
+        assert_eq!(on_main(&pr[0]), Some(false), "{:?}", pr[0]);
+        assert_eq!(unknown(&pr[0]), None, "{:?}", pr[0]);
+        for finding in &pr[1..] {
+            assert_eq!(on_main(finding), None, "{finding:?}");
+            assert_eq!(
+                unknown(finding),
+                Some(OnMainUnknown::MainIndexStale),
+                "{finding:?}"
+            );
+        }
+    }
+
+    /// F1: main added service `orders-api` after its index (derived
+    /// services, no config edit), and a PR from the new base edits `web`.
+    /// No service is stale, yet a finding naming `orders-api`, which neither
+    /// copy holds, is not main's to compare: main introduced it. With the
+    /// copy at the base, the same finding is the PR's.
+    #[test]
+    fn a_service_in_neither_copy_is_stale_when_main_moved_past_the_copy() {
+        let copy = main_copy_with("src/screens/rules.tsx:1", "compatible", true);
+        let no_difference = |_: &CloudRepoData, _: &str| Some(false);
+        let key = "orders-api|POST|/orders~rules-web|src/checkout.ts|request";
+        let judged = |base: &str| {
+            let judgement = main_copy(
+                std::slice::from_ref(&copy),
+                Some(base),
+                no_difference,
+                |_| true,
+            );
+            assert!(judgement.stale.is_empty());
+            let mut pr = vec![type_mismatch(key, "src/checkout.ts:52")];
+            mark_on_main(&mut pr, &main_side(Vec::new()), &judgement);
+            pr
+        };
+        let moved = judged("bbbb2222");
+        assert_eq!(on_main(&moved[0]), None, "{:?}", moved[0]);
+        assert_eq!(unknown(&moved[0]), Some(OnMainUnknown::MainIndexStale));
+        let same = judged("aaaa1111");
+        assert_eq!(on_main(&same[0]), Some(false), "{:?}", same[0]);
+    }
+
+    /// A stale service is not compared by [`untouched_reading`]: its
+    /// untouched files hold bytes main changed since its copy read them.
+    #[test]
+    fn a_stale_service_is_left_out_of_the_untouched_reading() {
+        let main = service("0.0.1", &[(CART, ORDER), (CHECKOUT, ORDER)]);
+        let pr = service(
+            env!("CARGO_PKG_VERSION"),
+            &[(CART, ORDER), (CHECKOUT, ORDER)],
+        );
+        // Differing readings of the untouched file part the two scanners...
+        let mut shifted = main.clone();
+        shifted.calls[0] = serde_json::from_value(call_row(CART, 3, "POST", "/orders")).unwrap();
+        let against = |stale: &BTreeSet<String>| {
+            untouched_reading(
+                std::slice::from_ref(&pr),
+                std::slice::from_ref(&shifted),
+                &untouched(&[CART]),
+                stale,
+            )
+        };
+        assert!(matches!(
+            against(&BTreeSet::new()),
+            UntouchedReading::Differ { .. }
+        ));
+        // ...unless that service is stale, and is not compared at all.
+        let stale = BTreeSet::from(["web".to_string()]);
+        assert_eq!(against(&stale), UntouchedReading::NothingToCompare);
     }
 
     /// A copy at another commit this clone cannot compare is main's latest
@@ -2078,37 +2289,42 @@ mod tests {
         let cannot_compare = |_: &CloudRepoData, _: &str| None;
         let differs = |_: &CloudRepoData, _: &str| Some(true);
         let same_tree = |_: &CloudRepoData, _: &str| Some(false);
-        let never_asked = || panic!("a copy this scanner version wrote needs no evidence");
+        let never_asked =
+            |_: &BTreeSet<String>| panic!("a copy this scanner version wrote needs no evidence");
+        let alike = |alike: bool| move |_: &BTreeSet<String>| alike;
         let one = std::slice::from_ref(&copy);
+        let judged = |main: &[CloudRepoData],
+                      base: Option<&str>,
+                      differs: fn(&CloudRepoData, &str) -> Option<bool>,
+                      read_alike: &dyn Fn(&BTreeSet<String>) -> bool| {
+            main_copy(main, base, differs, read_alike).for_all()
+        };
         assert_eq!(
-            main_copy(one, Some("bbbb2222"), cannot_compare, never_asked),
+            judged(one, Some("bbbb2222"), cannot_compare, &never_asked),
             MainCopy::Current
         );
         assert_eq!(
-            main_copy(one, Some("bbbb2222"), same_tree, never_asked),
+            judged(one, Some("bbbb2222"), same_tree, &never_asked),
             MainCopy::Current
         );
         assert_eq!(
-            main_copy(one, Some("aaaa1111"), differs, never_asked),
+            judged(one, Some("aaaa1111"), differs, &never_asked),
             MainCopy::Current
         );
+        assert_eq!(judged(one, None, differs, &never_asked), MainCopy::Current);
         assert_eq!(
-            main_copy(one, None, differs, never_asked),
-            MainCopy::Current
-        );
-        assert_eq!(
-            main_copy(one, Some("bbbb2222"), differs, never_asked),
+            judged(one, Some("bbbb2222"), differs, &never_asked),
             MainCopy::Stale
         );
 
         let mut dirty = copy.clone();
         dirty.dirty = Some(true);
         assert_eq!(
-            main_copy(
+            judged(
                 std::slice::from_ref(&dirty),
                 None,
                 cannot_compare,
-                never_asked
+                &never_asked
             ),
             MainCopy::Stale
         );
@@ -2116,15 +2332,15 @@ mod tests {
         other_version.scanner_version = Some("0.0.1".to_string());
         let other = std::slice::from_ref(&other_version);
         assert_eq!(
-            main_copy(other, None, cannot_compare, || false),
+            judged(other, None, cannot_compare, &alike(false)),
             MainCopy::OtherScanner
         );
         assert_eq!(
-            main_copy(other, None, cannot_compare, || true),
+            judged(other, None, cannot_compare, &alike(true)),
             MainCopy::Current
         );
         assert_eq!(
-            main_copy(other, Some("bbbb2222"), differs, || true),
+            judged(other, Some("bbbb2222"), differs, &alike(true)),
             MainCopy::Stale
         );
     }
@@ -2213,6 +2429,7 @@ mod tests {
             std::slice::from_ref(&pr),
             std::slice::from_ref(&main),
             &untouched(&[CART]),
+            &BTreeSet::new(),
         );
         assert_eq!(reading, UntouchedReading::Alike { rows: 2, files: 1 });
 
@@ -2224,6 +2441,7 @@ mod tests {
             std::slice::from_ref(&reordered),
             std::slice::from_ref(&main),
             &untouched(&[CART]),
+            &BTreeSet::new(),
         );
         assert!(reading.alike(), "{reading:?}");
     }
@@ -2245,7 +2463,8 @@ mod tests {
             untouched_reading(
                 std::slice::from_ref(&pr),
                 std::slice::from_ref(&verb),
-                &untouched
+                &untouched,
+                &BTreeSet::new()
             ),
             UntouchedReading::Differ {
                 service: None,
@@ -2264,7 +2483,8 @@ mod tests {
             !untouched_reading(
                 std::slice::from_ref(&pr),
                 std::slice::from_ref(&missed),
-                &untouched
+                &untouched,
+                &BTreeSet::new()
             )
             .alike()
         );
@@ -2288,7 +2508,8 @@ mod tests {
             untouched_reading(
                 std::slice::from_ref(&with_sdk),
                 std::slice::from_ref(&sdk_moved),
-                &untouched
+                &untouched,
+                &BTreeSet::new()
             ),
             UntouchedReading::Differ {
                 service: None,
@@ -2305,7 +2526,8 @@ mod tests {
             untouched_reading(
                 std::slice::from_ref(&pr),
                 std::slice::from_ref(&declared),
-                &untouched
+                &untouched,
+                &BTreeSet::new()
             ),
             UntouchedReading::Differ {
                 service: None,
@@ -2328,7 +2550,8 @@ mod tests {
             untouched_reading(
                 std::slice::from_ref(&pr),
                 std::slice::from_ref(&main),
-                &untouched(&["README.md"])
+                &untouched(&["README.md"]),
+                &BTreeSet::new()
             ),
             UntouchedReading::NothingToCompare
         );
@@ -2339,7 +2562,8 @@ mod tests {
             untouched_reading(
                 std::slice::from_ref(&pr),
                 std::slice::from_ref(&renamed),
-                &untouched(&[CART])
+                &untouched(&[CART]),
+                &BTreeSet::new()
             ),
             UntouchedReading::Differ {
                 service: None,
@@ -2369,6 +2593,7 @@ mod tests {
             std::slice::from_ref(&broken(&pr, "export type = {")),
             std::slice::from_ref(&broken(&main, "export type = { x")),
             &untouched(&[CART]),
+            &BTreeSet::new(),
         );
         assert_eq!(
             reading,
@@ -2494,7 +2719,7 @@ mod dependency_tests {
         let baseline = main.map(|(main, copy)| DependencyBaseline {
             pr: pr.clone(),
             main: main.clone(),
-            copy,
+            copy: CopyJudgement::all(copy),
         });
         mark_dependency_conflicts(&mut findings, baseline.as_ref());
         serde_json::to_value(&findings[0]).unwrap()
@@ -2532,6 +2757,40 @@ mod dependency_tests {
             "{finding:#}"
         );
         assert_eq!(finding["versions"][0]["spec"], json!("^4.0.0"));
+    }
+
+    /// F1: a copy stale only for `web` still compares a conflict that names
+    /// `api` alone; one stale for `api` does not.
+    #[test]
+    fn a_conflict_is_compared_unless_a_service_it_names_is_stale() {
+        let (main, pr) = zod_bump();
+        let judged = |stale: &str| {
+            let mut findings = vec![conflict("zod", tier::MAJOR, &pr, BILLING_ZOD)];
+            let baseline = DependencyBaseline {
+                pr: pr.clone(),
+                main: main.clone(),
+                copy: CopyJudgement {
+                    stale: [stale.to_string()].into_iter().collect(),
+                    ours: ["api".to_string(), "web".to_string()].into_iter().collect(),
+                    ..CopyJudgement::default()
+                },
+            };
+            mark_dependency_conflicts(&mut findings, Some(&baseline));
+            serde_json::to_value(&findings[0]).unwrap()
+        };
+        let web_stale = judged("web");
+        assert_eq!(web_stale["on_main"], json!(false), "{web_stale:#}");
+        assert_eq!(
+            web_stale["changed_by_pr"],
+            json!([{ "service": "api", "from": "^3.22.0", "to": "^4.0.0" }]),
+            "{web_stale:#}"
+        );
+        let api_stale = judged("api");
+        assert_eq!(
+            api_stale["on_main_unknown"],
+            json!("main_index_stale"),
+            "{api_stale:#}"
+        );
     }
 
     #[test]
@@ -2772,7 +3031,7 @@ mod dependency_tests {
         let baseline = DependencyBaseline {
             pr,
             main,
-            copy: MainCopy::Current,
+            copy: CopyJudgement::default(),
         };
         mark_dependency_conflicts(&mut findings, Some(&baseline));
         assert_eq!(findings[0], mismatch);
@@ -2782,7 +3041,11 @@ mod dependency_tests {
         assert_eq!(findings[1], conflict);
         mark_all_on_main(&mut findings);
         assert_eq!(findings[1], conflict);
-        mark_on_main(&mut findings, &MainSide::default(), MainCopy::Stale);
+        mark_on_main(
+            &mut findings,
+            &MainSide::default(),
+            &CopyJudgement::all(MainCopy::Stale),
+        );
         assert_eq!(findings[1], conflict);
     }
 
@@ -2796,11 +3059,11 @@ mod dependency_tests {
         let mut baseline = DependencyBaseline {
             pr,
             main,
-            copy: MainCopy::Current,
+            copy: CopyJudgement::default(),
         };
         assert_eq!(baseline.changed_packages(), Some(1));
         for copy in [MainCopy::Stale, MainCopy::OtherScanner] {
-            baseline.copy = copy;
+            baseline.copy = CopyJudgement::all(copy);
             assert_eq!(baseline.changed_packages(), None, "{copy:?}");
         }
 
@@ -2808,7 +3071,7 @@ mod dependency_tests {
         let unchanged = DependencyBaseline {
             pr: main.clone(),
             main,
-            copy: MainCopy::Current,
+            copy: CopyJudgement::default(),
         };
         assert_eq!(unchanged.changed_packages(), Some(0));
     }
@@ -2880,9 +3143,9 @@ mod evidence_tests {
                 { "service": "web", "commit": "bbbb2222", "scanner_version": env!("CARGO_PKG_VERSION") },
             ])
         );
-        let copy = main_copy(&main, None, |_, _| None, || true);
-        assert_eq!(copy, MainCopy::Current);
-        assert_eq!(baseline_copy(Some(copy)), BaselineCopy::Current);
+        let copy = main_copy(&main, None, |_, _| None, |_| true);
+        assert_eq!(copy.for_all(), MainCopy::Current);
+        assert_eq!(baseline_copy(Some(&copy)), BaselineCopy::Current);
 
         // An unnamed service, a copy that states no scanner, a dirty tree.
         let main = vec![stored("shop", None, "cccc3333", None, true)];
@@ -2890,11 +3153,11 @@ mod evidence_tests {
             serde_json::to_value(main_index(&main)).unwrap(),
             json!([{ "service": null, "commit": "cccc3333", "dirty": true }])
         );
-        let copy = main_copy(&main, None, |_, _| None, || true);
-        assert_eq!(copy, MainCopy::Stale);
-        assert_eq!(baseline_copy(Some(copy)), BaselineCopy::Stale);
+        let copy = main_copy(&main, None, |_, _| None, |_| true);
+        assert_eq!(copy.for_all(), MainCopy::Stale);
+        assert_eq!(baseline_copy(Some(&copy)), BaselineCopy::Stale);
         assert_eq!(
-            baseline_copy(Some(MainCopy::OtherScanner)),
+            baseline_copy(Some(&CopyJudgement::all(MainCopy::OtherScanner))),
             BaselineCopy::OtherScanner
         );
         assert_eq!(baseline_copy(None), BaselineCopy::None);

@@ -182,6 +182,62 @@ impl Removals {
     }
 }
 
+/// The first service in `stale` whose operations this run (`current`) states
+/// otherwise than main's copy of it (`main_self`), compared by the keys a
+/// removal is compared by: every served operation of each protocol, and
+/// every socket or pub/sub send (F1-D15). A stale service this run read
+/// again may then make another service's call pair with another producer
+/// than main's, so no finding is comparable with main's copy. `None` when
+/// each stale service states what its copy states; a service this run did
+/// not scan counts as moved. With `base_moved`, a service this run states
+/// that the copy lacks, which main may have added since its index, counts as
+/// moved too when it serves or sends anything.
+pub(super) fn moved_surface(
+    current: &[CloudRepoData],
+    main_self: &[CloudRepoData],
+    stale: &BTreeSet<String>,
+    base_moved: bool,
+) -> Option<String> {
+    let keys = |data: &CloudRepoData| -> BTreeSet<String> {
+        data.endpoints
+            .iter()
+            .map(|row| format!("serves {}", operation_identity(&row.key)))
+            .chain(
+                data.calls
+                    .iter()
+                    .filter(|row| is_message_protocol(&row.key))
+                    .map(|row| format!("sends {}", operation_identity(&row.key))),
+            )
+            .collect()
+    };
+    main_self
+        .iter()
+        .map(|copy| (service_id(&copy.service_name, &copy.repo_name), copy))
+        .filter(|(id, _)| stale.contains(id))
+        .find(|(id, copy)| {
+            current
+                .iter()
+                .find(|data| service_id(&data.service_name, &data.repo_name) == *id)
+                .is_none_or(|data| keys(data) != keys(copy))
+        })
+        .map(|(id, _)| id)
+        .or_else(|| {
+            if !base_moved {
+                return None;
+            }
+            current
+                .iter()
+                .map(|data| (service_id(&data.service_name, &data.repo_name), data))
+                .find(|(id, data)| {
+                    !keys(data).is_empty()
+                        && !main_self
+                            .iter()
+                            .any(|copy| service_id(&copy.service_name, &copy.repo_name) == *id)
+                })
+                .map(|(id, _)| id)
+        })
+}
+
 /// One key main states and this run lacks: every row of it on main, as the
 /// removal rows the marking reads, and the places the anchor judges.
 struct Removed<R> {
@@ -575,6 +631,28 @@ mod tests {
         data.service_name = service_name.map(str::to_string);
         data.endpoints = endpoints;
         data
+    }
+
+    /// F1-D15: a service this run states that main's copy lacks, added on
+    /// main since its index, moves the surface when the copy sits at another
+    /// commit than the base. Without that gap the copy and the run differ by
+    /// configuration, not by main's moves.
+    #[test]
+    fn a_service_main_added_since_its_index_moves_the_surface() {
+        let copy = [blob(Some("api"), vec![row("GET", "/a", "src/a.ts:1")])];
+        let current = [
+            blob(Some("api"), vec![row("GET", "/a", "src/a.ts:1")]),
+            blob(Some("billing"), vec![row("GET", "/b", "src/b.ts:1")]),
+        ];
+        let none = BTreeSet::new();
+        assert_eq!(
+            moved_surface(&current, &copy, &none, true).as_deref(),
+            Some("billing")
+        );
+        assert_eq!(moved_surface(&current, &copy, &none, false), None);
+        // A service that states nothing moves nothing.
+        let quiet = [copy[0].clone(), blob(Some("billing"), vec![])];
+        assert_eq!(moved_surface(&quiet, &copy, &none, true), None);
     }
 
     /// carrick#4292: a removal carries the service name as the delta row

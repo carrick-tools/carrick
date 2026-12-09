@@ -25,7 +25,7 @@ use crate::agents::file_analyzer_agent::ResolutionSource;
 use crate::findings::{EdgeSource, Finding, OnMainUnknown, Removal, RemovedSide, VerdictState};
 use crate::operation::Protocol;
 
-use super::{MainCopy, Untouched};
+use super::{CopyJudgement, MainCopy, Untouched};
 
 /// One pairing main had (a producer/consumer edge only), from main's copy
 /// matched against the same peers.
@@ -216,14 +216,15 @@ struct Group {
 }
 
 impl Group {
-    fn removal(&self, copy: MainCopy, untouched: Option<&Untouched>) -> Removal {
+    fn removal(&self, copy: &CopyJudgement, untouched: Option<&Untouched>) -> Removal {
         // Every removal behind the row must be placed: one unplaced is doubt.
         let placed =
             !self.removals.is_empty() && self.removals.iter().all(|(placed, _, _)| *placed);
+        // Judged against the copy of the service the removal is in (F1).
         let decision = decide(
             placed,
             self.by_main,
-            copy,
+            copy.for_sides(&[Some(self.removed_service.as_str())]),
             service_untouched(untouched, &self.removed_service),
         );
         let (on_main, on_main_unknown) = match decision {
@@ -284,7 +285,7 @@ pub fn mark_lost_pairings(
     pr: &mut Vec<Finding>,
     main: &MainRemovals,
     run: &RunUnpaired,
-    copy: MainCopy,
+    copy: &CopyJudgement,
     untouched: Option<&Untouched>,
 ) -> usize {
     let mut producer_lost: BTreeMap<(String, String, String, String), Group> = BTreeMap::new();
@@ -599,7 +600,8 @@ mod tests {
     ) -> (Vec<Finding>, usize) {
         let (main, run) = http_break(placed);
         let mut pr = vec![unmarked_missing()];
-        let written = mark_lost_pairings(&mut pr, &main, &run, copy, untouched);
+        let written =
+            mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::all(copy), untouched);
         (pr, written)
     }
 
@@ -621,7 +623,7 @@ mod tests {
             pr,
             main,
             run,
-            MainCopy::Current,
+            &CopyJudgement::default(),
             Some(&untouched("orders-api", false)),
         )
     }
@@ -701,7 +703,7 @@ mod tests {
         main.operations[0].service_name = Some("routes".into());
         let mut pr = vec![unmarked_missing()];
         assert_eq!(
-            mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None),
+            mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None),
             1
         );
         let v = serde_json::to_value(&pr[0]).unwrap();
@@ -725,7 +727,7 @@ mod tests {
             receivers: vec![receiver()],
         };
         let mut pr = vec![orphan_row()];
-        mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None);
+        mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None);
         let v = serde_json::to_value(&pr[0]).unwrap();
         assert_eq!(v["removed"]["service"], json!("realtime"));
     }
@@ -814,7 +816,7 @@ mod tests {
         let (mut main, run) = http_break(true);
         main.operations.push(removed_route(false));
         let mut pr = vec![];
-        mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None);
+        mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None);
         assert_eq!(
             on_main(&pr[0]),
             (None, Some(OnMainUnknown::RemovalUnplaced))
@@ -837,7 +839,7 @@ mod tests {
                 "src/other.ts:7".into(),
             ],
         )];
-        mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None);
+        mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None);
         assert_eq!(pr.len(), 2);
         let Finding::MissingEndpoint {
             call_sites,
@@ -857,7 +859,7 @@ mod tests {
         );
 
         let mut empty = vec![];
-        let written = mark_lost_pairings(&mut empty, &main, &run, MainCopy::Current, None);
+        let written = mark_lost_pairings(&mut empty, &main, &run, &CopyJudgement::default(), None);
         assert_eq!((written, empty.len()), (1, 1));
     }
 
@@ -869,7 +871,7 @@ mod tests {
         let mut pr = vec![unmarked_missing()];
         let before = pr.clone();
         assert_eq!(
-            mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None),
+            mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None),
             0
         );
         assert_eq!(pr, before);
@@ -884,7 +886,7 @@ mod tests {
         run.calls.clear();
         let mut pr = vec![];
         assert_eq!(
-            mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None),
+            mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None),
             0
         );
         assert!(pr.is_empty());
@@ -892,7 +894,7 @@ mod tests {
         let (_, run) = http_break(true);
         main.operations[0].key = "GET /elsewhere".into();
         assert_eq!(
-            mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None),
+            mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None),
             0
         );
 
@@ -900,7 +902,7 @@ mod tests {
         main.operations[0].key = "GET /orders/:param".into();
         main.operations[0].service = "billing".into();
         assert_eq!(
-            mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None),
+            mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None),
             0
         );
 
@@ -908,7 +910,7 @@ mod tests {
         let (main, mut run) = http_break(true);
         run.calls[0].file = "src/new.ts".into();
         assert_eq!(
-            mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None),
+            mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None),
             0
         );
     }
@@ -961,6 +963,45 @@ mod tests {
         Finding::orphaned_endpoint("SERVER->CLIENT", "order:shipped", Some("storefront".into()))
     }
 
+    /// F1: a placed removal is judged by the copy of the service it was
+    /// removed from. Stale for another service, it is the PR's; stale for
+    /// that service, it is not compared. HTTP, socket and pub/sub alike.
+    #[test]
+    fn a_placed_removal_reads_the_copy_of_its_own_service() {
+        let judged = |stale: &str| CopyJudgement {
+            stale: [stale.to_string()].into_iter().collect(),
+            ours: ["orders-api".to_string(), "storefront".to_string()]
+                .into_iter()
+                .collect(),
+            ..CopyJudgement::default()
+        };
+        for (stale, want) in [
+            ("storefront", (Some(false), None)),
+            ("orders-api", (None, Some(OnMainUnknown::MainIndexStale))),
+        ] {
+            let (main, run) = http_break(true);
+            let mut pr = vec![unmarked_missing()];
+            let untouched = untouched("orders-api", false);
+            mark_lost_pairings(&mut pr, &main, &run, &judged(stale), Some(&untouched));
+            assert_eq!(on_main(&pr[0]), want, "http, stale {stale}");
+            for protocol in [Protocol::Websocket, Protocol::Pubsub] {
+                let main = MainRemovals {
+                    pairings: vec![message_pairing(protocol)],
+                    operations: vec![],
+                    sends: vec![removed_send(true)],
+                    ..Default::default()
+                };
+                let run = RunUnpaired {
+                    calls: vec![],
+                    receivers: vec![receiver()],
+                };
+                let mut pr = vec![orphan_row()];
+                mark_lost_pairings(&mut pr, &main, &run, &judged(stale), None);
+                assert_eq!(on_main(&pr[0]), want, "{protocol:?}, stale {stale}");
+            }
+        }
+    }
+
     /// Socket and pub/sub: a removed sender with the receiver left replaces
     /// the unmarked orphan with a marked one that carries the registration.
     #[test]
@@ -978,7 +1019,7 @@ mod tests {
             };
             let mut pr = vec![orphan_row()];
             assert_eq!(
-                mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None),
+                mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None),
                 1
             );
             assert_eq!(pr.len(), 1, "replaced, not added to");
@@ -991,14 +1032,14 @@ mod tests {
 
             // With no orphan row in the run, the pass emits it.
             let mut empty = vec![];
-            mark_lost_pairings(&mut empty, &main, &run, MainCopy::Current, None);
+            mark_lost_pairings(&mut empty, &main, &run, &CopyJudgement::default(), None);
             assert_eq!(empty.len(), 1);
 
             // An unplaced removed sender is doubt, like any other.
             let mut main = main;
             main.sends[0].placed = false;
             let mut pr = vec![orphan_row()];
-            mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None);
+            mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None);
             assert_eq!(
                 on_main(&pr[0]),
                 (None, Some(OnMainUnknown::RemovalUnplaced))
@@ -1016,12 +1057,24 @@ mod tests {
             let (mut main, run) = http_break(false);
             main.operations[0].placed_by_main = true;
             let mut pr = vec![unmarked_missing()];
-            mark_lost_pairings(&mut pr, &main, &run, copy, Some(&touched));
+            mark_lost_pairings(
+                &mut pr,
+                &main,
+                &run,
+                &CopyJudgement::all(copy),
+                Some(&touched),
+            );
             assert_eq!(on_main(&pr[0]), (Some(true), None), "route {copy:?}");
 
             main.operations[0].placed_by_main = false;
             let mut pr = vec![unmarked_missing()];
-            mark_lost_pairings(&mut pr, &main, &run, copy, Some(&touched));
+            mark_lost_pairings(
+                &mut pr,
+                &main,
+                &run,
+                &CopyJudgement::all(copy),
+                Some(&touched),
+            );
             assert_eq!(
                 on_main(&pr[0]),
                 (None, Some(OnMainUnknown::RemovalUnplaced)),
@@ -1042,7 +1095,7 @@ mod tests {
                 receivers: vec![receiver()],
             };
             let mut pr = vec![orphan_row()];
-            mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None);
+            mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None);
             assert_eq!(on_main(&pr[0]), (Some(true), None), "{protocol:?}");
         }
     }
@@ -1065,7 +1118,7 @@ mod tests {
             let mut pr = vec![orphan_row()];
             let before = pr.clone();
             assert_eq!(
-                mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None),
+                mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None),
                 0
             );
             assert_eq!(pr, before);
@@ -1088,7 +1141,7 @@ mod tests {
         let other =
             Finding::orphaned_endpoint("SERVER->CLIENT", "order:shipped", Some("dashboard".into()));
         let mut pr = vec![other.clone()];
-        mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None);
+        mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None);
         assert_eq!(pr.len(), 2);
         assert_eq!(pr[0], other);
     }
@@ -1112,7 +1165,7 @@ mod tests {
         };
         let mut pr = vec![unnamed.clone()];
         assert_eq!(
-            mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None),
+            mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None),
             1
         );
         assert_eq!(pr.len(), 1, "replaced, not added to: {pr:#?}");
@@ -1127,7 +1180,7 @@ mod tests {
             receivers: vec![receiver(), other],
         };
         let mut pr = vec![unnamed.clone()];
-        mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None);
+        mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None);
         assert_eq!(pr.len(), 2, "{pr:#?}");
         assert_eq!(pr[0], unnamed);
     }
@@ -1140,7 +1193,7 @@ mod tests {
             let (mut main, mut run) = http_break(true);
             mutate(&mut main, &mut run);
             let mut pr = vec![];
-            mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None);
+            mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None);
             serde_json::to_value(&pr[0])
                 .unwrap()
                 .get("edge_source")
@@ -1169,7 +1222,7 @@ mod tests {
             let (mut main, run) = http_break(true);
             main.operations[0].unread_registration = unread;
             let mut pr = vec![];
-            mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None);
+            mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None);
             serde_json::to_value(&pr[0]).unwrap()["edge_source"].clone()
         };
         assert_eq!(edge(true), json!("candidate"));
@@ -1195,7 +1248,7 @@ mod tests {
         run.calls.extend([call, admin]);
         let mut pr = vec![];
         assert_eq!(
-            mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None),
+            mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None),
             2
         );
         let services: Vec<_> = pr
@@ -1216,7 +1269,7 @@ mod tests {
         let (main, run) = http_break(true);
         let bystander = Finding::missing_endpoint("POST", "/x", None, vec!["src/a.ts:1".into()]);
         let mut pr = vec![bystander.clone(), orphan_row()];
-        mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None);
+        mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None);
         assert_eq!(pr[0], bystander);
         assert_eq!(pr[1], orphan_row());
         assert_eq!(
@@ -1260,7 +1313,7 @@ mod tests {
         };
         let mut rows = Vec::new();
         assert_eq!(
-            mark_lost_pairings(&mut rows, &main, &run, MainCopy::Current, None),
+            mark_lost_pairings(&mut rows, &main, &run, &CopyJudgement::default(), None),
             1
         );
         let row = serde_json::to_value(&rows[0]).unwrap();

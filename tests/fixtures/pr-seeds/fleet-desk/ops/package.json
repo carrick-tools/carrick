@@ -1,0 +1,11 @@
+{
+  "name": "fleet-ops",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@remix-run/node": "^2.0.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0"
+  }
+}

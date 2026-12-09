@@ -68,6 +68,13 @@ miss moves the declaration in the same PR. A seed is removed only by
   generated module that is not in the tree. It holds exactly one schema file
   because a second one would make every reading `SeveralSchemas`, which is
   never lifted (`orders-api` serves two, so it cannot host a removal seed).
+- `fleet-desk` is three services in one repo, with a store of its own, for
+  the seeds whose main moved after its index (`main_moves`, F1): `api`
+  serves `GET /api/v1/vehicles/:vehicleId`, listens to the socket event
+  `vehicle:update` and subscribes to the topic `trips.closed`; `web` calls,
+  emits and publishes each; `ops` serves and calls nothing and imports
+  neither, so a commit main made in `ops` alone moves nothing `api` or `web`
+  reads. Its seeds' `main_moves` edit `ops/src/report.ts` and nothing else.
 
 This tree is an answer key. Do not edit it, or a seed's edit, to make a run
 pass. A seed that fails today is `#[ignore]` with the issue that fixes it; that
