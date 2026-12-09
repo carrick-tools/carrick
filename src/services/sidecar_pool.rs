@@ -12,7 +12,7 @@
 //! caller hands it the same requests it would send to one process, and gets
 //! the answers back in the order it gave the jobs.
 //!
-//! - [`pool_size`] decides how many processes a pool may run.
+//! - [`pool_size_in`] decides how many processes a pool may run.
 //! - [`SidecarPool::scoped`] borrows the caller's own sidecar, already scoped
 //!   to the service, and starts the others beside it, each to be given the
 //!   files of the caller's program so that every process holds the same
@@ -65,27 +65,55 @@ const POOL: machine::Sizing = machine::Sizing {
 /// memory holds after [`machine::HEADROOM_MB`], no more than one per spare
 /// core and [`MAX_PROCESSES`] in all. [`POOL_ENV`] sets the number instead,
 /// still capped by memory.
-pub fn pool_size(per_process_mb: u64) -> PoolSize {
-    let forced = std::env::var(POOL_ENV)
-        .ok()
-        .and_then(|raw| raw.trim().parse::<usize>().ok())
-        .filter(|n| *n > 0);
-    let size = machine::size_for(
-        &POOL,
-        machine::available_memory_mb(),
-        per_process_mb,
-        machine::cores(),
-        forced,
-    );
+///
+/// The memory reading and core count are the caller's: a caller that keeps a
+/// ledger of memory already promised passes what is left.
+pub fn pool_size_in(available_mb: Option<u64>, per_process_mb: u64, cores: usize) -> PoolSize {
+    let forced = forced_processes();
+    let size = machine::size_for(&POOL, available_mb, per_process_mb, cores, forced);
     PoolSize {
         processes: size.count,
         why: size.why,
     }
 }
 
+/// [`POOL_ENV`]'s number, when set to one above zero.
+fn forced_processes() -> Option<usize> {
+    std::env::var(POOL_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+}
+
+/// Services' work side by side, each on a process of its own scoped to its
+/// service (the retype's consumer services). One per spare core and
+/// [`MAX_PROCESSES`] in all, the scan's own sidecar being the first, as many
+/// as the memory holds at `per_service_mb` each; [`POOL_ENV`] sets the number
+/// instead, still capped by memory, so `1` runs them one after another.
+const SERVICES: machine::Sizing = machine::Sizing {
+    noun: "service(s)",
+    knob: POOL_ENV,
+    cap: MAX_PROCESSES,
+    cores_floor: 1,
+    running: 1,
+    knob_capped_by_memory: true,
+};
+
+/// How many services run at once under [`SERVICES`]; never below one.
+pub fn services_at_once(available_mb: Option<u64>, per_service_mb: u64, cores: usize) -> usize {
+    machine::size_for(
+        &SERVICES,
+        available_mb,
+        per_service_mb,
+        cores,
+        forced_processes(),
+    )
+    .count
+}
+
 /// Resident memory of `sidecar`'s process in MB: an estimate of what another
 /// process scoped to the same service takes once it has built the program,
-/// for [`pool_size`]. `None` when it cannot be read. Read after the process
+/// for [`pool_size_in`]. `None` when it cannot be read. Read after the process
 /// has built its program, or it says nothing about the program.
 ///
 /// Without the size no pool starts.
