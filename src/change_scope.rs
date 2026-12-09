@@ -635,10 +635,16 @@ pub const INPUT_RULE: u32 = 1;
 /// ([`REPO_INPUT_NAMES`], [`REPO_INPUT_EXTENSIONS`]).
 pub fn is_repo_input(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    REPO_INPUT_NAMES.contains(&name)
-        || name
-            .rsplit_once('.')
-            .is_some_and(|(_, extension)| REPO_INPUT_EXTENSIONS.contains(&extension))
+    REPO_INPUT_NAMES.contains(&name) || is_schema_file(path)
+}
+
+/// Whether `path` is a GraphQL schema file ([`REPO_INPUT_EXTENSIONS`]): a repo
+/// input that moves no package and that the type pass reads only when the
+/// TypeScript program imports it.
+pub fn is_schema_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.')
+        .is_some_and(|(_, extension)| REPO_INPUT_EXTENSIONS.contains(&extension))
 }
 
 /// Whether `path` is a repo input that decides which version of a package is
@@ -1638,10 +1644,7 @@ fn read_since(
 /// Whether the rows a change to `path` moves are the ones the diff places by
 /// line: a source file, or a GraphQL schema file.
 fn places_rows_by_line(path: &str) -> bool {
-    crate::file_finder::has_source_extension(Path::new(path))
-        || path
-            .rsplit_once('.')
-            .is_some_and(|(_, extension)| REPO_INPUT_EXTENSIONS.contains(&extension))
+    crate::file_finder::has_source_extension(Path::new(path)) || is_schema_file(path)
 }
 
 /// For each of `services`, index for index, whether the change since `base`
