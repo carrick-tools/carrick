@@ -77,6 +77,10 @@ pub struct RemovedOperation {
     pub place: String,
     /// Whether the diff anchor listed this removal (`pr_delta_anchor::run`).
     pub placed: bool,
+    /// Not placed, because every row of it was left out of the diff anchor as
+    /// main's own change (a line or file main moved after its index): main's
+    /// removal, not the PR's (F1-D11).
+    pub placed_by_main: bool,
     /// An HTTP route, socket or pub/sub registration whose name the scan
     /// could not read sits on a line the PR wrote, in the same service: the
     /// removal may still be there, so its row is a candidate (carrick#3224,
@@ -98,6 +102,10 @@ pub struct RemovedSend {
     pub path: String,
     pub place: String,
     pub placed: bool,
+    /// Not placed, because every row of it was left out of the diff anchor as
+    /// main's own change (a line or file main moved after its index): main's
+    /// removal, not the PR's (F1-D11).
+    pub placed_by_main: bool,
     pub source: Option<ResolutionSource>,
 }
 
@@ -166,7 +174,7 @@ enum Decision {
 /// `untouched` is whether the PR changed nothing the removed side's service
 /// reads: `None` when it is not known (no base, an unreadable diff, or a
 /// service the inputs do not name).
-fn decide(placed: bool, copy: MainCopy, untouched: Option<bool>) -> Decision {
+fn decide(placed: bool, placed_by_main: bool, copy: MainCopy, untouched: Option<bool>) -> Decision {
     match (placed, untouched) {
         // The diff places the removal and also says the service was left
         // alone. One of the two is wrong, and which is not known here.
@@ -176,6 +184,8 @@ fn decide(placed: bool, copy: MainCopy, untouched: Option<bool>) -> Decision {
             MainCopy::Stale => Decision::Unknown(OnMainUnknown::MainIndexStale),
             MainCopy::OtherScanner => Decision::Unknown(OnMainUnknown::MainIndexOtherScanner),
         },
+        // Not placed because main's own commits placed it (F1-D11).
+        (false, _) if placed_by_main => Decision::OnMain(true),
         (false, Some(true)) => Decision::OnMain(true),
         (false, _) => Decision::Unknown(OnMainUnknown::RemovalUnplaced),
     }
@@ -193,6 +203,8 @@ fn is_message_protocol(protocol: Protocol) -> bool {
 struct Group {
     /// The removals behind it, as `(placed, source, unread registration)`.
     removals: Vec<(bool, Option<ResolutionSource>, bool)>,
+    /// Every removal behind it was left out of the anchor as main's own change.
+    by_main: bool,
     removed: RemovedSide,
     removed_service: String,
     /// Surviving side.
@@ -210,6 +222,7 @@ impl Group {
             !self.removals.is_empty() && self.removals.iter().all(|(placed, _, _)| *placed);
         let decision = decide(
             placed,
+            self.by_main,
             copy,
             service_untouched(untouched, &self.removed_service),
         );
@@ -307,6 +320,8 @@ pub fn mark_lost_pairings(
                         },
                     ))
                     .or_insert_with(|| Group {
+                        by_main: !operations.is_empty()
+                            && operations.iter().all(|op| op.placed_by_main),
                         removals: operations
                             .iter()
                             .map(|op| (op.placed, op.source, op.unread_registration))
@@ -364,6 +379,7 @@ pub fn mark_lost_pairings(
                         format!("{} {}", receiver.method, receiver.path),
                     ))
                     .or_insert_with(|| Group {
+                        by_main: !sends.is_empty() && sends.iter().all(|send| send.placed_by_main),
                         removals: sends
                             .iter()
                             .map(|send| (send.placed, send.source, false))
@@ -519,6 +535,7 @@ mod tests {
             path: "/orders/:orderId".into(),
             place: "app/orders.ts:9".into(),
             placed,
+            placed_by_main: false,
             unread_registration: false,
             source: Some(ResolutionSource::RequestSpec),
         }
@@ -924,6 +941,7 @@ mod tests {
             path: "order:shipped".into(),
             place: "src/realtime.ts:12".into(),
             placed,
+            placed_by_main: false,
             source: Some(ResolutionSource::RequestSpec),
         }
     }
@@ -985,6 +1003,47 @@ mod tests {
                 on_main(&pr[0]),
                 (None, Some(OnMainUnknown::RemovalUnplaced))
             );
+        }
+    }
+
+    /// F1-D11: an unplaced removal that main's own commits placed is main's,
+    /// whatever the PR touched and whatever the copy says; unplaced alone is
+    /// still `removal_unplaced`. Route and sender alike.
+    #[test]
+    fn a_removal_main_placed_is_on_main() {
+        let touched = untouched("orders-api", false);
+        for copy in ALL_COPIES {
+            let (mut main, run) = http_break(false);
+            main.operations[0].placed_by_main = true;
+            let mut pr = vec![unmarked_missing()];
+            mark_lost_pairings(&mut pr, &main, &run, copy, Some(&touched));
+            assert_eq!(on_main(&pr[0]), (Some(true), None), "route {copy:?}");
+
+            main.operations[0].placed_by_main = false;
+            let mut pr = vec![unmarked_missing()];
+            mark_lost_pairings(&mut pr, &main, &run, copy, Some(&touched));
+            assert_eq!(
+                on_main(&pr[0]),
+                (None, Some(OnMainUnknown::RemovalUnplaced)),
+                "route unplaced alone {copy:?}"
+            );
+        }
+        for protocol in [Protocol::Websocket, Protocol::Pubsub] {
+            let mut send = removed_send(false);
+            send.placed_by_main = true;
+            let main = MainRemovals {
+                pairings: vec![message_pairing(protocol)],
+                operations: vec![],
+                sends: vec![send],
+                ..Default::default()
+            };
+            let run = RunUnpaired {
+                calls: vec![],
+                receivers: vec![receiver()],
+            };
+            let mut pr = vec![orphan_row()];
+            mark_lost_pairings(&mut pr, &main, &run, MainCopy::Current, None);
+            assert_eq!(on_main(&pr[0]), (Some(true), None), "{protocol:?}");
         }
     }
 
