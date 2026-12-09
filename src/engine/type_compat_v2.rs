@@ -5175,6 +5175,7 @@ mod tests {
             unfollowed_member_calls: Vec::new(),
             unfollowed_member_calls_total: 0,
             type_reach: None,
+            position_rows: None,
             pair_outcomes: None,
         }
     }

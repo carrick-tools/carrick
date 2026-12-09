@@ -1,8 +1,8 @@
 use crate::agent_service::is_oidc_rejection;
 use crate::cloud_storage::{
-    CloudRepoData, CloudStorage, JobSubmission, RunContext, RunStart, StorageError,
-    TypeReachObject, TypeReachRecord, TypeReachRef, UnanalysedFile, UploadOutcome,
-    decode_type_reach,
+    CloudRepoData, CloudStorage, JobSubmission, PositionRowsObject, PositionRowsRef, RunContext,
+    RunStart, StorageError, TypeReachObject, TypeReachRecord, TypeReachRef, UnanalysedFile,
+    UploadOutcome, decode_type_reach, position_rows_match,
 };
 use crate::credentials::CloudAuth;
 use crate::oidc::OidcProvider;
@@ -686,6 +686,28 @@ struct LambdaRequest {
     #[serde(rename = "typeReachSize")]
     #[serde(skip_serializing_if = "Option::is_none")]
     type_reach_size: Option<u64>,
+    /// On check-or-upload only, and only for a service with a position-rows
+    /// record (carrick#3086): ask for a presigned PUT for it. A cloud before
+    /// carrick-cloud#4336 ignores it and answers no URL.
+    #[serde(rename = "wantsPositionRowsUrl")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wants_position_rows_url: Option<bool>,
+    /// On the two write actions, and only after the record's PUT answered
+    /// 2xx: the digest and length of the bytes PUT, and the two lines of the
+    /// walk's record. The cloud heads the object and stamps the blob's
+    /// `position_rows` when they match.
+    #[serde(rename = "positionRowsSha256")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_rows_sha256: Option<String>,
+    #[serde(rename = "positionRowsSize")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_rows_size: Option<u64>,
+    #[serde(rename = "positionRowsWalkedBy")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_rows_walked_by: Option<String>,
+    #[serde(rename = "positionRowsWalkedAt")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    position_rows_walked_at: Option<String>,
 }
 
 /// `get-type-reach` (carrick#3101): presigned GETs for the type-reach records
@@ -910,6 +932,12 @@ struct LambdaResponse {
     #[serde(rename = "typeReachUploadUrl")]
     #[serde(default)]
     type_reach_upload_url: Option<String>,
+    /// Presigned PUT URL for the service's position-rows record
+    /// (carrick#3086). Only present when the request set
+    /// `wantsPositionRowsUrl` and the cloud deployed carrick-cloud#4336.
+    #[serde(rename = "positionRowsUploadUrl")]
+    #[serde(default)]
+    position_rows_upload_url: Option<String>,
     #[allow(dead_code)]
     hash: String,
     #[serde(default)]
@@ -1619,6 +1647,7 @@ impl AwsStorage {
         s3_url: &str,
         staged: Option<&StagedPayload>,
         type_reach: Option<&TypeReachRef>,
+        position_rows: Option<&PositionRowsRef>,
         final_in_run: bool,
     ) -> Result<UploadOutcome, StorageError> {
         let lost = self.unanalysed_files(data);
@@ -1647,6 +1676,11 @@ impl AwsStorage {
             wants_type_reach_url: None,
             type_reach_sha256: type_reach.map(|r| r.sha256.clone()),
             type_reach_size: type_reach.map(|r| r.bytes),
+            wants_position_rows_url: None,
+            position_rows_sha256: position_rows.map(|r| r.sha256.clone()),
+            position_rows_size: position_rows.map(|r| r.bytes),
+            position_rows_walked_by: position_rows.map(|r| r.walked_by.clone()),
+            position_rows_walked_at: position_rows.map(|r| r.walked_at.clone()),
         };
 
         let response: WriteActionResponse = self.call_lambda(&request).await?;
@@ -1865,62 +1899,106 @@ impl AwsStorage {
             .await
     }
 
-    /// PUT a service's type-reach record to the URL check-or-upload minted
-    /// for it, and answer what the write action names it by (carrick#3101).
+    /// PUT a service's record to the URL check-or-upload minted for it, and
+    /// say whether the bytes are stored (carrick#3101, carrick#3086).
     ///
     /// Best-effort: the index is stored either way. No URL means a cloud
-    /// before carrick-cloud#2785, which is an ordinary state, so it is said
-    /// at info. A PUT that fails is said at warn, and the write then names no
-    /// record, so the cloud stamps none.
+    /// before the record kind, which is an ordinary state, so it is said at
+    /// info. A PUT that fails is said at warn, and the write then names no
+    /// record, so the cloud stamps none. `what` is the record's name in
+    /// those lines.
+    async fn put_record(
+        &self,
+        what: &str,
+        gz: &[u8],
+        upload_url: Option<&str>,
+        data: &CloudRepoData,
+    ) -> bool {
+        let service = super::type_reach::service_id(data);
+        let Some(url) = upload_url else {
+            info!(
+                "The cloud offered no place for the {what} of {service}; storing the index \
+                 without it"
+            );
+            return false;
+        };
+        match self
+            .upload_to_s3_with_content_type(url, gz, "application/gzip")
+            .await
+        {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(
+                    "Could not store the {what} of {service} ({e}); storing the index without it"
+                );
+                false
+            }
+        }
+    }
+
     async fn store_type_reach<'a>(
         &self,
         object: &'a TypeReachObject,
         upload_url: Option<&str>,
         data: &CloudRepoData,
     ) -> Option<&'a TypeReachRef> {
-        let service = super::type_reach::service_id(data);
-        let Some(url) = upload_url else {
-            info!(
-                "The cloud offered no place for the type-reach record of {service}; storing \
-                 the index without it"
-            );
-            return None;
-        };
-        match self
-            .upload_to_s3_with_content_type(url, object.gz(), "application/gzip")
+        if !self
+            .put_record("type-reach record", object.gz(), upload_url, data)
             .await
         {
-            Ok(()) => {
-                debug!(
-                    "Stored the type-reach record of {service} ({} bytes gzipped)",
-                    object.reference().bytes
-                );
-                Some(object.reference())
-            }
-            Err(e) => {
-                warn!(
-                    "Could not store the type-reach record of {service} ({e}); storing the \
-                     index without it"
-                );
-                None
-            }
+            return None;
         }
+        debug!(
+            "Stored the type-reach record of {} ({} bytes gzipped)",
+            super::type_reach::service_id(data),
+            object.reference().bytes
+        );
+        Some(object.reference())
     }
 
-    /// Main's type-reach records for the services of `stored` whose blob
-    /// names one (carrick#3101). One `get-type-reach` for all of them, then
-    /// a GET per record, each checked against its blob's digest and length.
-    /// Any failure, including `404 unknown_action` from a cloud before the
-    /// action and `403 wrong_key_kind`, leaves the service out; none is
-    /// retried past what the transport already does for a 5xx.
-    async fn read_type_reach(&self, stored: &[CloudRepoData]) -> HashMap<String, TypeReachRecord> {
+    /// [`Self::store_type_reach`] for the position rows. Names the stored
+    /// object in one info line with its size and file count.
+    async fn store_position_rows<'a>(
+        &self,
+        object: &'a PositionRowsObject,
+        upload_url: Option<&str>,
+        data: &CloudRepoData,
+    ) -> Option<&'a PositionRowsRef> {
+        if !self
+            .put_record("position rows", object.gz(), upload_url, data)
+            .await
+        {
+            return None;
+        }
+        info!(
+            "Stored the position rows of {} ({} B gz, {} files)",
+            super::type_reach::service_id(data),
+            object.reference().bytes,
+            object.files()
+        );
+        Some(object.reference())
+    }
+
+    /// One `get-*` call for the records of `stored`'s services that `names`
+    /// says have one, then each presigned URL paired with the blob it
+    /// answers. Any failure, including `404 unknown_action` from a cloud
+    /// before the action and `403 wrong_key_kind`, gives none; none is
+    /// retried past what the transport already does for a 5xx. `what` names
+    /// the record in the log line.
+    async fn record_urls<'a, T: 'a>(
+        &self,
+        action: &str,
+        what: &str,
+        stored: &'a [CloudRepoData],
+        names: impl Fn(&'a CloudRepoData) -> Option<&'a T>,
+    ) -> Vec<(&'a CloudRepoData, &'a T, String)> {
         // One repo per call, as the trait states: the first blob's.
         let repo = stored.first().map(|data| data.repo_name.as_str());
-        let named: HashMap<TypeReachKey, (&CloudRepoData, &TypeReachRef)> = stored
+        let named: HashMap<TypeReachKey, (&CloudRepoData, &T)> = stored
             .iter()
             .filter(|data| Some(data.repo_name.as_str()) == repo)
             .filter_map(|data| {
-                let reference = data.type_reach.as_ref()?;
+                let reference = names(data)?;
                 // The slug the cloud keys the object by and echoes back, so
                 // the answer matches the ask whatever the service's spelling.
                 let key = TypeReachKey {
@@ -1930,14 +2008,13 @@ impl AwsStorage {
                 Some((key, (data, reference)))
             })
             .collect();
-        let mut records = HashMap::new();
         let Some((first, _)) = named.values().next() else {
-            return records;
+            return Vec::new();
         };
         let mut services: Vec<TypeReachKey> = named.keys().cloned().collect();
         services.sort_by(|a, b| (&a.service, &a.hash).cmp(&(&b.service, &b.hash)));
         let request = GetTypeReachRequest {
-            action: "get-type-reach",
+            action,
             repo: &first.repo_name,
             services,
             project_id: self.project_id.get().cloned(),
@@ -1946,44 +2023,95 @@ impl AwsStorage {
             match self.call_lambda_generic(request.action, &request).await {
                 Ok(response) => response,
                 Err(e) => {
-                    info!("No type-reach records read ({e}); each service is typed whole");
-                    return records;
+                    info!("No {what} read ({e})");
+                    return Vec::new();
                 }
             };
-        for entry in response.records {
-            let key = TypeReachKey {
-                service: entry.service,
-                hash: entry.hash,
-            };
-            let Some((data, reference)) = named.get(&key) else {
-                continue;
-            };
-            match self.fetch_type_reach(&entry.url, reference).await {
+        response
+            .records
+            .into_iter()
+            .filter_map(|entry| {
+                let key = TypeReachKey {
+                    service: entry.service,
+                    hash: entry.hash,
+                };
+                let (data, reference) = named.get(&key)?;
+                Some((*data, *reference, entry.url))
+            })
+            .collect()
+    }
+
+    /// Main's type-reach records for the services of `stored` whose blob
+    /// names one (carrick#3101). One `get-type-reach` for all of them, then
+    /// a GET per record, each checked against its blob's digest and length.
+    async fn read_type_reach(&self, stored: &[CloudRepoData]) -> HashMap<String, TypeReachRecord> {
+        let mut records = HashMap::new();
+        for (data, reference, url) in self
+            .record_urls(
+                "get-type-reach",
+                "type-reach records; each service is typed whole",
+                stored,
+                |data| data.type_reach.as_ref(),
+            )
+            .await
+        {
+            match self.fetch_type_reach(&url, reference).await {
                 Some(record) => {
                     records.insert(super::type_reach::service_id(data).to_string(), record);
                 }
                 None => info!(
                     "The type-reach record of {} could not be read; it is typed whole",
-                    key.service
+                    super::type_reach::service_id(data)
                 ),
             }
         }
         records
     }
 
-    /// One record from its presigned GET: plain request, no Authorization
-    /// header (the URL carries its own auth), then checked and parsed.
+    /// The position-rows bytes of the services of `stored` whose blob names
+    /// a record (carrick#3086), the same call and GET as the type-reach
+    /// read, each checked against its blob's digest and length.
+    async fn read_position_rows(&self, stored: &[CloudRepoData]) -> HashMap<String, Vec<u8>> {
+        let mut records = HashMap::new();
+        for (data, reference, url) in self
+            .record_urls(
+                "get-position-rows",
+                "position rows; each service is walked",
+                stored,
+                |data| data.position_rows.as_ref(),
+            )
+            .await
+        {
+            match self.fetch_record_bytes(&url).await {
+                Some(bytes) if position_rows_match(&bytes, reference) => {
+                    records.insert(super::type_reach::service_id(data).to_string(), bytes);
+                }
+                _ => info!(
+                    "The position rows of {} could not be read; it is walked",
+                    super::type_reach::service_id(data)
+                ),
+            }
+        }
+        records
+    }
+
+    /// One record's bytes from its presigned GET: plain request, no
+    /// Authorization header (the URL carries its own auth).
+    async fn fetch_record_bytes(&self, url: &str) -> Option<Vec<u8>> {
+        let response = self.http_client.get(url).send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        Some(response.bytes().await.ok()?.to_vec())
+    }
+
+    /// One type-reach record from its presigned GET, checked and parsed.
     async fn fetch_type_reach(
         &self,
         url: &str,
         reference: &TypeReachRef,
     ) -> Option<TypeReachRecord> {
-        let response = self.http_client.get(url).send().await.ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let bytes = response.bytes().await.ok()?;
-        decode_type_reach(&bytes, reference)
+        decode_type_reach(&self.fetch_record_bytes(url).await?, reference)
     }
 
     /// Hand over a dispatched scan's prompts: mint the URL, PUT the object,
@@ -2226,18 +2354,20 @@ impl CloudStorage for AwsStorage {
         data: &CloudRepoData,
         final_in_run: bool,
     ) -> Result<UploadOutcome, StorageError> {
-        self.upload_repo_data_with_reach(data, None, final_in_run)
+        self.upload_repo_data_with_records(data, None, None, final_in_run)
             .await
     }
 
-    /// The record rides the same three steps as the blob (carrick#3101):
-    /// check-or-upload asks for its URL, the bytes are PUT, and the write
-    /// action names them. The cloud stamps the blob's `type_reach` itself,
-    /// after heading the object, so this side never sets it.
-    async fn upload_repo_data_with_reach(
+    /// Each record rides the same three steps as the blob (carrick#3101,
+    /// carrick#3086): check-or-upload asks for its URL, the bytes are PUT,
+    /// and the write action names them. The cloud stamps the blob's
+    /// `type_reach` and `position_rows` itself, after heading the object, so
+    /// this side never sets them.
+    async fn upload_repo_data_with_records(
         &self,
         data: &CloudRepoData,
         type_reach: Option<&TypeReachObject>,
+        position_rows: Option<&PositionRowsObject>,
         final_in_run: bool,
     ) -> Result<UploadOutcome, StorageError> {
         // Everything below — the action bodies' `repo`, the inline
@@ -2292,6 +2422,11 @@ impl CloudStorage for AwsStorage {
             wants_type_reach_url: type_reach.is_some().then_some(true),
             type_reach_sha256: None,
             type_reach_size: None,
+            wants_position_rows_url: position_rows.is_some().then_some(true),
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
 
         let lambda_response: LambdaResponse = self.call_lambda(&check_request).await?;
@@ -2311,6 +2446,18 @@ impl CloudStorage for AwsStorage {
                 self.store_type_reach(
                     object,
                     lambda_response.type_reach_upload_url.as_deref(),
+                    data,
+                )
+                .await
+            }
+            None => None,
+        };
+
+        let stored_rows = match position_rows {
+            Some(object) => {
+                self.store_position_rows(
+                    object,
+                    lambda_response.position_rows_upload_url.as_deref(),
                     data,
                 )
                 .await
@@ -2351,6 +2498,11 @@ impl CloudStorage for AwsStorage {
                     wants_type_reach_url: None,
                     type_reach_sha256: stored_reach.map(|r| r.sha256.clone()),
                     type_reach_size: stored_reach.map(|r| r.bytes),
+                    wants_position_rows_url: None,
+                    position_rows_sha256: stored_rows.map(|r| r.sha256.clone()),
+                    position_rows_size: stored_rows.map(|r| r.bytes),
+                    position_rows_walked_by: stored_rows.map(|r| r.walked_by.clone()),
+                    position_rows_walked_at: stored_rows.map(|r| r.walked_at.clone()),
                 };
 
                 let complete_response: WriteActionResponse =
@@ -2368,6 +2520,7 @@ impl CloudStorage for AwsStorage {
                     &lambda_response.s3_url,
                     staged.as_ref(),
                     stored_reach,
+                    stored_rows,
                     final_in_run,
                 )
                 .await
@@ -2379,6 +2532,7 @@ impl CloudStorage for AwsStorage {
                 &lambda_response.s3_url,
                 staged.as_ref(),
                 stored_reach,
+                stored_rows,
                 final_in_run,
             )
             .await
@@ -2390,6 +2544,10 @@ impl CloudStorage for AwsStorage {
         stored: &[CloudRepoData],
     ) -> HashMap<String, TypeReachRecord> {
         self.read_type_reach(stored).await
+    }
+
+    async fn position_rows_records(&self, stored: &[CloudRepoData]) -> HashMap<String, Vec<u8>> {
+        self.read_position_rows(stored).await
     }
 
     async fn upload_type_file(
@@ -2426,6 +2584,11 @@ impl CloudStorage for AwsStorage {
             wants_type_reach_url: None,
             type_reach_sha256: None,
             type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
 
         let lambda_response: LambdaResponse = self.call_lambda(&request).await?;
@@ -2537,6 +2700,7 @@ impl CloudStorage for AwsStorage {
                     unfollowed_member_calls: Vec::new(),
                     unfollowed_member_calls_total: 0,
                     type_reach: None,
+                    position_rows: None,
                     pair_outcomes: None,
                 };
                 repo_s3_urls.insert(adjacent.repo.clone(), adjacent.s3_url);
@@ -2871,6 +3035,11 @@ impl CloudStorage for AwsStorage {
             wants_type_reach_url: None,
             type_reach_sha256: None,
             type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
 
         match self.call_lambda::<LambdaResponse>(&request).await {
@@ -3119,6 +3288,11 @@ mod tests {
             wants_type_reach_url: None,
             type_reach_sha256: None,
             type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
         let json = serde_json::to_string(&bare).unwrap();
         assert!(!json.contains("wantsPayloadUrl"));
@@ -3224,6 +3398,11 @@ mod tests {
             wants_type_reach_url: None,
             type_reach_sha256: None,
             type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
         let json = serde_json::to_string(&inline).unwrap();
         assert!(!json.contains("payloadSha256"));
@@ -3273,6 +3452,11 @@ mod tests {
             wants_type_reach_url: None,
             type_reach_sha256: None,
             type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
         let json = serde_json::to_string(&cached).unwrap();
         assert!(
@@ -3874,6 +4058,11 @@ mod tests {
             wants_type_reach_url: None,
             type_reach_sha256: None,
             type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         };
         let json = serde_json::to_string(&ci).unwrap();
         for field in [
@@ -3987,6 +4176,11 @@ mod tests {
             wants_type_reach_url: None,
             type_reach_sha256: None,
             type_reach_size: None,
+            wants_position_rows_url: None,
+            position_rows_sha256: None,
+            position_rows_size: None,
+            position_rows_walked_by: None,
+            position_rows_walked_at: None,
         })
         .unwrap()
     }
@@ -6346,7 +6540,7 @@ mod tests {
             write_ok(),
         ]);
         storage_at(&base)
-            .upload_repo_data_with_reach(&blob(), Some(&object), true)
+            .upload_repo_data_with_records(&blob(), Some(&object), None, true)
             .await
             .unwrap();
 
@@ -6374,7 +6568,7 @@ mod tests {
         let (base, server) =
             crate::agent_service::tests::stub_server(vec![check_offering(None), write_ok()]);
         storage_at(&base)
-            .upload_repo_data_with_reach(&blob(), None, true)
+            .upload_repo_data_with_records(&blob(), None, None, true)
             .await
             .unwrap();
         let requests = server.join().unwrap();
@@ -6393,7 +6587,7 @@ mod tests {
         let (base, server) =
             crate::agent_service::tests::stub_server(vec![check_offering(None), write_ok()]);
         storage_at(&base)
-            .upload_repo_data_with_reach(&blob(), Some(&object), true)
+            .upload_repo_data_with_records(&blob(), Some(&object), None, true)
             .await
             .unwrap();
         let requests = server.join().unwrap();
@@ -6415,7 +6609,7 @@ mod tests {
             write_ok(),
         ]);
         storage_at(&base)
-            .upload_repo_data_with_reach(&blob(), Some(&object), true)
+            .upload_repo_data_with_records(&blob(), Some(&object), None, true)
             .await
             .unwrap();
         assert_eq!(s3_server.join().unwrap().len(), 1);
@@ -6529,6 +6723,219 @@ mod tests {
             )]);
             let records = storage_at(&base)
                 .type_reach_records(&[blob_naming(&object)])
+                .await;
+            assert!(records.is_empty(), "{code}");
+            assert_eq!(server.join().unwrap().len(), 1, "{code} was retried");
+        }
+    }
+
+    // carrick#3086: the position-rows record takes the same three steps and
+    // is read back through `get-position-rows`.
+
+    fn rows_object() -> PositionRowsObject {
+        PositionRowsObject::from_stored(
+            b"rows file bytes".to_vec(),
+            &PositionRowsRef {
+                sha256: String::new(),
+                bytes: 0,
+                walked_by: "0.3.198 abc".to_string(),
+                walked_at: "b".repeat(40),
+            },
+        )
+    }
+
+    fn check_offering_rows(rows_url: Option<&str>) -> (u16, String) {
+        (
+            200,
+            serde_json::json!({
+                "exists": true, "s3Url": "s3://bucket/api.json",
+                "uploadUrl": null, "hash": "4f2a1c9", "multiService": true,
+                "positionRowsUploadUrl": rows_url
+            })
+            .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn position_rows_are_asked_for_put_and_named_on_the_write() {
+        let object = rows_object();
+        let (s3, s3_server) = crate::agent_service::tests::stub_server(vec![(200, String::new())]);
+        let put_url = format!("{s3}/rows-object");
+        let (base, server) = crate::agent_service::tests::stub_server(vec![
+            check_offering_rows(Some(&put_url)),
+            write_ok(),
+        ]);
+        storage_at(&base)
+            .upload_repo_data_with_records(&blob(), None, Some(&object), true)
+            .await
+            .unwrap();
+
+        let requests = server.join().unwrap();
+        let check = body_of(&requests[0]);
+        assert_eq!(check["wantsPositionRowsUrl"], true);
+        assert!(check.get("wantsTypeReachUrl").is_none(), "{check}");
+        let put = &s3_server.join().unwrap()[0];
+        assert!(put.starts_with("PUT /rows-object"), "{put}");
+        assert!(has_header(put, "content-type", "application/gzip"), "{put}");
+        assert!(!has_header(put, "authorization", ""), "{put}");
+        let write = body_of(&requests[1]);
+        let reference = object.reference();
+        assert_eq!(write["positionRowsSha256"], reference.sha256);
+        assert_eq!(write["positionRowsSize"], reference.bytes);
+        assert_eq!(write["positionRowsWalkedBy"], "0.3.198 abc");
+        assert_eq!(write["positionRowsWalkedAt"], "b".repeat(40));
+        // The cloud stamps the blob; this side never does.
+        assert!(
+            write["cloudRepoData"].get("position_rows").is_none(),
+            "{write}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_service_without_rows_asks_for_no_url_and_names_none() {
+        let (base, server) =
+            crate::agent_service::tests::stub_server(vec![check_offering(None), write_ok()]);
+        storage_at(&base)
+            .upload_repo_data_with_records(&blob(), None, None, true)
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert!(body_of(&requests[0]).get("wantsPositionRowsUrl").is_none());
+        let write = body_of(&requests[1]);
+        for key in [
+            "positionRowsSha256",
+            "positionRowsSize",
+            "positionRowsWalkedBy",
+            "positionRowsWalkedAt",
+        ] {
+            assert!(write.get(key).is_none(), "{key}: {write}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cloud_that_offers_no_url_stores_the_index_without_the_rows() {
+        let object = rows_object();
+        let (base, server) =
+            crate::agent_service::tests::stub_server(vec![check_offering_rows(None), write_ok()]);
+        storage_at(&base)
+            .upload_repo_data_with_records(&blob(), None, Some(&object), true)
+            .await
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(body_of(&requests[1]).get("positionRowsSha256").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refused_rows_put_names_nothing_on_the_write() {
+        let object = rows_object();
+        let (s3, s3_server) =
+            crate::agent_service::tests::stub_server(vec![(403, "AccessDenied".to_string())]);
+        let put_url = format!("{s3}/rows-object");
+        let (base, server) = crate::agent_service::tests::stub_server(vec![
+            check_offering_rows(Some(&put_url)),
+            write_ok(),
+        ]);
+        storage_at(&base)
+            .upload_repo_data_with_records(&blob(), None, Some(&object), true)
+            .await
+            .unwrap();
+        assert_eq!(s3_server.join().unwrap().len(), 1);
+        let write = body_of(&server.join().unwrap()[1]);
+        assert!(write.get("positionRowsSha256").is_none(), "{write}");
+        assert!(write.get("positionRowsSize").is_none(), "{write}");
+    }
+
+    fn blob_naming_rows(object: &PositionRowsObject) -> CloudRepoData {
+        let mut data = blob();
+        data.position_rows = Some(object.reference().clone());
+        data
+    }
+
+    fn rows_answer(url: &str, service: &str) -> (u16, String) {
+        (
+            200,
+            serde_json::json!({ "records": [
+                { "service": service, "hash": "4f2a1c9", "url": url }
+            ] })
+            .to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn no_blob_naming_rows_reads_nothing() {
+        let (base, server) = crate::agent_service::tests::stub_server(vec![]);
+        let records = storage_at(&base).position_rows_records(&[blob()]).await;
+        assert!(records.is_empty());
+        assert!(server.join().unwrap().is_empty(), "nothing is asked");
+    }
+
+    #[tokio::test]
+    async fn named_rows_are_read_and_checked() {
+        let object = rows_object();
+        let (s3, s3_server) = byte_server(200, object.gz().to_vec());
+        let (base, server) = crate::agent_service::tests::stub_server(vec![rows_answer(
+            &format!("{s3}/rows-get"),
+            "api",
+        )]);
+        let records = storage_at(&base)
+            .position_rows_records(&[blob_naming_rows(&object)])
+            .await;
+        let ask = body_of(&server.join().unwrap()[0]);
+        assert_eq!(ask["action"], "get-position-rows");
+        assert_eq!(
+            ask["services"],
+            serde_json::json!([{ "service": "api", "hash": "4f2a1c9" }])
+        );
+        let get = s3_server.join().unwrap();
+        assert!(get.starts_with("GET /rows-get"), "{get}");
+        assert!(!has_header(&get, "authorization", ""), "{get}");
+        assert_eq!(records.get("api").map(Vec::as_slice), Some(object.gz()));
+    }
+
+    #[tokio::test]
+    async fn rows_are_asked_for_by_slug_and_answered_by_name() {
+        let object = rows_object();
+        let (s3, s3_server) = byte_server(200, object.gz().to_vec());
+        let (base, server) = crate::agent_service::tests::stub_server(vec![rows_answer(
+            &format!("{s3}/rows-get"),
+            "orders-api",
+        )]);
+        let mut data = blob_naming_rows(&object);
+        data.service_name = Some("Orders_API".to_string());
+        let records = storage_at(&base).position_rows_records(&[data]).await;
+        let ask = body_of(&server.join().unwrap()[0]);
+        assert_eq!(ask["services"][0]["service"], "orders-api");
+        s3_server.join().unwrap();
+        assert!(records.contains_key("Orders_API"), "{:?}", records.keys());
+    }
+
+    #[tokio::test]
+    async fn rows_whose_bytes_do_not_match_their_blob_read_as_none() {
+        let object = rows_object();
+        let (s3, s3_server) = byte_server(200, b"some other bytes".to_vec());
+        let (base, server) = crate::agent_service::tests::stub_server(vec![rows_answer(
+            &format!("{s3}/rows-get"),
+            "api",
+        )]);
+        let records = storage_at(&base)
+            .position_rows_records(&[blob_naming_rows(&object)])
+            .await;
+        server.join().unwrap();
+        s3_server.join().unwrap();
+        assert!(records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cloud_that_refuses_the_rows_read_is_asked_once() {
+        let object = rows_object();
+        for (status, code) in [(404, "unknown_action"), (403, "wrong_key_kind")] {
+            let (base, server) = crate::agent_service::tests::stub_server(vec![(
+                status,
+                serde_json::json!({ "error": code, "code": code }).to_string(),
+            )]);
+            let records = storage_at(&base)
+                .position_rows_records(&[blob_naming_rows(&object)])
                 .await;
             assert!(records.is_empty(), "{code}");
             assert_eq!(server.join().unwrap().len(), 1, "{code} was retried");

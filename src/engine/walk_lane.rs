@@ -112,6 +112,12 @@ impl Walked {
         Some(Counted::new(reasons.len(), reasons))
     }
 
+    /// The rows file this run's walk wrote or kept, with its `.at` record
+    /// beside it, for the service's position-rows record (carrick#3086).
+    pub(super) fn rows_path(&self) -> Option<&Path> {
+        self.rows.as_ref().map(Destination::path)
+    }
+
     pub(super) fn peak_mb(&self) -> Option<u64> {
         self.peak_mb
     }
@@ -172,6 +178,15 @@ impl Slots {
     /// The walk of the declared service `service`, once it has ended.
     pub(super) fn get(&self, service: usize) -> Option<&Walked> {
         self.walks.get(service).and_then(OnceLock::get)
+    }
+
+    /// The ended walk of the service a blob names by `service_name`, for the
+    /// record its upload sends (carrick#3086). A service is named once.
+    pub(super) fn walk_named(&self, service_name: Option<&str>) -> Option<&Walked> {
+        self.walks
+            .iter()
+            .filter_map(OnceLock::get)
+            .find(|walked| walked.service.as_deref() == service_name)
     }
 
     /// Whether the carried `service` is being walked and has not ended.
