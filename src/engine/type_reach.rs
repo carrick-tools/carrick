@@ -524,10 +524,14 @@ pub(crate) fn file_reach(
             would_reach,
             nodes: Some(nodes.len()),
         };
-    // The first whole reason that still lets the walk run, for its count.
+    // The first whole reason that still lets the walk run, for its count. A
+    // scope that analysed the service for a changed repo input is no reason of
+    // its own: the loop below judges each repo input (a schema file the
+    // program does not import reaches nothing), and the graph check below
+    // keeps a non-source file the program does import whole.
     let mut pending: Option<(String, Option<String>)> = None;
     if let Some(Scope::Analysed { reason, .. }) = gate.scope
-        && *reason != Reason::InputsChanged
+        && !matches!(reason, Reason::InputsChanged | Reason::RepoInputChanged)
     {
         pending = Some((format!("scope_{}", reason.as_str()), None));
     }
@@ -1907,15 +1911,63 @@ mod tests {
 
     #[test]
     fn a_changed_repo_input_is_whole() {
-        for path in [
-            "package.json",
-            "pnpm-lock.yaml",
-            "src/schema.graphql",
-            ".gitignore",
-        ] {
+        for path in ["package.json", "pnpm-lock.yaml", ".gitignore"] {
             let case = Case::changing(vec![change('M', path)]);
             assert_eq!(case.reason(&Fake::reaching(&[])), "repo_input", "{path}");
         }
+    }
+
+    fn repo_input_scope() -> Option<Scope> {
+        Some(Scope::Analysed {
+            reason: Reason::RepoInputChanged,
+            detail: "x".to_string(),
+            ruled_out: Default::default(),
+        })
+    }
+
+    /// A schema file moved and nothing imports it: the scope that analysed
+    /// the service for it no longer makes the type reach whole.
+    #[test]
+    fn a_schema_file_the_program_does_not_import_reaches_nothing() {
+        let case = Case {
+            scope: repo_input_scope(),
+            changed: Ok(vec![change('M', "src/schema.graphql")]),
+            ..Case::clean()
+        };
+        assert!(reached_of(&case.decide(&walker_moving_no_package())).is_empty());
+    }
+
+    /// The same scope with a package that moved, or a file git ignores, stays
+    /// whole by the repo input loop.
+    #[test]
+    fn a_repo_input_scope_with_a_package_move_stays_whole() {
+        for path in ["package.json", ".gitignore"] {
+            let case = Case {
+                scope: repo_input_scope(),
+                changed: Ok(vec![change('M', "src/schema.graphql"), change('M', path)]),
+                ..Case::clean()
+            };
+            assert_eq!(case.reason(&Fake::reaching(&[])), "repo_input", "{path}");
+        }
+    }
+
+    /// A schema file that IS a node of main's graph (a loader imports it)
+    /// reaches its importers' types, so the read stays whole.
+    #[test]
+    fn a_schema_file_in_the_graph_stays_whole() {
+        let mut record = record();
+        record.graph = serde_json::json!({
+            "version": 1,
+            "strings": ["src/a.ts", "src/schema.graphql"],
+            "files": [{ "p": 0 }, { "p": 1 }],
+        });
+        let case = Case {
+            record: Some(record),
+            scope: repo_input_scope(),
+            changed: Ok(vec![change('M', "src/schema.graphql")]),
+            ..Case::clean()
+        };
+        assert_eq!(case.reason(&walker_moving_no_package()), "config_file");
     }
 
     fn walker_moving_no_package() -> Fake {
