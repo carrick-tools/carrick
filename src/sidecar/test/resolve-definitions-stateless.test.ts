@@ -36,7 +36,7 @@ interface Answer {
 }
 
 /** What the project loader logs each time it builds a program. */
-const PROJECT_BUILT = 'Project built in';
+const PROJECT_BUILT = 'program built in';
 
 const ORDER = 'Endpoint_order_Response';
 const ORDERS = 'Endpoint_orders_Response';

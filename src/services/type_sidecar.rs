@@ -3016,6 +3016,13 @@ const HARD_SIZE_LIMITS: [&str; 3] = [
     "Invalid array buffer length",
 ];
 
+/// The compiler engine's one line per program it builds (`program built in
+/// <ms> ms (<n> files)`): logged at info so a scan's log shows what a program
+/// build costs; every other engine line stays at debug.
+fn is_program_built_line(line: &str) -> bool {
+    line.contains("program built in ")
+}
+
 /// Whether one stderr line is V8's fatal heap-exhaustion line (`Reached heap
 /// limit`, `Ineffective mark-compacts near heap limit`, and the other forms
 /// all end in `JavaScript heap out of memory`), and not one of the hard size
@@ -3368,7 +3375,9 @@ impl SidecarProcess {
                     if is_heap_limit_line(&line) {
                         evidence.heap_line.store(true, Ordering::SeqCst);
                     }
-                    if !line.trim().is_empty() {
+                    if is_program_built_line(&line) {
+                        info!("{}", line);
+                    } else if !line.trim().is_empty() {
                         debug!("{}", line);
                     }
                 }
@@ -6515,6 +6524,18 @@ mod tests {
                 "{end:?}, heap line {heap_line}, OOM kills rose {oom_kills_rose}"
             );
         }
+    }
+
+    /// The one line the engine prints per program build is the one engine
+    /// line that reaches the scan log at info.
+    #[test]
+    fn the_program_built_line_is_recognised() {
+        assert!(is_program_built_line(
+            "[sidecar:project-loader] program built in 4210 ms (1830 files)"
+        ));
+        assert!(!is_program_built_line(
+            "[sidecar:project-loader] Initialization complete in 3ms"
+        ));
     }
 
     /// The heap-line rule here and the sidecar's `carriesHeapLimitLine`

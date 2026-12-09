@@ -42,6 +42,7 @@ Prescreened web's consumer calls: N of N abstain before any rewrite, N more when
 Resolved N services in widgets
 Using MockStorage
 What this scan could not classify
+[sidecar:project-loader] program built in N ms (N files)
 api at an unknown commit: N file(s) sent to the analyzer
 capture: web program Nms, anchors Nms (N), emit Nms (N files), backfill Nms, self-check Nms; N aliases
 types: api body asks Nms (N), infer Nms (N requests, N batches, first Nms, slowest Nms), bundle Nms (N symbols)

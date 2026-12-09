@@ -522,8 +522,8 @@ export class ProjectLoader {
       project = this.projectFromConfig(key);
       this.ownerProjects.set(key, project);
       this.log(
-        `Project for ${key}, the project that owns the requested files, built in ` +
-          `${Math.round(performance.now() - startTime)}ms (${project.getSourceFiles().length} source files)`
+        `program built in ${Math.round(performance.now() - startTime)} ms ` +
+          `(${project.getSourceFiles().length} files), owner ${key}`
       );
     }
     return project;
@@ -574,8 +574,8 @@ export class ProjectLoader {
       this.project = this.buildProject('listed');
       const buildTimeMs = Math.round(performance.now() - startTime);
       this.log(
-        `Project built in ${buildTimeMs}ms ` +
-          `(${this.project.getSourceFiles().length} source files)`
+        `program built in ${buildTimeMs} ms ` +
+          `(${this.project.getSourceFiles().length} files)`
       );
     }
     return this.project;
