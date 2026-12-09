@@ -314,6 +314,63 @@ fn is_config_file(path: &str) -> bool {
         && (name.ends_with(".json") || name.ends_with(".jsonc"))
 }
 
+/// A `.json` module whose changed text reaches its importers. A manifest or
+/// lockfile is a package move, so it stays with the config files.
+fn is_json_module(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    name.ends_with(".json")
+        && !is_config_file(path)
+        && name != "package.json"
+        && name != "package-lock.json"
+}
+
+/// The files of main's graph whose imports read, directly or through other
+/// files, any of `seeds`. A JSON module has no declarations to diff, so every
+/// binding that originates in it counts as changed and the closure follows
+/// each importer's bindings the same way. `None` when the graph cannot be read.
+fn importers_closure(
+    graph: &serde_json::Value,
+    seeds: &BTreeSet<String>,
+) -> Option<BTreeSet<String>> {
+    let strings = graph.get("strings")?.as_array()?;
+    let text = |at: &serde_json::Value| -> Option<&str> {
+        strings.get(usize::try_from(at.as_u64()?).ok()?)?.as_str()
+    };
+    // Each file, with the files its bindings originate in.
+    let mut reads: Vec<(String, BTreeSet<String>)> = Vec::new();
+    for file in graph.get("files")?.as_array()? {
+        let path = text(file.get("p")?)?.to_string();
+        let mut origins = BTreeSet::new();
+        for binding in file
+            .get("b")
+            .and_then(|b| b.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let entry = binding.as_array()?;
+            for pair in entry.get(2)?.as_array()?.chunks(2) {
+                origins.insert(text(pair.first()?)?.to_string());
+            }
+        }
+        reads.push((path, origins));
+    }
+    let mut reached = BTreeSet::new();
+    let mut known: BTreeSet<&str> = seeds.iter().map(String::as_str).collect();
+    loop {
+        let before = known.len();
+        for (path, origins) in &reads {
+            if !known.contains(path.as_str()) && origins.iter().any(|o| known.contains(o.as_str()))
+            {
+                known.insert(path);
+                reached.insert(path.clone());
+            }
+        }
+        if known.len() == before {
+            return Some(reached);
+        }
+    }
+}
+
 /// The alias a derived capture alias goes with: `<alias>_Unwidened`,
 /// `<alias>_Mode<16 hex>` and `<alias>_ModeOther` are captured beside their
 /// base (`type_compat_v2::unwidened_alias`, `type_compat_v2::mode_alias`).
@@ -515,16 +572,38 @@ pub(crate) fn file_reach(
         Some((reason, by)) => whole(reason, by, None),
         None => whole(reason.to_string(), None, None),
     };
+    // A changed JSON module in main's graph reaches its importers; any other
+    // changed non-source node, and a tsconfig, stays whole. The sidecar's walk
+    // answers `all` for a non-source file, so the importers come from main's
+    // stored graph.
+    let json_nodes: BTreeSet<String> = changed
+        .iter()
+        .filter(|change| {
+            change.status == 'M' && is_json_module(&change.path) && nodes.contains(&change.path)
+        })
+        .map(|change| change.path.clone())
+        .collect();
     // The first changed path that makes it whole is named, so the run log
-    // says which file decided it (a tsconfig, or a JSON file the graph holds).
+    // says which file decided it (a tsconfig, or a non-source file the graph holds).
     if let Some(change) = changed.iter().find(|change| {
-        is_config_file(&change.path) || (nodes.contains(&change.path) && !is_source(&change.path))
+        is_config_file(&change.path)
+            || (nodes.contains(&change.path)
+                && !is_source(&change.path)
+                && !json_nodes.contains(&change.path))
     }) {
         return match pending {
             Some(_) => giving_up(pending, "config_file"),
             None => whole("config_file".to_string(), Some(change.path.clone()), None),
         };
     }
+    let json_reach = if json_nodes.is_empty() {
+        BTreeSet::new()
+    } else {
+        match importers_closure(&record.graph, &json_nodes) {
+            Some(reach) => reach,
+            None => return giving_up(pending, "json_importers"),
+        }
+    };
 
     let mut walk_changes = Vec::new();
     for change in changed.iter().filter(|change| is_source(&change.path)) {
@@ -549,6 +628,7 @@ pub(crate) fn file_reach(
     }
     let mut reached_files: BTreeSet<String> =
         changed.iter().map(|change| change.path.clone()).collect();
+    reached_files.extend(json_reach);
     if !walk_changes.is_empty() {
         let answer = match walker.walk(&record.graph, &walk_changes) {
             Ok(answer) => answer,
@@ -1969,13 +2049,52 @@ mod tests {
         );
     }
 
+    fn a_changed_json_module_reaches_its_importers() {
+        let mut record = record();
+        // a.ts imports strings.json; c.ts imports a.ts; b.ts imports nothing.
+        record.graph = serde_json::json!({
+            "version": 1,
+            "strings": ["src/a.ts", "src/b.ts", "src/strings.json", "s", "*", "src/c.ts", "t"],
+            "files": [
+                { "p": 0, "b": [[3, -1, [2, 4]]] },
+                { "p": 1 },
+                { "p": 2 },
+                { "p": 5, "b": [[6, 6, [0, 3]]] },
+            ],
+        });
+        let case = Case {
+            record: Some(record),
+            ..Case::changing(vec![change('M', "src/strings.json")])
+        };
+        let walker = Fake::reaching(&[]);
+        let decided = case.decide(&walker);
+        reached_of(&decided);
+        assert!(decided.reached_files.contains("src/a.ts"));
+        assert!(decided.reached_files.contains("src/c.ts"));
+        assert!(!decided.reached_files.contains("src/b.ts"));
+        assert!(walker.walked.borrow().is_empty(), "no text diff is walked");
+        // A removed JSON module, and a manifest, stay whole.
+        let case = Case::changing(vec![change('D', "src/data.json")]);
+        assert_eq!(case.reason(&Fake::reaching(&[])), "config_file");
+    }
+
     #[test]
-    fn a_changed_graph_node_that_is_not_source_is_whole() {
-        let case = Case::changing(vec![change('M', "src/data.json")]);
+    fn a_changed_graph_node_that_is_not_source_or_json_is_whole() {
+        let case = Case::changing(vec![change('M', "src/notes.txt")]);
+        let mut record = record();
+        record.graph = serde_json::json!({
+            "version": 1,
+            "strings": ["src/a.ts", "src/notes.txt"],
+            "files": [{ "p": 0 }, { "p": 1 }],
+        });
+        let case = Case {
+            record: Some(record),
+            ..case
+        };
         assert_eq!(case.reason(&Fake::reaching(&[])), "config_file");
         assert_eq!(
             case.decide(&Fake::reaching(&[])).whole_by.as_deref(),
-            Some("src/data.json")
+            Some("src/notes.txt")
         );
         // The same file outside the graph is just a changed path.
         let elsewhere = Case::changing(vec![change('M', "docs/data.json")]);
