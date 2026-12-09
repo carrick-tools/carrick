@@ -434,6 +434,7 @@ pub fn resolve_call_edges(
                     line_number: target.line,
                     call_site_line: callee.line,
                     call_count: 1,
+                    possible_through: None,
                 });
             }
 
@@ -671,6 +672,7 @@ fn edge_to(
         line_number: definition.line_number,
         call_site_line: callee.line,
         call_count: 1,
+        possible_through: None,
     })
 }
 
@@ -717,6 +719,10 @@ pub struct PlannedEdges {
     /// Calls whose callee may hold more functions than the walk follows:
     /// no edge.
     pub over_cap: usize,
+    /// Edges to a function a value callee may hold that the walk did not
+    /// prove it is ([`crate::request_summary::discovery::Entered::value_proven`]):
+    /// written as possible callers ([`FunctionCallRef::possible_through`]).
+    pub possible: usize,
 }
 
 impl PlannedEdges {
@@ -779,9 +785,15 @@ type OpeningLines<'a> = HashMap<u32, Option<&'a String>>;
 /// discovery's walk entered from it (`entered`, [`crate::request_summary`]'s
 /// `Discovery::entered`), where neither resolution by name (`sites`) nor
 /// the compiler's rows (`stated`) give the call a target: one edge per
-/// definition entered, so a call through a value that may hold two
-/// functions, or an interface member two classes implement, takes both. A
-/// call whose callee may hold more than `cap` functions takes none. A
+/// definition entered, so an interface member two classes implement takes
+/// both. A call through a value (a parameter, a local, a key) takes a proven
+/// edge only where the walk proved the value is the one function it entered
+/// ([`crate::request_summary::discovery::Entered::value_proven`],
+/// carrick-cloud#4322); a value that may hold two functions, or one function
+/// and something the walk could not read, takes a possible edge to each
+/// function it entered ([`FunctionCallRef::possible_through`]). A call whose
+/// callee may hold more than `cap` functions takes none
+/// (`docs/reference/module-resolution.md`, "Proven and possible callers"). A
 /// function written as a value takes the edge of the definition that opens
 /// at its line, when exactly one does. The same filters as
 /// [`add_row_edges`]: no edge to the caller itself, none to a function
@@ -849,6 +861,15 @@ pub fn plan_edges(
                 }
                 let mut took = 0;
                 let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+                // A value the walk did not prove is the function it entered
+                // takes a possible edge, named by the callee as written.
+                let possible = (!call.value_proven).then(|| {
+                    if callee.receiver_text.is_empty() {
+                        callee.name.clone()
+                    } else {
+                        format!("{}.{}", callee.receiver_text, callee.name)
+                    }
+                });
                 for target in &call.targets {
                     let key = match &target.function {
                         EnteredFunction::Keyed(key) => Some(key.clone()),
@@ -866,10 +887,14 @@ pub fn plan_edges(
                             key,
                         )
                     });
-                    let Some(edge) = edge else {
+                    let Some(mut edge) = edge else {
                         planned.dropped += 1;
                         continue;
                     };
+                    if target.kind == EnteredKind::Value && possible.is_some() {
+                        edge.possible_through = possible.clone();
+                        planned.possible += 1;
+                    }
                     // One function reached two ways (a value and the
                     // implementation it is) is one edge.
                     if !seen.insert((edge.file_path.clone(), edge.name.clone())) {
@@ -1236,6 +1261,10 @@ fn dedupe_edges(edges: &mut Vec<FunctionCallRef>) {
         match folded.last_mut() {
             Some(kept) if kept.file_path == edge.file_path && kept.name == edge.name => {
                 kept.call_count += edge.call_count;
+                // One proven call makes the caller a proven caller.
+                if edge.possible_through.is_none() {
+                    kept.possible_through = None;
+                }
             }
             _ => folded.push(edge),
         }
@@ -2961,6 +2990,7 @@ mod tests {
             line_number: 1,
             call_site_line: 6,
             call_count: 3,
+            possible_through: None,
         };
         let json = serde_json::to_value(&folded).unwrap();
         assert_eq!(json["call_count"], 3);
@@ -2980,6 +3010,34 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(old.call_count, 1);
+        assert_eq!(old.possible_through, None);
+        assert!(!text.contains("possible_through"), "got: {text}");
+    }
+
+    /// A caller with a proven call and a possible call (through a value) to
+    /// one function folds into one proven edge counting both
+    /// (carrick-cloud#4322); possible calls alone stay possible.
+    #[test]
+    fn a_proven_call_makes_a_folded_edge_proven() {
+        let call = |line: u32, through: Option<&str>| FunctionCallRef {
+            name: "helper".to_string(),
+            file_path: "src/app.ts".to_string(),
+            line_number: 1,
+            call_site_line: line,
+            call_count: 1,
+            possible_through: through.map(str::to_string),
+        };
+        let mut edges = vec![call(4, Some("fn")), call(9, None)];
+        dedupe_edges(&mut edges);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].call_count, 2);
+        assert_eq!(edges[0].possible_through, None);
+
+        let mut edges = vec![call(4, Some("fn")), call(9, Some("fn"))];
+        dedupe_edges(&mut edges);
+        assert_eq!(edges[0].possible_through.as_deref(), Some("fn"));
+        let json = serde_json::to_value(&edges[0]).unwrap();
+        assert_eq!(json["possible_through"], "fn");
     }
 
     #[test]

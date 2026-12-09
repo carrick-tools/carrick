@@ -3312,6 +3312,13 @@ pub(super) struct Resolver<'a> {
     /// by declaring file and name; `None`: every one is contested
     /// (carrick#2448). Built on first use.
     contested: std::cell::OnceCell<Option<HashSet<(PathBuf, String)>>>,
+    /// The calls, by file and span, a read of a value for held nothing at
+    /// one step: a parameter no caller fills there and no default gives, or
+    /// a key the value passed there does not write ([`Self::passed_noting`]).
+    /// One of the values the call's callee may hold is then nothing the
+    /// resolver read, so the ones it did read are not all it holds
+    /// (carrick-cloud#4322, [`Self::held_nothing_at`]).
+    held_nothing: RefCell<HashSet<(PathBuf, u32, u32)>>,
 }
 
 /// What the resolver read (carrick#3504 S0): every value read, how many
@@ -3367,7 +3374,16 @@ impl<'a> Resolver<'a> {
             texts_reading: RefCell::new(HashSet::new()),
             callers_mode: Cell::new(text_reader::CallersRead::Off),
             contested: std::cell::OnceCell::new(),
+            held_nothing: RefCell::new(HashSet::new()),
         }
+    }
+
+    /// Whether a read for the call spanning `lo..hi` in `file` held nothing
+    /// at some step ([`Self::held_nothing`]).
+    pub(super) fn held_nothing_at(&self, file: &Path, lo: u32, hi: u32) -> bool {
+        self.held_nothing
+            .borrow()
+            .contains(&(file.to_path_buf(), lo, hi))
     }
 
     /// Each function's callers ([`Self::callers`]'s index).
@@ -4204,6 +4220,7 @@ impl<'a> Resolver<'a> {
                 out.extend(self.read_value(follow, at.file, value, invoke, true));
             }
         }
+        let before_defaults = out.len();
         if defaulted && let Some((file, defaults)) = defaults {
             for (position, path, values) in defaults {
                 if *position != index || !keys.starts_with(path) {
@@ -4221,6 +4238,16 @@ impl<'a> Resolver<'a> {
                     }
                 }
             }
+        }
+        // Nothing handed and no default (`opts.x` where the call passes no
+        // `opts`, or one without `x`), or values that read as nothing: the
+        // parameter may hold what no caller here states.
+        if out.is_empty() || (defaulted && out.len() == before_defaults) {
+            self.held_nothing.borrow_mut().insert((
+                invoke.file.to_path_buf(),
+                invoke.call.site.lo,
+                invoke.call.site.hi,
+            ));
         }
         self.settle(out)
     }

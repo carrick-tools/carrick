@@ -8961,7 +8961,7 @@ fn discovered_edges(
         ))
     });
     debug!(
-        "Call edges discovery's walk entered for service {}: walk {} ms, {} calls entered, {} calls took {} edges ({:?}), {} entered functions held by no definition, {} calls over the cap",
+        "Call edges discovery's walk entered for service {}: walk {} ms, {} calls entered, {} calls took {} edges ({:?}), {} entered functions held by no definition, {} calls over the cap, {} edges possible (a value the walk did not prove)",
         service.service_name.as_deref().unwrap_or("(root)"),
         walked.as_millis(),
         entered.len(),
@@ -8969,7 +8969,8 @@ fn discovered_edges(
         planned.edges.len(),
         planned.by_kind,
         planned.dropped,
-        planned.over_cap
+        planned.over_cap,
+        planned.possible
     );
     planned
 }
@@ -20589,6 +20590,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                     line_number: 9,
                     call_site_line: 4,
                     call_count: 1,
+                    possible_through: None,
                 }],
                 tokens: vec![],
                 return_type: None,

@@ -154,6 +154,35 @@ fn an_interface_member_call_takes_an_edge_to_each_implementation() {
     );
 }
 
+/// Every edge this fixture states is proven (carrick-cloud#4322): a value
+/// its one caller fills with one function, a factory's one return, an
+/// interface member's implementations, a named function a runner is handed
+/// and the calls the rows resolve carry no `possible_through`.
+#[test]
+fn every_edge_of_the_fixture_is_proven() {
+    if !sidecar_available() {
+        eprintln!("Skipping: node or the built sidecar is missing");
+        return;
+    }
+    let blob = scan_blob(false);
+    let mut possible = Vec::new();
+    for (caller, definition) in blob["function_definitions"]
+        .as_object()
+        .expect("blob has function_definitions")
+    {
+        for call in definition["calls"].as_array().into_iter().flatten() {
+            if call.get("possible_through").is_some() {
+                possible.push(format!("{caller} -> {}", call["name"]));
+            }
+        }
+    }
+    assert!(possible.is_empty(), "possible edges: {possible:#?}");
+    assert!(
+        edges_of(&blob).contains(&edge("runLoader", "loadInvoice", "src/values.ts", 24)),
+        "the factory edge is there"
+    );
+}
+
 #[test]
 fn a_call_the_rows_resolve_keeps_its_one_edge() {
     if !sidecar_available() {

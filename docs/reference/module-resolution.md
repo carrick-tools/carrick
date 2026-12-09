@@ -122,6 +122,20 @@ for aliases: a module they newly resolve changes what the model is asked.
 `BindingResolver::reading_commonjs` is taken by the call graph alone, and
 carrick#1353 removes the split.
 
+## Proven and possible callers
+
+A call through a value (a parameter, a local, an object key) takes its edge
+from discovery's walk, which reads what the value may hold at every caller
+(`call_graph::plan_edges`). The edge is proven only when the walk shows the
+value is that one function. Otherwise each function the walk entered gets a
+possible edge, and `calls[].possible_through` names the callee as the call
+writes it (`normalize`, `deps.get`). That happens when the value may hold two
+functions, or when part of it reads as nothing the walk can name: an option
+no caller sets, a stop, or a callback. A possible edge is never dropped. A
+proven call to the same function from the same caller makes the folded edge
+proven. Readers list possible callers apart from proven ones
+(carrick-cloud#4322).
+
 ## What is not read, and how it is reported
 
 - **Aliases defined in code**: a bundler's `resolve.alias`, a Babel

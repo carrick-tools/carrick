@@ -94,6 +94,7 @@ fn blob(repo: &str, held: &HeldFile<'_>) -> crate::cloud_storage::CloudRepoData 
             line_number: callee_line,
             call_site_line: 0,
             call_count: 1,
+            possible_through: None,
         });
     }
     serde_json::from_value(serde_json::json!({
