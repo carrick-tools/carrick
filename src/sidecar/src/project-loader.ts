@@ -570,6 +570,7 @@ export class ProjectLoader {
       );
     }
     if (!this.project) {
+      if (this.prebuilt) this.log('program built ahead taken');
       this.project = this.prebuilt ?? this.buildDefault();
       this.prebuilt = null;
     }

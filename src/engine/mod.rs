@@ -3662,6 +3662,15 @@ impl service_workers::WalkedPass for WalkThenAnalyze {
 
     fn started_ahead(&mut self, position: usize) {
         if let Some(job) = self.jobs[position].as_mut() {
+            info!(
+                "Analysis of {} started ahead beside its walk: reservation {} MB, {} in flight",
+                self.scan.services[job.index]
+                    .service_name
+                    .as_deref()
+                    .unwrap_or("(root)"),
+                job.memory.reservation_mb,
+                service_workers::run_ledger().in_flight(),
+            );
             job.ahead = Some(ServiceSidecar::start_ahead(
                 self.scan.sidecar.as_ref(),
                 &self.scan.repo_path,
@@ -3673,6 +3682,13 @@ impl service_workers::WalkedPass for WalkThenAnalyze {
 
     fn let_go(&mut self, position: usize) {
         if let Some(job) = self.jobs[position].as_mut() {
+            info!(
+                "Analysis of {} started ahead was let go to make room; it starts after its walk",
+                self.scan.services[job.index]
+                    .service_name
+                    .as_deref()
+                    .unwrap_or("(root)"),
+            );
             job.ahead = None;
         }
     }
@@ -13068,9 +13084,10 @@ enum AheadEnd {
 impl Drop for Ahead {
     fn drop(&mut self) {
         // Not waited for: stop the process, so what the ledger gave back is
-        // not still held. The thread ends on the stopped process.
+        // not still held, and record nothing for its end. The thread ends on
+        // the stopped process.
         if self.thread.is_some() {
-            self.sidecar.stop();
+            self.sidecar.stop_on_purpose();
         }
     }
 }
@@ -13266,6 +13283,174 @@ impl ServiceSidecar {
     /// The process if it was waited for and got ready; never waits.
     fn held(&self) -> Option<&TypeSidecar> {
         self.ready.get().and_then(Option::as_deref)
+    }
+}
+
+#[cfg(test)]
+mod started_ahead_tests {
+    use super::*;
+    use crate::services::type_sidecar::SidecarRecipe;
+
+    fn node_missing() -> bool {
+        std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+    }
+
+    /// A stand-in compiler engine: notes `spawn <pid>` when it starts and
+    /// `build <pid>` for each `build` request in `log`, answers `init` ready,
+    /// and answers `build` after `delay_ms` with `build_status`.
+    fn stand_in(dir: &Path, build_status: &str, delay_ms: u64) -> PathBuf {
+        let script = dir.join("stand-in.cjs");
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+const fs = require('fs');
+const path = require('path');
+const readline = require('readline');
+const log = path.join(__dirname, 'log');
+const write = (frame) => process.stdout.write(JSON.stringify(frame) + '\n');
+fs.appendFileSync(log, `spawn ${{process.pid}}\n`);
+readline.createInterface({{ input: process.stdin, terminal: false }}).on('line', (line) => {{
+  const request = JSON.parse(line);
+  if (request.action === 'shutdown') process.exit(0);
+  if (request.action === 'init') return write({{ request_id: request.request_id, status: 'ready' }});
+  if (request.action === 'build') {{
+    fs.appendFileSync(log, `build ${{process.pid}}\n`);
+    setTimeout(() => write({{ request_id: request.request_id, status: '{build_status}', errors: ['stand-in'] }}), {delay_ms});
+  }}
+}});
+"#
+            ),
+        )
+        .unwrap();
+        script
+    }
+
+    fn recipe_of(script: &Path) -> SidecarRecipe {
+        let sidecar = TypeSidecar::spawn(script).expect("spawn the stand-in");
+        let recipe = sidecar.recipe();
+        drop(sidecar);
+        recipe
+    }
+
+    /// The `log` lines that start with `what`, once at least `count` of
+    /// them are there or ten seconds have passed.
+    fn logged(dir: &Path, what: &str, count: usize) -> Vec<String> {
+        let started = Instant::now();
+        loop {
+            let lines: Vec<String> = std::fs::read_to_string(dir.join("log"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.starts_with(what))
+                .map(str::to_string)
+                .collect();
+            if lines.len() >= count || started.elapsed() > Duration::from_secs(10) {
+                return lines;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A tree with one source file, its service named `name`.
+    fn service_in(dir: &Path, name: &str) -> (String, Config) {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.ts"), "export const a = 1;\n").unwrap();
+        let service = Config {
+            service_name: Some(name.to_string()),
+            ..Config::default()
+        };
+        (repo.to_string_lossy().into_owned(), service)
+    }
+
+    /// P6: a process started ahead is asked to build before anything waits
+    /// for it, and once waited for it is the analysis's process, ready, with
+    /// no loss recorded and no other process started.
+    #[test]
+    fn a_process_started_ahead_builds_before_it_is_waited_for() {
+        if node_missing() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = recipe_of(&stand_in(dir.path(), "success", 0));
+        let (repo, service) = service_in(dir.path(), "p6-ahead-builds");
+        // The process `recipe_of` started and stopped.
+        let spawned_before = logged(dir.path(), "spawn", 1).len();
+        let sidecar = ServiceSidecar::start_ahead(Some(&recipe), &repo, &service, None);
+        assert_eq!(
+            logged(dir.path(), "build", 1).len(),
+            1,
+            "the build was asked before the process was waited for"
+        );
+        assert!(sidecar.ready().is_some());
+        assert_eq!(
+            logged(dir.path(), "spawn", spawned_before + 1).len(),
+            spawned_before + 1
+        );
+        assert_eq!(
+            crate::scan_health::types_unavailable_reason("p6-ahead-builds"),
+            None
+        );
+    }
+
+    /// P6: a build that fails ahead leaves the analysis a fresh process,
+    /// ready, as one never started ahead, with no loss recorded.
+    #[test]
+    fn a_failed_build_ahead_leaves_a_fresh_ready_process() {
+        if node_missing() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = recipe_of(&stand_in(dir.path(), "error", 0));
+        let (repo, service) = service_in(dir.path(), "p6-ahead-fails");
+        // The process `recipe_of` started and stopped.
+        let spawned_before = logged(dir.path(), "spawn", 1).len();
+        let sidecar = ServiceSidecar::start_ahead(Some(&recipe), &repo, &service, None);
+        let ready = sidecar.ready().expect("a fresh process, ready");
+        let spawned = logged(dir.path(), "spawn", spawned_before + 2);
+        assert_eq!(spawned.len(), spawned_before + 2, "{spawned:?}");
+        assert!(spawned.contains(&format!("spawn {}", ready.pid())));
+        assert_eq!(
+            crate::scan_health::types_unavailable_reason("p6-ahead-fails"),
+            None
+        );
+    }
+
+    /// P6: a process started ahead and let go before it was waited for is
+    /// stopped, and its end is recorded as nothing.
+    #[test]
+    fn a_hold_let_go_stops_its_process() {
+        if node_missing() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = recipe_of(&stand_in(dir.path(), "success", 60_000));
+        let (repo, service) = service_in(dir.path(), "p6-ahead-let-go");
+        let sidecar = ServiceSidecar::start_ahead(Some(&recipe), &repo, &service, None);
+        let building = logged(dir.path(), "build", 1);
+        assert_eq!(building.len(), 1, "the build was asked");
+        let pid: i32 = building[0]["build ".len()..].parse().unwrap();
+        drop(sidecar);
+        let started = Instant::now();
+        let alive = |pid: i32| {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        while alive(pid) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(pid), "the process started ahead is stopped");
+        assert!(crate::scan_health::first_type_memory_death_of(Some("p6-ahead-let-go")).is_none());
+        assert_eq!(
+            crate::scan_health::types_unavailable_reason("p6-ahead-let-go"),
+            None
+        );
     }
 }
 

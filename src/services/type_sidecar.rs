@@ -3023,7 +3023,7 @@ const HARD_SIZE_LIMITS: [&str; 3] = [
 /// <ms> ms (<n> files)`): logged at info so a scan's log shows what a program
 /// build costs; every other engine line stays at debug.
 fn is_program_built_line(line: &str) -> bool {
-    line.contains("program built in ")
+    line.contains("program built in ") || line.contains("program built ahead taken")
 }
 
 /// Whether one stderr line is V8's fatal heap-exhaustion line (`Reached heap
@@ -4284,6 +4284,15 @@ impl TypeSidecar {
     /// fails as a process death. For a pool process no job is left for
     /// (carrick#1996).
     pub(crate) fn stop(&self) {
+        self.kill();
+    }
+
+    /// Stop the process because the caller no longer wants it: its end is
+    /// not a death, so nothing is recorded for the run or the service. A
+    /// SIGKILL read as a death beside a walk that just died of memory would
+    /// be counted as the analysis's own memory death.
+    pub(crate) fn stop_on_purpose(&self) {
+        self.death_noted.store(true, Ordering::SeqCst);
         self.kill();
     }
 

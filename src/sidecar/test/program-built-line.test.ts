@@ -91,6 +91,7 @@ describe('program built line', () => {
     );
     assert.strictEqual(answer.status, 'success', JSON.stringify(answer.errors));
     assert.strictEqual([...client.stderr().matchAll(LINE)].length, 1, `the request took the built program:\n${client.stderr()}`);
+    assert.strictEqual(client.stderr().split('program built ahead taken').length - 1, 1, client.stderr());
     const after = await client.send<{ status: string; files?: string[] }>({ action: 'list_program_files', request_id: 'list-2' }, 60_000);
     assert.strictEqual(after.files?.length, 2, 'taken by the request, it is the process program');
   });
