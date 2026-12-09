@@ -564,6 +564,10 @@ pub(crate) fn file_reach(
         }
         let quiet = if change.top.rsplit('/').next() == Some(".gitignore") {
             ruled_out.is_some_and(|ruled| ruled.gitignores.contains(&change.top))
+        } else if crate::change_scope::is_schema_file(&change.top) {
+            // A schema moves no package; one the program imports is a graph
+            // node and the check below keeps it whole.
+            true
         } else {
             ruled_out.is_some_and(|ruled| ruled.dependencies)
                 || *moves_no_package.get_or_insert_with(|| walker.moves_no_package())
@@ -1934,7 +1938,9 @@ mod tests {
             changed: Ok(vec![change('M', "src/schema.graphql")]),
             ..Case::clean()
         };
-        assert!(reached_of(&case.decide(&walker_moving_no_package())).is_empty());
+        // The real walker reads a listing with a schema file as no dependency
+        // move at all, so it answers `moves_no_package` false.
+        assert!(reached_of(&case.decide(&Fake::reaching(&[]))).is_empty());
     }
 
     /// The same scope with a package that moved, or a file git ignores, stays
