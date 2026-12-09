@@ -14,7 +14,8 @@ import { throttledVersionMismatch } from "../init/outdated.ts";
 import { currentVersion } from "../update.ts";
 import { markFacts, markLed, markTold, recordEdit, toldKey, wasLed, wasTold } from "./reuse.ts";
 import { similarLines } from "./similar.ts";
-import type { HookPart, SimilarLines } from "./similar.ts";
+import type { HookPart, SimilarBlock, SimilarLines } from "./similar.ts";
+import { sameNameGate } from "./same-name-gate.ts";
 import type { Added } from "./added.ts";
 import { deliverEarly, deliverLateFirst, emitPostToolUse, owedWholeChange, withoutStaleCopyBreaks } from "./late.ts";
 import { needsBackground, probeEdits, probeTimeoutMs } from "./probe.ts";
@@ -315,6 +316,8 @@ export async function editFlow(
   const late = channel.channel === "hook" ? await deliverLateFirst(session, Date.now(), seen) : [];
   const generationAt = contexts.length;
   contexts.push(...late);
+  // The similar blocks printed in this result, by edited file: a same-named row one holds is said there.
+  const printed = new Map<string, SimilarBlock[]>();
   for (const index of relatives.keys()) {
     const context = rendered.get(index);
     if (context) contexts.push(context);
@@ -327,6 +330,7 @@ export async function editFlow(
         if (session && wasLed(session, block.key)) continue;
         contexts.push(block);
         led.push(block.key);
+        printed.set(edited[index]!, [...(printed.get(edited[index]!) ?? []), block]);
       }
     }
   }
@@ -353,9 +357,24 @@ export async function editFlow(
     told.push(rules.key);
   }
   contexts.push(...facts.lines);
+  // A same-named function elsewhere is said only when the probe's similar answer lists it (F1): no
+  // new lookup, the answer is the one in hand. Its block says it when printed; else a line does.
+  const named = sameNameGate(facts.sameName, {
+    resultOf: (file) => {
+      const index = edited.indexOf(file);
+      return index < 0 ? null : (answers.results[index] ?? null);
+    },
+    blockOf: (file, name) => printed.get(file)?.find((block) => block.name === name) ?? null,
+    limit: MAX_FACT_LINES - facts.used.length,
+    now: Date.now(),
+    claims: facts.claims,
+    stops: facts.stops,
+  });
+  contexts.push(...named.lines);
+  const factUsed = [...facts.used, ...named.used];
   // Files this session read before the fact file landed get their Read lines
   // here, once, after the edit's own and under the same cap (`owed.ts`).
-  const owed = session && facts.present ? await owedLines(choice.root, session, { limit: MAX_FACT_LINES - facts.used.length, exclude: new Set(facts.used), skip: factFiles }) : null;
+  const owed = session && facts.present ? await owedLines(choice.root, session, { limit: MAX_FACT_LINES - factUsed.length, exclude: new Set(factUsed), skip: factFiles }) : null;
   if (owed) contexts.push(...owed.lines);
   // A missing or stale fact file is refreshed in the background, detached.
   if (facts.stale) (await import("../facts/fetch.ts")).startFactsRefresh(choice.root);

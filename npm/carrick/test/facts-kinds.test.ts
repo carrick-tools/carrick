@@ -234,7 +234,10 @@ test("an old local fact file without the new tables is rebuilt, not read", async
 
 const HOOK = ["import fs from \"node:fs\";", "", "export function main() {", "  return 1;", "}", ""].join("\n");
 const ADDED = ["export function readStdin() {", "  return fs.readFileSync(0, \"utf8\");", "}", ""];
-const STDIN_LINE = "a function named readStdin is declared at web/src/stdin.ts:3";
+/** The probe answer that lists every same-named declaration these tests write as doing the same job, its block not printed. */
+const SAME_JOB = "check-same-job.json";
+const DOES = "; it may do the same job: Reads all of standard input as text.";
+const STDIN_LINE = `a function named readStdin is declared at web/src/stdin.ts:3${DOES}`;
 
 /** `HOOK` with `ADDED` (or `lines`) inserted at its end, and the hunk that says so. */
 function addFunction(ws: Ws, rel: string, lines = ADDED): { file: string; hunk: Hunk } {
@@ -251,14 +254,18 @@ const STDIN_FILES = { "api/src/hook.ts": HOOK, "web/src/stdin.ts": "// stdin\n\n
 test("name: an Edit that adds a function named like one in another file names that one, once per session", async (t) => {
   const ws = await workspace(t, STDIN_FILES, [nameRow("readStdin", "web", "src/stdin.ts")]);
   const { file, hunk } = addFunction(ws, "api/src/hook.ts");
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), STDIN_LINE);
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), "");
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), STDIN_LINE);
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), "");
 });
 
 test("name: a file the call created counts every declaration in it", async (t) => {
   const ws = await workspace(t, { ...STDIN_FILES, "api/src/fresh.ts": ADDED.join("\n") }, [nameRow("readStdin", "web", "src/stdin.ts")]);
   const outcome = await factLines(ws.root, [{ file: ws.at("api/src/fresh.ts"), whole: true }], undefined);
-  assert.deepEqual(outcome.lines, [STDIN_LINE]);
+  // Pending until the similar answer is in hand (the edit hook's gate): never a line here.
+  assert.deepEqual(outcome.lines, []);
+  assert.deepEqual(outcome.sameName.map((candidate) => [candidate.name, candidate.repo, candidate.file, candidate.text]), [
+    ["readStdin", "web", "src/stdin.ts", "a function named readStdin is declared at web/src/stdin.ts:3"],
+  ]);
 });
 
 test("name: more than one other declaration prints the first by (repo, file) only", async (t) => {
@@ -268,7 +275,7 @@ test("name: more than one other declaration prints the first by (repo, file) onl
     nameRow("readStdin", "api", "src/io.ts"),
   ]);
   const { file, hunk } = addFunction(ws, "api/src/hook.ts");
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), "a function named readStdin is declared at api/src/io.ts:3");
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), `a function named readStdin is declared at api/src/io.ts:3${DOES}`);
 });
 
 test("name: silent when the name was declared before the edit", async (t) => {
@@ -278,47 +285,47 @@ test("name: silent when the name was declared before the edit", async (t) => {
   // The declaration line itself was replaced.
   fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("export function readStdin() {", "export function readStdin(fd = 0) {"));
   const hunk = { newStart: at, lines: ["-export function readStdin() {", "+export function readStdin(fd = 0) {"] };
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), "");
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), "");
 });
 
 test("name: silent when the only declaration is this file's own", async (t) => {
   const ws = await workspace(t, STDIN_FILES, [nameRow("readStdin", "api", "src/hook.ts")]);
   const { file, hunk } = addFunction(ws, "api/src/hook.ts");
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), "");
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), "");
 });
 
 test("name: silent when main already declares the name in this file, even beside another file's", async (t) => {
   const ws = await workspace(t, STDIN_FILES, [nameRow("readStdin", "api", "src/hook.ts"), nameRow("readStdin", "web", "src/stdin.ts")]);
   const { file, hunk } = addFunction(ws, "api/src/hook.ts");
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), "");
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), "");
 });
 
 test("name: silent for a name shorter than 4 characters", async (t) => {
   const ws = await workspace(t, { ...STDIN_FILES, "web/src/run.ts": "export function run() {}\n" }, [nameRow("run", "web", "src/run.ts")]);
   const { file, hunk } = addFunction(ws, "api/src/hook.ts", ["export function run() {", "  return 2;", "}", ""]);
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), "");
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), "");
 });
 
 test("name: silent when the other file is gone from disk (the function may have moved here)", async (t) => {
   const ws = await workspace(t, STDIN_FILES, [nameRow("readStdin", "web", "src/stdin.ts")]);
   fs.rmSync(ws.at("web/src/stdin.ts"));
   const { file, hunk } = addFunction(ws, "api/src/hook.ts");
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), "");
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), "");
 });
 
 test("name: silent when the patch does not read the same as the file (the file before is unknown)", async (t) => {
   const ws = await workspace(t, STDIN_FILES, [nameRow("readStdin", "web", "src/stdin.ts")]);
   const { file, hunk } = addFunction(ws, "api/src/hook.ts");
-  assert.equal(context((await patchEdit(ws, file, [{ ...hunk, lines: [" not this line", ...hunk.lines.slice(1)] }])).stdout), "");
+  assert.equal(context((await patchEdit(ws, file, [{ ...hunk, lines: [" not this line", ...hunk.lines.slice(1)] }], { probe: SAME_JOB })).stdout), "");
 });
 
 test("name: silent when the other file only imports the name, or declares a longer one", async (t) => {
   const moved = await workspace(t, { ...STDIN_FILES, "web/src/stdin.ts": 'import { readStdin } from "./moved";\n\nexport { readStdin };\n' }, [nameRow("readStdin", "web", "src/stdin.ts")]);
   const first = addFunction(moved, "api/src/hook.ts");
-  assert.equal(context((await patchEdit(moved, first.file, [first.hunk])).stdout), "");
+  assert.equal(context((await patchEdit(moved, first.file, [first.hunk], { probe: SAME_JOB })).stdout), "");
   const longer = await workspace(t, { ...STDIN_FILES, "web/src/stdin.ts": "export function readStdinAll() {\n  return [];\n}\n" }, [nameRow("readStdin", "web", "src/stdin.ts")]);
   const second = addFunction(longer, "api/src/hook.ts");
-  assert.equal(context((await patchEdit(longer, second.file, [second.hunk])).stdout), "");
+  assert.equal(context((await patchEdit(longer, second.file, [second.hunk], { probe: SAME_JOB })).stdout), "");
 });
 
 test("R33.3: name is silent when the other file's declaration no longer starts on the stated line", async (t) => {
@@ -326,20 +333,72 @@ test("R33.3: name is silent when the other file's declaration no longer starts o
   // Ten lines added at the top of the other file earlier: the declaration is at line 13, the row says 3.
   fs.writeFileSync(ws.at("web/src/stdin.ts"), `${"// note\n".repeat(10)}${STDIN_FILES["web/src/stdin.ts"]}`);
   const { file, hunk } = addFunction(ws, "api/src/hook.ts");
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), "");
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), "");
 });
 
 test("R40.2: name in a repo not checked out here is silent", async (t) => {
   const ws = await workspace(t, { "api/src/hook.ts": HOOK }, [nameRow("readStdin", "web", "src/stdin.ts")]);
   assert.equal(fs.existsSync(ws.at("web")), false);
   const { file, hunk } = addFunction(ws, "api/src/hook.ts");
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), "");
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), "");
 });
 
 test("name: silent when the other file does not scan cleanly", async (t) => {
   const ws = await workspace(t, { ...STDIN_FILES, "web/src/stdin.ts": "export function readStdin(\n" }, [nameRow("readStdin", "web", "src/stdin.ts")]);
   const { file, hunk } = addFunction(ws, "api/src/hook.ts");
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), "");
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), "");
+});
+
+// ---- F1: the name line speaks only for the same job, as the similar answer judges it ----
+
+test("name (F1): silent when the similar answer does not list the same-named function (a different job)", async (t) => {
+  const ws = await workspace(t, STDIN_FILES, [nameRow("readStdin", "web", "src/stdin.ts")]);
+  const { file, hunk } = addFunction(ws, "api/src/hook.ts");
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: "check-other-job.json" })).stdout), "");
+  const records = readTimings(ws.root).filter((record) => record.hook === "post-edit");
+  assert.equal(records.at(-1)!.facts_stops?.["other_job"], 1);
+});
+
+test("name (F1): with no similar answer for the function (a test file, a file no service reads), the line is kept, labelled", async (t) => {
+  const ws = await workspace(t, STDIN_FILES, [nameRow("readStdin", "web", "src/stdin.ts")]);
+  const { file, hunk } = addFunction(ws, "api/src/hook.ts");
+  assert.equal(
+    context((await patchEdit(ws, file, [hunk], { probe: "check-silent.json" })).stdout),
+    "a function named readStdin is declared at web/src/stdin.ts:3 (same name; what the two do was not compared)",
+  );
+});
+
+test("name (F1): the similar answer picks the declaration, not (repo, file) order", async (t) => {
+  // api/src/io.ts sorts first, but the answer lists only web's.
+  const ws = await workspace(t, { ...STDIN_FILES, "api/src/io.ts": "// io\n\nexport function readStdin() {}\n" }, [
+    nameRow("readStdin", "web", "src/stdin.ts"),
+    nameRow("readStdin", "api", "src/io.ts"),
+  ]);
+  const { file, hunk } = addFunction(ws, "api/src/hook.ts");
+  const block = await patchEdit(ws, file, [hunk], { probe: "check-same-job-block.json", session: "picks-1" });
+  assert.doesNotMatch(context(block.stdout), /api\/src\/io\.ts/);
+  // Once the block was said, the line names web's, the one the answer lists.
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: "check-same-job-block.json", session: "picks-1" })).stdout), STDIN_LINE);
+});
+
+test("name (F1): when the similar block prints and lists the same-named row, no name line, and the row is marked", async (t) => {
+  const ws = await workspace(t, STDIN_FILES, [nameRow("readStdin", "web", "src/stdin.ts")]);
+  const { file, hunk } = addFunction(ws, "api/src/hook.ts");
+  const text = context((await patchEdit(ws, file, [hunk], { probe: "check-same-job-block.json", session: "block-1" })).stdout);
+  assert.match(text, /`readStdin` may already exist/);
+  assert.match(text, /`readStdin\(\) => string` at src\/stdin\.ts:3 \(exported; called from 1 other files; same name\)/);
+  assert.match(text, /`readAll` at src\/all\.ts:1 \(not exported; called from 0 other files\)/);
+  assert.doesNotMatch(text, /a function named/);
+});
+
+test("name (F1): the block said earlier in the session, the name line speaks with what the function does", async (t) => {
+  const ws = await workspace(t, STDIN_FILES, [nameRow("readStdin", "web", "src/stdin.ts")]);
+  const { file, hunk } = addFunction(ws, "api/src/hook.ts");
+  const first = context((await patchEdit(ws, file, [hunk], { probe: "check-same-job-block.json", session: "block-2" })).stdout);
+  assert.doesNotMatch(first, /a function named/);
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: "check-same-job-block.json", session: "block-2" })).stdout), STDIN_LINE);
+  // Said once: claimed like any fact line.
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: "check-same-job-block.json", session: "block-2" })).stdout), "");
 });
 
 test("name: silent when a form the scanner does not count as a declaration is rewritten as one", async (t) => {
@@ -357,7 +416,7 @@ test("name: silent when a form the scanner does not count as a declaration is re
     const added = ADDED.slice(0, -1);
     fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(form, added.join("\n")));
     const hunk = { newStart: at, lines: [`-${form}`, ...added.map((line) => `+${line}`)] };
-    said.push(context((await patchEdit(ws, file, [hunk])).stdout));
+    said.push(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout));
   }
   assert.deepEqual(said, forms.map(() => ""));
 });
@@ -731,14 +790,14 @@ test("R33.5: the name rule rebuilds the text before the edit only when a name co
   // No declaration of `main` anywhere else: nothing to look up, nothing rebuilt.
   const none = { declaredOnlyElsewhere: () => new Set(), declarations: () => [] } as unknown as FactStore;
   const nowhere = { place: () => null };
-  assert.deepEqual(sameNameLines(none, at, nowhere, text, scan, change, false, fileMemo()), []);
+  assert.deepEqual(sameNameLines(none, at, nowhere, text, scan, change, false, fileMemo(), "/nowhere/api/src/hook.ts"), []);
   assert.equal(rebuilt, 0);
   // A declaration elsewhere: now the text before is rebuilt.
   const some = {
     declaredOnlyElsewhere: () => new Set(["main"]),
     declarations: () => [{ name: "main", repo: "web", file: "src/main.ts", line: 3, text: "t" }],
   } as unknown as FactStore;
-  sameNameLines(some, at, nowhere, text, scan, change, false, fileMemo());
+  sameNameLines(some, at, nowhere, text, scan, change, false, fileMemo(), "/nowhere/api/src/hook.ts");
   assert.ok(rebuilt > 0);
 });
 
@@ -757,7 +816,7 @@ test("R33.5: the name kind stops after 3 failed checks", async (t) => {
   const ws = await workspace(t, files, rows);
   const added = names.flatMap((name) => [`export function ${name}() {`, "  return 1;", "}"]);
   const { file, hunk } = addFunction(ws, "api/src/hook.ts", [...added, ""]);
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), "");
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), "");
 });
 
 // ---- R33.7: F8, F14, F15 ----
@@ -769,13 +828,13 @@ test("R33.7 (F8): the name rule tries the next row when the first one's file fai
     nameRow("readStdin", "api", "src/io.ts"),
   ]);
   const { file, hunk } = addFunction(ws, "api/src/hook.ts");
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), STDIN_LINE);
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), STDIN_LINE);
 });
 
 test("R33.7 (F14): name is silent for a name the edited file declares twice", async (t) => {
   const ws = await workspace(t, STDIN_FILES, [nameRow("readStdin", "web", "src/stdin.ts")]);
   const { file, hunk } = addFunction(ws, "api/src/hook.ts", [...ADDED.slice(0, -1), ...ADDED]);
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), "");
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), "");
 });
 
 test("R33.7 (F14): name in a linked worktree reads the other file in that worktree", async (t) => {
@@ -788,12 +847,12 @@ test("R33.7 (F14): name in a linked worktree reads the other file in that worktr
     const before = fs.readFileSync(file, "utf8");
     const hunk = manifestHunk(file, before, `${before}${ADDED.slice(0, -1).join("\n")}\n`);
     try {
-      return await patchEdit(ws, file, [hunk], { session });
+      return await patchEdit(ws, file, [hunk], { session, probe: SAME_JOB });
     } finally {
       fs.writeFileSync(file, before);
     }
   };
-  assert.equal(context((await edit("wt-1")).stdout), "a function named readStdin is declared at api/src/io.ts:3");
+  assert.equal(context((await edit("wt-1")).stdout), `a function named readStdin is declared at api/src/io.ts:3${DOES}`);
   // The worktree's own copy moved the declaration down; the main checkout's did not: silent.
   fs.writeFileSync(path.join(tree, "src/io.ts"), "// io\n\n\nexport function readStdin() {}\n");
   assert.equal(context((await edit("wt-2")).stdout), "");
@@ -942,7 +1001,7 @@ test("R36.6 (6): with the switch off, no uses_fallback is recorded", async (t) =
 test("R36.6 (8): a name row's file or a pkg manifest that leaves its repo is never read", async (t) => {
   const outside = await workspace(t, { "api/src/hook.ts": HOOK, "web/src/stdin.ts": STDIN_FILES["web/src/stdin.ts"] }, [{ ...nameRow("readStdin", "api", "../web/src/stdin.ts") }]);
   const added = addFunction(outside, "api/src/hook.ts");
-  const name = context((await patchEdit(outside, added.file, [added.hunk])).stdout);
+  const name = context((await patchEdit(outside, added.file, [added.hunk], { probe: SAME_JOB })).stdout);
   const row = { ...ZOD, services: ZOD.services.map((entry) => (entry.repo === "web" ? { ...entry, manifest: "../web/package.json" } : entry)) };
   const pkg = await bump(t, MANIFEST(['    "zod": "^3.22.0"']), MANIFEST(['    "zod": "^3.24.0"']), [row], { files: { "web/package.json": '{\n  "dependencies": {\n    "zod": "^3.23.8"\n  }\n}\n' } });
   assert.deepEqual([name, pkg.text], ["", ""]);
@@ -961,7 +1020,7 @@ test("R36.6 (10): the name line is the declared name's line, past a multi-line e
   const row = { ...nameRow("readStdin", "web", "src/stdin.ts"), line: 4, text: "a function named readStdin is declared at web/src/stdin.ts:4" };
   const ws = await workspace(t, { "api/src/hook.ts": HOOK, "web/src/stdin.ts": split }, [row]);
   const { file, hunk } = addFunction(ws, "api/src/hook.ts");
-  assert.equal(context((await patchEdit(ws, file, [hunk])).stdout), row.text);
+  assert.equal(context((await patchEdit(ws, file, [hunk], { probe: SAME_JOB })).stdout), `${row.text}${DOES}`);
   // A decorated method: the name's line, not the decorator's.
   const scan = scanSource("class Svc {\n  @Get(\"/x\")\n  load() {\n    return 1;\n  }\n}\n", false);
   const span = scan.spans.find((one) => one.name === "Svc.load")!;
@@ -1072,7 +1131,7 @@ test("with CARRICK_FACT_LINES=0, edits that would print fn, name and pkg lines p
   const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
   fs.writeFileSync(path.join(shim, "git"), `#!/bin/sh\necho "$*" >> ${log}\nexec ${real} "$@"\n`, { mode: 0o755 });
   const run = async (on: boolean, session: string) => {
-    const env = fakeEnv({ HOME: ws.home, CLAUDE_PROJECT_DIR: ws.root, CARRICK_FAKE_FIXTURE: fixturePath("check-silent.json"), PATH: `${shim}${path.delimiter}${process.env["PATH"] ?? ""}` });
+    const env = fakeEnv({ HOME: ws.home, CLAUDE_PROJECT_DIR: ws.root, CARRICK_FAKE_FIXTURE: fixturePath(SAME_JOB), PATH: `${shim}${path.delimiter}${process.env["PATH"] ?? ""}` });
     if (!on) env["CARRICK_FACT_LINES"] = "0";
     const call = (file: string, hunk: Hunk) =>
       runHook("post-edit.ts", {
