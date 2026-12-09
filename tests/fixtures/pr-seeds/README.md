@@ -157,6 +157,6 @@ reads its dumped decision (`CARRICK_TYPE_REACH_DUMP`).
 | `an_edit_to_the_socket_file_reaches_only_socket_aliases` | `src/realtime.ts:8` port | partial: only socket aliases reached |
 | `an_edit_to_the_publisher_reaches_only_pubsub_aliases` | `src/events.ts:10` | partial: only pub/sub aliases reached |
 | `an_augmentation_edit_is_whole` | `src/augment.ts` | `whole (augmentation)` |
-| `a_schema_edit_is_whole` | `src/schema.graphql` | `whole (repo_input)` |
+| `a_schema_edit_reaches_the_aliases_that_read_it` | `src/schema.graphql` | partial: exactly the aliases whose key files hold the schema |
 | `a_tsconfig_edit_is_whole` | `tsconfig.json` target | `whole (config_file)` |
 | `off_is_whole_and_changes_no_payload` | the contract edit, with `CARRICK_TYPE_REACH=off` | `whole (off)`, and the payload equals the run with the decision on |

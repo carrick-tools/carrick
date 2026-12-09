@@ -5120,7 +5120,7 @@ async fn reach_an_augmentation_edit_is_whole() {
 }
 
 #[tokio::test]
-async fn reach_a_schema_edit_is_whole() {
+async fn reach_a_schema_edit_reaches_the_aliases_that_read_it() {
     let _serial = SERIAL.lock().await;
     let (_, dump) = reach_of(|repo| {
         edit(
@@ -5130,7 +5130,21 @@ async fn reach_a_schema_edit_is_whole() {
         )
     })
     .await;
-    assert_eq!(whole_reason(&dump), "repo_input");
+    // A schema file is no package input (carrick#5399): the service is not
+    // whole, and exactly the aliases whose key files hold the schema are
+    // reached.
+    assert_eq!(dump["decided"]["decision"], "partial", "{dump:#}");
+    let aliases = dump["decided"]["aliases"].as_array().expect("aliases");
+    assert!(
+        aliases.iter().any(|alias| alias["reached"] == true),
+        "{dump:#}"
+    );
+    for alias in aliases {
+        let reads_schema = alias["key_files"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|file| file == "src/schema.graphql"));
+        assert_eq!(alias["reached"] == true, reads_schema, "{alias:#}");
+    }
 }
 
 #[tokio::test]
