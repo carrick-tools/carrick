@@ -1615,6 +1615,16 @@ pub(super) fn judge(
             dispatch: operation.dispatch.clone(),
         });
     }
+    stranded_consumers(
+        root,
+        before,
+        rebuilt,
+        join,
+        strict,
+        changed,
+        &repo_of,
+        &mut judged.problems,
+    );
     for problem in &mut judged.problems {
         problem.stated = problem.listed_without_all();
     }
@@ -1623,6 +1633,150 @@ pub(super) fn judge(
     judged.not_type_checked.sort();
     judged.not_type_checked.dedup();
     judged
+}
+
+/// The calls a changed file stopped serving (carrick-cloud#4323): for each
+/// operation the index served in a changed file that the re-scan no longer
+/// reads there under its key and dispatch case, every consumer the index
+/// named on that route row, when the re-join draws no edge from that call's
+/// site to any producer. It is the answer `get_operation` gives for the old
+/// operation, read from the producer's row.
+///
+/// The producer's row is read, not the call's: a call keyed on a literal
+/// origin names no producer on its own row (the edge keys it on the path), and
+/// a changed method reaches the join as a wrong verb, never as an unmatched
+/// call, so the call-side rule in [`judge`] sees neither. The rule reads
+/// operation keys only, so a changed HTTP method or path, a renamed GraphQL
+/// field, socket event or pub/sub topic, a renamed RPC procedure and a deleted
+/// producer file all count. A consumer in a changed file is left to the rules
+/// that judge that file's own rows, a call the re-join still pairs (a renamed
+/// path parameter) is not stranded, and a consumer outside this workspace
+/// (`remote`, or a service no repo holds) has no line to name. A call another
+/// rule already named is not named twice.
+#[allow(clippy::too_many_arguments)]
+fn stranded_consumers(
+    root: &Path,
+    before: &LocalIndex,
+    rebuilt: &LocalIndex,
+    join: &super::LocalJoin,
+    strict: bool,
+    changed: &BTreeMap<String, &BTreeSet<String>>,
+    repo_of: &BTreeMap<&str, (&str, &str)>,
+    problems: &mut Vec<Problem>,
+) {
+    let is_changed = |repo: &str, file: &str| changed.get(repo).is_some_and(|f| f.contains(file));
+    for (repo, files) in changed {
+        for file in files.iter() {
+            let now: Vec<&IndexedItem> = indexed_rows(rebuilt, repo, file)
+                .filter(|row| row.kind == super::read_model::ItemKind::Route)
+                .collect();
+            for old in indexed_rows(before, repo, file) {
+                if old.kind != super::read_model::ItemKind::Route
+                    || now
+                        .iter()
+                        .any(|row| row.key == old.key && (!strict || row.dispatch == old.dispatch))
+                {
+                    continue;
+                }
+                // What the same line reads now, when it still reads a route:
+                // a changed method or path, named so the reader sees the edit.
+                let serves_now = now
+                    .iter()
+                    .find(|row| row.line.is_some() && row.line == old.line)
+                    .map(|row| format!("{} {}", row.method, row.path).trim().to_string());
+                for consumer in old
+                    .counterparts
+                    .iter()
+                    .filter(|c| c.role == "consumer" && c.remote.is_none() && !c.file.is_empty())
+                {
+                    let Some(&(consumer_repo, consumer_path)) =
+                        repo_of.get(consumer.service.as_str())
+                    else {
+                        continue;
+                    };
+                    if is_changed(consumer_repo, &consumer.file) {
+                        continue;
+                    }
+                    let still_paired = join.matches.iter().any(|edge| {
+                        edge.consumer_service == consumer.service
+                            && edge.consumer_file.as_deref() == Some(consumer.file.as_str())
+                            && (edge.consumer_line == consumer.line || edge.producer_key == old.key)
+                    });
+                    if still_paired {
+                        continue;
+                    }
+                    let shown_file = shown(root, consumer_path, &consumer.file);
+                    if problems.iter().any(|problem| {
+                        problem.role == "call"
+                            && problem.file == shown_file
+                            && problem.line == consumer.line
+                    }) {
+                        continue;
+                    }
+                    let call = indexed_rows(before, consumer_repo, &consumer.file).find(|row| {
+                        row.kind == super::read_model::ItemKind::Call && row.line == consumer.line
+                    });
+                    let (method, path, dispatch, source) = match call {
+                        Some(call) => (
+                            call.method.clone(),
+                            call.path.clone(),
+                            call.dispatch.clone(),
+                            call.source,
+                        ),
+                        None => (
+                            old.method.clone(),
+                            old.path.clone(),
+                            old.dispatch.clone(),
+                            old.source,
+                        ),
+                    };
+                    let operation = format!("{} {}", old.method, old.path).trim().to_string();
+                    let route_at = format!(
+                        "{}{}",
+                        repo_of
+                            .get(old.service.as_str())
+                            .map_or_else(|| file.clone(), |&(_, path)| shown(root, path, file)),
+                        old.line.map_or(String::new(), |l| format!(":{l}"))
+                    );
+                    let reason = match serves_now {
+                        Some(ref now) => format!(
+                            "the index paired this call with {operation} at {route_at}, which \
+                             now serves {now}"
+                        ),
+                        None => format!(
+                            "the index paired this call with {operation} at {route_at}, and that \
+                             file no longer serves it"
+                        ),
+                    };
+                    // Both sides are rows the source states: the route the
+                    // edit changed and the call the index paired with it.
+                    let fact = old.source == Source::Fact && source == Source::Fact;
+                    problems.push(Problem {
+                        kind: ProblemKind::NoRoute,
+                        file: shown_file,
+                        line: consumer.line,
+                        role: "call".to_string(),
+                        method,
+                        path,
+                        other: Vec::new(),
+                        reason,
+                        source: source.as_str().to_string(),
+                        descriptor: false,
+                        already_indexed: false,
+                        unconfirmed: false,
+                        outside_the_change: true,
+                        not_judged_before: false,
+                        moved_outside: false,
+                        after: "no_route".to_string(),
+                        other_build: false,
+                        fails: fact,
+                        stated: false,
+                        dispatch,
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// The service among `marked` that one side of this paired row sits in: the
@@ -3487,5 +3641,317 @@ mod tests {
         ));
         let json = serde_json::to_value(&output).unwrap();
         assert_eq!(json["matched"].as_array().unwrap().len(), 11);
+    }
+
+    /// A route row of service `app` at `revoke.ts:68`.
+    fn app_route(key: &str, consumers: serde_json::Value) -> serde_json::Value {
+        let mut parts = key.split('|');
+        let protocol = parts.next().unwrap();
+        let (method, path) = match protocol {
+            "http" | "graphql" | "socket" => (parts.next().unwrap(), parts.next().unwrap()),
+            _ => ("", parts.next().unwrap()),
+        };
+        serde_json::json!({
+            "kind": "route", "service": "app", "key": key, "dispatch": null,
+            "method": method, "path": path, "line": 68, "col": null, "source": "fact",
+            "resolution_source": null, "evidence": null,
+            "counterparts": consumers, "verdict": null
+        })
+    }
+
+    /// The consumer `cli npm/run.ts:81` as a route row names it.
+    fn cli_consumer() -> serde_json::Value {
+        serde_json::json!([
+            {"role": "consumer", "service": "cli", "file": "npm/run.ts", "line": 81}
+        ])
+    }
+
+    /// The call row at `npm/run.ts:81` in its real shape: a literal origin
+    /// keys the row on the whole URL, while the edge the join drew keys it on
+    /// the path, so the call row names no producer even though the route
+    /// names it (the index's consumer rows for a literal-origin call).
+    fn cli_call(key: &str) -> serde_json::Value {
+        let mut parts = key.split('|');
+        let _ = parts.next();
+        let method = parts.next().unwrap();
+        let path = parts.next().unwrap_or("");
+        serde_json::json!({
+            "kind": "call", "service": "cli", "key": key, "dispatch": null,
+            "method": method, "path": path, "line": 81, "col": null, "source": "fact",
+            "resolution_source": null, "evidence": null,
+            "counterparts": [], "verdict": null
+        })
+    }
+
+    /// Two repos: `cloud` (service `app`, the producer) and `cli` (service
+    /// `cli`, the consumer).
+    fn two_repo_index(cloud: serde_json::Value, cli: serde_json::Value) -> LocalIndex {
+        serde_json::from_value(serde_json::json!({
+            "version": 1, "scanner_version": "0", "indexed_at": "", "repos": [
+                {
+                    "path": "/w/cloud", "name": "cloud",
+                    "services": [{
+                        "name": "app", "commit": "", "indexed_at": "", "boundary": null,
+                        "routes": 0, "calls": 0
+                    }],
+                    "files": cloud
+                },
+                {
+                    "path": "/w/cli", "name": "cli",
+                    "services": [{
+                        "name": "cli", "commit": "", "indexed_at": "", "boundary": null,
+                        "routes": 0, "calls": 0
+                    }],
+                    "files": cli
+                }
+            ]
+        }))
+        .expect("an index")
+    }
+
+    /// The edit of `revoke.ts`, judged as the per-edit re-check judges it:
+    /// the index held `before_route` there, the re-scan reads `after_routes`,
+    /// and the re-join drew `matches`. The consumer's repo was not re-read,
+    /// so its rows come from the index unchanged.
+    fn judged_route_edit(
+        before_route: serde_json::Value,
+        consumer: serde_json::Value,
+        after_routes: Vec<serde_json::Value>,
+        matches: serde_json::Value,
+    ) -> Vec<Problem> {
+        let before = two_repo_index(
+            serde_json::json!({ "revoke.ts": [before_route] }),
+            serde_json::json!({ "npm/run.ts": [consumer.clone()] }),
+        );
+        let rebuilt = two_repo_index(
+            serde_json::json!({ "revoke.ts": after_routes.clone() }),
+            serde_json::json!({ "npm/run.ts": [consumer.clone()] }),
+        );
+        let mut operations: Vec<serde_json::Value> = after_routes
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "role": "producer", "service": "app", "key": row["key"],
+                    "method": row["method"], "path": row["path"], "file": "revoke.ts",
+                    "line": 68, "resolution_source": null, "handler": null, "dispatch": null
+                })
+            })
+            .collect();
+        operations.push(serde_json::json!({
+            "role": "consumer", "service": "cli", "key": consumer["key"],
+            "method": consumer["method"], "path": consumer["path"], "file": "npm/run.ts",
+            "line": 81, "resolution_source": null, "handler": null, "dispatch": null
+        }));
+        let join: super::super::LocalJoin = serde_json::from_value(serde_json::json!({
+            "scanner_version": "0",
+            "operations": operations,
+            "matches": matches, "findings": [], "unmatched": [],
+            "type_check": {"state": "ran"}
+        }))
+        .expect("a join");
+        let edited: BTreeSet<String> = ["revoke.ts".to_string()].into();
+        let changed: BTreeMap<String, &BTreeSet<String>> = [("cloud".to_string(), &edited)].into();
+        let touched: Touched = [("cloud".to_string(), Some(edited.clone()))].into();
+        judge(
+            Path::new("/w"),
+            &before,
+            true,
+            &rebuilt,
+            &join,
+            &changed,
+            &touched,
+            &BTreeSet::new(),
+        )
+        .problems
+    }
+
+    /// The edit that changed a served route's method from POST to PUT strands
+    /// the call that still sends POST, though the join states it as a wrong
+    /// verb rather than an unmatched call, and its own row names no producer
+    /// (carrick-cloud#4323): the consumer the route row names is the break.
+    #[test]
+    fn a_route_whose_method_the_edit_changed_names_the_consumer_it_strands() {
+        let problems = judged_route_edit(
+            app_route("http|POST|/oauth/revoke", cli_consumer()),
+            cli_call("http|POST|https://app.example.test/oauth/revoke"),
+            vec![app_route("http|PUT|/oauth/revoke", serde_json::json!([]))],
+            serde_json::json!([]),
+        );
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        let problem = &problems[0];
+        assert_eq!(problem.kind, ProblemKind::NoRoute);
+        assert_eq!(problem.file, "cli/npm/run.ts");
+        assert_eq!(problem.line, Some(81));
+        assert_eq!(problem.role, "call");
+        assert_eq!(problem.method, "POST");
+        assert!(
+            problem.outside_the_change && problem.fails && problem.stated,
+            "{problem:?}"
+        );
+        assert!(
+            problem.reason.contains("now serves PUT /oauth/revoke"),
+            "{}",
+            problem.reason
+        );
+    }
+
+    /// A path change strands the same way.
+    #[test]
+    fn a_route_whose_path_the_edit_changed_names_the_consumer_it_strands() {
+        let problems = judged_route_edit(
+            app_route("http|POST|/oauth/revoke", cli_consumer()),
+            cli_call("http|POST|https://app.example.test/oauth/revoke"),
+            vec![app_route(
+                "http|POST|/oauth/revoke-key",
+                serde_json::json!([]),
+            )],
+            serde_json::json!([]),
+        );
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].fails, "{problems:?}");
+    }
+
+    /// A renamed socket event and a renamed pub/sub topic: the rule reads
+    /// operation keys, so every protocol whose name the edit can change is
+    /// covered by the same lines.
+    #[test]
+    fn a_renamed_event_or_topic_names_the_consumer_it_strands() {
+        for (old, new, call) in [
+            (
+                "socket|client->server|order:created",
+                "socket|client->server|order:placed",
+                "socket|client->server|order:created",
+            ),
+            (
+                "pubsub|orders.created",
+                "pubsub|orders.placed",
+                "pubsub|orders.created",
+            ),
+            (
+                "graphql|query|order",
+                "graphql|query|orderById",
+                "graphql|query|order",
+            ),
+        ] {
+            let mut consumer = cli_call(call);
+            if call.starts_with("pubsub") {
+                consumer["method"] = serde_json::json!("");
+                consumer["path"] = serde_json::json!("orders.created");
+            }
+            let problems = judged_route_edit(
+                app_route(old, cli_consumer()),
+                consumer,
+                vec![app_route(new, serde_json::json!([]))],
+                serde_json::json!([]),
+            );
+            assert_eq!(problems.len(), 1, "{old}: {problems:?}");
+            assert!(problems[0].fails, "{old}: {problems:?}");
+        }
+    }
+
+    /// The route moved to another key and the re-join still pairs the call
+    /// (a renamed path parameter): nothing is stranded.
+    #[test]
+    fn a_rekeyed_route_the_call_still_pairs_with_strands_nothing() {
+        let problems = judged_route_edit(
+            app_route("http|GET|/orders/:id", cli_consumer()),
+            cli_call("http|GET|https://app.example.test/orders/:param"),
+            vec![app_route(
+                "http|GET|/orders/:orderId",
+                serde_json::json!([]),
+            )],
+            serde_json::json!([{
+                "producer_service": "app", "producer_key": "http|GET|/orders/:orderId",
+                "consumer_service": "cli", "consumer_key": "http|GET|/orders/:param",
+                "consumer_file": "npm/run.ts", "consumer_line": 81,
+                "relationship": "producer_consumer", "type_verdict": null,
+                "mismatch_reason": null
+            }]),
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    /// The route still serves its key: an unpaired call is the re-join's
+    /// drift, not this edit's (carrick#3411).
+    #[test]
+    fn a_route_the_edit_left_serving_its_key_strands_nothing() {
+        let problems = judged_route_edit(
+            app_route("http|POST|/oauth/revoke", cli_consumer()),
+            cli_call("http|POST|https://app.example.test/oauth/revoke"),
+            vec![app_route("http|POST|/oauth/revoke", serde_json::json!([]))],
+            serde_json::json!([]),
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    /// The producer file is gone: every consumer the route named is stranded,
+    /// which `check --changed` on the deleted file did not say (it read "0
+    /// reach no route").
+    #[test]
+    fn a_deleted_producer_names_the_consumers_it_strands() {
+        let problems = judged_route_edit(
+            app_route("http|POST|/oauth/revoke", cli_consumer()),
+            cli_call("http|POST|https://app.example.test/oauth/revoke"),
+            Vec::new(),
+            serde_json::json!([]),
+        );
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].reason.contains("no longer serves"),
+            "{}",
+            problems[0].reason
+        );
+    }
+
+    /// A consumer row that does name its producer, and that the join lists
+    /// as unmatched, is reported once, not once per rule.
+    #[test]
+    fn a_stranded_call_the_unmatched_rule_also_names_is_reported_once() {
+        let mut consumer = cli_call("http|POST|/oauth/revoke");
+        consumer["counterparts"] = serde_json::json!([
+            {"role": "producer", "service": "app", "file": "revoke.ts", "line": 68}
+        ]);
+        let before = two_repo_index(
+            serde_json::json!({
+                "revoke.ts": [app_route("http|POST|/oauth/revoke", cli_consumer())]
+            }),
+            serde_json::json!({ "npm/run.ts": [consumer.clone()] }),
+        );
+        let rebuilt = two_repo_index(
+            serde_json::json!({ "revoke.ts": [] }),
+            serde_json::json!({ "npm/run.ts": [consumer] }),
+        );
+        let mut join: super::super::LocalJoin = serde_json::from_value(serde_json::json!({
+            "scanner_version": "0",
+            "operations": [{
+                "role": "consumer", "service": "cli", "key": "http|POST|/oauth/revoke",
+                "method": "POST", "path": "/oauth/revoke", "file": "npm/run.ts",
+                "line": 81, "resolution_source": null, "handler": null, "dispatch": null
+            }],
+            "matches": [], "findings": [],
+            "unmatched": [{
+                "method": "POST", "path": "/oauth/revoke",
+                "call_sites": ["npm/run.ts:81"], "injected": []
+            }],
+            "type_check": {"state": "ran"}
+        }))
+        .expect("a join");
+        join.operations[0].resolution_source =
+            Some(crate::agents::file_analyzer_agent::ResolutionSource::RequestSpec);
+        let edited: BTreeSet<String> = ["revoke.ts".to_string()].into();
+        let changed: BTreeMap<String, &BTreeSet<String>> = [("cloud".to_string(), &edited)].into();
+        let touched: Touched = [("cloud".to_string(), Some(edited.clone()))].into();
+        let problems = judge(
+            Path::new("/w"),
+            &before,
+            true,
+            &rebuilt,
+            &join,
+            &changed,
+            &touched,
+            &BTreeSet::new(),
+        )
+        .problems;
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 }
