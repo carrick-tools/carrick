@@ -27,6 +27,7 @@ import { TypeInferrer } from './type-inferrer.js';
 import { DefinitionResolver } from './definition-resolver.js';
 import {
   captureStub,
+  warmCapture,
   findDisqualifyingTopTypes,
   forgetInstalledPackageExports,
   jsonWireDeclarations,
@@ -64,6 +65,7 @@ import type {
   InitResponse,
   BundleResponse,
   CaptureV2Response,
+  WarmCaptureResponse,
   CheckV2Response,
   InferResponse,
   ResolveDefinitionsResponse,
@@ -392,6 +394,32 @@ function handleCaptureV2(request: SidecarRequest & { action: 'capture_v2' }): Ca
       status: 'error',
       errors: [error],
     };
+  }
+}
+
+/**
+ * Handle the 'warm_capture' action: read the files a capture of this service
+ * will be built from, so the `capture_v2` asked next of this process does not.
+ */
+function handleWarmCapture(request: SidecarRequest & { action: 'warm_capture' }): WarmCaptureResponse {
+  try {
+    const startTime = performance.now();
+    const warmed = warmCapture({
+      repoRoot: request.repo_root,
+      tsconfigPath: request.tsconfig_path,
+      scanRoot: request.scan_root,
+      files: request.files,
+    });
+    log(
+      `warm_capture kept ${warmed.kept} file(s) in ${Math.round(performance.now() - startTime)}ms` +
+        (warmed.skipped ? ` (${warmed.skipped})` : '')
+    );
+    return { request_id: request.request_id, status: 'success', ...warmed };
+  } catch (err) {
+    // Nothing depends on it: the capture reads its own files.
+    const error = err instanceof Error ? err.message : String(err);
+    logError(`warm_capture failed: ${error}`);
+    return { request_id: request.request_id, status: 'error', errors: [error] };
   }
 }
 
@@ -1211,6 +1239,8 @@ function handleRequest(request: SidecarRequest): SidecarResponse {
       return handleBundle(request);
     case 'capture_v2':
       return handleCaptureV2(request);
+    case 'warm_capture':
+      return handleWarmCapture(request);
     case 'infer':
       return handleInfer(request);
     case 'resolve_definitions':

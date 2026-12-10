@@ -12287,6 +12287,7 @@ impl FileOrchestrator {
         payload_infer: &[InferRequestItem],
         server_claims: Option<&crate::services::type_sidecar::ServerClaims>,
         reached_only: Option<&crate::engine::type_reach::ReachedOnly>,
+        on_requests: &mut dyn FnMut(BTreeSet<String>),
     ) -> Result<TypeResolutionResult, Box<dyn std::error::Error>> {
         let (mut explicit, mut infer, mut inline_aliases, mut body_asks, body_asks_skipped) = self
             .collect_type_requests_and_body_asks(
@@ -12383,6 +12384,16 @@ impl FileOrchestrator {
             .filter(|request| !request.result_unanswered && !request.answered_no_body())
             .cloned()
             .collect();
+        // The files the capture will anchor in are known; what it builds
+        // its program from can be read while the answers are resolved
+        // (carrick#5422).
+        on_requests(
+            explicit
+                .iter()
+                .map(|request| request.source_file.clone())
+                .chain(asked.iter().map(|request| request.file_path.clone()))
+                .collect(),
+        );
         sidecar.reset_type_stage();
         let mut result = sidecar
             .resolve_all_types(&explicit, &asked, extraction_config, server_claims)

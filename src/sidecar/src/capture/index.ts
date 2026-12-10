@@ -64,6 +64,7 @@ import { findServiceTsconfig } from './service-config.js';
 import { placeEmittedTree, surfaceModuleInTree } from './outside-root.js';
 import { WriteGuard } from './guarded-fs.js';
 import { sidecarCompilerOptions } from './compiler-options.js';
+import { forgetWarmFiles, warmFilesFor, warmFilesKept } from './warm-files.js';
 import typeReasons from './type-reasons.json' with { type: 'json' };
 import { boundedCompilerHost, boundedSys, isInsideCheckout, untrustedReadBound, type ReadBound } from './checkout.js';
 
@@ -486,6 +487,10 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
       : resolveAnchors(opts, parsed, analysisCtx, deno, emitProject);
   } catch (err) {
     return fail(stubDir, packageName, [err instanceof Error ? err.message : String(err)]);
+  } finally {
+    // The emit below builds its own program; the warmed files served the one
+    // above.
+    forgetWarmFiles();
   }
 
   // ---- Augmentation files of the project that emits the surface ----
@@ -1451,6 +1456,61 @@ function programHost(
   return boundedCompilerHost(deno ? deno.host(options) : ts.createCompilerHost(options), bound);
 }
 
+/** What Phase A's program is built under, before the options every program carries: the project's, without emit. */
+function analysisOptionsOf(parsed: ts.ParsedCommandLine): ts.CompilerOptions {
+  return { ...parsed.options, noEmit: true };
+}
+
+/** What a `warm_capture` request did. */
+export interface WarmCaptureResult {
+  /** Files read and kept for the capture that follows. */
+  kept: number;
+  /** Why nothing was kept, when nothing was. */
+  skipped?: string;
+}
+
+/**
+ * Read the files a capture's analysis program is built from, before the
+ * capture's anchors are known: the program over `files` under the options the
+ * capture will build under, parsed and bound, its files kept for that capture
+ * to find (`warm-files.ts`). Nothing is written, and the program is dropped.
+ *
+ * Only the named config's own options are warmed. A Deno service, a service
+ * with no tsconfig, or one whose anchors a referenced project owns builds
+ * under other options, finds nothing kept for them, and reads its files as
+ * it would have.
+ */
+export function warmCapture(opts: {
+  repoRoot: string;
+  tsconfigPath?: string;
+  scanRoot?: string;
+  files: readonly string[];
+}): WarmCaptureResult {
+  forgetWarmFiles();
+  const repoRoot = path.resolve(opts.repoRoot);
+  if (findDenoConfig(repoRoot, opts.tsconfigPath)) return { kept: 0, skipped: 'a Deno service' };
+  const configPath = opts.tsconfigPath
+    ? path.resolve(repoRoot, opts.tsconfigPath)
+    : findServiceTsconfig(repoRoot, opts.scanRoot) ?? path.join(repoRoot, 'tsconfig.json');
+  if (!fs.existsSync(configPath)) return { kept: 0, skipped: 'no tsconfig' };
+  const parsed = new ProjectGraph(configPath).named.parsed;
+  const options = sidecarCompilerOptions(analysisOptionsOf(parsed));
+  const bound = untrustedReadBound(repoRoot, []);
+  const roots = [...new Set(opts.files.map((file) => resolveSourceFile(repoRoot, file)))].filter((file) =>
+    fs.existsSync(file)
+  );
+  if (roots.length === 0) return { kept: 0, skipped: 'no files' };
+  const host = sharingHost(
+    programHost(options, undefined, bound) ?? ts.createCompilerHost(options),
+    () => false,
+    warmFilesFor(options, true)
+  );
+  const program = ts.createProgram(roots, options, host);
+  // The checker binds every file of the program when it is first asked for.
+  program.getTypeChecker();
+  return { kept: warmFilesKept() };
+}
+
 /**
  * Phase A's answer: every anchor resolved, and the program(s) it was read in,
  * held for a literal backfill (carrick#2041).
@@ -1568,19 +1628,22 @@ function resolveAnchors(
           .flatMap((a) => (a.source_file ? [resolveSourceFile(ctx.repoRoot, a.source_file)] : []))
       ),
     ].filter((f) => fs.existsSync(f));
-    const options = sidecarCompilerOptions({
-      ...parsed.options,
-      noEmit: true,
-    });
+    const options = sidecarCompilerOptions(analysisOptionsOf(parsed));
     // The project's augmentation files are roots: its own compile reads a
     // member one of them declares wherever the member is read, imported or not.
     const rootNames = [
       ...new Set([ctx.entryPath, ...anchorSources, ...ctx.augmentations(parsed), ...(deno?.globals ?? [])]),
     ];
     const redirect = owner && !deno ? ctx.redirectFor(owner) : undefined;
-    const host = redirect
+    const built = redirect
       ? redirectingCompilerHost(programHost(options, deno, ctx.bound) ?? ts.createCompilerHost(options), options, redirect)
       : programHost(options, deno, ctx.bound);
+    // Files a `warm_capture` request already read under these options are
+    // not read again.
+    const warmed = warmFilesFor(options, false);
+    const host = warmed
+      ? sharingHost(built ?? ts.createCompilerHost(options), (file) => file === ctx.entryPath, warmed)
+      : built;
     const program = ts.createProgram(rootNames, options, host);
     if (owner && !deno && ctx.readsReferences) markUncarried(program, uncarriedFiles(program, redirect, ctx.repoRoot));
     // The checker binds every file of the program when it is first asked for,
