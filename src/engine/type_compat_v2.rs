@@ -5123,6 +5123,7 @@ mod tests {
     ) -> CloudRepoData {
         CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: repo_name.to_string(),
             service_name: service_name.map(str::to_string),
             endpoints: Vec::new(),
@@ -13355,7 +13356,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             )],
             Some(api_artifact),
         );
-        crate::engine::resolve_per_endpoint_definitions(&sidecar, &mut api, &api_stub);
+        crate::engine::resolve_per_endpoint_definitions(&sidecar, &mut api, &api_stub, &|_| false);
         let _ = std::fs::remove_dir_all(&api_stub);
         let published = api.type_manifest.as_ref().unwrap()[0].clone();
         assert!(

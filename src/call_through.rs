@@ -4590,6 +4590,7 @@ mod tests {
     fn blob(name: &str) -> CloudRepoData {
         CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: name.to_string(),
             service_name: Some(name.to_string()),
             endpoints: vec![],
