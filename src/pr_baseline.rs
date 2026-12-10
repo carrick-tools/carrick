@@ -1273,7 +1273,7 @@ impl<'a> StubReading<'a> {
 
 /// Every top-level type alias and interface a declaration file declares, by
 /// name, with its source text. `None` when the file does not parse.
-fn declarations_by_name(text: &str) -> Option<Vec<(String, String)>> {
+pub(crate) fn declarations_by_name(text: &str) -> Option<Vec<(String, String)>> {
     use swc_common::{FileName, SourceMap, SourceMapper, Spanned, sync::Lrc};
     use swc_ecma_ast::{Decl, ModuleDecl, ModuleItem, Stmt};
     use swc_ecma_parser::{Parser, StringInput, Syntax, TsSyntax, lexer::Lexer};

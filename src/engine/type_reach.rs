@@ -21,7 +21,8 @@ use serde::Serialize;
 
 use crate::change_scope::{Reason, Scope};
 use crate::cloud_storage::{
-    CloudRepoData, ScannerBuild, TYPE_REACH_RECORD_VERSION, TypeManifestEntry, TypeReachRecord,
+    CaptureStubArtifact, CloudRepoData, ScannerBuild, TYPE_REACH_RECORD_VERSION, TypeManifestEntry,
+    TypeReachRecord,
 };
 use crate::services::type_sidecar::{ReachAnswer, ReachChange, Reached};
 
@@ -50,6 +51,14 @@ pub(crate) enum ReachDecision {
     Partial {
         reached: BTreeSet<String>,
         unreached: BTreeSet<String>,
+        /// The aliases this run asks the compiler engine about that no
+        /// manifest row of this run holds (a call to an operation no service
+        /// here serves, asked at its own call), and that the change cannot
+        /// reach: every file their requests name is unreached. Their answers
+        /// make no row, so a partial type stage leaves them unasked
+        /// (carrick#3105). Anything not proven unreached is asked.
+        #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+        unread_asks: BTreeSet<String>,
     },
 }
 
@@ -61,9 +70,33 @@ impl ReachDecision {
     pub fn keeps_main_types(&self) -> bool {
         matches!(
             self,
-            ReachDecision::Partial { reached, unreached }
+            ReachDecision::Partial { reached, unreached, .. }
                 if reached.is_empty() && !unreached.is_empty()
         )
+    }
+
+    /// The aliases whose requests a pull request run's type stage leaves
+    /// unsent, when it types only what the change reaches (carrick#3105):
+    /// the unreached aliases, whose rows and types come from main's stored
+    /// generation, and the asks no row holds that the change cannot reach.
+    /// `None` when every request is sent (a whole decision, or nothing is
+    /// left out) or when the service keeps main's types whole
+    /// ([`Self::keeps_main_types`]). A request is left out by its base alias
+    /// ([`base_alias`]).
+    pub fn unsent(&self) -> Option<BTreeSet<String>> {
+        if self.keeps_main_types() {
+            return None;
+        }
+        let ReachDecision::Partial {
+            unreached,
+            unread_asks,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let unsent: BTreeSet<String> = unreached.union(unread_asks).cloned().collect();
+        (!unsent.is_empty()).then_some(unsent)
     }
 
     /// The aliases a [`Self::keeps_main_types`] decision keeps.
@@ -126,13 +159,24 @@ impl Decided {
     pub fn line(&self, service: &str) -> String {
         match &self.decision {
             ReachDecision::Whole { reason } => format!("type_reach: {service} whole ({reason})"),
-            ReachDecision::Partial { reached, unreached } => format!(
-                "type_reach: {service} {} of {} aliases reached ({} files reached, {} changed)",
-                reached.len(),
-                reached.len() + unreached.len(),
-                self.reached_files.len(),
-                self.changed.len()
-            ),
+            ReachDecision::Partial {
+                reached,
+                unreached,
+                unread_asks,
+            } => {
+                let asks = if unread_asks.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {} unrowed asks unreached", unread_asks.len())
+                };
+                format!(
+                    "type_reach: {service} {} of {} aliases reached ({} files reached, {} changed{asks})",
+                    reached.len(),
+                    reached.len() + unreached.len(),
+                    self.reached_files.len(),
+                    self.changed.len()
+                )
+            }
         }
     }
 }
@@ -779,8 +823,39 @@ pub(crate) fn decide_with(inputs: &Inputs<'_>, files: &FileReach) -> Decided {
             reached: is_reached,
         });
     }
+    // An ask no manifest row of this run holds (a call to an operation no
+    // service here serves) makes no row, so main holds nothing for it
+    // either: it is judged by its requests' files alone, and left unasked
+    // only when every one of them is unreached. A request with no file is
+    // never proven unreached.
+    let mut ask_files: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for (alias, files) in inputs.request_files {
+        let base = base_alias(alias);
+        if this_keys.contains_key(base) {
+            continue;
+        }
+        let entry = ask_files.entry(base).or_default();
+        if files.is_empty() {
+            entry.push(String::new());
+        }
+        entry.extend(files.iter().map(|file| relative(file, repo_path)));
+    }
+    let unread_asks = ask_files
+        .into_iter()
+        .filter(|(_, files)| {
+            !files.is_empty()
+                && files
+                    .iter()
+                    .all(|file| !file.is_empty() && !reached_files.contains(file))
+        })
+        .map(|(alias, _)| alias.to_string())
+        .collect();
     Decided {
-        decision: ReachDecision::Partial { reached, unreached },
+        decision: ReachDecision::Partial {
+            reached,
+            unreached,
+            unread_asks,
+        },
         changed: changed.clone(),
         reached_files,
         aliases,
@@ -1071,6 +1146,389 @@ pub(crate) fn decide_service_whole(context: ReachContext<'_>, facts: &ServiceFac
     report(facts, Decided::whole(reason), None);
 }
 
+/// A pull request run's type stage over only what its change reaches, in a
+/// partly reached service (carrick#3105): the requests it leaves unsent, and
+/// what it takes from main's stored generation instead.
+pub(crate) struct ReachedOnly {
+    /// The base aliases whose requests are not sent ([`ReachDecision::unsent`]).
+    pub unsent: BTreeSet<String>,
+    /// The unreached manifest aliases: their rows, bundle declarations and
+    /// capture records are main's.
+    pub carried: BTreeSet<String>,
+    /// Main's stored locators of the carried consumer calls, so the check
+    /// retypes them as a whole run would.
+    pub carried_calls: std::collections::HashMap<String, super::type_compat_v2::CallLocator>,
+}
+
+impl ReachedOnly {
+    /// The stage for `decision` against main's `stored` generation, or
+    /// `None` when every request is sent, or when main's stored stub cannot
+    /// stand in for the carried aliases: then the service is typed whole.
+    pub fn plan(
+        decision: &ReachDecision,
+        stored: &CloudRepoData,
+        repo_root: &std::path::Path,
+    ) -> Option<Self> {
+        let unsent = decision.unsent()?;
+        let ReachDecision::Partial { unreached, .. } = decision else {
+            return None;
+        };
+        if !unreached.is_empty()
+            && !stored.capture_stub.as_ref().is_some_and(|stub| {
+                stub.artifact_version == crate::cloud_storage::CAPTURE_ARTIFACT_VERSION
+                    && capture_records(stub).is_some()
+            })
+        {
+            tracing::info!("type_reach: main's stored stub cannot stand in; typed whole");
+            return None;
+        }
+        let carried_rows: Vec<TypeManifestEntry> = stored
+            .type_manifest
+            .iter()
+            .flatten()
+            .filter(|entry| unreached.contains(base_alias(&entry.type_alias)))
+            .cloned()
+            .collect();
+        Some(Self {
+            unsent,
+            carried: unreached.clone(),
+            carried_calls: super::type_compat_v2::stored_call_locators(&carried_rows, repo_root),
+        })
+    }
+
+    /// Whether a request for `alias` is sent. A request with no alias is.
+    pub fn sends(&self, alias: Option<&str>) -> bool {
+        alias.is_none_or(|alias| !self.unsent.contains(base_alias(alias)))
+    }
+
+    /// Whether `alias` is carried from main.
+    pub fn carries(&self, alias: &str) -> bool {
+        self.carried.contains(base_alias(alias))
+    }
+
+    /// Put main's stored generation in for the carried aliases, once the
+    /// stage and every pass that reads its answers have run: each carried
+    /// manifest row becomes main's row of the same key, main's bundle
+    /// declarations of them join this run's bundle, and main's stub stands
+    /// in for them in this run's ([`merge_main_stub`]). `Err` names why the
+    /// stub could not be merged; the caller types the service whole.
+    pub fn take_main(
+        &self,
+        cloud_data: &mut CloudRepoData,
+        stored: &CloudRepoData,
+        repo_path: &str,
+    ) -> Result<(), String> {
+        if self.carried.is_empty() {
+            return Ok(());
+        }
+        let main_stub = stored.capture_stub.as_ref().ok_or("main stored no stub")?;
+        let this_stub = cloud_data
+            .capture_stub
+            .as_ref()
+            .ok_or("this run's capture produced no stub")?;
+        let merged = merge_main_stub(this_stub, main_stub, &|alias| self.carries(alias))?;
+        cloud_data.capture_stub = Some(merged);
+        let without_twin =
+            swap_main_rows(cloud_data, stored, repo_path, &|alias| self.carries(alias));
+        if without_twin > 0 {
+            return Err(format!(
+                "{without_twin} carried row(s) have no twin on main"
+            ));
+        }
+        if let Some(main_bundle) = stored.bundled_types.as_deref() {
+            let declarations = crate::pr_baseline::declarations_by_name(main_bundle)
+                .ok_or("main's bundle does not parse")?;
+            let mut bundle = cloud_data.bundled_types.take().unwrap_or_default();
+            for (name, text) in declarations {
+                if self.carries(&name) && !crate::type_manifest::dts_defines_alias(&bundle, &name) {
+                    if !bundle.is_empty() && !bundle.ends_with('\n') {
+                        bundle.push('\n');
+                    }
+                    bundle.push_str(&text);
+                    bundle.push('\n');
+                }
+            }
+            cloud_data.bundled_types = Some(bundle);
+        }
+        Ok(())
+    }
+}
+
+/// The per-alias records of a stub's `carrick-manifest.json`, or `None` when
+/// it holds none that parse.
+fn capture_records(stub: &CaptureStubArtifact) -> Option<Vec<serde_json::Value>> {
+    let text = stub.files.get(CAPTURE_MANIFEST)?;
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()?
+        .get("aliases")?
+        .as_array()
+        .cloned()
+}
+
+const CAPTURE_MANIFEST: &str = "carrick-manifest.json";
+const STUB_PACKAGE: &str = "package.json";
+const STUB_RESOLUTION: &str = "carrick-resolution.json";
+const STUB_SURFACE: &str = "types/surface.d.ts";
+
+/// This run's stub, typed for the reached aliases, with main's stub standing
+/// in for every alias `carried` holds (carrick#3105):
+///
+/// - main's surface declarations of the carried aliases join this run's
+///   surface, word for word;
+/// - every declaration file main emitted and this run did not joins at the
+///   same path, so those declarations read main's tree as main's did. A
+///   file both emitted is this run's: a carried alias reads only names its
+///   change did not reach, which hold in either copy;
+/// - main's capture records of the carried aliases join this run's, and the
+///   fidelity is counted again over all of them;
+/// - the dependencies are both stubs' (main's file whole when this run's
+///   pins no other), and so are the recorded resolution edges.
+///
+/// Refused, so the service is typed whole, when the two stubs were captured
+/// under another compiler, package name, checkout kind or compiler options,
+/// when they pin one dependency at two versions, or when a carried alias is
+/// declared by this run's stub too.
+pub(crate) fn merge_main_stub(
+    this: &CaptureStubArtifact,
+    main: &CaptureStubArtifact,
+    carried: &dyn Fn(&str) -> bool,
+) -> Result<CaptureStubArtifact, String> {
+    if this.artifact_version != main.artifact_version
+        || this.package_name != main.package_name
+        || this.ts_version != main.ts_version
+        || this.bare_checkout != main.bare_checkout
+    {
+        return Err("the stubs were captured differently".to_string());
+    }
+    if this.files.get("tsconfig.snapshot.json") != main.files.get("tsconfig.snapshot.json") {
+        return Err("the stubs' compiler options differ".to_string());
+    }
+    let mut merged = this.clone();
+
+    // Records.
+    let mut manifest: serde_json::Value = this
+        .files
+        .get(CAPTURE_MANIFEST)
+        .and_then(|text| serde_json::from_str(text).ok())
+        .ok_or("this run's capture records do not parse")?;
+    let main_records = capture_records(main).ok_or("main's capture records do not parse")?;
+    let records = manifest
+        .get_mut("aliases")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or("this run's capture records do not parse")?;
+    let record_alias = |record: &serde_json::Value| {
+        record
+            .get("alias")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    if records
+        .iter()
+        .filter_map(record_alias)
+        .any(|alias| carried(&alias))
+    {
+        return Err("a carried alias is captured by this run too".to_string());
+    }
+    records.extend(
+        main_records
+            .into_iter()
+            .filter(|record| record_alias(record).is_some_and(|alias| carried(&alias))),
+    );
+    let fidelity = fidelity_of(records);
+    manifest["fidelity"] = fidelity;
+    merged.files.insert(
+        CAPTURE_MANIFEST.to_string(),
+        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())? + "\n",
+    );
+
+    // Surface.
+    let this_surface = this
+        .files
+        .get(STUB_SURFACE)
+        .ok_or("this run's stub has no surface")?;
+    let this_declared = crate::pr_baseline::declarations_by_name(this_surface)
+        .ok_or("this run's surface does not parse")?;
+    if this_declared.iter().any(|(name, _)| carried(name)) {
+        return Err("a carried alias is declared by this run's surface too".to_string());
+    }
+    let main_surface = main
+        .files
+        .get(STUB_SURFACE)
+        .ok_or("main's stub has no surface")?;
+    let mut surface = this_surface.clone();
+    for (name, text) in crate::pr_baseline::declarations_by_name(main_surface)
+        .ok_or("main's surface does not parse")?
+    {
+        if carried(&name) {
+            if !surface.is_empty() && !surface.ends_with('\n') {
+                surface.push('\n');
+            }
+            surface.push_str(&text);
+            surface.push('\n');
+        }
+    }
+    merged.files.insert(STUB_SURFACE.to_string(), surface);
+
+    // Declaration files main emitted and this run did not.
+    for (path, text) in &main.files {
+        if path.starts_with("types/") && path != STUB_SURFACE {
+            merged
+                .files
+                .entry(path.clone())
+                .or_insert_with(|| text.clone());
+        }
+    }
+
+    // Dependencies.
+    let package = |stub: &CaptureStubArtifact| -> Result<serde_json::Value, String> {
+        stub.files
+            .get(STUB_PACKAGE)
+            .and_then(|text| serde_json::from_str(text).ok())
+            .ok_or_else(|| "a stub's package.json does not parse".to_string())
+    };
+    let (this_package, main_package) = (package(this)?, package(main)?);
+    let deps = |package: &serde_json::Value| -> BTreeMap<String, serde_json::Value> {
+        package
+            .get("dependencies")
+            .and_then(serde_json::Value::as_object)
+            .map(|deps| deps.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default()
+    };
+    let (this_deps, main_deps) = (deps(&this_package), deps(&main_package));
+    let union = union_without_conflict(this_deps, main_deps.clone())
+        .map_err(|name| format!("the stubs pin {name} at two versions"))?;
+    if union == main_deps {
+        merged
+            .files
+            .insert(STUB_PACKAGE.to_string(), main.files[STUB_PACKAGE].clone());
+    } else {
+        let mut package = this_package;
+        package["dependencies"] = serde_json::Value::Object(union.into_iter().collect());
+        merged.files.insert(
+            STUB_PACKAGE.to_string(),
+            serde_json::to_string_pretty(&package).map_err(|e| e.to_string())? + "\n",
+        );
+    }
+
+    // Recorded resolution edges.
+    match (
+        this.files.get(STUB_RESOLUTION),
+        main.files.get(STUB_RESOLUTION),
+    ) {
+        (_, None) => {}
+        (None, Some(main_edges)) => {
+            merged
+                .files
+                .insert(STUB_RESOLUTION.to_string(), main_edges.clone());
+        }
+        (Some(this_edges), Some(main_edges)) if this_edges == main_edges => {}
+        (Some(this_edges), Some(main_edges)) => {
+            let edges = |text: &str| -> Result<
+                BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+                String,
+            > {
+                let parsed: serde_json::Value = serde_json::from_str(text)
+                    .map_err(|_| "a stub's resolution edges do not parse")?;
+                Ok(parsed
+                    .get("edges")
+                    .and_then(serde_json::Value::as_object)
+                    .map(|edges| {
+                        edges
+                            .iter()
+                            .map(|(parent, children)| {
+                                let children = children
+                                    .as_object()
+                                    .map(|c| {
+                                        c.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                                    })
+                                    .unwrap_or_default();
+                                (parent.clone(), children)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default())
+            };
+            let mut all = edges(main_edges)?;
+            for (parent, children) in edges(this_edges)? {
+                let mine = all.remove(&parent).unwrap_or_default();
+                let joined = union_without_conflict(children, mine).map_err(|name| {
+                    format!("the stubs record {parent} > {name} at two versions")
+                })?;
+                all.insert(parent, joined);
+            }
+            let mut parsed: serde_json::Value = serde_json::from_str(this_edges)
+                .map_err(|_| "a stub's resolution edges do not parse")?;
+            parsed["edges"] = serde_json::to_value(all).map_err(|e| e.to_string())?;
+            merged.files.insert(
+                STUB_RESOLUTION.to_string(),
+                serde_json::to_string_pretty(&parsed).map_err(|e| e.to_string())? + "\n",
+            );
+        }
+    }
+    Ok(merged)
+}
+
+/// `a` and `b` as one map, or the first key they hold at two values.
+fn union_without_conflict(
+    a: BTreeMap<String, serde_json::Value>,
+    mut b: BTreeMap<String, serde_json::Value>,
+) -> Result<BTreeMap<String, serde_json::Value>, String> {
+    for (key, value) in a {
+        match b.get(&key) {
+            Some(other) if *other != value => return Err(key),
+            _ => {
+                b.insert(key, value);
+            }
+        }
+    }
+    Ok(b)
+}
+
+/// A capture's fidelity over `records`, counted as the compiler engine counts
+/// it (`computeFidelity`, `src/sidecar/src/capture/index.ts`).
+fn fidelity_of(records: &[serde_json::Value]) -> serde_json::Value {
+    let mut by_serialization: BTreeMap<String, u64> =
+        ["emitted", "node_builder", "structural_fallback"]
+            .map(|k| (k.to_string(), 0))
+            .into();
+    let mut by_self_check: BTreeMap<String, u64> =
+        ["ok", "allowlisted_external", "decayed_internal"]
+            .map(|k| (k.to_string(), 0))
+            .into();
+    let mut by_anchor_origin: BTreeMap<String, u64> = [
+        "llm-symbol",
+        "deterministic-infer",
+        "anchor-backfill",
+        "manifest-placeholder",
+    ]
+    .map(|k| (k.to_string(), 0))
+    .into();
+    for record in records {
+        for (field, counts) in [
+            ("serialization", &mut by_serialization),
+            ("self_check", &mut by_self_check),
+            ("anchor_origin", &mut by_anchor_origin),
+        ] {
+            if let Some(value) = record.get(field).and_then(serde_json::Value::as_str) {
+                *counts.entry(value.to_string()).or_default() += 1;
+            }
+        }
+    }
+    let usable = by_self_check["ok"] + by_self_check["allowlisted_external"];
+    let usable_rate = if records.is_empty() {
+        0.0
+    } else {
+        (usable as f64 / records.len() as f64 * 1000.0).round() / 1000.0
+    };
+    serde_json::json!({
+        "total_aliases": records.len(),
+        "by_serialization": by_serialization,
+        "by_self_check": by_self_check,
+        "by_anchor_origin": by_anchor_origin,
+        "usable_rate": usable_rate,
+    })
+}
+
 /// Put main's stored types in for a service no change reaches
 /// (carrick#3103): its bundle, capture stub and extraction status as
 /// stored, and each manifest row replaced by main's row of the same key,
@@ -1088,6 +1546,18 @@ pub(crate) fn keep_main_types(
     cloud_data.capture_stub = stored.capture_stub.clone();
     cloud_data.type_extraction_status = stored.type_extraction_status.clone();
     cloud_data.types_degraded = None;
+    swap_main_rows(cloud_data, stored, repo_path, &|_| true)
+}
+
+/// Replace each manifest row whose alias `swapped` holds by main's row of the
+/// same key, every field. Returns how many such rows had no twin in main's
+/// manifest and kept this run's row.
+fn swap_main_rows(
+    cloud_data: &mut CloudRepoData,
+    stored: &CloudRepoData,
+    repo_path: &str,
+    swapped: &dyn Fn(&str) -> bool,
+) -> usize {
     let main_rows: BTreeMap<String, &TypeManifestEntry> = stored
         .type_manifest
         .iter()
@@ -1096,6 +1566,9 @@ pub(crate) fn keep_main_types(
         .collect();
     let mut without_twin = 0;
     for entry in cloud_data.type_manifest.iter_mut().flatten() {
+        if !swapped(&entry.type_alias) {
+            continue;
+        }
         match main_rows.get(&row_key(entry, repo_path)) {
             Some(twin) => *entry = (*twin).clone(),
             None => without_twin += 1,
@@ -1104,28 +1577,53 @@ pub(crate) fn keep_main_types(
     without_twin
 }
 
+/// Say that a service typed only what its change reached and took main's
+/// types for `carried` aliases (carrick#3105): one info line, and
+/// `typed_reached_only` in the service's dump when the run dumps, with every
+/// alias the stage sent a request for.
+pub(crate) fn note_typed(id: &str, label: &str, sent: &BTreeSet<String>, carried: usize) {
+    tracing::info!(
+        "type_reach: {label} typed {} reached aliases, main's types for {carried}",
+        sent.iter()
+            .map(|alias| base_alias(alias))
+            .collect::<BTreeSet<_>>()
+            .len()
+    );
+    if !amend_dump(id, |body| {
+        body["typed_reached_only"] = serde_json::json!({ "sent": sent, "carried": carried });
+    }) {
+        tracing::warn!("Could not add the typed aliases to the type-reach dump of service {label}");
+    }
+}
+
+/// Rewrite one service's dump, when the run dumps. False when it dumps and
+/// the dump could not be rewritten.
+fn amend_dump(id: &str, amend: impl FnOnce(&mut serde_json::Value)) -> bool {
+    let Some(dir) = std::env::var_os(TYPE_REACH_DUMP_ENV) else {
+        return true;
+    };
+    let path = std::path::Path::new(&dir).join(format!("{}.json", id.replace(['/', '\\'], "_")));
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|mut body| {
+            amend(&mut body);
+            serde_json::to_vec_pretty(&body).ok()
+        })
+        .is_some_and(|bytes| std::fs::write(&path, bytes).is_ok())
+}
+
 /// Say that a service took main's types for `aliases` unreached aliases:
 /// one info line, and `kept_main_types` in the service's dump when the run
 /// dumps. The dump is written by [`report`] before the type stage, so this
 /// one reads what the stage actually did, not what was decided.
 pub(crate) fn note_kept(id: &str, label: &str, aliases: usize) {
     tracing::info!("type_reach: {label} kept main's types (0 of {aliases} aliases reached)");
-    let Some(dir) = std::env::var_os(TYPE_REACH_DUMP_ENV) else {
-        return;
-    };
-    let path = std::path::Path::new(&dir).join(format!("{}.json", id.replace(['/', '\\'], "_")));
-    let updated = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|mut body| {
-            body["kept_main_types"] = serde_json::json!(aliases);
-            serde_json::to_vec_pretty(&body).ok()
-        })
-        .map(|bytes| std::fs::write(&path, bytes));
-    if !matches!(updated, Some(Ok(()))) {
+    if !amend_dump(id, |body| {
+        body["kept_main_types"] = serde_json::json!(aliases)
+    }) {
         tracing::warn!(
-            "Could not add the kept-types count to the type-reach dump of service {label} at {}",
-            path.display()
+            "Could not add the kept-types count to the type-reach dump of service {label}"
         );
     }
 }
@@ -1175,6 +1673,7 @@ pub(crate) fn total_line(
             ReachDecision::Partial {
                 reached: r,
                 unreached,
+                ..
             } => {
                 reached += r.len();
                 aliases += r.len() + unreached.len();
@@ -2492,6 +2991,7 @@ mod tests {
                 ReachDecision::Partial {
                     reached: ["X".to_string()].into_iter().collect(),
                     unreached: ["Y".to_string(), "Z".to_string()].into_iter().collect(),
+                    unread_asks: Default::default(),
                 },
             ),
         ]
@@ -2519,6 +3019,262 @@ mod tests {
         let decided = case.decide(&Fake::reaching(&["src/a.ts"]));
         assert_eq!(reached_of(&decided), vec!["A"]);
         assert!(!decided.decision.keeps_main_types());
+    }
+
+    // ---- Reached only (carrick#3105) -----------------------------------
+
+    /// Asks no manifest row holds: `Ext_Call1` in an unchanged file, and
+    /// `Ext_Call2` (and its derived reading) in a file the change reaches.
+    fn with_asks() -> Case {
+        Case {
+            request_files: [
+                ("Ext_Call1", "/repo/src/far.ts"),
+                ("Ext_Call2", "/repo/src/a.ts"),
+                ("Ext_Call2_Unwidened", "/repo/src/far.ts"),
+                ("Ext_Call3", ""),
+            ]
+            .into_iter()
+            .map(|(alias, file)| {
+                let files = if file.is_empty() {
+                    BTreeSet::new()
+                } else {
+                    [file.to_string()].into()
+                };
+                (alias.to_string(), files)
+            })
+            .collect(),
+            ..Case::changing(vec![change('M', "src/a.ts")])
+        }
+    }
+
+    fn unread_asks_of(decided: &Decided) -> Vec<&str> {
+        match &decided.decision {
+            ReachDecision::Partial { unread_asks, .. } => {
+                unread_asks.iter().map(String::as_str).collect()
+            }
+            whole => panic!("expected partial, got {whole:?}"),
+        }
+    }
+
+    #[test]
+    fn an_ask_no_row_holds_is_unsent_only_where_every_file_is_unreached() {
+        let decided = with_asks().decide(&Fake::reaching(&["src/a.ts"]));
+        // `Ext_Call2` has one request in a reached file, `Ext_Call3` names
+        // no file: neither is proven unreached.
+        assert_eq!(unread_asks_of(&decided), vec!["Ext_Call1"]);
+        assert_eq!(reached_of(&decided), vec!["A"]);
+        assert_eq!(
+            decided.decision.unsent(),
+            Some(["B".to_string(), "Ext_Call1".to_string()].into())
+        );
+    }
+
+    #[test]
+    fn an_ask_no_row_holds_turns_no_kept_service_partial() {
+        let case = Case {
+            changed: Ok(vec![change('M', "src/far.ts")]),
+            ..with_asks()
+        };
+        let decided = case.decide(&Fake::reaching(&["src/far.ts"]));
+        assert!(decided.decision.keeps_main_types(), "{decided:?}");
+        assert_eq!(decided.decision.unsent(), None);
+    }
+
+    #[test]
+    fn a_whole_or_fully_reached_decision_sends_everything() {
+        assert_eq!(ReachDecision::whole("off").unsent(), None);
+        let case = Case::changing(vec![change('M', "src/a.ts"), change('M', "src/b.ts")]);
+        let decided = case.decide(&Fake::reaching(&["src/a.ts", "src/b.ts"]));
+        assert_eq!(decided.decision.unsent(), None);
+    }
+
+    fn only(unsent: &[&str], carried: &[&str]) -> ReachedOnly {
+        ReachedOnly {
+            unsent: unsent.iter().map(|a| a.to_string()).collect(),
+            carried: carried.iter().map(|a| a.to_string()).collect(),
+            carried_calls: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_reached_only_stage_leaves_out_requests_by_base_alias() {
+        let only = only(&["B"], &["B"]);
+        assert!(!only.sends(Some("B")));
+        assert!(!only.sends(Some("B_Unwidened")));
+        assert!(!only.sends(Some("B_Mode0123456789abcdef")));
+        assert!(only.sends(Some("A")));
+        assert!(only.sends(Some("B2")));
+        assert!(only.sends(None), "a request with no alias is sent");
+    }
+
+    fn stub(surface: &str, records: &[(&str, &str)], deps: &str) -> CaptureStubArtifact {
+        let records: Vec<serde_json::Value> = records
+            .iter()
+            .map(|(alias, check)| {
+                serde_json::json!({
+                    "alias": alias, "anchor_kind": "symbol", "anchor_origin": "llm-symbol",
+                    "serialization": "emitted", "self_check": check, "surface_hash": format!("h-{alias}"),
+                })
+            })
+            .collect();
+        CaptureStubArtifact {
+            artifact_version: 1,
+            package_name: "@carrick/api".to_string(),
+            ts_version: "6.0.2".to_string(),
+            bare_checkout: false,
+            files: [
+                ("types/surface.d.ts", surface.to_string()),
+                (
+                    "carrick-manifest.json",
+                    serde_json::json!({ "package_name": "@carrick/api", "aliases": records, "fidelity": {} })
+                        .to_string(),
+                ),
+                (
+                    "package.json",
+                    format!("{{\"name\":\"@carrick/api\",\"types\":\"./types/surface.d.ts\",\"dependencies\":{deps}}}\n"),
+                ),
+                ("tsconfig.snapshot.json", "{\"strict\":true}\n".to_string()),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        }
+    }
+
+    fn main_stub() -> CaptureStubArtifact {
+        let mut main = stub(
+            "export type A = import('./src/a').Old;\nexport type B = import('./src/b').Order;\nexport type B_Unwidened = {\n    id: string;\n};\n",
+            &[
+                ("A", "ok"),
+                ("B", "ok"),
+                ("B_Unwidened", "decayed_internal"),
+            ],
+            "{\"zod\":\"4.0.0\",\"x\":\"1.0.0\"}",
+        );
+        main.files.insert(
+            "types/src/b.d.ts".into(),
+            "export type Order = { id: string };\n".into(),
+        );
+        main.files.insert(
+            "types/src/a.d.ts".into(),
+            "export type Old = { a: 1 };\n".into(),
+        );
+        main
+    }
+
+    #[test]
+    fn mains_stub_stands_in_for_the_carried_aliases() {
+        let mut this = stub(
+            "export type A = import('./src/a').New;\n",
+            &[("A", "ok")],
+            "{\"x\":\"1.0.0\"}",
+        );
+        this.files.insert(
+            "types/src/a.d.ts".into(),
+            "export type New = { a: 2 };\n".into(),
+        );
+        let main = main_stub();
+        let merged = merge_main_stub(&this, &main, &|alias| base_alias(alias) == "B").unwrap();
+        let surface = &merged.files["types/surface.d.ts"];
+        // Main's declarations of B and its derived reading, word for word.
+        assert_eq!(
+            surface,
+            "export type A = import('./src/a').New;\nexport type B = import('./src/b').Order;\nexport type B_Unwidened = {\n    id: string;\n};\n"
+        );
+        // A file only main emitted joins; one both emitted is this run's.
+        assert_eq!(
+            merged.files["types/src/b.d.ts"],
+            main.files["types/src/b.d.ts"]
+        );
+        assert_eq!(
+            merged.files["types/src/a.d.ts"],
+            "export type New = { a: 2 };\n"
+        );
+        // Records: this run's, then main's carried ones; fidelity recounted.
+        let manifest: serde_json::Value =
+            serde_json::from_str(&merged.files["carrick-manifest.json"]).unwrap();
+        let aliases: Vec<&str> = manifest["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["alias"].as_str().unwrap())
+            .collect();
+        assert_eq!(aliases, vec!["A", "B", "B_Unwidened"]);
+        assert_eq!(manifest["aliases"][1]["surface_hash"], "h-B");
+        assert_eq!(manifest["fidelity"]["total_aliases"], 3);
+        assert_eq!(manifest["fidelity"]["by_self_check"]["ok"], 2);
+        assert_eq!(manifest["fidelity"]["usable_rate"], 0.667);
+        // This run pins a subset of main's: main's package file, whole.
+        assert_eq!(merged.files["package.json"], main.files["package.json"]);
+    }
+
+    #[test]
+    fn a_dependency_only_this_run_pins_joins_mains() {
+        let this = stub("export type A = {};\n", &[("A", "ok")], "{\"y\":\"2.0.0\"}");
+        let merged =
+            merge_main_stub(&this, &main_stub(), &|alias| base_alias(alias) == "B").unwrap();
+        let package: serde_json::Value =
+            serde_json::from_str(&merged.files["package.json"]).unwrap();
+        assert_eq!(
+            package["dependencies"],
+            serde_json::json!({ "x": "1.0.0", "y": "2.0.0", "zod": "4.0.0" })
+        );
+    }
+
+    #[test]
+    fn the_stub_merge_refuses_what_it_cannot_join() {
+        let carried = |alias: &str| base_alias(alias) == "B";
+        let main = main_stub();
+        // One dependency at two versions.
+        let conflict = stub(
+            "export type A = {};\n",
+            &[("A", "ok")],
+            "{\"zod\":\"3.0.0\"}",
+        );
+        assert!(merge_main_stub(&conflict, &main, &carried).is_err());
+        // A carried alias this run declares too.
+        let twice = stub("export type B = {};\n", &[("A", "ok")], "{}");
+        assert!(merge_main_stub(&twice, &main, &carried).is_err());
+        let recorded = stub("export type A = {};\n", &[("B_Unwidened", "ok")], "{}");
+        assert!(merge_main_stub(&recorded, &main, &carried).is_err());
+        // Another compiler, or other options.
+        let mut compiler = stub("export type A = {};\n", &[("A", "ok")], "{}");
+        compiler.ts_version = "7.1.0".to_string();
+        assert!(merge_main_stub(&compiler, &main, &carried).is_err());
+        let mut options = stub("export type A = {};\n", &[("A", "ok")], "{}");
+        options.files.insert(
+            "tsconfig.snapshot.json".into(),
+            "{\"strict\":false}\n".into(),
+        );
+        assert!(merge_main_stub(&options, &main, &carried).is_err());
+    }
+
+    #[test]
+    fn carried_rows_and_declarations_are_mains() {
+        let mut main = stored();
+        let mut main_a = entry("A", "src/a.ts", 3);
+        main_a.resolved_definition = Some("main A".to_string());
+        let mut main_b = entry("B", "src/b.ts", 5);
+        main_b.resolved_definition = Some("main B".to_string());
+        main.type_manifest = Some(vec![main_a, main_b]);
+        main.capture_stub = Some(main_stub());
+        main.bundled_types =
+            Some("export type A = { old: 1 };\nexport type B = { id: string };\n".to_string());
+        let mut this = stored();
+        this.type_manifest = Some(manifest());
+        this.capture_stub = Some(stub("export type A = {};\n", &[("A", "ok")], "{}"));
+        this.bundled_types = Some("export type A = { new: 2 };".to_string());
+        only(&["B"], &["B"])
+            .take_main(&mut this, &main, "/repo")
+            .unwrap();
+        let rows = this.type_manifest.as_ref().unwrap();
+        assert_eq!(rows[0].resolved_definition, None, "A is this run's");
+        assert_eq!(rows[1].resolved_definition.as_deref(), Some("main B"));
+        assert_eq!(
+            this.bundled_types.as_deref(),
+            Some("export type A = { new: 2 };\nexport type B = { id: string };\n")
+        );
+        assert!(this.capture_stub.unwrap().files["types/surface.d.ts"].contains("export type B ="));
     }
 
     #[test]

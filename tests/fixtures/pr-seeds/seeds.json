@@ -1458,6 +1458,23 @@
         "stage": "finding",
         "issues": ["carrick#5406"]
       }
+    },
+    {
+      "name": "http-caller-type-moved-through-its-client",
+      "protocol": "http",
+      "change": "shape_break",
+      "repo": "fleet-desk",
+      "edits": [
+        {"op": "replace", "file": "web/src/vehicles-client.ts", "pairs": [["  depot: string;\n};", "  depot: string;\n  depotCode: string;\n};"]]}
+      ],
+      "expect": {
+        "title": "risks_introduced",
+        "conclusion": "failure",
+        "rows": [
+          {"kind": "risk_introduced", "label": "GET /api/v1/vehicles/:vehicleId", "site": "web/src/mileage.ts:4"},
+          {"kind": "risk_introduced", "label": "GET /api/v1/vehicles/:vehicleId", "site": "web/src/vehicles-client.ts:14", "optional": true}
+        ]
+      }
     }
   ]
 }

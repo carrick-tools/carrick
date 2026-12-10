@@ -12098,7 +12098,7 @@ impl FileOrchestrator {
     ///   Stage B1). Unlike `extra_explicit`, these go through the infer path so
     ///   the resolver return is expanded, not bundled as the generic SDL anchor.
     #[allow(clippy::too_many_arguments)]
-    pub fn resolve_types_with_sidecar(
+    pub(crate) fn resolve_types_with_sidecar(
         &self,
         sidecar: &TypeSidecar,
         file_results: &HashMap<String, FileAnalysisResult>,
@@ -12111,8 +12111,9 @@ impl FileOrchestrator {
         extra_infer: &[InferRequestItem],
         payload_infer: &[InferRequestItem],
         server_claims: Option<&crate::services::type_sidecar::ServerClaims>,
+        reached_only: Option<&crate::engine::type_reach::ReachedOnly>,
     ) -> Result<TypeResolutionResult, Box<dyn std::error::Error>> {
-        let (mut explicit, mut infer, inline_aliases, body_asks, body_asks_skipped) = self
+        let (mut explicit, mut infer, mut inline_aliases, mut body_asks, body_asks_skipped) = self
             .collect_type_requests_and_body_asks(
                 file_results,
                 repo_path,
@@ -12120,6 +12121,12 @@ impl FileOrchestrator {
                 config,
                 modules,
             );
+        // A pull request run that types only what its change reaches sends
+        // no request for an alias main's types stand in for (carrick#3105).
+        if let Some(only) = reached_only {
+            body_asks.retain(|ask| only.sends(ask.alias.as_deref()));
+            inline_aliases.retain(|(alias, _)| only.sends(Some(alias)));
+        }
         // A caller row's own call is asked first, and joins the requests
         // only where the answer names the body member it read (carrick#4196).
         let body_asks_started = std::time::Instant::now();
@@ -12176,6 +12183,10 @@ impl FileOrchestrator {
         // reader's locator (empty with no rows).
         crate::site_payloads::take_over(&mut infer, payload_infer);
         crate::site_payloads::drop_answered_symbols(&mut explicit, payload_infer);
+        if let Some(only) = reached_only {
+            explicit.retain(|request| only.sends(request.alias.as_deref()));
+            infer.retain(|request| only.sends(request.alias.as_deref()));
+        }
         // A request the fact layer placed names its row's path as the
         // reader's does (carrick#1029).
         let shared = Self::mark_shared_route_lines(&mut infer, mount_graph, repo_path);

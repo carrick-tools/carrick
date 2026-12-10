@@ -6125,6 +6125,98 @@ async fn seed_http_break_main_moved_elsewhere() {
     );
 }
 
+/// A PR that types only what its change reaches, in a partly reached
+/// service (carrick#3105). The edit adds a field to the client's `Vehicle`;
+/// `mileage.ts`, unchanged, reads the client's return and so expects the
+/// field too: its alias is reached through the import and retyped, and the
+/// break posts at that call. `live.ts` and `trips.ts` are unreached: their
+/// requests are not sent, main's types stand in for them, and the PR result
+/// equals the one with the decision off (every alias typed).
+#[tokio::test]
+async fn seed_http_caller_type_moved_through_its_client() {
+    let _serial = SERIAL.lock().await;
+    let name = "http-caller-type-moved-through-its-client";
+    let dump = tempfile::tempdir().unwrap();
+    let _dump = EnvVar::set("CARRICK_TYPE_REACH_DUMP", &dump.path().to_string_lossy());
+    let payload = seed_payload_moved(
+        "fleet-desk",
+        &main_unmoved,
+        |dir| apply_seed(dir, name),
+        true,
+    )
+    .await;
+    seed_stages::assert_declared_stage(name, &seed_entry(name), &payload);
+    let finding = seed_finding(
+        &payload,
+        "type_mismatch",
+        "GET",
+        "/api/v1/vehicles/:vehicleId",
+        Some("web/src/mileage.ts:4"),
+    );
+    assert_eq!(finding["on_main"], false, "{finding:#}");
+
+    let file = dump.path().join("web.json");
+    let web: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("no dump at {}: {e}", file.display())),
+    )
+    .unwrap();
+    let decided = &web["decided"];
+    assert_eq!(decided["decision"], "partial", "{web:#}");
+    let set = |field: &str| -> BTreeSet<String> {
+        decided[field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|alias| alias.as_str().unwrap().to_string())
+            .collect()
+    };
+    let (reached, unreached) = (set("reached"), set("unreached"));
+    // The caller in the unchanged file is reached, through its import.
+    let at_mileage: Vec<&serde_json::Value> = decided["aliases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|alias| {
+            alias["key_files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|file| file == "src/mileage.ts" || file == "web/src/mileage.ts")
+        })
+        .collect();
+    assert!(!at_mileage.is_empty(), "{web:#}");
+    assert!(
+        at_mileage.iter().all(|alias| alias["reached"] == true),
+        "{web:#}"
+    );
+    assert!(!unreached.is_empty(), "{web:#}");
+    // Only reached aliases were asked; main's types stand in for the rest.
+    let typed = &web["typed_reached_only"];
+    assert_eq!(typed["carried"], unreached.len(), "{web:#}");
+    let sent: BTreeSet<String> = typed["sent"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the stage typed the whole service: {web:#}"))
+        .iter()
+        .map(|alias| alias.as_str().unwrap().to_string())
+        .collect();
+    assert!(!sent.is_empty(), "{web:#}");
+    for alias in &sent {
+        let base = alias
+            .strip_suffix("_Unwidened")
+            .or_else(|| alias.strip_suffix("_ModeOther"))
+            .or_else(|| {
+                alias
+                    .rsplit_once("_Mode")
+                    .filter(|(_, hash)| hash.len() == 16)
+                    .map(|(base, _)| base)
+            })
+            .unwrap_or(alias);
+        assert!(!unreached.contains(base), "{alias} was sent: {web:#}");
+    }
+    assert!(reached.iter().any(|alias| sent.contains(alias)), "{web:#}");
+}
+
 /// The same for a sender `web` renamed: `api`'s listener lost the sender
 /// main paired it with, and main's move in `ops` leaves both comparable.
 #[tokio::test]

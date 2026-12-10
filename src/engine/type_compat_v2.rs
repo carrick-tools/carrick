@@ -8206,6 +8206,7 @@ mod tests {
             super::super::type_reach::ReachDecision::Partial {
                 reached: Default::default(),
                 unreached: [pairs[0].consumer_alias.clone()].into(),
+                unread_asks: Default::default(),
             },
         )]);
         // `web` changed (it kept main's types), `api` is carried.
@@ -12529,6 +12530,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             super::super::type_reach::ReachDecision::Partial {
                 reached: ["C9"].map(String::from).into(),
                 unreached: ["C8", "C10", "N1"].map(String::from).into(),
+                unread_asks: Default::default(),
             },
         )]);
         let settle = settle_from(&blobs, &["api", "legacy"], reach);
@@ -15137,6 +15139,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                     .map(|alias| alias.to_string())
                     .collect(),
                 unreached: unreached.iter().map(|alias| alias.to_string()).collect(),
+                unread_asks: Default::default(),
             },
         )])
     }
@@ -15291,6 +15294,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             super::super::type_reach::ReachDecision::Partial {
                 reached: Default::default(),
                 unreached: ["C8 as this run spelled it".to_string()].into(),
+                unread_asks: Default::default(),
             },
         )]);
         assert!(settles(&blobs, &["api"], kept), "web kept main's types");
@@ -15646,6 +15650,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 super::super::type_reach::ReachDecision::Partial {
                     reached: ["P".to_string()].into(),
                     unreached: Default::default(),
+                    unread_asks: Default::default(),
                 },
             );
             reach
