@@ -6,8 +6,8 @@
  * `carrick-tsrs.node` sits beside its own binary. This module loads it only
  * when that variable names a readable file; otherwise it answers with a named
  * signal, never an exception, so a missing or broken addon is a fall-back to
- * the TypeScript path and nothing else (READY-tsrs-infer D5). Nothing here
- * calls the checker: that is the bridge's later surface.
+ * the TypeScript path and nothing else (READY-tsrs-infer D5). The checker
+ * surface it exports is driven by `tsrs-bridge.ts`.
  */
 
 import * as fs from 'node:fs';
@@ -19,12 +19,21 @@ export const TSRS_ADDON_ENV = 'CARRICK_TSRS_ADDON';
 export type TsrsAddonSignal = 'addon_missing' | 'addon_load_failed';
 
 export type TsrsAddonStatus =
-  | { available: true; version: string }
+  | { available: true; version: string; addon: TsrsAddon }
   | { available: false; signal: TsrsAddonSignal };
 
-/** What a loaded addon exports. `version()` is the identity every build has. */
+/**
+ * What a loaded addon exports. `version()` is the identity every build has;
+ * the rest is the bridge (crates/tsrs-bridge `engine.rs`): each returns JSON,
+ * `{"ok": ...}` or `{"signal": "<why>"}`.
+ */
 export interface TsrsAddon {
   version(): string;
+  flagTable?(): string;
+  open?(shadowDir: string): string;
+  rebuild?(overlay: string): string;
+  call?(method: string, args: string): string;
+  close?(): void;
 }
 
 /** How the loader reaches the file system and `process.dlopen`; tests replace it. */
@@ -63,7 +72,7 @@ export function loadTsrsAddon(
     if (typeof version !== 'string' || version === '') {
       return { available: false, signal: 'addon_load_failed' };
     }
-    return { available: true, version };
+    return { available: true, version, addon: exports as TsrsAddon };
   } catch {
     return { available: false, signal: 'addon_load_failed' };
   }

@@ -51,3 +51,23 @@ export function mapSpanToShadow(
   }
   return { start: start + delta, end: end + delta };
 }
+
+/**
+ * The tree's span for the shadow's span `[start, end)` of a file with `edits`
+ * (the reverse of `mapSpanToShadow`), or `span_unmapped` when the span
+ * overlaps an edit's new text.
+ */
+export function mapSpanFromShadow(
+  edits: readonly ShadowEdit[],
+  start: number,
+  end: number
+): { start: number; end: number } | 'span_unmapped' {
+  let delta = 0;
+  for (const edit of edits) {
+    const shadowStart = edit.orig_start + delta;
+    const shadowEnd = shadowStart + edit.new_text.length;
+    if (shadowEnd <= start) delta += edit.new_text.length - (edit.orig_end - edit.orig_start);
+    else if (shadowStart < end) return 'span_unmapped';
+  }
+  return { start: start - delta, end: end - delta };
+}

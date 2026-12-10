@@ -157,14 +157,16 @@ function isLibraryFile(program: ts.Program, fileName: string): boolean {
  * must be outside the scan root). Reads the program; changes nothing in the
  * checkout.
  */
-export function writeShadow(
-  loader: ProjectLoader,
-  outDir: string,
-  graphql?: { types: GraphqlTypes; roots: GraphqlRoot[] }
-): ShadowResult {
-  const scanRoot = loader.getScanRoot();
-  const program = loader.getProject().getProgram().compilerObject;
-  const internal = program as unknown as InternalProgram;
+/**
+ * Where a shadow written to `outDir` puts each program file: a service's own
+ * file (under the scan root, not in `node_modules` or `.carrick`) at
+ * `w/<repo-relative path>`, every other file at `v/<absolute path>`. The tsrs
+ * bridge reads positions through the same layout.
+ */
+export function shadowLayout(
+  scanRoot: string,
+  outDir: string
+): { isOwn(file: string): boolean; ownRelative(file: string): string; shadowPath(file: string): string } {
   const roots = [scanRoot, safeRealpath(scanRoot)].filter((r, i, all) => all.indexOf(r) === i);
   const underRoot = (file: string): string | undefined => roots.find((r) => file.startsWith(r + path.sep));
   const isOwn = (file: string): boolean => {
@@ -174,11 +176,22 @@ export function writeShadow(
     return !segments.includes('node_modules') && segments[0] !== '.carrick';
   };
   const ownRelative = (file: string): string => path.relative(underRoot(file) ?? scanRoot, file);
+  const shadowPath = (file: string): string =>
+    isOwn(file) ? path.join(outDir, 'w', ownRelative(file)) : path.join(outDir, 'v', file);
+  return { isOwn, ownRelative, shadowPath };
+}
+
+export function writeShadow(
+  loader: ProjectLoader,
+  outDir: string,
+  graphql?: { types: GraphqlTypes; roots: GraphqlRoot[] }
+): ShadowResult {
+  const scanRoot = loader.getScanRoot();
+  const program = loader.getProject().getProgram().compilerObject;
+  const internal = program as unknown as InternalProgram;
+  const { isOwn, ownRelative, shadowPath } = shadowLayout(scanRoot, outDir);
   const guard = WriteGuard.of({ dirs: [outDir], protect: [scanRoot, loader.getRepoRoot()] });
   const own = path.join(outDir, 'w');
-  const vendoredRoot = path.join(outDir, 'v');
-  const shadowPath = (file: string): string =>
-    isOwn(file) ? path.join(own, ownRelative(file)) : path.join(vendoredRoot, file);
   const inProgram = new Set(program.getSourceFiles().map((sf) => sf.fileName));
 
   const paths: Record<string, string[]> = {};

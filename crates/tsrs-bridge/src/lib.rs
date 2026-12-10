@@ -1,11 +1,13 @@
 //! The bridge from the compiler engine to the tsrs crates.
 //!
-//! T1 only pins and builds the crates and proves they open a project and print
-//! a type. The checker surface the engine calls is a later ticket.
+//! `engine` is the checker surface the sidecar's facade calls (one program
+//! over the shadow, generation-tagged handles); the addon exports it to Node.
 
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
+
+pub mod engine;
 
 use std::sync::Arc;
 
@@ -113,12 +115,86 @@ pub fn addon_version() -> String {
 
 #[cfg(feature = "addon")]
 mod addon {
-    use napi_derive::napi;
+    use std::cell::RefCell;
 
-    /// The addon's identity (see [`super::addon_version`]). T3 adds the checker
-    /// surface beside it.
+    use napi_derive::napi;
+    use serde_json::{Value, json};
+
+    use crate::engine::{Engine, Signal, guarded};
+
+    thread_local! {
+        // The sidecar calls from its one JS thread: one engine per process. Never dropped at thread exit:
+        // tsrs's own thread-locals (its arenas) may already be gone then, and freeing a program without them
+        // aborts the process. `close` drops it while they are alive; a process that exits without it lets
+        // the operating system take the memory back.
+        static ENGINE: std::mem::ManuallyDrop<RefCell<Option<Engine>>> =
+            const { std::mem::ManuallyDrop::new(RefCell::new(None)) };
+    }
+
+    fn answer(r: Result<Value, Signal>) -> String {
+        match r {
+            Ok(v) => json!({ "ok": v }).to_string(),
+            Err(Signal(s)) => json!({ "signal": s }).to_string(),
+        }
+    }
+
+    /// The addon's identity (see [`super::addon_version`]).
     #[napi]
     pub fn version() -> String {
         super::addon_version()
+    }
+
+    /// Single-bit flag names and values of the flag enums the facade translates.
+    #[napi]
+    pub fn flag_table() -> String {
+        crate::engine::flag_table().to_string()
+    }
+
+    /// Opens the shadow at `shadow_dir` (replacing any open engine): `{"ok": generation}` or `{"signal"}`.
+    #[napi]
+    pub fn open(shadow_dir: String) -> String {
+        ENGINE.with(|e| {
+            *e.borrow_mut() = None;
+            answer(guarded(|| {
+                let eng = Engine::open(&shadow_dir)?;
+                let g = eng.generation();
+                *e.borrow_mut() = Some(eng);
+                Ok(json!(g))
+            }))
+        })
+    }
+
+    /// A new generation with `overlay` (JSON: shadow path -> text) in place of those files.
+    #[napi]
+    pub fn rebuild(overlay: String) -> String {
+        ENGINE.with(|e| {
+            let mut e = e.borrow_mut();
+            answer(guarded(|| {
+                let eng = e.as_mut().ok_or_else(|| Signal("bridge_not_open".into()))?;
+                let ov =
+                    serde_json::from_str(&overlay).map_err(|_| Signal("arg:overlay".into()))?;
+                eng.build(ov).map(|g| json!(g))
+            }))
+        })
+    }
+
+    /// One checker call: `method` with `args` (JSON list).
+    #[napi]
+    pub fn call(method: String, args: String) -> String {
+        ENGINE.with(|e| {
+            let mut e = e.borrow_mut();
+            answer(guarded(|| {
+                let eng = e.as_mut().ok_or_else(|| Signal("bridge_not_open".into()))?;
+                let a: Value =
+                    serde_json::from_str(&args).map_err(|_| Signal("arg:json".into()))?;
+                eng.call_json(&method, &a)
+            }))
+        })
+    }
+
+    /// Drops the engine and frees its program.
+    #[napi]
+    pub fn close() {
+        ENGINE.with(|e| *e.borrow_mut() = None);
     }
 }

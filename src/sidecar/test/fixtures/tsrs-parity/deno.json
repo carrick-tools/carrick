@@ -1,0 +1,1 @@
+{ "compilerOptions": { "strict": true, "jsx": "react-jsx", "jsxImportSource": "npm:preact@10.25.4" }, "imports": { "preact": "npm:preact@10.25.4" }, "nodeModulesDir": "none" }
