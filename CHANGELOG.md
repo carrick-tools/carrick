@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.3.201](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.200...carrick-v0.3.201) (2026-12-10)
+
+
+### Features
+
+* **pr-check:** a PR run takes main's saved implementations answers for calls its change cannot move ([#5417](https://github.com/carrick-tools/carrick/issues/5417)) ([f6b3948](https://github.com/carrick-tools/carrick/commit/f6b3948cb1f48b1b45e2b8d5db83f218ff991cba))
+* **pr-check:** a PR run takes main's saved library verdicts and asks no definitions for carried aliases ([#5426](https://github.com/carrick-tools/carrick/issues/5426)) ([e808fc5](https://github.com/carrick-tools/carrick/commit/e808fc521498fa5a22f9c8e7afc891ea64f9ed94))
+* **scan:** fill a carried service from its stored walk rows (K-S2, stacked on [#5382](https://github.com/carrick-tools/carrick/issues/5382)) ([#5427](https://github.com/carrick-tools/carrick/issues/5427)) ([1b045a0](https://github.com/carrick-tools/carrick/commit/1b045a03b83994bc7607677e12bf420e7c573554))
+* **sidecar:** compiler engine takes a diff's changed files on a built program ([#5420](https://github.com/carrick-tools/carrick/issues/5420)) ([842771d](https://github.com/carrick-tools/carrick/commit/842771dac58f28981398adbce2d7a6aeaa21f4f5))
+
+
+### Bug Fixes
+
+* **compiler engine:** a warmed capture's process answers the definitions that read its stub ([#5422](https://github.com/carrick-tools/carrick/issues/5422)) ([#5432](https://github.com/carrick-tools/carrick/issues/5432)) ([7d00e8b](https://github.com/carrick-tools/carrick/commit/7d00e8b839f4c2ea059fa6234e1f5d0871aa3642))
+* **scope:** a changed schema file re-analyses only the services that read it ([#5424](https://github.com/carrick-tools/carrick/issues/5424)) ([af621dd](https://github.com/carrick-tools/carrick/commit/af621dd7a6a5c00d5588bed2d059adc0f9afac57))
+* **sidecar:** keep ambient-module imports and drop types names in the shadow ([#5431](https://github.com/carrick-tools/carrick/issues/5431)) ([#5435](https://github.com/carrick-tools/carrick/issues/5435)) ([459a2f8](https://github.com/carrick-tools/carrick/commit/459a2f8e691ea13d6675f73225dae15741340a3a))
+
+
+### Performance
+
+* **compiler engine:** read the capture's files while types resolve ([#5423](https://github.com/carrick-tools/carrick/issues/5423)) ([2cfe4fe](https://github.com/carrick-tools/carrick/commit/2cfe4fe70a12667d9c9be6cebee00e507bb05e07))
+* **scan:** split and cut the file reader's answers wait ([#5419](https://github.com/carrick-tools/carrick/issues/5419)) ([d26c196](https://github.com/carrick-tools/carrick/commit/d26c1963b1092c33b2fee10840eb94aa7151a589))
+
 ## [0.3.200](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.199...carrick-v0.3.200) (2026-12-10)
 
 
