@@ -205,6 +205,12 @@ pub struct ServiceInputs {
     /// other changed schema file counts as a repo input, so an empty set is
     /// the fail-closed default.
     pub schemas_catalogue_quiet: BTreeSet<String>,
+    /// Whether a file in its closure imports a schema file by a specifier
+    /// that is not relative. Such an import is not always placed on the
+    /// changed path (a bare specifier no resolver places is matched without
+    /// its extension), so a service that has one reads every changed schema
+    /// file. A relative import is a closure file, or an unresolved path.
+    pub imports_schema_files: bool,
 }
 
 /// An import the resolver could not follow, and the files it could name.
@@ -1655,9 +1661,11 @@ impl<'r> Walks<'r> {
                 *last_files = Some(inputs.files.clone());
             }
             let mut inputs = inputs;
-            // A service that declares a schema, or serves a printed one,
-            // reads every changed schema file (fail closed).
+            // A service that declares a schema, serves a printed one, or
+            // imports a schema file reads every changed schema file (fail
+            // closed).
             if service.served_graphql_schemas().is_empty()
+                && !inputs.imports_schema_files
                 && let (Ok(paths), Some(commit), Some(top)) = (changed, commit, top.as_deref())
             {
                 let stored = match against {
@@ -2419,9 +2427,14 @@ pub fn service_inputs(
     let mut files: BTreeSet<String> = BTreeSet::new();
     let mut lookup_dirs: BTreeSet<String> = BTreeSet::new();
     let mut dirs: BTreeSet<String> = BTreeSet::new();
+    let mut imports_schema_files = false;
     while let Some(importer) = queue.pop() {
         for specifier in reads.loaded_specifiers(&importer) {
             let relative_specifier = specifier.starts_with("./") || specifier.starts_with("../");
+            // A relative import is placed on its path below (a closure
+            // file, or an unresolved path); any other is not always.
+            imports_schema_files |= !relative_specifier
+                && is_schema_file(specifier.split(['?', '#']).next().unwrap_or(""));
             if relative_specifier && let Some(parent) = importer.parent() {
                 // Where the lookup happens: a file appearing beside the one
                 // it found can take its place.
@@ -2571,6 +2584,7 @@ pub fn service_inputs(
         lookup_dirs,
         unresolved,
         unfollowed_extends,
+        imports_schema_files,
         // Named by the plan, which knows the change ([`Walks::scope`]).
         schemas_catalogue_quiet: BTreeSet::new(),
     }
@@ -5957,6 +5971,16 @@ mod tests {
         let scopes = scopes_of(repo.path(), &services, &blobs, &names);
         assert_eq!(carried(&scopes), [true, false, true], "{scopes:?}");
         assert_eq!(reason(&scopes[1]), Some(Reason::RepoInputChanged));
+        // A pull request's base reads the same rule with no stored index.
+        let path = repo.path().to_string_lossy().to_string();
+        let changes = ChangedSince::new(&path, &services, &[]);
+        assert_eq!(
+            untouched_since(&path, &services, &changes, &a)
+                .iter()
+                .map(Option::is_none)
+                .collect::<Vec<_>>(),
+            [true, false, true]
+        );
 
         commit_edit(
             repo.path(),
@@ -5976,6 +6000,44 @@ mod tests {
             reasons(&scopes),
             [Some(Reason::RepoInputChanged); 3],
             "{scopes:?}"
+        );
+    }
+
+    /// A service that imports a schema file reads it through its closure
+    /// (a relative import), or, when the import cannot be placed on a path
+    /// (a bare specifier), reads every changed schema file.
+    #[test]
+    fn a_service_that_imports_a_schema_file_reads_it() {
+        let (repo, _, services) = workspace();
+        std::fs::write(repo.path().join("apps/api/src/orders.gql"), DOCUMENT).unwrap();
+        std::fs::create_dir_all(repo.path().join("docs")).unwrap();
+        std::fs::write(repo.path().join("docs/other.gql"), DOCUMENT).unwrap();
+        std::fs::write(
+            repo.path().join("apps/web/src/orders.ts"),
+            "import orders from \"../../api/src/orders.gql\";\nexport const o = orders;\n",
+        )
+        .unwrap();
+        let a = commit_edit(
+            repo.path(),
+            "apps/worker/src/orders.ts",
+            "import orders from \"graphql/orders.gql\";\nexport const o = orders;\n",
+        );
+        let blobs = stored_at(&services, &a);
+        let names = names_of(&services);
+        let edited = "query Orders { orders { id total } }\n";
+
+        commit_edit(repo.path(), "apps/api/src/orders.gql", edited);
+        let scopes = scopes_of(repo.path(), &services, &blobs, &names);
+        assert_eq!(carried(&scopes), [false, false, false], "{scopes:?}");
+
+        let b = commit_edit(repo.path(), "apps/api/src/orders.gql", DOCUMENT);
+        let blobs = stored_at(&services, &b);
+        commit_edit(repo.path(), "docs/other.gql", edited);
+        let scopes = scopes_of(repo.path(), &services, &blobs, &names);
+        assert_eq!(
+            carried(&scopes),
+            [true, true, false],
+            "only the bare import reads a document it cannot place: {scopes:?}"
         );
     }
 
