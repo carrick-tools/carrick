@@ -242,6 +242,9 @@ pub(crate) mod own_decorators;
 // The implementations of an interface member a call goes through, asked of
 // the analysis sidecar and read by discovery (carrick#2432 slice B).
 pub(crate) mod implementations;
+/// The implementations answers a writing scan saves, and when a pull
+/// request run may take one instead of asking.
+pub(crate) mod saved_implementations;
 
 // The routes a hand-written dispatch states (carrick#2474 R4a): record-only,
 // logged by a scan with the receiver trace on and dropped.

@@ -496,6 +496,16 @@ fn walk_stamp() -> String {
     format!("{} {build}", env!("CARGO_PKG_VERSION"))
 }
 
+/// The walk's stamp of a build that is stamped and clean, or `None`: what
+/// the saved implementations answers are made by and read against
+/// ([`crate::request_summary::saved_implementations`]). A dirty or unstamped
+/// build neither saves nor reads them.
+pub(crate) fn clean_walk_stamp() -> Option<String> {
+    crate::cloud_storage::ScannerBuild::current()
+        .filter(|build| !build.dirty)
+        .map(|_| walk_stamp())
+}
+
 /// The record beside a rows file of what its walk was a walk of.
 pub fn walked_at_path(rows: &Path) -> PathBuf {
     let mut name = rows.as_os_str().to_owned();

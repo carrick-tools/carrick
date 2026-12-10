@@ -1085,6 +1085,15 @@ pub struct CloudRepoData {
         deserialize_with = "pair_outcomes::lenient_pair_outcomes"
     )]
     pub pair_outcomes: Option<StoredPairOutcomes>,
+    /// The implementations answers of the service's calls through an
+    /// interface member, saved by a writing scan with the build and commit
+    /// that asked them: a pull request run takes the ones its change cannot
+    /// move instead of asking again
+    /// ([`crate::request_summary::saved_implementations`]). `None` on a
+    /// blob written before the field, or with nothing to save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub implementation_answers:
+        Option<crate::request_summary::saved_implementations::SavedImplementations>,
 }
 
 /// The measured memory peaks of one service's analysis (carrick#3083), in MB.
@@ -1308,6 +1317,7 @@ impl CloudRepoData {
             unfollowed_member_calls_total: 0,
             type_reach: None,
             pair_outcomes: None,
+            implementation_answers: None,
         }
     }
 }
@@ -2181,6 +2191,35 @@ pub fn get_current_commit_hash(repo_path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// A blob written before the saved implementations answers reads, one
+    /// with none writes no key, and one with a record reads back as written.
+    #[test]
+    fn a_blob_without_implementation_answers_reads_and_none_writes_no_key() {
+        let json = serde_json::json!({
+            "repo_name": "orders",
+            "endpoints": [], "calls": [], "mounts": [], "apps": {},
+            "imported_handlers": [], "function_definitions": {},
+            "last_updated": "2026-10-31T00:00:00Z",
+            "commit_hash": "4f2a1c9"
+        });
+        let mut blob: CloudRepoData = serde_json::from_value(json).unwrap();
+        assert_eq!(blob.implementation_answers, None);
+        let written = serde_json::to_value(&blob).unwrap();
+        assert!(written.get("implementation_answers").is_none());
+        let record = serde_json::json!({
+            "made_by": "0.3.200 abc",
+            "made_at": "a".repeat(40),
+            "answers": [{
+                "declaration": {"symbol": "notify", "decl_file": "src/ports.ts", "decl_line": 3},
+                "implementations": [{"symbol": "notify", "decl_file": "src/http.ts", "decl_line": 7}]
+            }],
+            "calls": {"src/caller.ts": [[40, 52, 0]]}
+        });
+        blob.implementation_answers = Some(serde_json::from_value(record.clone()).unwrap());
+        let written = serde_json::to_value(&blob).unwrap();
+        assert_eq!(written["implementation_answers"], record);
+    }
     use super::*;
     use crate::services::type_sidecar::InferKind;
 
@@ -2895,6 +2934,7 @@ mod tests {
 
     fn empty_repo(repo_name: &str, service_name: Option<&str>) -> CloudRepoData {
         CloudRepoData {
+            implementation_answers: None,
             repo_name: repo_name.to_string(),
             service_name: service_name.map(String::from),
             endpoints: vec![],

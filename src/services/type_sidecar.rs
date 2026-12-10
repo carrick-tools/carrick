@@ -693,26 +693,36 @@ pub struct ImplementationsQuery {
 }
 
 /// A declaration as a position row names one: what `row_calls::join` reads.
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+/// Written into the index blob as part of a saved implementations answer
+/// ([`crate::request_summary::saved_implementations`]).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct NamedDeclaration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decl_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decl_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decl_package: Option<String>,
 }
 
-/// The answer to one [`ImplementationsQuery`].
-#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+/// The answer to one [`ImplementationsQuery`]. Saved in the index blob as
+/// the sidecar gave it ([`crate::request_summary::saved_implementations`]).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ImplementationsAnswer {
     /// The declaration the call goes through, as its row names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declaration: Option<NamedDeclaration>,
     /// By file, then position; empty when `too_many`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub implementations: Vec<NamedDeclaration>,
     /// More than the sidecar's cap (16) were found, and none is listed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub too_many: bool,
     /// Why nothing was searched: `not_in_program`, `no_call`, `no_symbol`,
     /// `no_declaration`, `has_body` or `checker_threw`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 

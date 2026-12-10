@@ -716,6 +716,7 @@ mod tests {
 
     fn blob(repo_name: &str) -> CloudRepoData {
         CloudRepoData {
+            implementation_answers: None,
             repo_name: repo_name.to_string(),
             service_name: None,
             endpoints: vec![],

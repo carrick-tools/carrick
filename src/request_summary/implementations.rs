@@ -47,6 +47,14 @@ pub struct Implementations {
     /// saved `unanswered` beside it ([`crate::unread_sites::with_unanswered_implementations`]).
     /// Empty when the sidecar answered, including answers that found nothing.
     pub unanswered: Vec<(PathBuf, u32, u32)>,
+    /// How many calls took an answer the index saved instead of being asked
+    /// ([`super::saved_implementations::Reuse`]).
+    pub reused: usize,
+    /// Every question with its answer, in question order, when the whole
+    /// service was asked and answered in full: what a writing run saves
+    /// ([`super::saved_implementations::SavedImplementations::of`]). Empty
+    /// when a saved answer was taken or the ask failed.
+    pub answered_queries: Vec<(ImplementationsQuery, ImplementationsAnswer)>,
 }
 
 impl Implementations {
@@ -74,7 +82,7 @@ impl Implementations {
         Implementations {
             by_call,
             asked: count,
-            unanswered: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -93,34 +101,90 @@ impl Implementations {
 /// interface member, once. `ask` gets the questions in order and answers one
 /// per question; an `Err` or a short answer leaves the calls as stops. No
 /// rows, or no such call, asks nothing.
+#[cfg(test)]
 pub fn implementations_of<E: std::fmt::Display>(
     inputs: &RequestSummaryInputs,
+    ask: impl FnOnce(&[ImplementationsQuery]) -> Result<Vec<ImplementationsAnswer>, E>,
+) -> Implementations {
+    implementations_reusing(inputs, |_| None, ask)
+}
+
+/// [`implementations_of`], taking for each question the answer `saved`
+/// holds for it ([`super::saved_implementations::Reuse::answer`]) and asking
+/// only the rest. Asking none starts no ask. A failed ask leaves the asked
+/// calls as stops and keeps the saved answers.
+pub fn implementations_reusing<E: std::fmt::Display>(
+    inputs: &RequestSummaryInputs,
+    saved: impl Fn(&ImplementationsQuery) -> Option<ImplementationsAnswer>,
     ask: impl FnOnce(&[ImplementationsQuery]) -> Result<Vec<ImplementationsAnswer>, E>,
 ) -> Implementations {
     let (calls, queries): (Vec<_>, Vec<_>) = inputs.implementation_queries().into_iter().unzip();
     if queries.is_empty() {
         return Implementations::default();
     }
-    match ask(&queries) {
-        Ok(answers) if answers.len() == queries.len() => Implementations::of(calls, answers),
-        Ok(answers) => {
-            tracing::warn!(
-                asked = queries.len(),
-                answered = answers.len(),
-                "implementations: the answer does not match the question; none read"
-            );
-            Implementations {
-                asked: queries.len(),
-                unanswered: inputs.unread_spans_of(&calls),
-                ..Default::default()
+    let kept: Vec<Option<ImplementationsAnswer>> = queries.iter().map(&saved).collect();
+    let reused = kept.iter().filter(|answer| answer.is_some()).count();
+    let to_ask: Vec<ImplementationsQuery> = queries
+        .iter()
+        .zip(&kept)
+        .filter(|(_, kept)| kept.is_none())
+        .map(|(query, _)| query.clone())
+        .collect();
+    let fresh = if to_ask.is_empty() {
+        Some(Vec::new())
+    } else {
+        match ask(&to_ask) {
+            Ok(answers) if answers.len() == to_ask.len() => Some(answers),
+            Ok(answers) => {
+                tracing::warn!(
+                    asked = to_ask.len(),
+                    answered = answers.len(),
+                    "implementations: the answer does not match the question; none read"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, "implementations: the ask failed; calls through an interface member stay stops");
+                None
             }
         }
-        Err(error) => {
-            tracing::warn!(%error, "implementations: the ask failed; calls through an interface member stay stops");
+    };
+    match fresh {
+        Some(fresh) => {
+            let mut fresh = fresh.into_iter();
+            let answers: Vec<ImplementationsAnswer> = kept
+                .into_iter()
+                .filter_map(|kept| kept.or_else(|| fresh.next()))
+                .collect();
+            let answered_queries = if reused == 0 {
+                queries.into_iter().zip(answers.iter().cloned()).collect()
+            } else {
+                Vec::new()
+            };
             Implementations {
-                asked: queries.len(),
-                unanswered: inputs.unread_spans_of(&calls),
-                ..Default::default()
+                asked: to_ask.len(),
+                reused,
+                answered_queries,
+                ..Implementations::of(calls, answers)
+            }
+        }
+        None => {
+            let (mut saved_calls, mut saved_answers, mut asked_calls) =
+                (Vec::new(), Vec::new(), Vec::new());
+            for (call, kept) in calls.into_iter().zip(kept) {
+                match kept {
+                    Some(answer) => {
+                        saved_calls.push(call);
+                        saved_answers.push(answer);
+                    }
+                    None => asked_calls.push(call),
+                }
+            }
+            Implementations {
+                asked: to_ask.len(),
+                reused,
+                unanswered: inputs.unread_spans_of(&asked_calls),
+                ..Implementations::of(saved_calls, saved_answers)
             }
         }
     }

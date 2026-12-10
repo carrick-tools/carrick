@@ -4661,6 +4661,103 @@ mod tests {
         }
     }
 
+    /// A pull request run that writes nothing takes the implementations
+    /// answer main's index saved for a call its change cannot move: with the
+    /// ask refused, that call still reaches its site, through the saved
+    /// answer alone. A call in R, and a call whose member name a file of R
+    /// holds as a word (`send`, in `this.socket.send`), is asked instead; with
+    /// the ask answered, the walk equals a whole ask's.
+    #[test]
+    fn a_call_outside_the_reach_reaches_its_site_through_a_saved_answer() {
+        use super::super::implementations::implementations_reusing;
+        use super::super::saved_implementations::{Reuse, SavedImplementations};
+        let on = walked("implementations", "services/web", "web", &[], true)
+            .expect("the implementations fixture walks: a skipped test proves nothing");
+        let script = super::super::fixture_walk::sidecar().expect("built above");
+        let whole = super::super::fixture_walk::implementations_of(&script, &on, "services/web");
+        let root = on.repo.to_string_lossy().into_owned();
+        let (build, commit) = ("0.3.200 0123456789abcdef", "a".repeat(40));
+        let saved = SavedImplementations::of(&whole.answered_queries, &root, build, &commit)
+            .expect("a whole ask saves its answers");
+        let reached: BTreeSet<String> = ["services/web/src/two-impls.ts".to_string()].into();
+        let reuse = Reuse::new(&saved, &reached, &root, Some(build), &commit)
+            .expect("this build's answers at the stored commit are read");
+        let exports = claims();
+        let sites = |found: &Implementations| {
+            let discovery = discover(&on.inputs, &Labels::of(&exports).following(found), &on.repo);
+            sites_of(&discovery)
+        };
+        let record = |found: &Implementations, file: &str, callee: &str| {
+            let discovery = discover(&on.inputs, &Labels::of(&exports).following(found), &on.repo);
+            let mut out: Vec<String> = discovery
+                .sites
+                .iter()
+                .filter(|site| site.file.ends_with(file) && site.callee == callee)
+                .map(|site| site.stop.map_or("site", Stop::as_str).to_string())
+                .collect();
+            out.sort();
+            out.dedup();
+            out
+        };
+
+        let mut asked: Vec<String> = Vec::new();
+        let refused = implementations_reusing(
+            &on.inputs,
+            |query| reuse.answer(query),
+            |queries| {
+                asked.extend(queries.iter().map(|query| query.file.clone()));
+                Err::<Vec<_>, _>("refused")
+            },
+        );
+        assert!(refused.reused > 0, "a saved answer was taken");
+        assert!(
+            !asked.iter().any(|file| file.ends_with("one-impl.ts")),
+            "the call outside R is not asked: {asked:#?}"
+        );
+        assert!(
+            asked.iter().any(|file| file.ends_with("two-impls.ts"))
+                && asked.iter().any(|file| file.ends_with("handler-table.ts")),
+            "the call in R and the call whose name R holds are asked: {asked:#?}"
+        );
+        assert_eq!(
+            record(&refused, "one-impl.ts", "notifier.notify"),
+            ["site"],
+            "the call outside R reaches its site through the saved answer"
+        );
+        assert_eq!(
+            record(&refused, "two-impls.ts", "channels[kind].push"),
+            ["interface_member"],
+            "the asked call stays a stop when the ask is refused"
+        );
+
+        let answered = implementations_reusing(
+            &on.inputs,
+            |query| reuse.answer(query),
+            |queries| {
+                let sidecar = crate::services::TypeSidecar::spawn(&script).expect("spawn");
+                sidecar.set_scan_root(&on.repo);
+                sidecar.start_init(&on.repo.join("services/web"), None);
+                sidecar
+                    .wait_ready(std::time::Duration::from_secs(900))
+                    .expect("the sidecar is ready");
+                sidecar.implementations(queries, &on.repo)
+            },
+        );
+        assert!(
+            answered.asked < whole.asked,
+            "fewer questions than a whole ask"
+        );
+        assert!(
+            answered.answered_queries.is_empty(),
+            "a run that took saved answers saves none"
+        );
+        assert_eq!(
+            sites(&answered),
+            sites(&whole),
+            "the walk equals a whole ask's"
+        );
+    }
+
     /// The unread sites of `on`'s walk with no implementations followed, after
     /// `ask` answered the implementations question as given.
     fn unread_after_ask(
