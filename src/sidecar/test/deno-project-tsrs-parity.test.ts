@@ -103,9 +103,9 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  const run = async (engine: 'ts6' | 'tsrs'): Promise<{ frame: Frame; stderr: string }> => {
+  const run = async (engine: 'ts6' | 'tsrs', extra: NodeJS.ProcessEnv = {}): Promise<{ frame: Frame; stderr: string }> => {
     const client = new SidecarClient();
-    await client.start({ ...process.env, [TYPE_ENGINE_ENV]: engine, [TSRS_ADDON_ENV]: addon, TMPDIR: tmp });
+    await client.start({ ...process.env, [TYPE_ENGINE_ENV]: engine, [TSRS_ADDON_ENV]: addon, TMPDIR: tmp, ...extra });
     try {
       await client.send({ action: 'init', request_id: 'init', repo_root: repo }, ENGINE_WAIT_MS);
       const frame = await client.send<Frame>({ action: 'infer', request_id: 'infer', requests: requests(repo) }, ENGINE_WAIT_MS);
@@ -138,5 +138,17 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
     assert.deepStrictEqual(tsrs.frame.errors, ts6.frame.errors);
     // The fixture must reach the readings it was written for, or the equality above is vacuous.
     assert.ok((ts6.frame.inferred_types ?? []).length >= 10, `answers: ${(ts6.frame.inferred_types ?? []).length}`);
+  });
+
+  it('answers exactly as TypeScript 6 alone when a signal comes mid-request', async () => {
+    // The fall-back reruns the request on the same project and inferrer: nothing tsrs handed out, and no
+    // file a reading rewrote, may leak into the TypeScript 6 answer.
+    const ts6 = await run('ts6');
+    for (const at of ['40', '400']) {
+      const fell = await run('tsrs', { CARRICK_TSRS_FALLBACK_AT: at });
+      assert.match(fell.stderr, new RegExp(`infer engine: ts6 \\(forced_at_call at ${at}\\)`), at);
+      assert.deepStrictEqual(fell.frame.inferred_types, ts6.frame.inferred_types, at);
+      assert.deepStrictEqual(fell.frame.errors, ts6.frame.errors, at);
+    }
   });
 });

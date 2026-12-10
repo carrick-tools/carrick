@@ -51,6 +51,12 @@ const KIND_NAMES: Record<number, string> = (() => {
   return out;
 })();
 
+/**
+ * Tests only: the bridge call at which the facade raises a signal (`CARRICK_TSRS_FALLBACK_AT`), so a test
+ * can prove that a request falling back mid-way answers exactly as TypeScript 6 alone does.
+ */
+const FALLBACK_AT = Number(process.env.CARRICK_TSRS_FALLBACK_AT ?? 0) || undefined;
+
 /** The first signal of the request running now: kept even when the code it was thrown into catches it. */
 let signalled: string | undefined;
 
@@ -461,6 +467,7 @@ export class TsrsFacade {
 
   call<T>(method: string, args: unknown[]): T {
     this.calls += 1;
+    if (this.calls === FALLBACK_AT) fallback('forced_at_call', String(FALLBACK_AT));
     try {
       return this.bridge.call<T>(method, args);
     } catch (err) {
