@@ -1455,9 +1455,9 @@ function programHost(
   return boundedCompilerHost(deno ? deno.host(options) : ts.createCompilerHost(options), bound);
 }
 
-/** The options Phase A's program is built under: the project's, without emit. */
-function analysisOptions(parsed: ts.ParsedCommandLine): ts.CompilerOptions {
-  return sidecarCompilerOptions({ ...parsed.options, noEmit: true });
+/** What Phase A's program is built under, before the options every program carries: the project's, without emit. */
+function analysisOptionsOf(parsed: ts.ParsedCommandLine): ts.CompilerOptions {
+  return { ...parsed.options, noEmit: true };
 }
 
 /** What a `warm_capture` request did. */
@@ -1493,7 +1493,7 @@ export function warmCapture(opts: {
     : findServiceTsconfig(repoRoot, opts.scanRoot) ?? path.join(repoRoot, 'tsconfig.json');
   if (!fs.existsSync(configPath)) return { kept: 0, skipped: 'no tsconfig' };
   const parsed = new ProjectGraph(configPath).named.parsed;
-  const options = analysisOptions(parsed);
+  const options = sidecarCompilerOptions(analysisOptionsOf(parsed));
   const bound = untrustedReadBound(repoRoot, []);
   const roots = [...new Set(opts.files.map((file) => resolveSourceFile(repoRoot, file)))].filter((file) =>
     fs.existsSync(file)
@@ -1627,7 +1627,7 @@ function resolveAnchors(
           .flatMap((a) => (a.source_file ? [resolveSourceFile(ctx.repoRoot, a.source_file)] : []))
       ),
     ].filter((f) => fs.existsSync(f));
-    const options = analysisOptions(parsed);
+    const options = sidecarCompilerOptions(analysisOptionsOf(parsed));
     // The project's augmentation files are roots: its own compile reads a
     // member one of them declares wherever the member is read, imported or not.
     const rootNames = [
