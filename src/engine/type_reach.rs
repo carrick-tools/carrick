@@ -555,7 +555,7 @@ pub(crate) fn file_reach(
     // service, or when the change moves no package at all (carrick#3126).
     let ruled_out = match gate.scope {
         Some(Scope::Analysed {
-            reason: Reason::InputsChanged,
+            reason: Reason::InputsChanged | Reason::RepoInputChanged,
             ruled_out,
             ..
         }) => Some(ruled_out),
@@ -2155,6 +2155,48 @@ mod tests {
             ..Case::changing(vec![change('M', "pnpm-lock.yaml")])
         };
         assert_eq!(unruled.reason(&Fake::reaching(&[])), "repo_input");
+    }
+
+    /// carrick#3115: a manifest, a lockfile and a schema file in one change,
+    /// with the plan having ruled the bump out for this service, keep reach;
+    /// the same listing under a plan that ruled nothing out, a service whose
+    /// scope could not read the move, or a bump a service loads stays whole.
+    #[test]
+    fn a_dependency_only_change_with_a_schema_file_keeps_reach_only_when_ruled_out() {
+        let listing = || {
+            vec![
+                change('M', "package.json"),
+                change('M', "package-lock.json"),
+                change('M', "schema.graphql"),
+                change('M', "src/a.ts"),
+            ]
+        };
+        let ruled = crate::change_scope::RuledOut {
+            dependencies: true,
+            ..Default::default()
+        };
+        let case = Case {
+            scope: analysed_with(ruled.clone()),
+            ..Case::changing(listing())
+        };
+        reached_of(&case.decide(&Fake::reaching(&[])));
+        // A schema file beside the bump keeps the scope's own reason.
+        let repo_input_ruled = Case {
+            scope: Some(Scope::Analysed {
+                reason: Reason::RepoInputChanged,
+                detail: "schema.graphql".to_string(),
+                ruled_out: ruled,
+            }),
+            ..Case::changing(listing())
+        };
+        reached_of(&repo_input_ruled.decide(&Fake::reaching(&[])));
+        for scope in [analysed_with(Default::default()), repo_input_scope()] {
+            let case = Case {
+                scope,
+                ..Case::changing(listing())
+            };
+            assert_eq!(case.reason(&Fake::reaching(&[])), "repo_input");
+        }
     }
 
     #[test]
