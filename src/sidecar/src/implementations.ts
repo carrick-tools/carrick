@@ -61,13 +61,24 @@ export function findImplementations(options: ImplementationsOptions): Implementa
 
   for (const [key, indexes] of groups) {
     const service = loader.getProjectFor(key).getLanguageService().compilerObject;
+    const builtAt = performance.now();
     const program = service.getProgram();
     if (!program) throw new Error('the language service built no program');
+    const programMs = Math.round(performance.now() - builtAt);
+    const checkerAt = performance.now();
+    program.getTypeChecker();
+    const checkerMs = Math.round(performance.now() - checkerAt);
     const finder = new ImplementationFinder(program, new PositionWalker(program, paths, loader));
+    const askedAt = performance.now();
     for (const index of indexes) {
       answers[index] = finder.answer(queries[index]);
       options.onAnswer?.();
     }
+    loader.logImplementationsProgram(
+      { programMs, checkerMs, files: program.getSourceFiles().length },
+      Math.round(performance.now() - askedAt),
+      key
+    );
   }
   return answers;
 }

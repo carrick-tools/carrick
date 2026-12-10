@@ -28,7 +28,7 @@ import {
 } from './capture/index.js';
 import { moduleFormatResolutionHost } from './module-format.js';
 import { ExternalImports, registerExternalImports } from './origin.js';
-import { onFirstProgramBuilt, pinProgramRoots } from './program-files.js';
+import { formatProgramBuilt, onFirstProgramBuilt, pinProgramRoots, type ProgramBuildTimes } from './program-files.js';
 import { defaultLibraryOptions } from './default-library.js';
 
 /**
@@ -581,13 +581,18 @@ export class ProjectLoader {
    * happens; carrick#5365).
    */
   private logProgramBuilt(project: Project, projectMs: number, suffix: string): void {
-    onFirstProgramBuilt(project, ({ programMs, checkerMs, files }) => {
-      this.log(
-        `program built in ${projectMs + programMs + checkerMs} ms ` +
-          `(${files} files; project ${projectMs} ms, compiler program ${programMs} ms, ` +
-          `checker ${checkerMs} ms)${suffix}`
-      );
+    onFirstProgramBuilt(project, (times) => {
+      this.log(formatProgramBuilt(times, projectMs, suffix));
     });
+  }
+
+  /**
+   * Log the language-service program the `implementations` action builds, in
+   * the `program built in` shape: its build is the compiler program and the
+   * checker, and `askMs` is the time answering the questions took after it.
+   */
+  logImplementationsProgram(times: ProgramBuildTimes, askMs: number, key: string): void {
+    this.log(formatProgramBuilt(times, 0, `, implementations program ${key === '' ? 'root' : `owner ${key}`}, ask ${askMs} ms`));
   }
 
   /**
