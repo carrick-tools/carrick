@@ -62,6 +62,9 @@ mod siblings;
 mod socket_sites;
 pub(crate) mod type_compat_v2;
 pub(crate) mod type_reach;
+/// For the tests that run a reached-only stage's fallback to whole (carrick#3105).
+#[doc(hidden)]
+pub use type_reach::inject_stub_merge_refusal;
 pub(crate) mod upload_boundary;
 mod walk_lane;
 
@@ -7175,72 +7178,138 @@ async fn analyze_current_repo_incremental(
                 }
             };
             let kept_main = decision.keeps_main_types().then(|| decision.kept_aliases());
+            // A partly reached service types only what its change reaches,
+            // and main's types stand in for the rest (carrick#3105). Where
+            // main's cannot, it is typed whole, from the payload as it was.
+            let mut reached_only = kept_main
+                .is_none()
+                .then(|| {
+                    let root = Path::new(repo_path)
+                        .canonicalize()
+                        .unwrap_or_else(|_| PathBuf::from(repo_path));
+                    type_reach::ReachedOnly::plan(&decision, prev, &root)
+                })
+                .flatten();
+            let before_types = reached_only.as_ref().map(|_| cloud_data.clone());
 
             // Type resolution via sidecar (+ v2 capture stub for this service).
             // A service no change reaches sends no request: main's types are
             // put in below (carrick#3103).
-            let TypesOutcome {
-                stub_dir,
-                type_reach,
-            } = if let Some(kept) = kept_main {
-                // A caller row asked at its own call keeps its response entry
-                // where main's kept one (carrick#4196).
-                if let Some(manifest) = cloud_data.type_manifest.as_mut() {
-                    withhold_kept_main(manifest, &merged_results, prev);
-                }
-                let without_twin = type_reach::keep_main_types(&mut cloud_data, prev, repo_path);
-                if without_twin > 0 {
-                    warn!(
-                        "type_reach: {} kept main's types with {without_twin} row(s) \
+            let (stub_dir, type_reach) = loop {
+                let TypesOutcome {
+                    stub_dir,
+                    type_reach,
+                    sent,
+                } = if let Some(kept) = kept_main {
+                    // A caller row asked at its own call keeps its response entry
+                    // where main's kept one (carrick#4196).
+                    if let Some(manifest) = cloud_data.type_manifest.as_mut() {
+                        withhold_kept_main(manifest, &merged_results, prev);
+                    }
+                    let without_twin =
+                        type_reach::keep_main_types(&mut cloud_data, prev, repo_path);
+                    if without_twin > 0 {
+                        warn!(
+                            "type_reach: {} kept main's types with {without_twin} row(s) \
                          that have no twin in main's manifest",
-                        config.service_name.as_deref().unwrap_or("(root)")
+                            config.service_name.as_deref().unwrap_or("(root)")
+                        );
+                    }
+                    // The check retypes this service's calls from main's stored
+                    // locators, as it does for a service `--changed-only` carries.
+                    record_carried_consumer(repo_path, config, &cloud_data);
+                    type_reach::note_kept(
+                        prev.service_name.as_deref().unwrap_or(&prev.repo_name),
+                        config.service_name.as_deref().unwrap_or("(root)"),
+                        kept,
                     );
+                    TypesOutcome::default()
+                } else {
+                    resolve_types_if_available(
+                        sidecar,
+                        &file_orchestrator,
+                        &merged_results,
+                        repo_path,
+                        setup.extraction_config.as_ref(),
+                        &mount_graph,
+                        config,
+                        &service_modules,
+                        &protocol_requests,
+                        &protocol_infer,
+                        &payload_infer,
+                        server_claims.as_ref(),
+                        &unresolved_module_aliases,
+                        &mut cloud_data,
+                        reached_only.as_ref(),
+                    )
+                };
+                crate::phase_timing::mark(crate::phase_timing::Phase::Types);
+
+                if kept_main.is_none()
+                    && let Some(bundled_types) = cloud_data.bundled_types.take()
+                {
+                    // A carried alias takes main's declaration below, not a
+                    // placeholder.
+                    let typed: Option<Vec<TypeManifestEntry>> =
+                        cloud_data.type_manifest.as_ref().map(|manifest| {
+                            manifest
+                                .iter()
+                                .filter(|entry| {
+                                    reached_only
+                                        .as_ref()
+                                        .is_none_or(|only| !only.carries(&entry.type_alias))
+                                })
+                                .cloned()
+                                .collect()
+                        });
+                    let updated = append_missing_aliases(bundled_types, typed.as_ref());
+                    cloud_data.bundled_types = Some(updated);
                 }
-                // The check retypes this service's calls from main's stored
-                // locators, as it does for a service `--changed-only` carries.
-                record_carried_consumer(repo_path, config, &cloud_data);
-                type_reach::note_kept(
-                    prev.service_name.as_deref().unwrap_or(&prev.repo_name),
-                    config.service_name.as_deref().unwrap_or("(root)"),
-                    kept,
-                );
-                TypesOutcome::default()
-            } else {
-                resolve_types_if_available(
-                    sidecar,
-                    &file_orchestrator,
-                    &merged_results,
-                    repo_path,
-                    setup.extraction_config.as_ref(),
-                    &mount_graph,
-                    config,
-                    &service_modules,
-                    &protocol_requests,
-                    &protocol_infer,
-                    &payload_infer,
-                    server_claims.as_ref(),
-                    &unresolved_module_aliases,
-                    &mut cloud_data,
-                )
+
+                // Resolve per-endpoint definitions from the capture stub tree
+                // (a kept service has no stub dir: its definitions are main's)
+                if let (Some(sidecar), Some(stub_dir)) = (sidecar, stub_dir.as_deref()) {
+                    resolve_per_endpoint_definitions(sidecar, &mut cloud_data, stub_dir);
+                }
+                if kept_main.is_none() {
+                    stamp_service_type_loss(&mut cloud_data);
+                }
+                // Main's rows, declarations and stub for the carried aliases,
+                // after every pass above that reads this run's answers.
+                // A stage that lost its types is no partial answer to
+                // complete, and a whole one would lose them again: it stands.
+                if let Some(only) = reached_only.as_ref() {
+                    let label = config.service_name.as_deref().unwrap_or("(root)");
+                    if cloud_data.types_degraded.is_some() {
+                        info!(
+                            "type_reach: {label} typed only its reached aliases and lost its types; main's do not stand in"
+                        );
+                        break (stub_dir, type_reach);
+                    }
+                    match only.take_main(&mut cloud_data, prev, repo_path) {
+                        Ok(()) => type_reach::note_typed(
+                            prev.service_name.as_deref().unwrap_or(&prev.repo_name),
+                            label,
+                            &sent,
+                            only.carried.len(),
+                        ),
+                        Err(why) => {
+                            info!(
+                                "type_reach: {label} typed whole: main's types could not stand in ({why})"
+                            );
+                            if let Some(stub_dir) = stub_dir {
+                                let _ = std::fs::remove_dir_all(&stub_dir);
+                            }
+                            if let Some(before) = before_types.clone() {
+                                cloud_data = before;
+                            }
+                            reached_only = None;
+                            continue;
+                        }
+                    }
+                }
+                break (stub_dir, type_reach);
             };
-            crate::phase_timing::mark(crate::phase_timing::Phase::Types);
-
-            if kept_main.is_none()
-                && let Some(bundled_types) = cloud_data.bundled_types.take()
-            {
-                let updated =
-                    append_missing_aliases(bundled_types, cloud_data.type_manifest.as_ref());
-                cloud_data.bundled_types = Some(updated);
-            }
-
-            // Resolve per-endpoint definitions from the capture stub tree
-            // (a kept service has no stub dir: its definitions are main's)
-            if let (Some(sidecar), Some(stub_dir)) = (sidecar, stub_dir.as_deref()) {
-                resolve_per_endpoint_definitions(sidecar, &mut cloud_data, stub_dir);
-            }
-            if kept_main.is_none() {
-                stamp_service_type_loss(&mut cloud_data);
-            }
             crate::phase_timing::mark(crate::phase_timing::Phase::Definitions);
             if let Some(stub_dir) = stub_dir {
                 let _ = std::fs::remove_dir_all(&stub_dir);
@@ -13336,6 +13405,8 @@ struct TypesOutcome {
     /// blob (carrick#3101). `None` on a PR run and wherever the type stage
     /// did not run whole.
     type_reach: Option<crate::cloud_storage::TypeReachObject>,
+    /// Every alias the stage sent a request for, as sent.
+    sent: BTreeSet<String>,
 }
 
 /// Resolve types through the sidecar, read the service's type-reach record
@@ -13361,6 +13432,7 @@ fn resolve_types_if_available(
     server_claims: Option<&crate::services::type_sidecar::ServerClaims>,
     unresolved_module_aliases: &HashSet<String>,
     cloud_data: &mut CloudRepoData,
+    reached_only: Option<&type_reach::ReachedOnly>,
 ) -> TypesOutcome {
     let (outcome, hand_back_bodies) = resolve_types_stage(
         sidecar,
@@ -13377,11 +13449,29 @@ fn resolve_types_if_available(
         server_claims,
         unresolved_module_aliases,
         cloud_data,
+        reached_only,
     );
     if let Some(manifest) = cloud_data.type_manifest.as_mut() {
-        withhold_unread_hand_backs(manifest, file_results, &hand_back_bodies);
+        withhold_unread_hand_backs(
+            manifest,
+            file_results,
+            &with_carried(hand_back_bodies, reached_only),
+        );
     }
     outcome
+}
+
+/// `kept` and the aliases a reached-only stage carries from main: a carried
+/// caller row keeps its entry as main's did, which main's row then replaces
+/// (carrick#3105).
+fn with_carried(
+    mut kept: BTreeSet<String>,
+    reached_only: Option<&type_reach::ReachedOnly>,
+) -> BTreeSet<String> {
+    if let Some(only) = reached_only {
+        kept.extend(only.carried.iter().cloned());
+    }
+    kept
 }
 
 /// [`resolve_types_if_available`]'s stage, with the caller rows whose own
@@ -13403,6 +13493,7 @@ fn resolve_types_stage(
     server_claims: Option<&crate::services::type_sidecar::ServerClaims>,
     unresolved_module_aliases: &HashSet<String>,
     cloud_data: &mut CloudRepoData,
+    reached_only: Option<&type_reach::ReachedOnly>,
 ) -> (TypesOutcome, BTreeSet<String>) {
     let Some(sidecar) = sidecar else {
         // The reason the run recorded at spawn, not a list of everything that
@@ -13437,6 +13528,7 @@ fn resolve_types_stage(
                 extra_infer,
                 payload_infer,
                 server_claims,
+                reached_only,
             ) {
                 Ok(type_resolution) => {
                     // Before any pass reads the manifest: a caller row whose
@@ -13447,7 +13539,7 @@ fn resolve_types_stage(
                         withhold_unread_hand_backs(
                             manifest,
                             file_results,
-                            &type_resolution.hand_back_bodies,
+                            &with_carried(type_resolution.hand_back_bodies.clone(), reached_only),
                         );
                     }
                     debug!(
@@ -13526,12 +13618,14 @@ fn resolve_types_stage(
                         &type_resolution,
                         unresolved_module_aliases,
                         cloud_data,
+                        reached_only,
                     );
                     crate::phase_timing::mark(crate::phase_timing::Phase::Capture);
                     (
                         TypesOutcome {
                             stub_dir: captured,
                             type_reach,
+                            sent: type_resolution.request_files.keys().cloned().collect(),
                         },
                         type_resolution.hand_back_bodies,
                     )
@@ -13717,9 +13811,10 @@ fn run_capture_for_service(
     type_resolution: &TypeResolutionResult,
     unresolved_module_aliases: &HashSet<String>,
     cloud_data: &mut CloudRepoData,
+    reached_only: Option<&type_reach::ReachedOnly>,
 ) -> Option<PathBuf> {
     crate::scan_stage::enter(crate::scan_stage::Stage::TypeCapture);
-    let (mut explicit, mut infer, inline_aliases, body_asks, _) = file_orchestrator
+    let (mut explicit, mut infer, mut inline_aliases, body_asks, _) = file_orchestrator
         .collect_type_requests_and_body_asks(file_results, repo_path, mount_graph, config, modules);
     // The caller rows whose own call the resolution read a body member out
     // of joined its requests there (carrick#4196); the rest never did.
@@ -13732,6 +13827,13 @@ fn run_capture_for_service(
     infer.extend_from_slice(extra_infer);
     crate::site_payloads::take_over(&mut infer, payload_infer);
     crate::site_payloads::drop_answered_symbols(&mut explicit, payload_infer);
+    // Main's capture stands in for the aliases a reached-only stage carries
+    // (carrick#3105): none is anchored here.
+    if let Some(only) = reached_only {
+        explicit.retain(|request| only.sends(request.alias.as_deref()));
+        infer.retain(|request| only.sends(request.alias.as_deref()));
+        inline_aliases.retain(|(alias, _)| only.sends(Some(alias)));
+    }
     debug!(
         carrier_asks = infer
             .iter()
@@ -13789,6 +13891,15 @@ fn run_capture_for_service(
         .clone()
         .unwrap_or_else(|| cloud_data.repo_name.clone());
     let mut calls = type_compat_v2::consumer_call_locators(&infer);
+    // A carried consumer call is retyped from main's stored locator, as a
+    // carried service's is: its file is unchanged (carrick#3105).
+    if let Some(only) = reached_only {
+        for (alias, locator) in &only.carried_calls {
+            calls
+                .entry(alias.clone())
+                .or_insert_with(|| locator.clone());
+        }
+    }
     // The calls the retype abstains for before any rewrite are decided here,
     // in the program this analysis built, before the capture restarts the
     // process (carrick#3132).
@@ -13836,6 +13947,7 @@ fn run_capture_for_service(
         .map(|entries| {
             entries
                 .iter()
+                .filter(|entry| reached_only.is_none_or(|only| !only.carries(&entry.type_alias)))
                 .map(|entry| entry.type_alias.clone())
                 .collect()
         })
@@ -17246,6 +17358,7 @@ async fn analyze_current_repo(
     let TypesOutcome {
         stub_dir,
         type_reach,
+        ..
     } = resolve_types_if_available(
         sidecar,
         &file_orchestrator,
@@ -17261,6 +17374,7 @@ async fn analyze_current_repo(
         server_claims.as_ref(),
         &unresolved_module_aliases,
         &mut cloud_data,
+        None,
     );
 
     crate::phase_timing::mark(crate::phase_timing::Phase::Types);
@@ -18886,6 +19000,7 @@ mod tests {
             &resolution,
             &HashSet::new(),
             &mut data,
+            None,
         );
         scope_sidecar_to_service(Some(&sidecar), root.to_str().unwrap(), &Config::default());
         run_capture_for_service(
@@ -18902,6 +19017,7 @@ mod tests {
             &resolution,
             &HashSet::new(),
             &mut data,
+            None,
         );
         let requests: Vec<serde_json::Value> = std::fs::read_to_string(log)
             .unwrap()
@@ -19090,6 +19206,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 },
                 &HashSet::new(),
                 &mut data,
+                None,
             );
             Self {
                 dir,
@@ -19251,6 +19368,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             &resolution,
             &HashSet::new(),
             &mut data,
+            None,
         );
         if let Some(stub_dir) = stub_dir {
             let _ = std::fs::remove_dir_all(stub_dir);
@@ -36251,6 +36369,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 None,
                 &HashSet::new(),
                 &mut data,
+                None,
             )
         });
         crate::scan_health::forget_type_memory_loss(Some(SERVICE));
