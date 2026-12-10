@@ -11,9 +11,9 @@
  * type, and optional and nullable fields. The unwidened reading rewrites and
  * restores files, so the request also crosses program generations.
  *
- * Needs Deno (the engine is Deno-only, `not_deno` otherwise) and the built
- * addon (`CARRICK_TSRS_ADDON`), so it runs in the heavy shard; without either
- * it is skipped. Until the module-specifier patch (T4), a print that names
+ * Needs the built addon (`CARRICK_TSRS_ADDON`), so it runs in CI's tsrs bridge
+ * job and is skipped elsewhere; with the addon, it needs Deno (the engine is
+ * Deno-only, `not_deno` otherwise). Until the module-specifier patch (T4), a print that names
  * another module may differ in its specifier form only, which `printForm`
  * strips from both sides before comparing.
  */
@@ -84,11 +84,13 @@ const requests = (repo: string) => {
   ];
 };
 
-describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !hasDeno || !addon }, () => {
+describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon }, () => {
   let repo: string;
   let tmp: string;
 
   before(() => {
+    // With the addon handed in, a missing Deno is a broken run, not a skip.
+    assert.ok(hasDeno, 'CARRICK_TSRS_ADDON is set but deno is not installed');
     repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-tsrs-parity-')));
     tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-tsrs-parity-tmp-')));
     fs.cpSync(FIXTURE, repo, { recursive: true });

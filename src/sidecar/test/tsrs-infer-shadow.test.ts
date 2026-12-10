@@ -12,7 +12,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { TYPE_ENGINE_ENV } from '../src/tsrs-shadow.js';
-import { mapFileSpan, mapSpanToShadow, type ShadowEdits } from '../src/shadow-edits.js';
+import { mapFileSpan, mapNodeSpan, mapSpanToShadow, type ShadowEdits } from '../src/shadow-edits.js';
 import { ENGINE_WAIT_MS, SidecarClient } from './helpers.js';
 
 interface Frame {
@@ -35,6 +35,15 @@ describe('the shadow edit map', () => {
     assert.strictEqual(mapSpanToShadow(edits, 24, 26), 'span_unmapped');
     assert.strictEqual(mapSpanToShadow(edits, 20, 24), 'span_unmapped');
     assert.strictEqual(mapSpanToShadow(edits, 29, 35), 'span_unmapped');
+  });
+
+  it('maps a node that holds an edit whole, both ways, and not one that ends inside an edit', () => {
+    // A node over [20, 40) holds the edit [23, 30): its end moves by the delta, its start does not.
+    assert.deepStrictEqual(mapNodeSpan(edits, 20, 40, 'to'), { start: 20, end: 43 });
+    assert.deepStrictEqual(mapNodeSpan(edits, 20, 43, 'from'), { start: 20, end: 40 });
+    assert.deepStrictEqual(mapNodeSpan(edits, 33, 43, 'from'), { start: 30, end: 40 });
+    assert.strictEqual(mapNodeSpan(edits, 20, 25, 'to'), 'span_unmapped');
+    assert.strictEqual(mapNodeSpan(edits, 25, 40, 'from'), 'span_unmapped');
   });
 
   it('does not map a file that has no entry', () => {

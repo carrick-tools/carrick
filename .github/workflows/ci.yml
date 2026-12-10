@@ -789,6 +789,39 @@ jobs:
           rustc --version
           cargo test --locked
 
+      # The facade's parity test (READY-tsrs-infer T3): the sidecar answers the
+      # same infer requests on TypeScript 6 and on tsrs, through the addon
+      # built here. One leg: the facade is JavaScript, the bridge's platforms
+      # are covered above.
+      - name: Build the addon for the parity test
+        if: matrix.platform == 'linux-x64'
+        working-directory: crates/tsrs-bridge
+        run: cargo build --locked --lib --features addon && cp target/debug/libtsrs_bridge.so "$RUNNER_TEMP/carrick-tsrs.node"
+
+      - name: Install Node.js
+        if: matrix.platform == 'linux-x64'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: src/sidecar/package-lock.json
+
+      - name: Install Deno for the parity test's Deno project
+        if: matrix.platform == 'linux-x64'
+        uses: ./.github/actions/install-deno
+        with:
+          version: "2.9.4"
+          sha256: c24f955d9fbfe0ea5ae2b501c8e71ae76e31e4c9782390a54a284b3364fda725
+
+      - name: Answers on tsrs equal TypeScript 6's
+        if: matrix.platform == 'linux-x64'
+        working-directory: src/sidecar
+        env:
+          CARRICK_TSRS_ADDON: ${{ runner.temp }}/carrick-tsrs.node
+        run: |
+          npm ci && npm run build
+          node --test dist/test/deno-project-tsrs-parity.test.js dist/test/tsrs-infer-shadow.test.js dist/test/tsrs-addon.test.js
+
   security:
     name: Security Audit
     runs-on: ubuntu-latest

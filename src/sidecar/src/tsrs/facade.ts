@@ -30,11 +30,16 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { ts, TypeChecker as MorphTypeChecker } from 'ts-morph';
-import { shadowLayout } from '../held-shadow.js';
-import { EDITS_FILE, mapSpanFromShadow, mapSpanToShadow, type ShadowEdits } from '../shadow-edits.js';
+import { shadowLayout, vendoredCopy } from '../held-shadow.js';
+import { EDITS_FILE, mapNodeSpan, type ShadowEdits } from '../shadow-edits.js';
 import { TypeEngineFallback, type FlagTable, type TsrsBridge } from '../tsrs-bridge.js';
 
-type Loc = [string, number, number, string, string | null, number | null];
+/**
+ * Where a declaration is: file, UTF-16 start and end, kind, and in a default library file the nearest named
+ * declaration at or above it (name, ordinal) with, when that is an ancestor, its kind and the node's index among
+ * its descendants of the node's kind.
+ */
+type Loc = [string, number, number, string, string | null, number | null, string | null, number | null];
 type Handle = number;
 
 /** TypeScript 6's name for a syntax kind (its first, not a `First*`/`Last*` alias). */
@@ -49,9 +54,34 @@ const KIND_NAMES: Record<number, string> = (() => {
 /** The first signal of the request running now: kept even when the code it was thrown into catches it. */
 let signalled: string | undefined;
 
-function fallback(signal: string): never {
-  signalled ??= signal;
-  throw new TypeEngineFallback(signal);
+/** `signal`, with what raised it (a file, a name) for the engine line, when that helps find the gap. */
+function fallback(signal: string, detail?: string): never {
+  const named = detail === undefined ? signal : `${signal} at ${detail}`;
+  signalled ??= named;
+  throw new TypeEngineFallback(named);
+}
+
+/**
+ * A declaration's name as both engines write it, for matching a default library declaration by name: an
+ * identifier or literal's text, or `[Symbol.iterator]` for a well-known symbol's computed name.
+ */
+function declarationName(name: ts.DeclarationName): string | undefined {
+  if (ts.isIdentifier(name) || ts.isPrivateIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return name.text;
+  if (ts.isComputedPropertyName(name) && ts.isPropertyAccessExpression(name.expression) && ts.isIdentifier(name.expression.expression) && ts.isIdentifier(name.expression.name)) {
+    return `[${name.expression.expression.text}.${name.expression.name.text}]`;
+  }
+  return undefined;
+}
+
+/** `root`'s descendants whose kind is named `kind`, in source order. */
+function descendantsOfKind(root: ts.Node, kind: string): ts.Node[] {
+  const out: ts.Node[] = [];
+  const visit = (n: ts.Node): void => {
+    if (KIND_NAMES[n.kind] === kind) out.push(n);
+    ts.forEachChild(n, visit);
+  };
+  ts.forEachChild(root, visit);
+  return out;
 }
 
 /** Translates one flag enum's numbers between TypeScript 6 and tsrs, bit by bit, by flag name. */
@@ -287,7 +317,9 @@ class FacadeSymbol extends FacadeObject {
   }
   get declarations(): ts.Declaration[] | undefined {
     if (this.declarationsCache === null) {
-      const list = this.info.declarations.map((loc) => this.f.declaration(loc));
+      // tsrs bundles default library files TypeScript 6 does not have (a newer year's): their declarations
+      // merged into a library symbol are not in TypeScript 6's list of that symbol's declarations either.
+      const list = this.info.declarations.filter((loc) => !this.f.isLibraryOnlyOnTsrs(loc)).map((loc) => this.f.declaration(loc));
       this.declarationsCache = list.length === 0 ? undefined : list;
     }
     return this.declarationsCache;
@@ -391,7 +423,10 @@ export class TsrsFacade {
   readonly nodeBuilderFlags: FlagMap;
   readonly checker: ts.TypeChecker;
   private readonly layout: ReturnType<typeof shadowLayout>;
-  private readonly edits: ShadowEdits;
+  /** The shadow's edits for the program the facade answers now: the base's, with a rewritten vendored file's own. */
+  private edits: ShadowEdits;
+  private readonly baseEdits: ShadowEdits;
+  private inProgram: Set<string> | undefined;
   private readonly base: Map<string, ts.SourceFile>;
   private readonly objects = new Map<Handle, FacadeObject>();
   private lastTs6: ts.TypeChecker | undefined;
@@ -414,7 +449,8 @@ export class TsrsFacade {
     this.typeFormatFlags = new FlagMap('TypeFormatFlags', ts.TypeFormatFlags, flags.TypeFormatFlags);
     this.nodeBuilderFlags = new FlagMap('NodeBuilderFlags', ts.NodeBuilderFlags, flags.NodeBuilderFlags);
     this.layout = shadowLayout(scanRoot, bridge.shadowDir);
-    this.edits = JSON.parse(fs.readFileSync(path.join(bridge.shadowDir, EDITS_FILE), 'utf8')) as ShadowEdits;
+    this.baseEdits = JSON.parse(fs.readFileSync(path.join(bridge.shadowDir, EDITS_FILE), 'utf8')) as ShadowEdits;
+    this.edits = this.baseEdits;
     this.program = program;
     this.base = new Map(program.getSourceFiles().map((sf) => [sf.fileName, sf]));
     this.checker = makeChecker(this);
@@ -447,14 +483,23 @@ export class TsrsFacade {
     const files = program.getSourceFiles();
     if (files.length !== this.base.size) fallback('program_files_changed');
     const overlay: Record<string, string> = {};
+    const edits: ShadowEdits = { ...this.baseEdits };
     for (const sf of files) {
       const base = this.base.get(sf.fileName);
       if (base === undefined) fallback('program_files_changed');
       if (base === sf || base.text === sf.text) continue;
-      if (!this.layout.isOwn(sf.fileName)) fallback('vendored_rewrite');
-      overlay[this.layout.shadowPath(sf.fileName)] = sf.text;
+      const shadowPath = this.layout.shadowPath(sf.fileName);
+      if (this.layout.isOwn(sf.fileName)) overlay[shadowPath] = sf.text;
+      else {
+        // A vendored file a reading rewrote: its copy is made again, specifiers pinned, on this program.
+        this.inProgram ??= new Set(files.map((f) => f.fileName));
+        const copy = vendoredCopy(program, sf, this.layout.shadowPath, this.inProgram);
+        overlay[shadowPath] = copy.text;
+        edits[path.relative(this.bridge.shadowDir, shadowPath)] = copy.edits;
+      }
     }
     this.program = program;
+    this.edits = edits;
     const same =
       Object.keys(overlay).length === Object.keys(this.overlay).length &&
       Object.entries(overlay).every(([k, v]) => this.overlay[k] === v);
@@ -516,29 +561,75 @@ export class TsrsFacade {
     return fallback('raw_compiler_object');
   }
 
+  /**
+   * A default library node as `{l: [file name, kind, name, ordinal, name-of]}`: a named declaration, or the
+   * name of one. The two engines bundle different texts of these files, so place does not cross.
+   */
+  private libraryNodeArg(sf: ts.SourceFile, node: ts.Node): { l: [string, string, string, number, boolean] } {
+    const nameOf = node.parent !== undefined && ts.getNameOfDeclaration(node.parent as ts.Declaration) === node;
+    const decl = nameOf ? node.parent : node;
+    const name = ts.getNameOfDeclaration(decl as ts.Declaration);
+    const text = name === undefined ? undefined : declarationName(name);
+    if (text === undefined) return fallback('library_node', `${path.basename(sf.fileName)} ${KIND_NAMES[node.kind]}`);
+    const ordinal = this.libDeclarations(sf).get(`${KIND_NAMES[decl.kind]}\0${text}`)?.indexOf(decl) ?? -1;
+    if (ordinal < 0) return fallback('library_node', `${path.basename(sf.fileName)} ${KIND_NAMES[decl.kind]} ${text}`);
+    return { l: [path.basename(sf.fileName), KIND_NAMES[decl.kind], text, ordinal, nameOf] };
+  }
+
   /** A TypeScript 6 node as `{n: [shadow path, start, end, kind]}`, UTF-16 in the shadow's text. */
-  nodeArg(node: ts.Node): { n: [string, number, number, string] } {
+  nodeArg(node: ts.Node): { n: [string, number, number, string] } | { l: [string, string, string, number, boolean] } {
     if (node.pos < 0 || node.end < 0) fallback('synthetic_node');
     const sf = node.kind === ts.SyntaxKind.SourceFile ? (node as ts.SourceFile) : node.getSourceFile();
     if (sf === undefined) fallback('detached_node');
     if (this.program.getSourceFile(sf.fileName) !== sf) fallback('node_outside_program');
-    if (this.program.isSourceFileDefaultLibrary(sf)) fallback('library_node');
+    if (this.program.isSourceFileDefaultLibrary(sf)) return this.libraryNodeArg(sf, node);
     const kind = KIND_NAMES[node.kind];
     const shadowPath = this.layout.shadowPath(sf.fileName);
     if (this.layout.isOwn(sf.fileName)) return { n: [shadowPath, node.pos, node.end, kind] };
     const edits = this.edits[path.relative(this.bridge.shadowDir, shadowPath)];
-    if (edits === undefined) fallback('span_unmapped');
-    const mapped = mapSpanToShadow(edits, node.pos, node.end);
-    if (mapped === 'span_unmapped') fallback('span_unmapped');
+    const at = `${sf.fileName}:${node.pos}-${node.end} ${KIND_NAMES[node.kind]}`;
+    if (edits === undefined) fallback('span_unmapped', at);
+    // A whole file spans its edits: it is the shadow's whole file.
+    if (node.kind === ts.SyntaxKind.SourceFile) {
+      const grown = edits.reduce((d, e) => d + e.new_text.length - (e.orig_end - e.orig_start), 0);
+      return { n: [shadowPath, node.pos, node.end + grown, KIND_NAMES[node.kind]] };
+    }
+    const mapped = mapNodeSpan(edits, node.pos, node.end, 'to');
+    if (mapped === 'span_unmapped') fallback('span_unmapped', at);
     return { n: [shadowPath, mapped.start, mapped.end, kind] };
   }
 
   // ---- declarations back to TypeScript 6 nodes ----
 
+  /** True when `loc` is in a default library file TypeScript 6's program does not have. */
+  isLibraryOnlyOnTsrs(loc: Loc | null): boolean {
+    if (loc === null || !loc[0].startsWith('bundled:')) return false;
+    return this.libraryFile(path.basename(loc[0])) === undefined;
+  }
+
+  private libFiles: Map<string, ts.SourceFile> | undefined;
+  private libAliases: Record<string, string[]> | undefined;
+
+  /**
+   * TypeScript 6's default library file for a tsrs one, by the `lib` names that load it: tsrs files
+   * `esnext.typedarrays` under `lib.es2026.typedarrays.d.ts`, TypeScript 6 under `lib.esnext.typedarrays.d.ts`.
+   */
+  private libraryFile(tsrsBase: string): ts.SourceFile | undefined {
+    this.libFiles ??= new Map(this.program.getSourceFiles().filter((f) => this.program.isSourceFileDefaultLibrary(f)).map((f) => [path.basename(f.fileName), f]));
+    this.libAliases ??= this.call<Record<string, string[]>>('@libAliases', []);
+    const own = this.libFiles.get(tsrsBase);
+    if (own !== undefined) return own;
+    for (const name of this.libAliases[tsrsBase] ?? []) {
+      const found = this.libFiles.get(`lib.${name}.d.ts`);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+
   /** The TypeScript 6 node a declaration location names. */
   declaration(loc: Loc | null): ts.Declaration {
     if (loc === null) fallback('declaration_unplaced');
-    const [file, start, end, kind, name, ordinal] = loc;
+    const [file, start, end, kind, name, ordinal, anchorKind, sub] = loc;
     const dir = this.bridge.shadowDir;
     const own = path.join(dir, 'w') + path.sep;
     const vendored = path.join(dir, 'v');
@@ -551,17 +642,21 @@ export class TsrsFacade {
       const original = file.slice(vendored.length);
       const sf = this.sourceFile([original]);
       const edits = this.edits[path.relative(dir, file)];
-      if (edits === undefined) fallback('declaration_unmapped');
-      const back = mapSpanFromShadow(edits, start, end);
-      if (back === 'span_unmapped') fallback('declaration_unmapped');
+      const at = `${original}:${start}-${end} ${kind}`;
+      if (edits === undefined) fallback('declaration_unmapped', at);
+      // A whole file spans its edits: it is TypeScript 6's whole file.
+      if (kind === 'SourceFile') return sf as unknown as ts.Declaration;
+      const back = mapNodeSpan(edits, start, end, 'from');
+      if (back === 'span_unmapped') fallback('declaration_unmapped', at);
       return this.nodeAt(sf, back.start, back.end, kind);
     }
     // A default library file: TypeScript 6 and tsrs ship different texts, so it is found by kind, name and place.
     const base = path.basename(file);
-    const sf = this.program.getSourceFiles().find((f) => path.basename(f.fileName) === base && this.program.isSourceFileDefaultLibrary(f));
-    if (sf === undefined || name === null || ordinal === null) return fallback('declaration_outside_program');
-    const found = this.libDeclarations(sf).get(`${kind}\0${name}`)?.[ordinal];
-    return found === undefined ? fallback('declaration_not_found') : (found as ts.Declaration);
+    const sf = this.libraryFile(base);
+    if (sf === undefined || name === null || ordinal === null) return fallback('declaration_outside_program', `${file} ${kind} ${name}`);
+    const anchor = this.libDeclarations(sf).get(`${anchorKind ?? kind}\0${name}`)?.[ordinal];
+    const found = anchor === undefined || anchorKind === null || sub === null ? anchor : descendantsOfKind(anchor, kind)[sub];
+    return found === undefined ? fallback('declaration_not_found', `${base} ${kind} ${name}#${ordinal}`) : (found as ts.Declaration);
   }
 
   private sourceFile(candidates: string[]): ts.SourceFile {
@@ -569,7 +664,7 @@ export class TsrsFacade {
       const sf = this.program.getSourceFile(name);
       if (sf !== undefined) return sf;
     }
-    return fallback('declaration_outside_program');
+    return fallback('declaration_outside_program', candidates[0]);
   }
 
   private nodeAt(sf: ts.SourceFile, start: number, end: number, kind: string): ts.Declaration {
@@ -593,8 +688,9 @@ export class TsrsFacade {
       index = new Map();
       const add = (n: ts.Node): void => {
         const name = (n as { symbol?: unknown }).symbol !== undefined ? ts.getNameOfDeclaration(n as ts.Declaration) : undefined;
-        if (name !== undefined && (ts.isIdentifier(name) || ts.isPrivateIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name))) {
-          const key = `${KIND_NAMES[n.kind]}\0${name.text}`;
+        const text = name === undefined ? undefined : declarationName(name);
+        if (text !== undefined) {
+          const key = `${KIND_NAMES[n.kind]}\0${text}`;
           index!.set(key, [...(index!.get(key) ?? []), n]);
         }
         ts.forEachChild(n, add);
@@ -679,10 +775,7 @@ function makeChecker(f: TsrsFacade): ts.TypeChecker {
     isTypeAssignableTo: (s: ts.Type, t: ts.Type) => f.call<boolean>('isTypeAssignableTo', a(s, t)),
     isArrayType: (t: ts.Type) => f.call<boolean>('isArrayType', a(t)),
     isTupleType: (t: ts.Type) => f.call<boolean>('isTupleType', a(t)),
-    getUnionType: (types: ts.Type[], reduction?: unknown) => {
-      if (reduction !== undefined) fallback('getUnionType:reduction');
-      return f.type(f.call('getUnionType', [a(...types)]));
-    },
+    getUnionType: (types: ts.Type[], reduction?: number) => f.type(f.call('getUnionType', [a(...types), reduction ?? null])),
     getFullyQualifiedName: (s: ts.Symbol) => f.call<string>('getFullyQualifiedName', a(s)),
     typeToString: (t: ts.Type, enclosing?: ts.Node, flags?: ts.TypeFormatFlags) =>
       f.call<string>('typeToString', [f.arg(t), f.arg(enclosing), f.formatFlags(flags)]),

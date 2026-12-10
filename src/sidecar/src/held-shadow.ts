@@ -58,7 +58,7 @@ import {
   type GraphqlTypes,
   type JudgeTolerances,
 } from './capture/index.js';
-import { EDITS_FILE, type ShadowEdits } from './shadow-edits.js';
+import { EDITS_FILE, type ShadowEdit, type ShadowEdits } from './shadow-edits.js';
 
 /** What `write_shadow` answers. */
 export interface ShadowResult {
@@ -181,6 +181,88 @@ export function shadowLayout(
   return { isOwn, ownRelative, shadowPath };
 }
 
+type ModuleLiteral = { node: ts.StringLiteralLike; text: string; to?: string; augmentation: boolean; synthesized: boolean };
+
+/** Every module specifier `sf` names, with the file TypeScript 6 resolved it to. */
+function moduleLiterals(program: ts.Program, sf: ts.SourceFile): ModuleLiteral[] {
+  const literals: ModuleLiteral[] = [];
+  const internal = program as unknown as InternalProgram;
+  const { imports = [], moduleAugmentations = [] } = sf as unknown as InternalSourceFile;
+  for (const node of [...imports, ...moduleAugmentations]) {
+    if (!ts.isStringLiteralLike(node)) continue;
+    const augmentation = moduleAugmentations.includes(node);
+    if (augmentation && !ts.isExternalModule(sf)) continue; // an ambient declaration, not a resolution
+    const mode = program.getModeForUsageLocation(sf, node);
+    const resolved = internal.getResolvedModule(sf, node.text, mode)?.resolvedModule;
+    literals.push({
+      node,
+      text: node.text,
+      to: resolved?.resolvedFileName,
+      augmentation,
+      synthesized: node.pos < 0 || node.end < 0 || !node.parent,
+    });
+  }
+  return literals;
+}
+
+/**
+ * The shadow's text for a vendored file: every specifier pinned to the copy
+ * TypeScript 6 chose, types references made path references, `lib`
+ * references blanked; with the edits that made it, in the file's order.
+ * The compiler engine calls it again for a vendored file a reading rewrote.
+ */
+export function vendoredCopy(
+  program: ts.Program,
+  sf: ts.SourceFile,
+  shadowPath: (file: string) => string,
+  inProgram: ReadonlySet<string>,
+  literals: ModuleLiteral[] = moduleLiterals(program, sf)
+): { text: string; edits: ShadowEdit[]; unresolved: number } {
+  const internal = program as unknown as InternalProgram;
+  const file = sf.fileName;
+  let unresolved = 0;
+  let text = sf.text;
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  for (const lit of literals) {
+    if (lit.synthesized) continue;
+    let spec: string;
+    if (lit.to && inProgram.has(lit.to)) spec = relativeSpecifier(shadowPath(file), shadowPath(lit.to));
+    else {
+      spec = MISSING(lit.text);
+      unresolved++;
+    }
+    edits.push({ start: lit.node.getStart(sf) + 1, end: lit.node.end - 1, text: spec });
+  }
+  for (const ref of sf.typeReferenceDirectives ?? []) {
+    const mode = ref.resolutionMode ?? internal.getDefaultResolutionModeForFile(sf);
+    const target = internal.getResolvedTypeReferenceDirective?.(sf, ref.fileName, mode)?.resolvedTypeReferenceDirective?.resolvedFileName;
+    // The whole `/// <reference types="..." />` line becomes a path reference to the copy.
+    const lineStart = text.lastIndexOf('\n', ref.pos) + 1;
+    const newline = text.indexOf('\n', ref.end);
+    const lineEnd = newline === -1 ? text.length : newline;
+    const replacement =
+      target && inProgram.has(target)
+        ? `/// <reference path="${relativeSpecifier(shadowPath(file), shadowPath(target)).replace(/\.js$/, '.d.ts').replace(/\.mjs$/, '.d.mts').replace(/\.cjs$/, '.d.cts')}" />`
+        : `// held: unresolved types reference ${ref.fileName}`;
+    edits.push({ start: lineStart, end: lineEnd, text: replacement });
+  }
+  // A `/// <reference lib="esnext" />` (as `@types/node` writes) names more files on TypeScript 7 than
+  // TypeScript 6 loaded; `lib` already names each one TypeScript 6 did, so the directive is blanked.
+  for (const ref of sf.libReferenceDirectives ?? []) {
+    const start = text.lastIndexOf('///', ref.pos);
+    const newline = text.indexOf('\n', ref.end);
+    const end = newline === -1 ? text.length : newline;
+    edits.push({ start, end, text: ' '.repeat(end - start) });
+  }
+  edits.sort((a, b) => b.start - a.start);
+  for (const edit of edits) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end);
+  return {
+    text,
+    edits: [...edits].reverse().map((e) => ({ orig_start: e.start, orig_end: e.end, new_text: e.text })),
+    unresolved,
+  };
+}
+
 export function writeShadow(
   loader: ProjectLoader,
   outDir: string,
@@ -208,22 +290,7 @@ export function writeShadow(
   for (const sf of program.getSourceFiles()) {
     const file = sf.fileName;
     if (isLibraryFile(program, file)) continue;
-    const literals: Array<{ node: ts.StringLiteralLike; text: string; to?: string; augmentation: boolean; synthesized: boolean }> = [];
-    const { imports = [], moduleAugmentations = [] } = sf as unknown as InternalSourceFile;
-    for (const node of [...imports, ...moduleAugmentations]) {
-      if (!ts.isStringLiteralLike(node)) continue;
-      const augmentation = moduleAugmentations.includes(node);
-      if (augmentation && !ts.isExternalModule(sf)) continue; // an ambient declaration, not a resolution
-      const mode = program.getModeForUsageLocation(sf, node);
-      const resolved = internal.getResolvedModule(sf, node.text, mode)?.resolvedModule;
-      literals.push({
-        node,
-        text: node.text,
-        to: resolved?.resolvedFileName,
-        augmentation,
-        synthesized: node.pos < 0 || node.end < 0 || !node.parent,
-      });
-    }
+    const literals = moduleLiterals(program, sf);
     if (isOwn(file)) {
       ownFiles.push(ownRelative(file));
       const out = shadowPath(file);
@@ -240,56 +307,28 @@ export function writeShadow(
       continue;
     }
     // A vendored copy: every specifier pinned to the copy TypeScript 6 chose.
-    let text = sf.text;
-    const edits: Array<{ start: number; end: number; text: string }> = [];
-    for (const lit of literals) {
-      if (lit.synthesized) continue;
-      if (!lit.to && ambientModules.has(lit.text)) continue;
-      let spec: string;
-      if (lit.to && inProgram.has(lit.to)) spec = relativeSpecifier(shadowPath(file), shadowPath(lit.to));
-      else {
-        spec = MISSING(lit.text);
-        unresolved++;
-      }
-      edits.push({ start: lit.node.getStart(sf) + 1, end: lit.node.end - 1, text: spec });
-    }
-    for (const ref of sf.typeReferenceDirectives ?? []) {
-      const mode = ref.resolutionMode ?? internal.getDefaultResolutionModeForFile(sf);
-      const target = internal.getResolvedTypeReferenceDirective?.(sf, ref.fileName, mode)?.resolvedTypeReferenceDirective?.resolvedFileName;
-      // The whole `/// <reference types="..." />` line becomes a path reference to the copy.
-      const lineStart = text.lastIndexOf('\n', ref.pos) + 1;
-      const newline = text.indexOf('\n', ref.end);
-      const lineEnd = newline === -1 ? text.length : newline;
-      const replacement =
-        target && inProgram.has(target)
-          ? `/// <reference path="${relativeSpecifier(shadowPath(file), shadowPath(target)).replace(/\.js$/, '.d.ts').replace(/\.mjs$/, '.d.mts').replace(/\.cjs$/, '.d.cts')}" />`
-          : `// held: unresolved types reference ${ref.fileName}`;
-      edits.push({ start: lineStart, end: lineEnd, text: replacement });
-    }
-    edits.sort((a, b) => b.start - a.start);
-    for (const edit of edits) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end);
-    rewritten += edits.length;
+    const copy = vendoredCopy(program, sf, shadowPath, inProgram, literals);
+    const text = copy.text;
+    rewritten += copy.edits.length;
+    unresolved += copy.unresolved;
     const out = shadowPath(file);
     // An entry for every vendored file, empty when nothing was edited: a file with no entry is not in the shadow.
-    editMap[path.relative(outDir, out)] = [...edits]
-      .reverse()
-      .map((e) => ({ orig_start: e.start, orig_end: e.end, new_text: e.text }));
+    editMap[path.relative(outDir, out)] = copy.edits;
     guard.mkdir(path.dirname(out));
     guard.writeFile(out, text);
     vendored++;
   }
 
   const options = program.getCompilerOptions();
-  // A repo that sets no `lib` gets the default library files for its target (DOM, es2022, ...). `lib: []`
-  // would leave only what `@types/node` references, so the files TypeScript 6 loaded are named. `*.full`
-  // is a file, not a `--lib` name, and TypeScript 7 refuses it; its parts are listed.
-  const libraryNames = program
+  // The library files TypeScript 6 loaded, named one by one, whatever `lib` says: a name like `esnext` stands
+  // for more files on TypeScript 7 (a newer year's), whose declarations TypeScript 6 never saw (golden-a,
+  // 10 Dec: `Uint8Array.toBase64`). So the files that only reference others are left out, and their parts
+  // are listed instead. `*.full` is such a file, and TypeScript 7 refuses it as a `--lib` name.
+  const lib = program
     .getSourceFiles()
-    .map((sf) => sf.fileName)
-    .filter((f) => isLibraryFile(program, f))
-    .map((f) => path.basename(f).replace(/^lib\./, '').replace(/\.d\.ts$/, ''))
+    .filter((sf) => isLibraryFile(program, sf.fileName) && sf.statements.length > 0)
+    .map((sf) => path.basename(sf.fileName).replace(/^lib\./, '').replace(/\.d\.ts$/, ''))
     .filter((name) => !name.endsWith('.full'));
-  const lib = options.lib ? options.lib.map((l) => l.replace(/^lib\./, '').replace(/\.d\.ts$/, '')) : libraryNames;
   // Every non-library program file is a root, so `@types` the loader included on its own and the
   // synthesised JSX runtime import's target stay in the program.
   const files = program.getSourceFiles().filter((sf) => !isLibraryFile(program, sf.fileName)).map((sf) => shadowPath(sf.fileName));
