@@ -13825,7 +13825,7 @@ fn start_capture_warmup(
 ) -> Option<crate::services::type_sidecar::CaptureWarmup> {
     let reservation = service_workers::reservation_of_cap(sidecar.recipe().heap_cap_mb());
     let Some(beside) = service_workers::run_ledger().try_take_beside(reservation) else {
-        info!(
+        debug!(
             "capture warm-up: no room for a second process in the run's memory; the capture follows the types"
         );
         return None;
