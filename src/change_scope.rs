@@ -673,7 +673,7 @@ pub fn is_schema_file(path: &str) -> bool {
 /// Whether `path` is a repo input that decides which version of a package is
 /// installed: a manifest, a lockfile, or a package manager's settings. Not a
 /// schema, `carrick.json`, or a git file.
-fn is_package_input(path: &str) -> bool {
+pub(crate) fn is_package_input(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     REPO_INPUT_NAMES.contains(&name)
         && !matches!(
@@ -936,7 +936,19 @@ fn decide_change(
                     ruled_out(false),
                 );
             }
-            DependencyReach::Nothing => moved_dependencies = true,
+            DependencyReach::Nothing => {
+                moved_dependencies = true;
+                // A schema file beside the bump is a repo input the
+                // dependency rule does not judge: the service is analysed
+                // for it as it always was, with this ruling attached.
+                if let Some(schema) = others.iter().find(|change| is_schema_file(&change.path)) {
+                    return Scope::analysed_ruling(
+                        Reason::RepoInputChanged,
+                        schema.path.clone(),
+                        ruled_out(true),
+                    );
+                }
+            }
         }
     }
     if let Some((change, _)) = others.iter().zip(&version_only).find(|(change, only)| {
@@ -1149,6 +1161,22 @@ impl ChangedSince {
         let paths = self.since(commit).ok()?;
         let read =
             dependency_move(&self.repo_path, top, commit, None, &paths).map(std::sync::Arc::new);
+        if read.is_none() {
+            // Names the changed repo inputs, so a run log says which kind of
+            // change the rule could not read (a lockfile it does not parse, a
+            // manifest edit outside the dependency maps, a manifest without
+            // its lockfile).
+            let inputs: Vec<String> = paths
+                .iter()
+                .filter(|change| is_repo_input(&change.path))
+                .map(|change| format!("{} {}", change.path, change.status))
+                .collect();
+            info!(
+                "dependency move unread since {}: {}",
+                short(commit),
+                inputs.join(", ")
+            );
+        }
         moved.insert(commit.to_string(), read.clone());
         read
     }
@@ -5615,6 +5643,95 @@ mod tests {
             );
             assert!(ruled_out_dependencies(&scopes[0]), "api: {scopes:?}");
             assert!(!ruled_out_dependencies(&scopes[2]), "worker: {scopes:?}");
+        }
+    }
+
+    fn add_schema(repo: &Path) {
+        std::fs::write(repo.join("schema.graphql"), "type Query { a: Int }\n").unwrap();
+    }
+
+    /// carrick#3115: a schema file in the same change as a dependency-only
+    /// bump moves no package, so each service is still judged by what it
+    /// loads: the one that loads nothing the bump moved is ruled out.
+    #[test]
+    fn a_schema_file_beside_a_bump_a_service_does_not_load_keeps_the_ruling() {
+        let bumped = moved(&first_versions(), "lib-b", "1.1.0");
+        for manager in [Manager::Npm, Manager::Pnpm] {
+            let scopes = scopes_after_editing(manager, &bumped, &bumped, |repo| {
+                edit_api_source(repo);
+                add_schema(repo);
+            });
+            assert_eq!(
+                carried(&scopes),
+                [false; 3],
+                "a schema file is analysed, never carried: {scopes:?}"
+            );
+            assert!(ruled_out_dependencies(&scopes[0]), "api: {scopes:?}");
+            assert!(!ruled_out_dependencies(&scopes[2]), "worker: {scopes:?}");
+        }
+    }
+
+    /// Fail closed: the same schema file beside a bump of a package the api
+    /// loads leaves the api unruled.
+    #[test]
+    fn a_schema_file_beside_a_bump_a_service_loads_rules_nothing_out() {
+        let bumped = moved(&first_versions(), "lib-a", "1.1.0");
+        let scopes = scopes_after_editing(Manager::Npm, &bumped, &bumped, add_schema);
+        assert!(!ruled_out_dependencies(&scopes[0]), "api: {scopes:?}");
+    }
+
+    /// A schema file with no manifest or lockfile beside it is not a
+    /// dependency move this rule reads.
+    #[test]
+    fn a_schema_file_alone_is_still_a_repo_input_change() {
+        let versions = first_versions();
+        let scopes = scopes_after_editing(Manager::Npm, &versions, &versions, add_schema);
+        assert_eq!(
+            reasons(&scopes),
+            [Some(Reason::RepoInputChanged); 3],
+            "{scopes:?}"
+        );
+    }
+
+    fn set_manifest_field(repo: &Path, field: &str, value: serde_json::Value) {
+        let path = repo.join("apps/api/package.json");
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        json[field] = value;
+        std::fs::write(path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    }
+
+    /// carrick#3115: a manifest edit to its run scripts moves no package and
+    /// no type input, so it no longer makes every service `repo_input_changed`.
+    #[test]
+    fn a_scripts_edit_in_a_manifest_is_not_a_repo_input_change() {
+        let versions = first_versions();
+        let scopes = scopes_after_editing(Manager::Npm, &versions, &versions, |repo| {
+            set_manifest_field(repo, "scripts", serde_json::json!({ "test": "vitest" }));
+        });
+        assert!(
+            !reasons(&scopes).contains(&Some(Reason::RepoInputChanged)),
+            "{scopes:?}"
+        );
+    }
+
+    /// Fail closed: a field that says what a package exports stays unread.
+    #[test]
+    fn an_exports_edit_in_a_manifest_stays_a_repo_input_change() {
+        let versions = first_versions();
+        for (field, value) in [
+            ("main", serde_json::json!("src/other.ts")),
+            ("types", serde_json::json!("src/other.d.ts")),
+            ("exports", serde_json::json!({ ".": "./src/other.ts" })),
+        ] {
+            let scopes = scopes_after_editing(Manager::Npm, &versions, &versions, |repo| {
+                set_manifest_field(repo, field, value.clone());
+            });
+            assert_eq!(
+                reasons(&scopes),
+                [Some(Reason::RepoInputChanged); 3],
+                "{field}: {scopes:?}"
+            );
         }
     }
 

@@ -46,7 +46,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::change_scope::{
-    ClosureReads, ServiceInputs, is_gitignore, is_repo_input, parent_of, under,
+    ClosureReads, ServiceInputs, is_gitignore, is_package_input, is_repo_input, is_schema_file,
+    parent_of, under,
 };
 use crate::config::Config;
 use crate::git_state::ChangedPath;
@@ -83,6 +84,20 @@ const DETECTION_MAPS: [&str; 2] = ["dependencies", "devDependencies"];
 /// The maps of an installed lockfile entry that name what it loads.
 const ENTRY_DEPENDENCY_MAPS: [&str; 3] =
     ["dependencies", "optionalDependencies", "peerDependencies"];
+
+/// The manifest fields a change may touch without moving what a package
+/// exports or loads: the top-level `version`, its run scripts and its prose
+/// metadata.
+const INERT_FIELDS: [&str; 8] = [
+    "version",
+    "scripts",
+    "description",
+    "keywords",
+    "author",
+    "license",
+    "repository",
+    "homepage",
+];
 
 /// What a dependency-only change means for one service.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,9 +169,14 @@ pub fn dependency_move(
     let mut added_manifests: Vec<(&str, String)> = Vec::new();
     let mut locks: BTreeMap<&str, (&str, Lockfile, Lockfile)> = BTreeMap::new();
     // A `.gitignore` is judged by its own rule (carrick#3113).
-    let repo_inputs = changed
-        .iter()
-        .filter(|change| is_repo_input(&change.path) && !is_gitignore(&change.path));
+    // A schema file beside a manifest or lockfile moves no package, so it is
+    // left to its own rule; a schema change alone is not read here.
+    let beside_a_package_input = changed.iter().any(|change| is_package_input(&change.path));
+    let repo_inputs = changed.iter().filter(|change| {
+        is_repo_input(&change.path)
+            && !is_gitignore(&change.path)
+            && !(beside_a_package_input && is_schema_file(&change.path))
+    });
     for change in repo_inputs {
         let name = change.path.rsplit('/').next().unwrap_or(&change.path);
         if change.status == 'A' && name == "package.json" {
@@ -423,8 +443,13 @@ fn manifest_moves(before: &str, after: &str) -> Option<BTreeMap<String, Declarat
         moved.extend(differing_keys(&before, &after));
         maps.push((map, before, after));
     }
-    before.remove("version");
-    after.remove("version");
+    // Fields neither the compiler nor the scanner reads for what a package
+    // exports or loads; every other field (`main`, `types`, `exports`,
+    // `name`, `workspaces`, ...) stays unread.
+    for field in INERT_FIELDS {
+        before.remove(field);
+        after.remove(field);
+    }
     if before != after {
         return None;
     }
