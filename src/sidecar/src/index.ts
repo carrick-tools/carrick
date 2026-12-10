@@ -28,6 +28,7 @@ import { DefinitionResolver } from './definition-resolver.js';
 import {
   captureStub,
   findDisqualifyingTopTypes,
+  forgetInstalledPackageExports,
   jsonWireDeclarations,
   runCheck,
 } from './capture/index.js';
@@ -38,7 +39,6 @@ import { PROGRESS_INTERVAL_MS, atMostEvery } from './progress.js';
 import { mergeInferTimings } from './infer-timing.js';
 import { addProgramFiles, listProgramFiles } from './program-files.js';
 import { changedFileRefusals, setChangedTexts } from './changed-files.js';
-import { forgetInstalledPackageExports } from './capture/installed-package.js';
 import { writeShadow } from './held-shadow.js';
 import { findSite } from './site-find.js';
 import {

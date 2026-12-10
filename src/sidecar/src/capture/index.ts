@@ -87,6 +87,7 @@ export { findServiceTsconfig, GoverningConfigs } from './service-config.js';
 // carrick#2405: the per-position rows write through the guard, and name an
 // installed declaring file the way the capture's resolution walk does.
 export { WriteGuard } from './guarded-fs.js';
+export { forgetInstalledPackageExports } from './installed-package.js';
 export { installedPackageDirectory } from './installed-package-directory.js';
 export { isDeclarationFileName, isRelative, packageNameOf } from './specifiers.js';
 export type { InternalTypeChecker } from './node-builder.js';
