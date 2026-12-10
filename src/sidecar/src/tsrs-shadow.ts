@@ -22,6 +22,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { processIsRunning } from './capture/index.js';
+import { WriteGuard } from './capture/guarded-fs.js';
 import { writeShadow } from './held-shadow.js';
 import type { ProjectLoader } from './project-loader.js';
 import { openTsrsBridge, type TsrsBridge } from './tsrs-bridge.js';
@@ -40,7 +41,8 @@ export function sweepDeadShadows(tmp: string): void {
   for (const name of fs.readdirSync(tmp)) {
     const pid = Number(new RegExp(`^${SHADOW_PREFIX}(\\d+)-`).exec(name)?.[1]);
     if (Number.isInteger(pid) && pid !== process.pid && !processIsRunning(pid)) {
-      fs.rmSync(path.join(tmp, name), { recursive: true, force: true });
+      const left = path.join(tmp, name);
+      WriteGuard.of({ dirs: [left] }).remove(left);
     }
   }
 }
@@ -61,15 +63,15 @@ export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void
   } catch {
     // A temp folder that cannot be listed leaves the old shadows; this process's own is still written.
   }
-  const dir = fs.mkdtempSync(path.join(tmp, `${SHADOW_PREFIX}${process.pid}-`));
+  const { dir, guard } = WriteGuard.scratch(`${SHADOW_PREFIX}${process.pid}-`, tmp);
   // Sync and idempotent: `exit` listeners may not do async work, and a second removal is harmless.
-  process.once('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
+  process.once('exit', () => guard.remove(dir));
   try {
     const started = performance.now();
     const shadow = writeShadow(loader, dir);
     log(`tsrs shadow written: ${dir} (${shadow.own_files.length} own file(s), ${Math.round(performance.now() - started)}ms)`);
   } catch (err) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    guard.remove(dir);
     engine = { signal: 'shadow_failed' };
     log(`tsrs shadow failed: ${err instanceof Error ? err.message : String(err)}`);
     return engine;
