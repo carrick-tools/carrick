@@ -30008,6 +30008,42 @@ unfollowed_member_calls_total: 0,
     /// definitions of those alone: a carried alias's row, definitions and
     /// all, is main's, put in after this stage, and this run's stub does not
     /// declare it. A run that carries nothing asks every entry, as before.
+    /// Saved answers are judged only on a run registered to reuse them (a
+    /// pull request run that writes nothing) and only for a service whose
+    /// reach is known: a writing run, a whole reach or no reach asks, so a
+    /// push never re-saves main's old answers under its own commit.
+    #[test]
+    fn saved_answers_are_judged_only_on_a_registered_run_with_a_known_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let reached = type_reach::FileReach::Reached {
+            changed: vec!["src/a.ts".to_string()],
+            files: BTreeSet::from(["src/a.ts".to_string()]),
+            in_graph: 1,
+            nodes: 3,
+        };
+        let whole = type_reach::FileReach::Whole {
+            reason: "config_file".to_string(),
+            whole_by: None,
+            would_reach: None,
+            nodes: None,
+        };
+        register_saved_answers_reuse(repo, false);
+        assert_eq!(
+            reuse_reach(repo, Some(&reached)),
+            None,
+            "a writing run asks"
+        );
+        register_saved_answers_reuse(repo, true);
+        assert_eq!(
+            reuse_reach(repo, Some(&reached)),
+            Some(&BTreeSet::from(["src/a.ts".to_string()]))
+        );
+        assert_eq!(reuse_reach(repo, Some(&whole)), None, "a whole reach asks");
+        assert_eq!(reuse_reach(repo, None), None, "no reach asks");
+        register_saved_answers_reuse(repo, false);
+    }
+
     #[test]
     fn definitions_are_asked_for_reached_aliases_and_never_for_carried_ones() {
         let manifest = vec![consumer_entry("ReachedView"), consumer_entry("CarriedView")];
