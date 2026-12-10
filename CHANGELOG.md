@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.200](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.199...carrick-v0.3.200) (2026-12-10)
+
+
+### Bug Fixes
+
+* **pr-check:** carry a service the PR leaves alone when only main changed it (F1-T2) ([#5407](https://github.com/carrick-tools/carrick/issues/5407)) ([a60d170](https://github.com/carrick-tools/carrick/commit/a60d17063857ff37fef4897c65ab06ce5781a222))
+* **pr-check:** replay main's setup when the PR leaves the manifests alone (E4) ([#5412](https://github.com/carrick-tools/carrick/issues/5412)) ([805a548](https://github.com/carrick-tools/carrick/commit/805a5488cccee632a018c31c421c26e9b5972737))
+* **scan:** a dependency-only manifest change keeps per-service reach beside a schema file or a scripts edit (E3, [#3115](https://github.com/carrick-tools/carrick/issues/3115)) ([#5411](https://github.com/carrick-tools/carrick/issues/5411)) ([9c9491f](https://github.com/carrick-tools/carrick/commit/9c9491fa0cca01edc471538d9397786c669f3c77))
+
+
+### Performance
+
+* **compiler engine:** PR runs type only the aliases their change reaches ([#3105](https://github.com/carrick-tools/carrick/issues/3105)) ([#5413](https://github.com/carrick-tools/carrick/issues/5413)) ([61a59bd](https://github.com/carrick-tools/carrick/commit/61a59bdfdf0d4c5d9713d8eab83405f1d2ca556b))
+
 ## [0.3.199](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.198...carrick-v0.3.199) (2026-12-10)
 
 
