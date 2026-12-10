@@ -30,6 +30,7 @@ use crate::cloud_storage::CloudRepoData;
 use crate::config::Config;
 use crate::dependency_move::{DependencyMove, DependencyReach, dependency_move, loaded_packages};
 use crate::git_state::{ChangedPath, Hunk};
+use crate::graphql::CatalogueReading;
 
 /// What `--changed-only` together with `--no-cache` is told: a usage error.
 pub const NO_CACHE_CONFLICT: &str =
@@ -198,6 +199,18 @@ pub struct ServiceInputs {
     pub unresolved: Vec<UnresolvedImport>,
     /// `extends` values a config it reads could not follow.
     pub unfollowed_extends: Vec<String>,
+    /// Changed schema files the repository's schema catalogue gives this
+    /// service nothing from ([`catalogue_gives`]): such a file counts only
+    /// when it is one of the service's own inputs ([`Self::reads`]). Every
+    /// other changed schema file counts as a repo input, so an empty set is
+    /// the fail-closed default.
+    pub schemas_catalogue_quiet: BTreeSet<String>,
+    /// Whether a file in its closure imports a schema file by a specifier
+    /// that is not relative. Such an import is not always placed on the
+    /// changed path (a bare specifier no resolver places is matched without
+    /// its extension), so a service that has one reads every changed schema
+    /// file. A relative import is a closure file, or an unresolved path.
+    pub imports_schema_files: bool,
 }
 
 /// An import the resolver could not follow, and the files it could name.
@@ -670,6 +683,85 @@ pub fn is_schema_file(path: &str) -> bool {
         .is_some_and(|(_, extension)| REPO_INPUT_EXTENSIONS.contains(&extension))
 }
 
+/// What the repository's GraphQL schema catalogue
+/// ([`crate::graphql::SchemaCatalogue`]) may give a service from one changed
+/// schema file, beyond what the service reads of it by path.
+///
+/// The catalogue reads every tracked schema file for every service: a
+/// document in any service is attributed against each file's root fields,
+/// and a kept consumer row's selection is read against the types a served
+/// file states. It reads nothing else from a file
+/// ([`crate::graphql::CatalogueReading`]). Documented in
+/// `docs/reference/runner.md` (the `repo_input_changed` row).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogueGives {
+    /// Neither side states a root field or a type (an executable document,
+    /// an empty file, text that is not GraphQL, or a side that is absent):
+    /// only the services that read the file by path read it.
+    Nothing,
+    /// The root fields are the same on both sides, so no document's
+    /// attribution can move; the types may differ, so a service with a kept
+    /// GraphQL consumer row reads it.
+    Types,
+    /// The root fields moved, or a side could not be read: every service
+    /// reads it, as a document whose rows the attribution removed is not in
+    /// any stored index.
+    Everything,
+}
+
+impl CatalogueGives {
+    /// Whether a service with this stored index reads nothing of the file
+    /// through the catalogue. With no stored index there is no evidence, so
+    /// only [`Self::Nothing`] is quiet.
+    fn quiet_for(self, stored: Option<&CloudRepoData>) -> bool {
+        match self {
+            CatalogueGives::Nothing => true,
+            // Quiet only for a service whose stored index neither calls nor
+            // serves a GraphQL operation: a server whose schema loads in a
+            // way the readers rule cannot see still serves the changed types.
+            CatalogueGives::Types => stored.is_some_and(|stored| {
+                !stored
+                    .calls
+                    .iter()
+                    .chain(&stored.endpoints)
+                    .any(|row| row.key.protocol() == crate::operation::Protocol::Graphql)
+            }),
+            CatalogueGives::Everything => false,
+        }
+    }
+}
+
+/// [`CatalogueGives`] for a schema file at `path` from its text before and
+/// after the change: `None` for a side where the file is absent (added or
+/// deleted), `Some(None)` for a side that could not be read.
+pub(crate) fn catalogue_gives(
+    path: &str,
+    before: Option<Option<String>>,
+    after: Option<Option<String>>,
+) -> CatalogueGives {
+    let read = |side: Option<Option<String>>| -> Result<Option<CatalogueReading>, ()> {
+        match side {
+            None => Ok(None),
+            Some(None) => Err(()),
+            Some(Some(text)) => Ok(Some(CatalogueReading::of(&text, Path::new(path)))),
+        }
+    };
+    let (Ok(before), Ok(after)) = (read(before), read(after)) else {
+        return CatalogueGives::Everything;
+    };
+    let gives_nothing =
+        |side: &Option<CatalogueReading>| side.as_ref().is_none_or(CatalogueReading::gives_nothing);
+    if gives_nothing(&before) && gives_nothing(&after) {
+        return CatalogueGives::Nothing;
+    }
+    let root_keys = |side: Option<CatalogueReading>| side.map(|r| r.root_keys).unwrap_or_default();
+    if root_keys(before) == root_keys(after) {
+        CatalogueGives::Types
+    } else {
+        CatalogueGives::Everything
+    }
+}
+
 /// Whether `path` is a repo input that decides which version of a package is
 /// installed: a manifest, a lockfile, or a package manager's settings. Not a
 /// schema, `carrick.json`, or a git file.
@@ -754,8 +846,9 @@ pub fn decide(
 /// rows the run no longer states. The stored side is its GraphQL rows among
 /// the root fields this run asked about; they must be exactly the ones it
 /// serves now. A service that declares a schema finds none, and is judged
-/// as before. A change to a schema file itself is already a
-/// `repo_input_changed` for every service. Documented in
+/// as before. A changed schema file is a `repo_input_changed` for each
+/// service that reads it ([`catalogue_gives`]); this check is what keeps a
+/// carried service's printed schema current whatever else moved. Documented in
 /// `docs/reference/runner.md` (the `config_changed` row).
 fn printed_schemas_moved(service: &Config, stored: &CloudRepoData) -> Option<Scope> {
     let printed = &service.printed_graphql;
@@ -896,9 +989,19 @@ fn decide_change(
             ),
         );
     }
+    // A changed schema file is judged once, on its own: it counts when it is
+    // one of the service's inputs (its SDL walk, its import closure, its
+    // declared schemas) or when the schema catalogue may give the service
+    // something from it ([`ServiceInputs::schemas_catalogue_quiet`]). It
+    // moves no package, so the dependency rule never reads it.
+    let schema_read: Option<&ChangedPath> = changed.iter().find(|change| {
+        is_schema_file(&change.path)
+            && (!inputs.schemas_catalogue_quiet.contains(&change.path)
+                || inputs.reads(change, &mut keeps_imports))
+    });
     let others: Vec<&ChangedPath> = changed
         .iter()
-        .filter(|change| !is_gitignore(&change.path))
+        .filter(|change| !is_gitignore(&change.path) && !is_schema_file(&change.path))
         .collect();
     let version_only: Vec<bool> = others
         .iter()
@@ -938,10 +1041,10 @@ fn decide_change(
             }
             DependencyReach::Nothing => {
                 moved_dependencies = true;
-                // A schema file beside the bump is a repo input the
-                // dependency rule does not judge: the service is analysed
-                // for it as it always was, with this ruling attached.
-                if let Some(schema) = others.iter().find(|change| is_schema_file(&change.path)) {
+                // A schema file beside the bump that the service reads is a
+                // repo input the dependency rule does not judge: the service
+                // is analysed for it, with this ruling attached.
+                if let Some(schema) = schema_read {
                     return Scope::analysed_ruling(
                         Reason::RepoInputChanged,
                         schema.path.clone(),
@@ -950,6 +1053,8 @@ fn decide_change(
                 }
             }
         }
+    } else if let Some(schema) = schema_read {
+        return Scope::analysed(Reason::RepoInputChanged, schema.path.clone());
     }
     if let Some((change, _)) = others.iter().zip(&version_only).find(|(change, only)| {
         if **only || (moved_dependencies && is_repo_input(&change.path)) {
@@ -1319,6 +1424,9 @@ struct Walks<'r> {
     /// What the package inputs alone moved since each commit
     /// ([`Against::Packages`]).
     package_moves: HashMap<String, Option<std::sync::Arc<DependencyMove>>>,
+    /// What the schema catalogue may give from each changed schema file,
+    /// per comparison ([`catalogue_gives`]).
+    catalogue_gives_of: HashMap<(String, String), CatalogueGives>,
     reads: ClosureReads,
     closure_took: std::time::Duration,
     walked: usize,
@@ -1340,6 +1448,7 @@ impl<'r> Walks<'r> {
             keeps_imports_of: HashMap::new(),
             test_only: Default::default(),
             package_moves: HashMap::new(),
+            catalogue_gives_of: HashMap::new(),
             reads: ClosureReads::default(),
             closure_took: std::time::Duration::ZERO,
             walked: 0,
@@ -1360,6 +1469,7 @@ impl<'r> Walks<'r> {
             keeps_imports_of,
             test_only,
             package_moves,
+            catalogue_gives_of,
             reads,
             closure_took,
             walked,
@@ -1553,6 +1663,41 @@ impl<'r> Walks<'r> {
             *closure_took += started.elapsed();
             if keep_files {
                 *last_files = Some(inputs.files.clone());
+            }
+            let mut inputs = inputs;
+            // A service that declares a schema, serves a printed one, or
+            // imports a schema file reads every changed schema file (fail
+            // closed).
+            if service.served_graphql_schemas().is_empty()
+                && !inputs.imports_schema_files
+                && let (Ok(paths), Some(commit), Some(top)) = (changed, commit, top.as_deref())
+            {
+                let stored = match against {
+                    Against::Stored(stored, _) => stored,
+                    _ => None,
+                };
+                for change in paths.iter().filter(|change| is_schema_file(&change.path)) {
+                    let gives = *catalogue_gives_of
+                        .entry((key(commit), change.path.clone()))
+                        .or_insert_with(|| {
+                            let at = |commit: &str| {
+                                crate::git_state::file_at_commit(repo_path, commit, &change.path)
+                            };
+                            let now = || match to {
+                                Some(to) => at(to),
+                                None => std::fs::read_to_string(top.join(&change.path)).ok(),
+                            };
+                            match change.status {
+                                'M' => catalogue_gives(&change.path, Some(at(commit)), Some(now())),
+                                'A' => catalogue_gives(&change.path, None, Some(now())),
+                                'D' => catalogue_gives(&change.path, Some(at(commit)), None),
+                                _ => CatalogueGives::Everything,
+                            }
+                        });
+                    if gives.quiet_for(stored) {
+                        inputs.schemas_catalogue_quiet.insert(change.path.clone());
+                    }
+                }
             }
             inputs
         };
@@ -2286,9 +2431,14 @@ pub fn service_inputs(
     let mut files: BTreeSet<String> = BTreeSet::new();
     let mut lookup_dirs: BTreeSet<String> = BTreeSet::new();
     let mut dirs: BTreeSet<String> = BTreeSet::new();
+    let mut imports_schema_files = false;
     while let Some(importer) = queue.pop() {
         for specifier in reads.loaded_specifiers(&importer) {
             let relative_specifier = specifier.starts_with("./") || specifier.starts_with("../");
+            // A relative import is placed on its path below (a closure
+            // file, or an unresolved path); any other is not always.
+            imports_schema_files |= !relative_specifier
+                && is_schema_file(specifier.split(['?', '#']).next().unwrap_or(""));
             if relative_specifier && let Some(parent) = importer.parent() {
                 // Where the lookup happens: a file appearing beside the one
                 // it found can take its place.
@@ -2438,6 +2588,9 @@ pub fn service_inputs(
         lookup_dirs,
         unresolved,
         unfollowed_extends,
+        imports_schema_files,
+        // Named by the plan, which knows the change ([`Walks::scope`]).
+        schemas_catalogue_quiet: BTreeSet::new(),
     }
 }
 
@@ -5690,6 +5843,214 @@ mod tests {
             reasons(&scopes),
             [Some(Reason::RepoInputChanged); 3],
             "{scopes:?}"
+        );
+    }
+
+    fn quiet(paths: &[&str]) -> ServiceInputs {
+        ServiceInputs {
+            schemas_catalogue_quiet: paths.iter().map(|path| path.to_string()).collect(),
+            ..api_inputs()
+        }
+    }
+
+    /// A schema file under the service's own root is read by its SDL walk,
+    /// whatever the catalogue gives others from it.
+    #[test]
+    fn a_schema_file_a_service_reads_by_path_is_a_repo_input_change() {
+        let blob = stored("abcdef1234");
+        let changes = changed(&[('M', "apps/api/src/orders.gql")]);
+        let scope = decide_with(
+            Some(&blob),
+            Ok(&changes),
+            quiet(&["apps/api/src/orders.gql"]),
+        );
+        assert_eq!(reason(&scope), Some(Reason::RepoInputChanged), "{scope:?}");
+    }
+
+    /// A schema file outside every input of the service, that the catalogue
+    /// gives it nothing from, leaves it carried.
+    #[test]
+    fn a_schema_file_a_service_does_not_read_is_carried() {
+        let blob = stored("abcdef1234");
+        let changes = changed(&[('M', "apps/web/src/orders.gql")]);
+        assert!(
+            decide_with(
+                Some(&blob),
+                Ok(&changes),
+                quiet(&["apps/web/src/orders.gql"])
+            )
+            .is_carried()
+        );
+    }
+
+    /// Fail closed: a schema file whose readers were not named reads for
+    /// every service, as before.
+    #[test]
+    fn a_schema_file_whose_readers_are_unknown_is_a_repo_input_change() {
+        let blob = stored("abcdef1234");
+        let changes = changed(&[('M', "apps/web/src/orders.gql")]);
+        let scope = decide_with(Some(&blob), Ok(&changes), api_inputs());
+        assert_eq!(reason(&scope), Some(Reason::RepoInputChanged), "{scope:?}");
+    }
+
+    const DOCUMENT: &str = "query Orders { orders { id } }\n";
+    const SCHEMA: &str = "type Query { orders: [Order] }\ntype Order { id: ID }\n";
+
+    fn text(text: &str) -> Option<Option<String>> {
+        Some(Some(text.to_string()))
+    }
+
+    #[test]
+    fn what_the_catalogue_gives_from_a_changed_schema_file() {
+        let gives = |before, after| catalogue_gives("x.graphql", before, after);
+        let edited_document = "query Orders { orders { id total } }\n";
+        assert_eq!(
+            gives(text(DOCUMENT), text(edited_document)),
+            CatalogueGives::Nothing,
+            "an executable document states no schema"
+        );
+        assert_eq!(gives(None, text(DOCUMENT)), CatalogueGives::Nothing);
+        assert_eq!(gives(text(DOCUMENT), None), CatalogueGives::Nothing);
+        assert_eq!(
+            gives(text(""), text("not graphql {")),
+            CatalogueGives::Nothing
+        );
+        let typed = "type Query { orders: [Order] }\ntype Order { id: ID total: Int }\n";
+        assert_eq!(
+            gives(text(SCHEMA), text(typed)),
+            CatalogueGives::Types,
+            "same root fields, other types"
+        );
+        assert_eq!(
+            gives(None, text("type Order { id: ID }\n")),
+            CatalogueGives::Types,
+            "a types-only file adds no root field"
+        );
+        let more = "type Query { orders: [Order] order: Order }\ntype Order { id: ID }\n";
+        assert_eq!(
+            gives(text(SCHEMA), text(more)),
+            CatalogueGives::Everything,
+            "a root field added"
+        );
+        assert_eq!(gives(text(SCHEMA), None), CatalogueGives::Everything);
+        assert_eq!(
+            gives(text(DOCUMENT), Some(None)),
+            CatalogueGives::Everything,
+            "a side that could not be read"
+        );
+    }
+
+    #[test]
+    fn a_type_change_is_quiet_only_for_a_stored_index_with_no_graphql_call() {
+        use crate::operation::{GraphqlOperationKind, OperationKey};
+        let mut blob = stored("abcdef1234");
+        assert!(CatalogueGives::Types.quiet_for(Some(&blob)));
+        assert!(!CatalogueGives::Types.quiet_for(None), "no evidence");
+        blob.calls.push(crate::analyzer::ApiEndpointDetails {
+            key: OperationKey::graphql(GraphqlOperationKind::Query, "orders"),
+            ..Default::default()
+        });
+        assert!(!CatalogueGives::Types.quiet_for(Some(&blob)));
+        let mut server = stored("abcdef1234");
+        server.endpoints.push(crate::analyzer::ApiEndpointDetails {
+            key: OperationKey::graphql(GraphqlOperationKind::Query, "orders"),
+            ..Default::default()
+        });
+        assert!(
+            !CatalogueGives::Types.quiet_for(Some(&server)),
+            "a service serving GraphQL is never quiet on a type change"
+        );
+        assert!(CatalogueGives::Nothing.quiet_for(None));
+        assert!(!CatalogueGives::Everything.quiet_for(Some(&stored("abcdef1234"))));
+    }
+
+    /// The plan names a schema file's readers on a real tree: a document
+    /// under `web` re-analyses `web` alone; a schema whose types change
+    /// carries the services with no GraphQL call; a root field added
+    /// re-analyses every service.
+    #[test]
+    fn a_changed_schema_file_reanalyses_only_its_readers() {
+        let (repo, _, services) = workspace();
+        std::fs::write(repo.path().join("schema.graphql"), SCHEMA).unwrap();
+        let a = commit_edit(repo.path(), "apps/web/src/orders.gql", DOCUMENT);
+        let blobs = stored_at(&services, &a);
+        let names = names_of(&services);
+
+        commit_edit(
+            repo.path(),
+            "apps/web/src/orders.gql",
+            "query Orders { orders { id total } }\n",
+        );
+        let scopes = scopes_of(repo.path(), &services, &blobs, &names);
+        assert_eq!(carried(&scopes), [true, false, true], "{scopes:?}");
+        assert_eq!(reason(&scopes[1]), Some(Reason::RepoInputChanged));
+        // A pull request's base reads the same rule with no stored index.
+        let path = repo.path().to_string_lossy().to_string();
+        let changes = ChangedSince::new(&path, &services, &[]);
+        assert_eq!(
+            untouched_since(&path, &services, &changes, &a)
+                .iter()
+                .map(Option::is_none)
+                .collect::<Vec<_>>(),
+            [true, false, true]
+        );
+
+        commit_edit(
+            repo.path(),
+            "schema.graphql",
+            "type Query { orders: [Order] }\ntype Order { id: ID total: Int }\n",
+        );
+        let scopes = scopes_of(repo.path(), &services, &blobs, &names);
+        assert_eq!(carried(&scopes), [true, false, true], "{scopes:?}");
+
+        commit_edit(
+            repo.path(),
+            "schema.graphql",
+            "type Query { orders: [Order] order: Order }\ntype Order { id: ID }\n",
+        );
+        let scopes = scopes_of(repo.path(), &services, &blobs, &names);
+        assert_eq!(
+            reasons(&scopes),
+            [Some(Reason::RepoInputChanged); 3],
+            "{scopes:?}"
+        );
+    }
+
+    /// A service that imports a schema file reads it through its closure
+    /// (a relative import), or, when the import cannot be placed on a path
+    /// (a bare specifier), reads every changed schema file.
+    #[test]
+    fn a_service_that_imports_a_schema_file_reads_it() {
+        let (repo, _, services) = workspace();
+        std::fs::write(repo.path().join("apps/api/src/orders.gql"), DOCUMENT).unwrap();
+        std::fs::create_dir_all(repo.path().join("docs")).unwrap();
+        std::fs::write(repo.path().join("docs/other.gql"), DOCUMENT).unwrap();
+        std::fs::write(
+            repo.path().join("apps/web/src/orders.ts"),
+            "import orders from \"../../api/src/orders.gql\";\nexport const o = orders;\n",
+        )
+        .unwrap();
+        let a = commit_edit(
+            repo.path(),
+            "apps/worker/src/orders.ts",
+            "import orders from \"graphql/orders.gql\";\nexport const o = orders;\n",
+        );
+        let blobs = stored_at(&services, &a);
+        let names = names_of(&services);
+        let edited = "query Orders { orders { id total } }\n";
+
+        commit_edit(repo.path(), "apps/api/src/orders.gql", edited);
+        let scopes = scopes_of(repo.path(), &services, &blobs, &names);
+        assert_eq!(carried(&scopes), [false, false, false], "{scopes:?}");
+
+        let b = commit_edit(repo.path(), "apps/api/src/orders.gql", DOCUMENT);
+        let blobs = stored_at(&services, &b);
+        commit_edit(repo.path(), "docs/other.gql", edited);
+        let scopes = scopes_of(repo.path(), &services, &blobs, &names);
+        assert_eq!(
+            carried(&scopes),
+            [true, true, false],
+            "only the bare import reads a document it cannot place: {scopes:?}"
         );
     }
 
