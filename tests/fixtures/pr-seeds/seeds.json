@@ -1451,7 +1451,7 @@
         "conclusion": "success",
         "quiet": true,
         "rows": [
-          {"kind": "delta_removed", "label": "GET /api/v1/vehicles/:vehicleId"}
+          {"kind": "delta_removed", "label": "GET /api/v1/vehicles/:vehicleId", "service": "api"}
         ]
       },
       "known_miss": {
