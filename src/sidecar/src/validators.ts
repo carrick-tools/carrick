@@ -449,6 +449,16 @@ export const AddProgramFilesRequestSchema = BaseRequestSchema.extend({
   files: z.array(z.string().min(1, 'File path cannot be empty')),
 });
 
+export const ApplyChangedFilesRequestSchema = BaseRequestSchema.extend({
+  action: z.literal('apply_changed_files'),
+  files: z.array(
+    z.object({
+      path: z.string().min(1, 'File path cannot be empty'),
+      change: z.enum(['modified', 'added', 'deleted', 'renamed']),
+    })
+  ),
+});
+
 export const PositionRowsRequestSchema = BaseRequestSchema.extend({
   action: z.literal('position_rows'),
   files: z.array(z.string().min(1, 'File path cannot be empty')),
@@ -889,6 +899,7 @@ export const SidecarRequestSchema = z.discriminatedUnion('action', [
   ReachGraphRequestSchema,
   ReachRequestSchema,
   AddProgramFilesRequestSchema,
+  ApplyChangedFilesRequestSchema,
   PositionRowsRequestSchema,
   ImplementationsRequestSchema,
 ]);

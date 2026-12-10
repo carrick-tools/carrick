@@ -37,6 +37,8 @@ import { readServerLabels } from './server-labels.js';
 import { PROGRESS_INTERVAL_MS, atMostEvery } from './progress.js';
 import { mergeInferTimings } from './infer-timing.js';
 import { addProgramFiles, listProgramFiles } from './program-files.js';
+import { changedFileRefusals, setChangedTexts } from './changed-files.js';
+import { forgetInstalledPackageExports } from './capture/installed-package.js';
 import { writeShadow } from './held-shadow.js';
 import { findSite } from './site-find.js';
 import {
@@ -79,6 +81,7 @@ import type {
   ReachGraphResponse,
   ReachResponse,
   AddProgramFilesResponse,
+  ApplyChangedFilesResponse,
   PositionRowsResponse,
   ImplementationsResponse,
   ErrorResponse,
@@ -1047,6 +1050,50 @@ function handleAddProgramFiles(
 }
 
 /**
+ * Handle the 'apply_changed_files' action - set a diff's changed files, which
+ * the caller has put on disk, in every program this process has built
+ * (changed-files.ts), so later requests answer as a process started on the
+ * changed tree would. A diff a text edit cannot express is refused whole and
+ * changes nothing; the caller then answers it with a cold process.
+ */
+function handleApplyChangedFiles(
+  request: SidecarRequest & { action: 'apply_changed_files' }
+): ApplyChangedFilesResponse {
+  try {
+    const loader = initializedLoader();
+    const refused = changedFileRefusals(request.files, loader.getRepoRoot(), loader.resolvesThroughModuleGraph());
+    if (refused.length > 0) {
+      log(`Changed files refused: ${refused.map((r) => `${r.path} (${r.reason})`).join(', ')}`);
+      return { request_id: request.request_id, status: 'success', applied: false, refused };
+    }
+    const files = request.files.map((file) => path.resolve(loader.getRepoRoot(), file.path));
+    const result = setChangedTexts(loader.builtProjects(), files);
+    // Everything built over the old programs is built again over the new ones,
+    // as a cold process builds it.
+    components = new Map();
+    forgetInstalledPackageExports();
+    log(`program rebuilt in ${result.rebuiltMs} ms after ${result.files} files`);
+    return {
+      request_id: request.request_id,
+      status: 'success',
+      applied: true,
+      files: result.files,
+      programs: result.programs,
+      rebuilt_ms: result.rebuiltMs,
+    };
+  } catch (err) {
+    // A file read or set failed part way: no built program can be trusted.
+    // Drop them all, so the next request builds each from disk as a cold
+    // process would.
+    projectLoader?.releaseAllProjects();
+    components = new Map();
+    const error = err instanceof Error ? err.message : String(err);
+    logError(`Applying changed files failed: ${error}`);
+    return { request_id: request.request_id, status: 'error', errors: [error] };
+  }
+}
+
+/**
  * Handle the 'implementations' action - the implementations of the bodyless
  * declaration each call goes through (carrick#2432). Asked of the analysis
  * process: it reads the programs the service's other actions read, and
@@ -1188,6 +1235,8 @@ function handleRequest(request: SidecarRequest): SidecarResponse {
       return handleReachGraph(request);
     case 'reach':
       return handleReach(request);
+    case 'apply_changed_files':
+      return handleApplyChangedFiles(request);
     case 'add_program_files':
       return handleAddProgramFiles(request);
     case 'position_rows':
