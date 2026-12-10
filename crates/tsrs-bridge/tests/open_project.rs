@@ -53,3 +53,11 @@ fn pin_matches_cargo_toml() {
         );
     }
 }
+
+#[test]
+fn the_addon_names_its_bridge_and_its_pin() {
+    assert_eq!(
+        tsrs_bridge::addon_version(),
+        format!("0.0.0+tsrs.{}", tsrs_bridge::TSRS_VERSION)
+    );
+}

@@ -1264,6 +1264,12 @@ export interface InitResponse extends BaseResponse {
   status: 'ready' | 'error';
   init_time_ms?: number;
   errors?: string[];
+  /** The tsrs addon loaded (`CARRICK_TSRS_ADDON` named a readable, loadable file). */
+  type_engine_available?: boolean;
+  /** The loaded addon's version, `<bridge>+tsrs.<tsrs pin>`; only when available. */
+  type_engine_version?: string;
+  /** Why the addon is not in use (`addon_missing`, `addon_load_failed`); only when not available. */
+  type_engine_signal?: string;
 }
 
 /**

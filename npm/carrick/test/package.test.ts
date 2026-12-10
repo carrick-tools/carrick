@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { PLUGIN_LAUNCHER_CALL } from "../src/init/launcher.ts";
 import { carrickHooks, flattenHooks } from "../src/init/settings.ts";
 import { PLATFORMS, platformPackage } from "../src/native.ts";
-import { manifest } from "../../platform/build.mjs";
+import { ADDON_FILE, build, manifest } from "../../platform/build.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = path.resolve(packageRoot, "..", "..");
@@ -237,4 +237,23 @@ test("the tarball carries the dependency-install script, executable (carrick#221
     !files.some((file) => file.path.startsWith("scripts/") && file.path !== script.path),
     "the other scripts here are build tooling and do not ship",
   );
+});
+
+test("the platform package carries the tsrs addon beside the binary only when given one", () => {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync(process.env["TMPDIR"] ?? "/tmp"), "platform-"));
+  try {
+    const binary = path.join(dir, "carrick");
+    const addon = path.join(dir, "built.node");
+    fs.writeFileSync(binary, "binary");
+    fs.writeFileSync(addon, "addon");
+    const options = { platform: "linux", arch: "x64", version: "0.0.0", binary, out: dir };
+    const withAddon = build({ ...options, addon });
+    assert.equal(ADDON_FILE, "carrick-tsrs.node");
+    assert.equal(fs.readFileSync(path.join(withAddon, "bin", ADDON_FILE), "utf8"), "addon");
+    const without = build(options);
+    assert.equal(fs.existsSync(path.join(without, "bin", ADDON_FILE)), false);
+    assert.throws(() => build({ ...options, addon: path.join(dir, "absent.node") }), /no addon at/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

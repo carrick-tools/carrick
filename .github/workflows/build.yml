@@ -120,6 +120,14 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/glibc-floor.sh "$BIN"
 
+      # The tsrs addon rides beside the binary (READY-tsrs-infer T2): same
+      # artifact, so the manifest hashes it and fetch-build.sh brings it down.
+      - name: Build the tsrs addon
+        id: addon
+        uses: ./.github/actions/build-addon
+        with:
+          target: ${{ matrix.target }}
+
       # The type sidecar is not tracked (carrick#4066): the smoke scan below
       # runs against a build of this commit's sidecar source, as the `cli` job
       # packs one.
@@ -154,7 +162,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: carrick-${{ matrix.platform }}-${{ needs.resolve.outputs.sha }}
-          path: ${{ env.BIN }}
+          path: |
+            ${{ env.BIN }}
+            ${{ steps.addon.outputs.path }}
           if-no-files-found: error
           retention-days: 14
 
