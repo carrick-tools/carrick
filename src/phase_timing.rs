@@ -370,6 +370,17 @@ impl Laps {
         self.last = now;
     }
 
+    /// State `took`, a part timed inside the lap named `of` rather than a lap
+    /// of its own, right after that lap (name it so it reads as a share).
+    pub fn within(&mut self, of: &'static str, name: &'static str, took: Duration) {
+        let at = self
+            .parts
+            .iter()
+            .position(|(lap, _)| *lap == of)
+            .map_or(self.parts.len(), |at| at + 1);
+        self.parts.insert(at, (name, took));
+    }
+
     pub fn log(&self, stage: &str) {
         split(stage, &self.parts);
     }
@@ -430,6 +441,25 @@ impl Totals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A part timed inside a lap is stated right after that lap, and the
+    /// laps around it keep their order: the `answers:` line reads the
+    /// member join as a share of `imports`, never as a lap after `join`.
+    #[test]
+    fn a_part_within_a_lap_follows_that_lap() {
+        let mut laps = Laps::start();
+        laps.lap("scan");
+        laps.lap("imports");
+        laps.lap("join");
+        laps.within("imports", "of which members", Duration::from_millis(1500));
+        let names: Vec<&str> = laps.parts.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["scan", "imports", "of which members", "join"]);
+        assert!(
+            split_text("answers", &laps.parts).contains("of which members 1.5 s"),
+            "{:?}",
+            laps.parts
+        );
+    }
 
     /// The line names every phase in a fixed order whether or not it was
     /// marked, because the gate that parses it counts on the shape; and a

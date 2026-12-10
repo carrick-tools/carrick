@@ -2523,6 +2523,10 @@ impl FileOrchestrator {
         let guidance = guidance
             .get(&Protocol::Http)
             .ok_or("missing HTTP guidance: guidance map must contain the http protocol")?;
+        // Where the time before, during and after the model's asks goes,
+        // stated as one `answers:` line at the end (`model join` names the
+        // whole branch only).
+        let mut laps = crate::phase_timing::Laps::start();
 
         let mut file_results: HashMap<String, FileAnalysisResult> = HashMap::new();
         // Files that raise no candidate and still hold request-summary rows,
@@ -3573,7 +3577,9 @@ impl FileOrchestrator {
         // answer (carrick#2613). Awaited here, after the serial scan above
         // has run beside the ask, and before the passes below read the
         // candidates. When the engine sent none, nothing is chosen here.
+        laps.lap("scan");
         let fact_files = self.fact_files.take().await;
+        laps.lap("facts");
         if let Some(facts) = fact_files.as_ref() {
             use crate::request_summary::fact_files::Followed;
             // D4: a candidate only the register signals raised is kept where
@@ -3754,6 +3760,7 @@ impl FileOrchestrator {
         // another file would import. Keyed by canonical file path. The whole
         // (size-capped) file is the context snippet: wrappers are small client
         // modules, and slicing exact function spans buys little over the cap.
+        laps.lap("select");
         let mut wrapper_map: HashMap<PathBuf, WrapperModule> = HashMap::new();
         for pf in &pending {
             // Rescued files (graphql/messaging fall-throughs) carry no HTTP
@@ -3813,12 +3820,16 @@ impl FileOrchestrator {
                 member_cache.insert(canonical, index);
             }
         }
+        laps.lap("wrappers");
 
         // The repo's workspace package map, built once: which SOURCE file a
         // `@scope/pkg` specifier names is a property of the whole tree's
         // manifests (carrick#666). Empty for a repo with no workspace members,
         // where the package-surface join below is a no-op.
         let workspace_packages = WorkspaceIndex::build(repo_root);
+        laps.lap("packages");
+        // The member join's share of the `imports` lap below.
+        let mut members = std::time::Duration::ZERO;
         // The published surface of each package specifier, memoized across
         // every importer: a package name resolves the same from every file, so
         // this is repo-wide rather than per-consumer.
@@ -3918,6 +3929,7 @@ impl FileOrchestrator {
                 // member for the site. Only a file with candidates can have a
                 // site to resolve, so a rescued or candidate-less file
                 // triggers no parse.
+                let members_started = std::time::Instant::now();
                 let joinable = &pf.candidate_map;
                 if !joinable.is_empty() {
                     let nearest: BTreeSet<PathBuf> =
@@ -4047,8 +4059,10 @@ impl FileOrchestrator {
                         }
                     }
                 }
+                members += members_started.elapsed();
             }
         }
+        laps.lap("imports");
 
         // Rescue or finalize the deferred zero-candidate skips: a file that
         // imports a wrapper module is force-analyzed with the wrapper's source
@@ -4209,6 +4223,7 @@ impl FileOrchestrator {
             })
             .collect();
         let member_homes = Self::member_homes(&member_cache, &analysed);
+        laps.lap("rescue");
 
         // PHASE 1c (#218 — cross-file env-alias resolution). A consumer that
         // builds its URLs from an imported config-object property
@@ -4251,6 +4266,7 @@ impl FileOrchestrator {
                 );
             }
         }
+        laps.lap("aliases");
 
         // PHASE 1d: the deterministic layer. Every HTTP candidate, plus the
         // routes and same-file wrapper sites that raise none, resolved into
@@ -4546,6 +4562,7 @@ impl FileOrchestrator {
             _ => None,
         };
         let ahead = ahead.as_deref();
+        laps.lap("prepare");
         let dispatched: Vec<(PendingFile, Result<FileAnalysisResult, ModelAnswer>)> =
             futures::stream::iter(to_dispatch.into_iter().map(|pf| async move {
                 let file = pf.parted();
@@ -4603,6 +4620,7 @@ impl FileOrchestrator {
             .buffer_unordered(concurrency)
             .collect()
             .await;
+        laps.lap("asks");
         if let Some(ahead) = ahead {
             tracing::info!(
                 "{}",
@@ -5283,6 +5301,9 @@ impl FileOrchestrator {
         // engine's rebuild of the graph reads them the same way.
         stats.mount_prefixes_corroborated = corroborated.len();
         stats.mount_prefixes_unread -= corroborated.len();
+        laps.lap("join");
+        laps.within("imports", "of which members", members);
+        laps.log("answers");
 
         Ok(FileCentricAnalysisResult {
             file_results,
