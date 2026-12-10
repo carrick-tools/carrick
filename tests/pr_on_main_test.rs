@@ -6135,17 +6135,11 @@ async fn seed_http_break_main_moved_elsewhere() {
 #[tokio::test]
 async fn seed_http_caller_type_moved_through_its_client() {
     let _serial = SERIAL.lock().await;
-    let name = "http-caller-type-moved-through-its-client";
     let dump = tempfile::tempdir().unwrap();
     let _dump = EnvVar::set("CARRICK_TYPE_REACH_DUMP", &dump.path().to_string_lossy());
-    let payload = seed_payload_moved(
-        "fleet-desk",
-        &main_unmoved,
-        |dir| apply_seed(dir, name),
-        true,
-    )
-    .await;
-    seed_stages::assert_declared_stage(name, &seed_entry(name), &payload);
+    // The decision-off arm runs too, and the two results must be equal.
+    let _pair = EnvVar::set("CARRICK_PR_SEED_REACH_ALL", "1");
+    let payload = manifest_seed_payload("http-caller-type-moved-through-its-client").await;
     let finding = seed_finding(
         &payload,
         "type_mismatch",
