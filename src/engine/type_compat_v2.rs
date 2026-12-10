@@ -1197,6 +1197,7 @@ fn capture_once(
 /// is about to stop and be asked again on a larger machine, and a second
 /// process of the same size would die the same way after the same minutes
 /// (carrick#2209). Unset, the retry is exactly as above.
+#[allow(clippy::too_many_arguments)]
 fn capture_in_a_fresh_process(
     sidecar: &TypeSidecar,
     repo_root: &Path,
