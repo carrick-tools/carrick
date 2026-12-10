@@ -1,0 +1,64 @@
+name: tsrs crash test (linux-x64, scratch)
+# Scratch branch only: 300 runs of the compiler engine on tsrs, with the release linux-x64 addon that
+# CI built for the commit, on a GitHub-hosted runner. Not for main.
+on:
+  workflow_dispatch:
+  push:
+    branches: [tsrs-t3-x64-crash]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  crash:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      BUILD_RUN: "48633403868"
+      BUILD_SHA: d97cbfa75d5a2b1dea8169fd2802c03347c21f94
+      RUNS: "300"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: src/sidecar/package-lock.json
+      - uses: ./.github/actions/install-deno
+        with:
+          version: "2.9.4"
+          sha256: c24f955d9fbfe0ea5ae2b501c8e71ae76e31e4c9782390a54a284b3364fda725
+      - name: Build the compiler engine
+        working-directory: src/sidecar
+        run: npm ci && npm run build
+      - name: The release addon CI built for this commit
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: carrick-linux-x64-${{ env.BUILD_SHA }}
+          run-id: ${{ env.BUILD_RUN }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/addon
+      - name: Fixture
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$(git rev-parse HEAD)"
+          cp -r src/sidecar/test/fixtures/tsrs-parity "$RUNNER_TEMP/fx"
+          (cd "$RUNNER_TEMP/fx" && deno install --node-modules-dir=none)
+          ls -la "$RUNNER_TEMP/addon"; sha256sum "$RUNNER_TEMP/addon/carrick-tsrs.node"; uname -m
+      - name: 300 runs
+        run: |
+          set -u
+          export CARRICK_TYPE_ENGINE=tsrs CARRICK_TSRS_ADDON="$RUNNER_TEMP/addon/carrick-tsrs.node"
+          SC="$PWD/src/sidecar/dist/src/index.js"; FX="$RUNNER_TEMP/fx"
+          # control: TypeScript 6 on the same request, for the answer's shape only
+          CARRICK_TYPE_ENGINE=ts6 node .github/tsrs-crash/run.mjs "$SC" "$FX" > "$RUNNER_TEMP/ts6.txt" 2>&1 || true
+          cat "$RUNNER_TEMP/ts6.txt"
+          run1() { node .github/tsrs-crash/run.mjs "$SC" "$FX" > "$RUNNER_TEMP/r.$1" 2> "$RUNNER_TEMP/e.$1"; echo "$? $(cat "$RUNNER_TEMP/r.$1" | tr '\n' ' ')"; }
+          export -f run1; export SC FX RUNNER_TEMP
+          seq 1 "$RUNS" | xargs -P 2 -I{} bash -c 'run1 {}' > "$RUNNER_TEMP/all.txt"
+          echo "runs: $(wc -l < "$RUNNER_TEMP/all.txt")"
+          echo "exit codes:"; awk '{print $1}' "$RUNNER_TEMP/all.txt" | sort | uniq -c
+          echo "node exit / status / digest / engine line:"; cut -d' ' -f1-4,6- "$RUNNER_TEMP/all.txt" | sort | uniq -c
+          # a process killed by a signal leaves no digest: count those lines too
+          echo "runs without a digest: $(grep -vc ' success ' "$RUNNER_TEMP/all.txt" || true)"
+          n=$(awk '{print $1}' "$RUNNER_TEMP/all.txt" | grep -vc '^0$' || true)
+          [ "$n" = 0 ]
