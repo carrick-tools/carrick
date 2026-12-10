@@ -2,7 +2,11 @@
  * The tsrs engine's shadow: under `CARRICK_TYPE_ENGINE=tsrs`, the first
  * `infer` of a process writes the shadow of its program (held-shadow.ts) in
  * process, into a directory under the temp folder that the process deletes when
- * it exits, then opens the bridge on it. The shadow carries `edits.json`
+ * it exits, then opens the bridge on it. The scanner ends an engine process by
+ * killing it as often as by `shutdown`, and a kill runs no exit handler, so a
+ * process that starts a shadow first removes the shadows of processes that are
+ * gone (`sweepDeadShadows`): a kill leaves at most one shadow until the next
+ * one starts. The shadow carries `edits.json`
  * (shadow-edits.ts), the map the bridge reads positions through.
  *
  * Fail closed: a shadow that cannot be written, or a bridge that cannot be
@@ -17,6 +21,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { processIsRunning } from './capture/index.js';
 import { writeShadow } from './held-shadow.js';
 import type { ProjectLoader } from './project-loader.js';
 import { openTsrsBridge, type TsrsBridge } from './tsrs-bridge.js';
@@ -28,7 +33,19 @@ export function tsrsEngineSelected(): boolean {
   return process.env[TYPE_ENGINE_ENV] === 'tsrs';
 }
 
-type Engine = { dir: string; bridge: TsrsBridge } | { signal: string };
+const SHADOW_PREFIX = 'carrick-tsrs-shadow-';
+
+/** Remove the shadows `carrick-tsrs-shadow-<pid>-*` under `tmp` whose process is gone. */
+export function sweepDeadShadows(tmp: string): void {
+  for (const name of fs.readdirSync(tmp)) {
+    const pid = Number(new RegExp(`^${SHADOW_PREFIX}(\\d+)-`).exec(name)?.[1]);
+    if (Number.isInteger(pid) && pid !== process.pid && !processIsRunning(pid)) {
+      fs.rmSync(path.join(tmp, name), { recursive: true, force: true });
+    }
+  }
+}
+
+export type Engine = { dir: string; bridge: TsrsBridge } | { signal: string };
 
 let engine: Engine | undefined;
 
@@ -38,7 +55,13 @@ let engine: Engine | undefined;
  */
 export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void): Engine {
   if (engine) return engine;
-  const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'carrick-tsrs-shadow-'));
+  const tmp = fs.realpathSync(os.tmpdir());
+  try {
+    sweepDeadShadows(tmp);
+  } catch {
+    // A temp folder that cannot be listed leaves the old shadows; this process's own is still written.
+  }
+  const dir = fs.mkdtempSync(path.join(tmp, `${SHADOW_PREFIX}${process.pid}-`));
   // Sync and idempotent: `exit` listeners may not do async work, and a second removal is harmless.
   process.once('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
   try {
@@ -54,6 +77,5 @@ export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void
   // T3: the bridge. Stubbed in tsrs-bridge.ts; it answers a signal until the addon exists.
   const opened = openTsrsBridge(dir);
   engine = 'bridge' in opened ? { dir, bridge: opened.bridge } : { signal: opened.signal };
-  if ('signal' in engine) log(`tsrs engine: not used (${engine.signal})`);
   return engine;
 }

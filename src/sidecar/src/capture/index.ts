@@ -208,7 +208,7 @@ export function holdSurfaceEntry(entryPath: string, guard: WriteGuard): void {
 
 const SURFACE_ENTRY_NAME = new RegExp(`^${SURFACE_ENTRY_BASENAME}\\.(\\d+)\\.\\d+\\.(?:d\\.)?ts$`);
 
-function processIsRunning(pid: number): boolean {
+export function processIsRunning(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;

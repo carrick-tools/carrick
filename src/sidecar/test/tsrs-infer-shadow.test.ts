@@ -18,8 +18,9 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { TYPE_ENGINE_ENV } from '../src/tsrs-shadow.js';
-import { mapSpanToShadow, type ShadowEdits } from '../src/shadow-edits.js';
+import { mapFileSpan, mapSpanToShadow, type ShadowEdits } from '../src/shadow-edits.js';
 import { ENGINE_WAIT_MS, SidecarClient } from './helpers.js';
 
 interface Frame {
@@ -36,8 +37,11 @@ const TSCONFIG = JSON.stringify({
 describe('the tsrs engine writes the shadow in process (infer)', () => {
   let root: string;
   let client: SidecarClient;
+  /** The engine's temp folder: its own, so the sweep of dead shadows never touches the machine's. */
+  let tmp: string;
 
   beforeEach(() => {
+    tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-engine-tmp-')));
     root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-engine-tree-')));
     fs.mkdirSync(path.join(root, 'src'));
     fs.writeFileSync(path.join(root, 'tsconfig.json'), TSCONFIG);
@@ -57,6 +61,7 @@ describe('the tsrs engine writes the shadow in process (infer)', () => {
   afterEach(async () => {
     await client.stop();
     fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(tmp, { recursive: true, force: true });
   });
 
   const infer = async (): Promise<Frame> => {
@@ -74,7 +79,7 @@ describe('the tsrs engine writes the shadow in process (infer)', () => {
   const shadowDir = (): string | undefined => /tsrs shadow written: (\S+)/.exec(client.stderr())?.[1];
 
   it('writes the shadow and its edit map while the request is answered, and deletes them on exit', async () => {
-    await client.start({ ...process.env, [TYPE_ENGINE_ENV]: 'tsrs' });
+    await client.start({ ...process.env, [TYPE_ENGINE_ENV]: 'tsrs', TMPDIR: tmp });
     const answer = await infer();
     assert.strictEqual(answer.status, 'success', JSON.stringify(answer.errors));
     assert.match(answer.inferred_types?.[0]?.type_string ?? '', /Shape/);
@@ -86,6 +91,9 @@ describe('the tsrs engine writes the shadow in process (infer)', () => {
     const index = path.join(root, 'node_modules', 'pkg', 'index.d.ts');
     const key = path.join('v', index);
     const list = edits[key];
+    // Every vendored file has an entry, the unedited ones empty; a file with none is not in the shadow.
+    assert.deepStrictEqual(edits[path.join('v', root, 'node_modules', 'pkg', 'shape.d.ts')], []);
+    assert.strictEqual(mapFileSpan(edits, path.join('v', root, 'node_modules', 'pkg', 'absent.d.ts'), 0, 1), 'span_unmapped');
     assert.ok(list && list.length === 1, `edits for ${key}: ${JSON.stringify(Object.keys(edits))}`);
 
     // The shadow's copy is the tree's text with exactly those edits applied.
@@ -105,17 +113,33 @@ describe('the tsrs engine writes the shadow in process (infer)', () => {
     assert.deepStrictEqual(mapSpanToShadow(list, 0, 6), { start: 0, end: 6 });
     assert.strictEqual(mapSpanToShadow(list, edit.orig_start + 1, edit.orig_start + 3), 'span_unmapped');
 
+    // The log names the signal once per request: the bridge is not built, the request reads on TypeScript 6.
+    assert.match(client.stderr(), /infer engine: ts6 \(bridge_not_built\)/);
+
     await client.stop();
     assert.ok(!fs.existsSync(dir), 'the shadow directory is deleted when the process exits');
   });
 
+  it('removes the shadow of a process that was killed before it started its own', async () => {
+    const gone = spawnSync(process.execPath, ['-e', '0']).pid;
+    const stale = path.join(tmp, `carrick-tsrs-shadow-${gone}-left`);
+    fs.mkdirSync(stale);
+    const live = path.join(tmp, `carrick-tsrs-shadow-${process.pid}-running`);
+    fs.mkdirSync(live);
+    await client.start({ ...process.env, [TYPE_ENGINE_ENV]: 'tsrs', TMPDIR: tmp });
+    await infer();
+    assert.ok(!fs.existsSync(stale), 'a dead process\'s shadow is removed');
+    assert.ok(fs.existsSync(live), 'a running process\'s shadow stays');
+  });
+
   it('writes nothing with the variable unset', async () => {
-    const env = { ...process.env };
+    const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: tmp };
     delete env[TYPE_ENGINE_ENV];
     await client.start(env);
     const answer = await infer();
     assert.strictEqual(answer.status, 'success', JSON.stringify(answer.errors));
     assert.strictEqual(shadowDir(), undefined);
-    assert.ok(!/tsrs (shadow|engine)/.test(client.stderr()), client.stderr());
+    assert.ok(!/tsrs shadow|infer engine/.test(client.stderr()), client.stderr());
+    assert.deepStrictEqual(fs.readdirSync(tmp), [], 'nothing written to the temp folder');
   });
 });
