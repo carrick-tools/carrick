@@ -206,6 +206,14 @@ function moduleLiterals(program: ts.Program, sf: ts.SourceFile): ModuleLiteral[]
 }
 
 /**
+ * `declare module "node:fs"` and the like: TypeScript 6 resolves these names to no file, and the
+ * declaration in the shadow's copy answers them, so a specifier naming one is never rewritten.
+ */
+export function ambientModuleNames(program: ts.Program): Set<string> {
+  return new Set(program.getTypeChecker().getAmbientModules().map((m) => m.getName().replace(/^(["'])(.*)\1$/, '$2')));
+}
+
+/**
  * The shadow's text for a vendored file: every specifier pinned to the copy
  * TypeScript 6 chose, types references made path references, `lib`
  * references blanked; with the edits that made it, in the file's order.
@@ -216,6 +224,7 @@ export function vendoredCopy(
   sf: ts.SourceFile,
   shadowPath: (file: string) => string,
   inProgram: ReadonlySet<string>,
+  ambientModules: ReadonlySet<string>,
   literals: ModuleLiteral[] = moduleLiterals(program, sf)
 ): { text: string; edits: ShadowEdit[]; unresolved: number } {
   const internal = program as unknown as InternalProgram;
@@ -225,6 +234,7 @@ export function vendoredCopy(
   const edits: Array<{ start: number; end: number; text: string }> = [];
   for (const lit of literals) {
     if (lit.synthesized) continue;
+    if (!lit.to && ambientModules.has(lit.text)) continue;
     let spec: string;
     if (lit.to && inProgram.has(lit.to)) spec = relativeSpecifier(shadowPath(file), shadowPath(lit.to));
     else {
@@ -275,6 +285,7 @@ export function writeShadow(
   const guard = WriteGuard.of({ dirs: [outDir], protect: [scanRoot, loader.getRepoRoot()] });
   const own = path.join(outDir, 'w');
   const inProgram = new Set(program.getSourceFiles().map((sf) => sf.fileName));
+  const ambientModules = ambientModuleNames(program);
 
   const paths: Record<string, string[]> = {};
   const pathConflicts: ShadowResult['path_conflicts'] = [];
@@ -304,7 +315,7 @@ export function writeShadow(
       continue;
     }
     // A vendored copy: every specifier pinned to the copy TypeScript 6 chose.
-    const copy = vendoredCopy(program, sf, shadowPath, inProgram, literals);
+    const copy = vendoredCopy(program, sf, shadowPath, inProgram, ambientModules, literals);
     const text = copy.text;
     rewritten += copy.edits.length;
     unresolved += copy.unresolved;
@@ -345,7 +356,9 @@ export function writeShadow(
     lib, allowImportingTsExtensions: true, noEmit: true,
     // `false` (the loader's reading of `esModuleInterop: false`) is refused by TypeScript 7 (TS5108); the default is true.
     ...(options.allowSyntheticDefaultImports === false ? {} : { allowSyntheticDefaultImports: true }),
-    types: options.types ?? [], noUncheckedSideEffectImports: options.noUncheckedSideEffectImports ?? false,
+    // Every `@types` file the program loaded is already in `files`; a `types` name would be looked up
+    // from `w/`, where no `node_modules` exists (TS2688, and tsc then skips every semantic check).
+    types: [], noUncheckedSideEffectImports: options.noUncheckedSideEffectImports ?? false,
     ...Object.fromEntries(
       passed.filter((k) => (options as Record<string, unknown>)[k] !== undefined).map((k) => [k, (options as Record<string, unknown>)[k]])
     ),
