@@ -58,6 +58,7 @@ import {
   type GraphqlTypes,
   type JudgeTolerances,
 } from './capture/index.js';
+import { EDITS_FILE, type ShadowEdits } from './shadow-edits.js';
 
 /** What `write_shadow` answers. */
 export interface ShadowResult {
@@ -183,6 +184,7 @@ export function writeShadow(
   const paths: Record<string, string[]> = {};
   const pathConflicts: ShadowResult['path_conflicts'] = [];
   const ownFiles: string[] = [];
+  const editMap: ShadowEdits = {};
   let vendored = 0;
   let rewritten = 0;
   let unresolved = 0;
@@ -251,6 +253,11 @@ export function writeShadow(
     for (const edit of edits) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end);
     rewritten += edits.length;
     const out = shadowPath(file);
+    if (edits.length > 0) {
+      editMap[path.relative(outDir, out)] = [...edits]
+        .reverse()
+        .map((e) => ({ orig_start: e.start, orig_end: e.end, new_text: e.text }));
+    }
     guard.mkdir(path.dirname(out));
     guard.writeFile(out, text);
     vendored++;
@@ -295,6 +302,7 @@ export function writeShadow(
   const tsconfig = path.join(own, 'tsconfig.json');
   guard.mkdir(own);
   guard.writeFile(tsconfig, JSON.stringify({ compilerOptions, files, include: [] }, null, 1));
+  guard.writeFile(path.join(outDir, EDITS_FILE), JSON.stringify(editMap));
 
   return {
     tsconfig,
