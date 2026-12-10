@@ -179,6 +179,9 @@ export function writeShadow(
   const shadowPath = (file: string): string =>
     isOwn(file) ? path.join(own, ownRelative(file)) : path.join(vendoredRoot, file);
   const inProgram = new Set(program.getSourceFiles().map((sf) => sf.fileName));
+  // `declare module "node:fs"` and the like: TypeScript 6 resolves these names to no file, and the
+  // declaration in the shadow's copy answers them, so a specifier naming one is never rewritten.
+  const ambientModules = new Set(program.getTypeChecker().getAmbientModules().map((m) => m.getName().replace(/^(["'])(.*)\1$/, "$2")));
 
   const paths: Record<string, string[]> = {};
   const pathConflicts: ShadowResult['path_conflicts'] = [];
@@ -226,6 +229,7 @@ export function writeShadow(
     const edits: Array<{ start: number; end: number; text: string }> = [];
     for (const lit of literals) {
       if (lit.synthesized) continue;
+      if (!lit.to && ambientModules.has(lit.text)) continue;
       let spec: string;
       if (lit.to && inProgram.has(lit.to)) spec = relativeSpecifier(shadowPath(file), shadowPath(lit.to));
       else {
@@ -286,7 +290,9 @@ export function writeShadow(
     lib, allowImportingTsExtensions: true, noEmit: true,
     // `false` (the loader's reading of `esModuleInterop: false`) is refused by TypeScript 7 (TS5108); the default is true.
     ...(options.allowSyntheticDefaultImports === false ? {} : { allowSyntheticDefaultImports: true }),
-    types: options.types ?? [], noUncheckedSideEffectImports: options.noUncheckedSideEffectImports ?? false,
+    // Every `@types` file the program loaded is already in `files`; a `types` name would be looked up
+    // from `w/`, where no `node_modules` exists (TS2688, and tsc then skips every semantic check).
+    types: [], noUncheckedSideEffectImports: options.noUncheckedSideEffectImports ?? false,
     ...Object.fromEntries(
       passed.filter((k) => (options as Record<string, unknown>)[k] !== undefined).map((k) => [k, (options as Record<string, unknown>)[k]])
     ),
