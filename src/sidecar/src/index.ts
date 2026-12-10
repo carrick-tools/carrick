@@ -41,6 +41,7 @@ import { mergeInferTimings } from './infer-timing.js';
 import { addProgramFiles, listProgramFiles } from './program-files.js';
 import { changedFileRefusals, setChangedTexts } from './changed-files.js';
 import { writeShadow } from './held-shadow.js';
+import { tsrsEngine, tsrsEngineSelected } from './tsrs-shadow.js';
 import { findSite } from './site-find.js';
 import {
   type AnswerKey,
@@ -489,6 +490,10 @@ function handleInfer(request: SidecarRequest & { action: 'infer' }): InferRespon
         return { request_id: request.request_id, ...served };
       }
     }
+
+    // Under the tsrs engine the process's shadow is written here, before the first read. The bridge is
+    // not built (T3), so the request still reads on TypeScript 6 whatever this answers.
+    if (tsrsEngineSelected()) tsrsEngine(initializedLoader(), log);
 
     // One count for the request, whichever programs its items span.
     let done = 0;
