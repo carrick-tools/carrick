@@ -74,8 +74,6 @@ debug = "line-tables-only"
 # On Linux arm64 tsrs takes plain pointers: its compressed pointers need one
 # fixed 32 GiB address range (68-100 GiB there), which Node has already mapped
 # in part, so the addon's first build aborted the process (golden-a, 10 Dec).
-# Elsewhere the range is free, and plain pointers grow tsrs's thread-locals
-# past what a dlopen'd library may take on Linux x64 (CI, 10 Dec: "cannot allocate memory
-# in static TLS block").
+# Elsewhere the range is free and the compressed pointers stay.
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
 tsrs_core = { version = "=7.1.0-rc.3", features = ["plain-ptrs"] }
