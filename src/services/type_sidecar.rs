@@ -721,6 +721,49 @@ struct ImplementationsResult {
     answers: Vec<ImplementationsAnswer>,
 }
 
+/// A process started to read a service's files for its capture while the
+/// service's types are resolved in another (carrick#5422). The capture is
+/// asked of it, in place of a fresh one, when its answer to the warm-up has
+/// come; a process that does not answer is killed and the capture starts a
+/// fresh one as it always did.
+pub struct CaptureWarmup {
+    process: TypeSidecar,
+    /// The warm-up's request id, until its answer has been read.
+    asked: Option<String>,
+    dead: bool,
+    _hold: Box<dyn Send>,
+}
+
+impl CaptureWarmup {
+    /// The process, once it has read its files. Waits for the answer within
+    /// the operation deadline; an answer that says the warm-up failed leaves
+    /// a process that is as fresh as any, and a silence or a death ends it.
+    pub fn process(&mut self) -> Option<&TypeSidecar> {
+        if let Some(request_id) = self.asked.take() {
+            let answer = self.process.wait_ready(ready_budget()).and_then(|()| {
+                self.process
+                    .read_result_value(&request_id, self.process.operation_timeout)
+            });
+            match answer {
+                Ok(value) => debug!(
+                    "[type_sidecar] Capture warm-up answered: {}",
+                    value
+                        .get("kept")
+                        .map_or("no count".to_string(), |k| k.to_string())
+                ),
+                Err(e) => {
+                    warn!(
+                        "The capture's warm-up process gave no answer ({e}); the capture starts a fresh one"
+                    );
+                    self.process.kill();
+                    self.dead = true;
+                }
+            }
+        }
+        (!self.dead).then_some(&self.process)
+    }
+}
+
 /// Result of a `capture_v2` action (mirrors `CaptureStubResult`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct CaptureV2Result {
@@ -2000,6 +2043,18 @@ enum SidecarRequest {
         #[serde(skip_serializing_if = "Option::is_none")]
         backfill_out_dir: Option<String>,
     },
+    /// Read ahead of a capture the files its analysis program is built from
+    /// (carrick#5422). Asked of a process the capture will be asked of next.
+    #[serde(rename = "warm_capture")]
+    WarmCapture {
+        request_id: String,
+        repo_root: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tsconfig_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scan_root: Option<String>,
+        files: Vec<String>,
+    },
     #[serde(rename = "check_v2")]
     CheckV2 {
         request_id: String,
@@ -2098,6 +2153,7 @@ impl SidecarRequest {
             SidecarRequest::Bundle { symbols, .. } => symbols.len(),
             SidecarRequest::Infer { requests, .. } => requests.len(),
             SidecarRequest::CaptureV2 { anchors, .. } => anchors.len(),
+            SidecarRequest::WarmCapture { files, .. } => files.len(),
             SidecarRequest::CheckV2 { pairs, .. } => pairs.len(),
             SidecarRequest::ResolveDefinitions { aliases, .. } => aliases.len(),
             SidecarRequest::RetypeCheck { items, .. } => items.len(),
@@ -4975,6 +5031,51 @@ impl TypeSidecar {
             return Err(SidecarError::CaptureFailed(result.errors.join("; ")));
         }
         Ok(result)
+    }
+
+    /// Start a second process like this one, initialised to this one's scope,
+    /// and ask it to read `files` for a capture of `repo_root` while this one
+    /// goes on with its own requests (carrick#5422). Returns once the request
+    /// is sent: the answer is read by [`CaptureWarmup::process`], when the
+    /// capture needs the process. `hold` is kept until the process is dropped
+    /// (the memory it was admitted on).
+    ///
+    /// `None` when this process was never initialised: there is no scope to
+    /// start the other in.
+    pub fn start_capture_warmup(
+        &self,
+        repo_root: &str,
+        tsconfig_path: Option<&str>,
+        files: Vec<String>,
+        hold: Box<dyn Send>,
+    ) -> Result<Option<CaptureWarmup>, SidecarError> {
+        let scope = self.scope.lock().unwrap().clone();
+        let Some((root, tsconfig)) = scope else {
+            return Ok(None);
+        };
+        // Not waited for: the request queues behind the process's init, and
+        // the types stage goes on while it starts.
+        let process = self.recipe().start_scoped(&root, tsconfig.as_deref())?;
+        let request_id = process.next_request_id();
+        process.send_request(&SidecarRequest::WarmCapture {
+            request_id: request_id.clone(),
+            repo_root: repo_root.to_string(),
+            tsconfig_path: tsconfig_path.map(str::to_owned),
+            scan_root: process.scan_root_arg(),
+            files,
+        })?;
+        Ok(Some(CaptureWarmup {
+            process,
+            asked: Some(request_id),
+            dead: false,
+            _hold: hold,
+        }))
+    }
+
+    /// Count `bytes` among the memory this sidecar's processes have held: a
+    /// process of another sidecar that did this one's work (carrick#5422).
+    pub fn absorb_peak(&self, bytes: u64) {
+        self.replaced_peak.fetch_max(bytes, Ordering::Relaxed);
     }
 
     /// Write the compiler's rows for each call, member access, comparison

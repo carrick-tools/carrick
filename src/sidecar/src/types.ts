@@ -227,6 +227,32 @@ export interface CaptureV2Response extends BaseResponse {
 }
 
 /**
+ * Request to read, ahead of a capture, the files its analysis program is built
+ * from (carrick#5422). The capture that follows in the same process finds them
+ * parsed and bound. Changes nothing on disk and answers once the files are read.
+ */
+export interface WarmCaptureRequest extends BaseRequest {
+  action: 'warm_capture';
+  /** Absolute path to the service root the capture will be asked of */
+  repo_root: string;
+  /** The tsconfig the capture will be asked with, as on `capture_v2` */
+  tsconfig_path?: string;
+  /** The scanned repo's root, as on `init` */
+  scan_root?: string;
+  /** Files the capture's anchors will be read from (absolute, or relative to `repo_root`) */
+  files: string[];
+}
+
+/** Response for the warm_capture action */
+export interface WarmCaptureResponse extends BaseResponse {
+  /** Files read and kept for the capture */
+  kept?: number;
+  /** Why nothing was kept, when nothing was */
+  skipped?: string;
+  errors?: string[];
+}
+
+/**
  * Request to run the v2 "tsc as judge" check for a set of matched pairs.
  * Assembles the given capture stubs into a scratch synthetic monorepo and
  * returns one verdict per pair. The full contract lives in ./capture/api.ts --
@@ -1093,6 +1119,7 @@ export type SidecarRequest =
   | InitRequest
   | BundleRequest
   | CaptureV2Request
+  | WarmCaptureRequest
   | CheckV2Request
   | InferRequest
   | ResolveDefinitionsRequest
@@ -1805,6 +1832,7 @@ export type SidecarResponse =
   | InitResponse
   | BundleResponse
   | CaptureV2Response
+  | WarmCaptureResponse
   | CheckV2Response
   | InferResponse
   | ResolveDefinitionsResponse

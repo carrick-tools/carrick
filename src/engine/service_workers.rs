@@ -82,6 +82,12 @@ fn forced_count() -> Option<usize> {
         .filter(|n| *n > 0)
 }
 
+/// What a process started with `heap_cap_mb` reserves of the run's budget:
+/// its cap (V8's own limit when there is none) and [`SERVICE_OVERHEAD_MB`].
+pub fn reservation_of_cap(heap_cap_mb: Option<u64>) -> u64 {
+    heap_cap_mb.unwrap_or(V8_DEFAULT_HEAP_MB) + SERVICE_OVERHEAD_MB
+}
+
 /// One service's memory in a pass (carrick#3084): the V8 heap cap its
 /// sidecar starts with, and what it reserves of the run's budget while it
 /// is analysed.
@@ -111,7 +117,7 @@ impl ServiceMemory {
         });
         ServiceMemory {
             heap_cap_mb,
-            reservation_mb: heap_cap_mb.unwrap_or(V8_DEFAULT_HEAP_MB) + SERVICE_OVERHEAD_MB,
+            reservation_mb: reservation_of_cap(heap_cap_mb),
             stored_peak_mb,
         }
     }
@@ -268,6 +274,8 @@ impl Plan {
 #[derive(Debug, Default)]
 pub struct Ledger {
     held: Mutex<Held>,
+    /// The plan of the pass admitting now, for [`Ledger::try_take_beside`].
+    plan: Mutex<Option<Plan>>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -283,6 +291,7 @@ impl Ledger {
                 in_flight: 0,
                 reserved_mb: 0,
             }),
+            plan: Mutex::new(None),
         }
     }
 
@@ -305,11 +314,53 @@ impl Ledger {
         true
     }
 
+    /// The plan the pass admitting now runs under.
+    fn note_plan(&self, plan: &Plan) {
+        if let Ok(mut noted) = self.plan.lock() {
+            *noted = Some(plan.clone());
+        }
+    }
+
+    /// Take `reservation_mb` for a second process of a service already in
+    /// flight, when the pass's plan would let one more start (carrick#5422):
+    /// under its count and inside its budget, never as of right. `None` when
+    /// no pass is admitting, or none holds a service, so the one asking is
+    /// not on this ledger and nothing here says what fits. The reservation
+    /// is given back when the guard is dropped.
+    pub fn try_take_beside(&'static self, reservation_mb: u64) -> Option<Beside> {
+        let plan = self.plan.lock().ok()?.clone()?;
+        let mut held = self.held.lock().ok()?;
+        if held.in_flight == 0 || !plan.may_start(reservation_mb, held.in_flight, held.reserved_mb)
+        {
+            return None;
+        }
+        held.in_flight += 1;
+        held.reserved_mb += reservation_mb;
+        Some(Beside {
+            ledger: self,
+            reservation_mb,
+        })
+    }
+
     fn give_back(&self, reservation_mb: u64) {
         if let Ok(mut held) = self.held.lock() {
             held.in_flight = held.in_flight.saturating_sub(1);
             held.reserved_mb = held.reserved_mb.saturating_sub(reservation_mb);
         }
+    }
+}
+
+/// What a service's second process holds of the ledger while it lives
+/// ([`Ledger::try_take_beside`]).
+#[derive(Debug)]
+pub struct Beside {
+    ledger: &'static Ledger,
+    reservation_mb: u64,
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        self.ledger.give_back(self.reservation_mb);
     }
 }
 
@@ -401,6 +452,7 @@ async fn admit<R, Fut>(
 where
     Fut: Future<Output = R>,
 {
+    ledger.note_plan(plan);
     let count = reservations.len();
     let mut results: Vec<Option<R>> = (0..count).map(|_| None).collect();
     let mut schedule = Schedule {
@@ -544,6 +596,7 @@ pub(super) async fn walks_and_analyses<P: WalkedPass>(
     analyses: &[(usize, u64)],
     pass: &mut P,
 ) -> Vec<P::Analysed> {
+    ledger.note_plan(plan);
     let mut state: BTreeMap<usize, WalkState> = BTreeMap::new();
     let mut reaches: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     let mut queue: VecDeque<QueuedWalk> = VecDeque::new();
@@ -781,6 +834,46 @@ mod tests {
     use std::time::Duration;
 
     const GB: u64 = 1024;
+
+    /// carrick#5422: a service's second process is admitted as another
+    /// service would be, never as of right, and gives its room back.
+    #[test]
+    fn a_second_process_is_admitted_like_a_service_and_gives_its_room_back() {
+        static LEDGER: Ledger = Ledger::new();
+        // No pass has said what fits: nothing is admitted.
+        assert!(LEDGER.try_take_beside(1).is_none());
+
+        let plan = plan_under(20 * GB, 0, 8, None);
+        LEDGER.note_plan(&plan);
+        // A service not on the ledger asks as if alone: refused.
+        assert!(LEDGER.try_take_beside(1).is_none(), "no service in flight");
+
+        // One service of 8 GB in flight; budget is 20 GB less headroom.
+        assert!(LEDGER.try_take(&plan, 8 * GB, true));
+        let second = LEDGER.try_take_beside(8 * GB).expect("it fits");
+        assert_eq!(LEDGER.in_flight(), 2);
+        // A third process of the same size does not fit what is left.
+        assert!(LEDGER.try_take_beside(8 * GB).is_none());
+        drop(second);
+        assert_eq!(LEDGER.in_flight(), 1, "the room is given back");
+        let again = LEDGER.try_take_beside(8 * GB);
+        assert!(again.is_some(), "and can be taken again");
+        drop(again);
+        LEDGER.give_back(8 * GB);
+        assert_eq!(LEDGER.in_flight(), 0);
+    }
+
+    /// carrick#5422: under the pass's count a second process is refused
+    /// whatever the memory.
+    #[test]
+    fn a_second_process_is_refused_at_the_count() {
+        static LEDGER: Ledger = Ledger::new();
+        let plan = Plan::count(1, "the test's");
+        LEDGER.note_plan(&plan);
+        assert!(LEDGER.try_take(&plan, 1, true));
+        assert!(LEDGER.try_take_beside(1).is_none());
+        LEDGER.give_back(1);
+    }
 
     /// What the budget holds of services with no stored peak, one row per
     /// input that decides it.

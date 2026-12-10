@@ -978,6 +978,29 @@ pub(crate) fn run_capture(
     backfill_texts: &HashMap<String, String>,
     tsconfig_path: Option<&str>,
 ) -> Result<(PathBuf, CaptureStubArtifact), CaptureFailure> {
+    run_capture_warmed(
+        sidecar,
+        repo_path,
+        service_id,
+        anchors,
+        backfill_texts,
+        tsconfig_path,
+        None,
+    )
+}
+
+/// [`run_capture`], with the process that read the service's files while its
+/// types were resolved (`warmup`, carrick#5422): the first attempt is asked
+/// of it, and the stub is the one a fresh process writes.
+pub(crate) fn run_capture_warmed(
+    sidecar: &TypeSidecar,
+    repo_path: &str,
+    service_id: &str,
+    anchors: &[CaptureAnchor],
+    backfill_texts: &HashMap<String, String>,
+    tsconfig_path: Option<&str>,
+    warmup: Option<crate::services::type_sidecar::CaptureWarmup>,
+) -> Result<(PathBuf, CaptureStubArtifact), CaptureFailure> {
     if anchors.is_empty() {
         return Err(CaptureFailure::Failed("no anchors to capture".to_string()));
     }
@@ -1002,6 +1025,7 @@ pub(crate) fn run_capture(
         anchors,
         &texts,
         tsconfig_path,
+        warmup,
     )?;
 
     let Some(backfill) = backfill else {
@@ -1072,8 +1096,9 @@ fn capture_once(
     anchors: &[CaptureAnchor],
     backfill_texts: &HashMap<String, String>,
     tsconfig_path: Option<&str>,
+    warmup: Option<crate::services::type_sidecar::CaptureWarmup>,
 ) -> Result<CaptureOnce, CaptureFailure> {
-    let result = capture_in_a_fresh_process(
+    let (result, stage_ms) = capture_in_a_fresh_process(
         sidecar,
         repo_root,
         service_id,
@@ -1081,16 +1106,17 @@ fn capture_once(
         backfill_texts,
         tsconfig_path,
         crate::scan_health::fail_on_type_memory_from_env(),
+        warmup,
     )
     .inspect_err(|failure| warn!("v2 capture failed for {}: {}", service_id, failure))?;
 
-    // The stage times are the frames of the wait that just ended, read
-    // before anything else is asked of the sidecar.
+    // The stage times are the frames of the wait that just ended, read from
+    // the process that answered before anything else is asked of it.
     info!(
         "{}",
         crate::services::type_sidecar::capture_stage_line(
             service_id,
-            &sidecar.capture_stage_ms(),
+            &stage_ms,
             anchors.len(),
             result.emitted_files.len(),
             result.fidelity.total_aliases as usize,
@@ -1145,6 +1171,14 @@ fn capture_once(
 /// surface. A timeout is not retried, and neither is an answer that says the
 /// capture failed: both would come back the same.
 ///
+/// **A process that has already read the files (carrick#5422).** With a
+/// `warmup`, the capture's first attempt is asked of the process it started
+/// while the service's types were being resolved, which has read the files
+/// the capture's program is built from; the sidecar is replaced all the same,
+/// first, so nothing of the analysis outlives it. A warm-up process that
+/// never answers, or that dies, is dropped and the attempt is made of the
+/// fresh process, as it was without one; a retry is always of a fresh one.
+///
 /// **A live sidecar afterwards, whatever happened.** After a second death one
 /// more process is started and left in place, because the sidecar serves the
 /// rest of the scan: the next service's init and the check phase would
@@ -1171,7 +1205,14 @@ fn capture_in_a_fresh_process(
     backfill_texts: &HashMap<String, String>,
     tsconfig_path: Option<&str>,
     fail_on_memory: bool,
-) -> Result<CaptureV2Result, CaptureFailure> {
+    mut warmup: Option<crate::services::type_sidecar::CaptureWarmup>,
+) -> Result<
+    (
+        CaptureV2Result,
+        crate::services::type_sidecar::CaptureStageMs,
+    ),
+    CaptureFailure,
+> {
     let not_started = |e: SidecarError| CaptureFailure::SidecarDied {
         detail: format!(
             "the compiler engine could not be restarted for the capture because {}",
@@ -1187,6 +1228,12 @@ fn capture_in_a_fresh_process(
                 Some(_) => "the sidecar died during a capture, which is retried once",
             })
             .map_err(not_started)?;
+        // Only the first attempt is asked of the process that read the files.
+        let mut warmed = warmup.take();
+        let target: &TypeSidecar = match warmed.as_mut().and_then(|warm| warm.process()) {
+            Some(process) => process,
+            None => sidecar,
+        };
 
         let out_dir = std::env::temp_dir().join(format!(
             "carrick-capture-{}-{}",
@@ -1205,7 +1252,7 @@ fn capture_in_a_fresh_process(
             texts: backfill_texts,
             out_dir: &backfill_out,
         });
-        let error = match sidecar.capture_v2(
+        let error = match target.capture_v2(
             &repo_root.to_string_lossy(),
             service_id,
             anchors,
@@ -1213,7 +1260,15 @@ fn capture_in_a_fresh_process(
             tsconfig_path,
             backfill,
         ) {
-            Ok(result) => return Ok(result),
+            Ok(result) => {
+                let stage_ms = target.capture_stage_ms();
+                if !std::ptr::eq(target, sidecar)
+                    && let Some(peak) = target.peak_resident_bytes()
+                {
+                    sidecar.absorb_peak(peak);
+                }
+                return Ok((result, stage_ms));
+            }
             Err(error) => error,
         };
         let _ = std::fs::remove_dir_all(&out_dir);
@@ -1228,9 +1283,9 @@ fn capture_in_a_fresh_process(
         }
         // Read before anything else is asked of the sidecar: the next wait
         // starts the progress empty, and the restart replaces the process.
-        let died = sidecar.how_the_process_died();
+        let died = target.how_the_process_died();
         let death = CaptureDeath {
-            progress: sidecar.last_progress(),
+            progress: target.last_progress(),
             end: died.end,
             heap_line: died.heap_line,
             oom_kills_rose: died.oom_kills_rose,
@@ -10156,6 +10211,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             &HashMap::new(),
             None,
             true,
+            None,
         )
         .expect_err("a capture whose process dies produces no stub");
         let CaptureFailure::SidecarDied { detail, deaths } = failure else {
@@ -10186,6 +10242,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             &HashMap::new(),
             None,
             false,
+            None,
         )
         .expect_err("a capture whose process dies twice produces no stub");
         let CaptureFailure::SidecarDied { detail, deaths } = failure else {
@@ -10198,6 +10255,232 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             sidecar.is_ready(),
             "a live sidecar is left for the rest of the scan"
         );
+    }
+
+    /// A stand-in sidecar that writes `action pid` to `log` for every request
+    /// it gets. A `warm_capture` is answered after `warm_ms` (never, with
+    /// `None`); a `capture_v2` is answered with a stub that names the process
+    /// that wrote it.
+    fn recording_stand_in(root: &Path, log: &Path, warm_ms: Option<u64>) -> PathBuf {
+        let script = root.join("recording-stand-in.cjs");
+        let warm = match warm_ms {
+            Some(ms) => format!(
+                "setTimeout(() => write({{ request_id, status: 'success', kept: 3 }}), {ms});"
+            ),
+            None => String::new(),
+        };
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+const fs = require('fs');
+const write = (frame) => fs.writeSync(1, JSON.stringify(frame) + '\n');
+require('readline').createInterface({{ input: process.stdin, terminal: false }}).on('line', (line) => {{
+  const request = JSON.parse(line);
+  const request_id = request.request_id;
+  if (request.action === 'shutdown') process.exit(0);
+  fs.appendFileSync({log:?}, request.action + ' ' + process.pid + '\n');
+  if (request.action === 'init') return write({{ request_id, status: 'ready' }});
+  if (request.action === 'warm_capture') {{ {warm} return; }}
+  if (request.action === 'capture_v2') {{
+    return write({{ request_id, status: 'success', result: {{
+      success: true, stub_dir: '/stub/' + process.pid, package_name: '@carrick/fixture',
+      fidelity: {{ total_aliases: 1, by_serialization: {{}}, by_self_check: {{}}, by_anchor_origin: {{}}, usable_rate: 1 }},
+      bare_checkout: false, ts_version: 'test' }} }});
+  }}
+  write({{ request_id, status: 'success', files: [] }});
+}});
+"#
+            ),
+        )
+        .unwrap();
+        script
+    }
+
+    fn logged(log: &Path) -> Vec<(String, String)> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(action, pid)| (action.to_string(), pid.to_string()))
+            .collect()
+    }
+
+    fn a_literal_anchor() -> [CaptureAnchor; 1] {
+        [CaptureAnchor::Literal {
+            alias: "Only".to_string(),
+            type_text: "string".to_string(),
+            anchor_origin: AnchorOrigin::DeterministicInfer,
+            source_file: None,
+            printed_names: Vec::new(),
+            raw_text_read: false,
+            absent_body_tolerated: false,
+            unread_cause: None,
+        }]
+    }
+
+    /// carrick#5422: the warm-up is asked while the sidecar stays free for
+    /// the types stage, and the capture is then asked of the process that
+    /// read the files, not of a fresh one; the stub's answer is the same in
+    /// both orders.
+    #[test]
+    fn a_capture_is_asked_of_the_process_that_read_its_files_while_the_types_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("requests.log");
+        let script = recording_stand_in(&root, &log, Some(600));
+        let anchors = a_literal_anchor();
+        let ready = || {
+            let sidecar = TypeSidecar::spawn(&script).unwrap();
+            sidecar.start_init(&root, None);
+            sidecar
+                .wait_ready(std::time::Duration::from_secs(20))
+                .unwrap();
+            sidecar
+        };
+
+        // Serial, as before: a fresh process answers.
+        let serial_sidecar = ready();
+        let (serial, _) = capture_in_a_fresh_process(
+            &serial_sidecar,
+            &root,
+            "fixture",
+            &anchors,
+            &HashMap::new(),
+            None,
+            false,
+            None,
+        )
+        .expect("the capture answers");
+        let serial_log = logged(&log);
+        std::fs::remove_file(&log).unwrap();
+
+        // Overlapped: the warm-up is sent and the sidecar answers meanwhile.
+        let sidecar = ready();
+        let started = std::time::Instant::now();
+        let warmup = sidecar
+            .start_capture_warmup(
+                root.to_str().unwrap(),
+                None,
+                vec!["a.ts".to_string()],
+                Box::new(()),
+            )
+            .unwrap()
+            .expect("a second process is started");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "starting the warm-up does not wait for it ({:?})",
+            started.elapsed()
+        );
+        sidecar
+            .program_files()
+            .expect("the first process answers while the warm-up runs");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(600),
+            "the warm-up (600 ms) was still running when the first process answered"
+        );
+        let (warmed, _) = capture_in_a_fresh_process(
+            &sidecar,
+            &root,
+            "fixture",
+            &anchors,
+            &HashMap::new(),
+            None,
+            false,
+            Some(warmup),
+        )
+        .expect("the capture answers");
+        let lines = logged(&log);
+
+        let warm_pid = &lines
+            .iter()
+            .find(|(action, _)| action == "warm_capture")
+            .expect("the warm-up was asked")
+            .1;
+        let capture_pid = &lines
+            .iter()
+            .find(|(action, _)| action == "capture_v2")
+            .expect("a capture was asked")
+            .1;
+        assert_eq!(
+            capture_pid, warm_pid,
+            "the capture went to the process that read the files"
+        );
+        let inits: Vec<&String> = lines
+            .iter()
+            .filter(|(action, _)| action == "init")
+            .map(|(_, pid)| pid)
+            .collect();
+        assert_eq!(
+            inits.len(),
+            3,
+            "the sidecar, the warm-up's process, and the sidecar's replacement: {lines:?}"
+        );
+        assert!(
+            sidecar.is_ready(),
+            "a live sidecar is left for the rest of the scan"
+        );
+        // Serial asked a fresh process, with no warm-up at all.
+        assert!(
+            !serial_log
+                .iter()
+                .any(|(action, _)| action == "warm_capture")
+        );
+
+        assert_eq!(warmed.package_name, serial.package_name);
+        assert_eq!(warmed.ts_version, serial.ts_version);
+        assert_eq!(warmed.success, serial.success);
+        assert_eq!(warmed.fidelity.total_aliases, serial.fidelity.total_aliases);
+        assert_eq!(warmed.emitted_files, serial.emitted_files);
+    }
+
+    /// carrick#5422: a warm-up process that never answers is dropped, and the
+    /// capture is asked of the fresh process, as it was without one.
+    #[test]
+    fn a_warm_up_that_never_answers_leaves_the_capture_to_a_fresh_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log = root.join("requests.log");
+        let script = recording_stand_in(&root, &log, None);
+        let sidecar = TypeSidecar::spawn(&script)
+            .unwrap()
+            .with_operation_timeout(std::time::Duration::from_secs(1));
+        sidecar.start_init(&root, None);
+        sidecar
+            .wait_ready(std::time::Duration::from_secs(20))
+            .unwrap();
+        let warmup = sidecar
+            .start_capture_warmup(
+                root.to_str().unwrap(),
+                None,
+                vec!["a.ts".to_string()],
+                Box::new(()),
+            )
+            .unwrap()
+            .expect("a second process is started");
+        capture_in_a_fresh_process(
+            &sidecar,
+            &root,
+            "fixture",
+            &a_literal_anchor(),
+            &HashMap::new(),
+            None,
+            false,
+            Some(warmup),
+        )
+        .expect("the capture answers");
+        let lines = logged(&log);
+        let warm_pid = &lines
+            .iter()
+            .find(|(action, _)| action == "warm_capture")
+            .unwrap()
+            .1;
+        let capture_pid = &lines
+            .iter()
+            .find(|(action, _)| action == "capture_v2")
+            .unwrap()
+            .1;
+        assert_ne!(capture_pid, warm_pid, "the silent process was not asked");
     }
 
     /// Acceptance is fail-closed: adopt only a clean backfill self-check with

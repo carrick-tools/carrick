@@ -13516,7 +13516,14 @@ fn resolve_types_stage(
     debug!("Starting sidecar type resolution");
     match sidecar.wait_ready(crate::services::type_sidecar::ready_budget()) {
         Ok(()) => {
-            match file_orchestrator.resolve_types_with_sidecar(
+            // The capture's process, started once the requests are known and
+            // reading the files its program is built from while they are
+            // answered (carrick#5422); none when the ledger has no room.
+            let mut warmup = None;
+            let mut warm_capture_of = |files: BTreeSet<String>| {
+                warmup = start_capture_warmup(sidecar, repo_path, config, files);
+            };
+            let resolved = file_orchestrator.resolve_types_with_sidecar(
                 sidecar,
                 file_results,
                 repo_path,
@@ -13529,7 +13536,9 @@ fn resolve_types_stage(
                 payload_infer,
                 server_claims,
                 reached_only,
-            ) {
+                &mut warm_capture_of,
+            );
+            match resolved {
                 Ok(type_resolution) => {
                     // Before any pass reads the manifest: a caller row whose
                     // own call named no body member has no entry for the
@@ -13619,6 +13628,7 @@ fn resolve_types_stage(
                         unresolved_module_aliases,
                         cloud_data,
                         reached_only,
+                        warmup.take(),
                     );
                     crate::phase_timing::mark(crate::phase_timing::Phase::Capture);
                     (
@@ -13786,6 +13796,58 @@ fn unresolved_document_module_aliases(
         .collect()
 }
 
+/// The service's repository root, and the root its capture reads from.
+fn capture_roots(repo_path: &str, config: &Config) -> (PathBuf, String) {
+    let absolute_repo = Path::new(repo_path)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(repo_path));
+    let capture_root = absolute_repo.join(config.directory.as_deref().unwrap_or("."));
+    let capture_root = capture_root.canonicalize().unwrap_or(capture_root);
+    (absolute_repo, capture_root.to_string_lossy().into_owned())
+}
+
+/// Start the process the service's capture will be asked of, reading `files`
+/// (the files its anchors sit in) while the types are resolved in the
+/// service's own (carrick#5422).
+///
+/// It is a second process beside the one resolving, so it is started only
+/// where the run's ledger admits one more at the size of the service's own
+/// reservation: under the pass's count and inside its memory budget, as
+/// another service would be. Otherwise the capture starts its fresh process
+/// after the types, as it always did. Nothing it reads changes what the
+/// capture writes: the files are the ones the capture reads from disk.
+fn start_capture_warmup(
+    sidecar: &TypeSidecar,
+    repo_path: &str,
+    config: &Config,
+    files: BTreeSet<String>,
+) -> Option<crate::services::type_sidecar::CaptureWarmup> {
+    let reservation = service_workers::reservation_of_cap(sidecar.recipe().heap_cap_mb());
+    let Some(beside) = service_workers::run_ledger().try_take_beside(reservation) else {
+        debug!(
+            "capture warm-up: the run's memory has no room for a second process; the capture follows the types"
+        );
+        return None;
+    };
+    let (absolute_repo, capture_root) = capture_roots(repo_path, config);
+    let files = files
+        .into_iter()
+        .map(|file| absolute_repo.join(file).to_string_lossy().into_owned())
+        .collect();
+    match sidecar.start_capture_warmup(
+        &capture_root,
+        config.tsconfig.as_deref(),
+        files,
+        Box::new(beside),
+    ) {
+        Ok(warmup) => warmup,
+        Err(e) => {
+            debug!("capture warm-up: no second process could be started: {e}");
+            None
+        }
+    }
+}
+
 /// Derive capture anchors and run `capture_v2` for one service, storing the
 /// stub artifact on its `CloudRepoData`. Returns the on-disk stub dir for
 /// the definitions re-point (caller cleans it up). Non-fatal: a degraded
@@ -13812,6 +13874,7 @@ fn run_capture_for_service(
     unresolved_module_aliases: &HashSet<String>,
     cloud_data: &mut CloudRepoData,
     reached_only: Option<&type_reach::ReachedOnly>,
+    warmup: Option<crate::services::type_sidecar::CaptureWarmup>,
 ) -> Option<PathBuf> {
     crate::scan_stage::enter(crate::scan_stage::Stage::TypeCapture);
     let (mut explicit, mut infer, mut inline_aliases, body_asks, _) = file_orchestrator
@@ -13857,12 +13920,7 @@ fn run_capture_for_service(
         &type_resolution.inferred_types,
     );
 
-    let absolute_repo = Path::new(repo_path)
-        .canonicalize()
-        .unwrap_or_else(|_| PathBuf::from(repo_path));
-    let capture_root = absolute_repo.join(config.directory.as_deref().unwrap_or("."));
-    let capture_root = capture_root.canonicalize().unwrap_or(capture_root);
-    let capture_root = capture_root.to_string_lossy();
+    let (absolute_repo, capture_root) = capture_roots(repo_path, config);
     // Requests are collected relative to the repository, while capture uses
     // the same service root as init. Absolute paths preserve shared includes.
     let mut explicit = explicit;
@@ -13988,13 +14046,14 @@ fn run_capture_for_service(
         &type_resolution.inferred_types,
         &explicit,
     );
-    match type_compat_v2::run_capture(
+    match type_compat_v2::run_capture_warmed(
         sidecar,
         &capture_root,
         &service_id,
         &anchors,
         &backfill_texts,
         config.tsconfig.as_deref(),
+        warmup,
     ) {
         Ok((stub_dir, artifact)) => {
             cloud_data.capture_stub = Some(artifact);
@@ -19001,6 +19060,7 @@ mod tests {
             &HashSet::new(),
             &mut data,
             None,
+            None,
         );
         scope_sidecar_to_service(Some(&sidecar), root.to_str().unwrap(), &Config::default());
         run_capture_for_service(
@@ -19017,6 +19077,7 @@ mod tests {
             &resolution,
             &HashSet::new(),
             &mut data,
+            None,
             None,
         );
         let requests: Vec<serde_json::Value> = std::fs::read_to_string(log)
@@ -19207,6 +19268,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 &HashSet::new(),
                 &mut data,
                 None,
+                None,
             );
             Self {
                 dir,
@@ -19368,6 +19430,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             &resolution,
             &HashSet::new(),
             &mut data,
+            None,
             None,
         );
         if let Some(stub_dir) = stub_dir {

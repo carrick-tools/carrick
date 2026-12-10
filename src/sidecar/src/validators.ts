@@ -295,6 +295,14 @@ export const CaptureV2RequestSchema = BaseRequestSchema.extend({
   backfill_out_dir: z.string().min(1).optional(),
 });
 
+export const WarmCaptureRequestSchema = BaseRequestSchema.extend({
+  action: z.literal('warm_capture'),
+  repo_root: z.string().min(1, 'Repo root cannot be empty'),
+  tsconfig_path: z.string().optional(),
+  scan_root: z.string().min(1).optional(),
+  files: z.array(z.string().min(1)),
+});
+
 /** carrick#4403: an SDL field's output type (`GraphqlLeaf`). */
 type GraphqlLeafInput =
   | { scalar: string }
@@ -873,6 +881,7 @@ export const SidecarRequestSchema = z.discriminatedUnion('action', [
   InitRequestSchema,
   BundleRequestSchema,
   CaptureV2RequestSchema,
+  WarmCaptureRequestSchema,
   CheckV2RequestSchema,
   InferRequestSchema,
   ResolveDefinitionsRequestSchema,
