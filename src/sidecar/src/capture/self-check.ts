@@ -173,6 +173,29 @@ export const SELF_CHECK_OPTIONS: Readonly<ts.CompilerOptions> = sidecarCompilerO
   types: [],
 });
 
+/**
+ * The diagnostics a self-check pass reads: the program's config, options and
+ * global diagnostics, plus the syntactic and semantic diagnostics of each file
+ * of the stub tree. Not `ts.getPreEmitDiagnostics`, which semantic-checks every
+ * file the program loaded, the installed packages' declaration files among
+ * them. The reader attributes a diagnostic through the tree and the repair
+ * writes only inside it (`tree.allowsWrite`), so a diagnostic on a file outside
+ * the tree reaches no record.
+ */
+export function stubTreeDiagnostics(program: ts.Program, treeFiles: readonly string[]): ts.Diagnostic[] {
+  const diagnostics: ts.Diagnostic[] = [
+    ...program.getConfigFileParsingDiagnostics(),
+    ...program.getOptionsDiagnostics(),
+    ...program.getGlobalDiagnostics(),
+  ];
+  for (const file of treeFiles) {
+    const source = program.getSourceFile(file);
+    if (!source) continue;
+    diagnostics.push(...program.getSyntacticDiagnostics(source), ...program.getSemanticDiagnostics(source));
+  }
+  return diagnostics;
+}
+
 function runSelfCheck(
   args: SelfCheckArgs,
   treeFiles: string[],
@@ -180,7 +203,7 @@ function runSelfCheck(
 ): SelfCheckPass {
   const program = ts.createProgram(treeFiles, SELF_CHECK_OPTIONS, stubResolutionHost(args, SELF_CHECK_OPTIONS));
   const checker = program.getTypeChecker();
-  const diagnostics = ts.getPreEmitDiagnostics(program);
+  const diagnostics = stubTreeDiagnostics(program, treeFiles);
 
   // A surface holds EVERY alias, and every alias's closure starts there, so
   // a file-granular failure bucket on it blames the whole service for one
