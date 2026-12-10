@@ -4763,7 +4763,9 @@ struct CarriedWrite<'a> {
 /// ([`crate::change_scope::refreshed_carried`]). On a run that writes the
 /// hosted index (`hosted`), each one's stored type-reach record goes into
 /// `type_reach` to ride with its write ([`carry_type_reach_records`]), and
-/// its position rows into `position_rows` ([`carry_position_rows`]).
+/// its position rows into `position_rows` ([`carry_position_rows`]), from
+/// the bytes this run already `fetched` where it has them.
+#[allow(clippy::too_many_arguments)]
 async fn written_carried<T: CloudStorage + Sync>(
     storage: &T,
     carried: Vec<CarriedWrite<'_>>,
