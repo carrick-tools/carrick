@@ -1,6 +1,6 @@
 use crate::cloud_storage::{
-    CloudRepoData, CloudStorage, StorageError, TypeReachObject, TypeReachRecord, UploadOutcome,
-    decode_type_reach, type_reach,
+    CloudRepoData, CloudStorage, PositionRowsObject, StorageError, TypeReachObject,
+    TypeReachRecord, UploadOutcome, decode_type_reach, position_rows_match, type_reach,
 };
 use crate::packages::{PackageJson, Packages};
 use async_trait::async_trait;
@@ -38,6 +38,11 @@ pub struct MockStorage {
     logs: Mutex<Vec<String>>,
     /// The type-reach objects written beside the blobs (carrick#3101).
     type_reach: Mutex<HashMap<ReachKey, Vec<u8>>>,
+    /// The position-rows objects written beside the blobs (carrick#3086).
+    position_rows: Mutex<HashMap<ReachKey, Vec<u8>>>,
+    /// How long a read of the position-rows objects takes, for a test of a
+    /// slow store (carrick#3086).
+    position_rows_read_delay: Mutex<Option<std::time::Duration>>,
 }
 
 impl Default for MockStorage {
@@ -55,7 +60,14 @@ impl MockStorage {
             preflight_failures: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
             type_reach: Mutex::new(HashMap::new()),
+            position_rows: Mutex::new(HashMap::new()),
+            position_rows_read_delay: Mutex::new(None),
         }
+    }
+
+    /// Make every read of the position-rows objects take `delay` first.
+    pub fn delay_position_rows_reads(&self, delay: std::time::Duration) {
+        *self.position_rows_read_delay.lock().unwrap() = Some(delay);
     }
 
     /// The failures reported against this storage, in order.
@@ -95,23 +107,31 @@ impl CloudStorage for MockStorage {
         Ok(UploadOutcome::default())
     }
 
-    /// Writes the object, then stamps the blob with what it wrote, so the
-    /// blob names only an object this store holds (carrick#3101).
-    async fn upload_repo_data_with_reach(
+    /// Writes the objects, then stamps the blob with what it wrote, so the
+    /// blob names only an object this store holds (carrick#3101,
+    /// carrick#3086).
+    async fn upload_repo_data_with_records(
         &self,
         data: &CloudRepoData,
         type_reach: Option<&TypeReachObject>,
+        position_rows: Option<&PositionRowsObject>,
         final_in_run: bool,
     ) -> Result<UploadOutcome, StorageError> {
-        let Some(object) = type_reach else {
-            return self.upload_repo_data(data, final_in_run).await;
-        };
-        self.type_reach
-            .lock()
-            .unwrap()
-            .insert(reach_key(data), object.gz().to_vec());
         let mut stamped = data.clone();
-        stamped.type_reach = Some(object.reference().clone());
+        if let Some(object) = type_reach {
+            self.type_reach
+                .lock()
+                .unwrap()
+                .insert(reach_key(data), object.gz().to_vec());
+            stamped.type_reach = Some(object.reference().clone());
+        }
+        if let Some(object) = position_rows {
+            self.position_rows
+                .lock()
+                .unwrap()
+                .insert(reach_key(data), object.gz().to_vec());
+            stamped.position_rows = Some(object.reference().clone());
+        }
         self.upload_repo_data(&stamped, final_in_run).await
     }
 
@@ -126,6 +146,23 @@ impl CloudStorage for MockStorage {
                 let reference = data.type_reach.as_ref()?;
                 let record = decode_type_reach(objects.get(&reach_key(data))?, reference)?;
                 Some((type_reach::service_id(data).to_string(), record))
+            })
+            .collect()
+    }
+
+    async fn position_rows_records(&self, stored: &[CloudRepoData]) -> HashMap<String, Vec<u8>> {
+        let delay = *self.position_rows_read_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        let objects = self.position_rows.lock().unwrap();
+        stored
+            .iter()
+            .filter_map(|data| {
+                let reference = data.position_rows.as_ref()?;
+                let bytes = objects.get(&reach_key(data))?;
+                position_rows_match(bytes, reference)
+                    .then(|| (type_reach::service_id(data).to_string(), bytes.clone()))
             })
             .collect()
     }
@@ -254,6 +291,7 @@ impl CloudStorage for MockStorage {
                     unfollowed_member_calls: Vec::new(),
                     unfollowed_member_calls_total: 0,
                     type_reach: None,
+                    position_rows: None,
                     pair_outcomes: None,
                 },
                 CloudRepoData {
@@ -307,6 +345,7 @@ impl CloudStorage for MockStorage {
                     unfollowed_member_calls: Vec::new(),
                     unfollowed_member_calls_total: 0,
                     type_reach: None,
+                    position_rows: None,
                     pair_outcomes: None,
                 },
             ];

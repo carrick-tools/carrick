@@ -75,6 +75,7 @@ fn create_test_repo_data(repo_name: &str, commit_hash: &str) -> CloudRepoData {
         unfollowed_member_calls: Vec::new(),
         unfollowed_member_calls_total: 0,
         type_reach: None,
+        position_rows: None,
         pair_outcomes: None,
     }
 }
@@ -98,7 +99,7 @@ async fn a_type_reach_record_is_kept_beside_its_blob_and_read_back() {
     let object = TypeReachObject::encode(&serde_json::to_value(&record).unwrap()).unwrap();
 
     storage
-        .upload_repo_data_with_reach(&blob, Some(&object), true)
+        .upload_repo_data_with_records(&blob, Some(&object), None, true)
         .await
         .unwrap();
     let (stored, _) = storage.download_all_repo_data().await.unwrap();

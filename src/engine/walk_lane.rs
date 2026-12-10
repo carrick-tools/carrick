@@ -81,6 +81,9 @@ pub(super) struct Walked {
     asked: bool,
     /// Why an asked walk wrote no rows, when it did not (carrick#4247).
     lost: Option<WalkLoss>,
+    /// The rows are a stored record's, fetched this run (carrick#3086): the
+    /// carrier re-sends that record with its own stored strings, never these.
+    fetched: bool,
 }
 
 /// Why a walk wrote no rows. Rust-only: the blob carries a fixed sentence,
@@ -110,6 +113,18 @@ impl Walked {
             Some(WalkLoss::Failed) => vec!["the compiler walk failed".to_string()],
         };
         Some(Counted::new(reasons.len(), reasons))
+    }
+
+    /// The rows file this run's walk wrote or kept, with its `.at` record
+    /// beside it, for the service's position-rows record (carrick#3086).
+    /// `None` for rows fetched from a stored record: their `.at` states the
+    /// commit the service is carried at, not the stored `walked_at`, so the
+    /// carrier re-sends the stored record instead.
+    pub(super) fn rows_path(&self) -> Option<&Path> {
+        if self.fetched {
+            return None;
+        }
+        self.rows.as_ref().map(Destination::path)
     }
 
     pub(super) fn peak_mb(&self) -> Option<u64> {
@@ -172,6 +187,15 @@ impl Slots {
     /// The walk of the declared service `service`, once it has ended.
     pub(super) fn get(&self, service: usize) -> Option<&Walked> {
         self.walks.get(service).and_then(OnceLock::get)
+    }
+
+    /// The ended walk of the service a blob names by `service_name`, for the
+    /// record its upload sends (carrick#3086). A service is named once.
+    pub(super) fn walk_named(&self, service_name: Option<&str>) -> Option<&Walked> {
+        self.walks
+            .iter()
+            .filter_map(OnceLock::get)
+            .find(|walked| walked.service.as_deref() == service_name)
     }
 
     /// Whether the carried `service` is being walked and has not ended.
@@ -267,6 +291,10 @@ pub(super) struct Lane {
     place: Place,
     /// Per carried service, the service whose rows first reached it.
     reached_by: Vec<Option<usize>>,
+    /// Per declared service, the rows fetched from its stored record this
+    /// run, with the record [`crate::position_rows::kept_rows`] reads beside
+    /// them (carrick#3086): tried after the laptop's kept rows.
+    fetched: Vec<Option<PathBuf>>,
 }
 
 impl Lane {
@@ -285,8 +313,10 @@ impl Lane {
         slots: Arc<Slots>,
         reaches_of: ReachesOf,
         place: Place,
+        fetched: Vec<Option<PathBuf>>,
     ) -> Self {
         Lane {
+            fetched,
             recipe,
             repo_path: repo_path.to_string(),
             services: services.to_vec(),
@@ -435,9 +465,14 @@ impl Lane {
         self.reached_by[service] = Some(by);
         let label = self.label(service).to_string();
         if let Some(commit) = &self.at[service] {
-            match reuse(&self.repo_path, &self.services[service], commit) {
+            let fetched = self.fetched.get(service).and_then(Option::as_deref);
+            match reuse(&self.repo_path, &self.services[service], commit, fetched) {
                 Ok(mut walked) => {
-                    debug!("Position rows for service {label} reused from the last pass");
+                    if walked.fetched {
+                        debug!("Position rows for service {label} reused from its stored record");
+                    } else {
+                        debug!("Position rows for service {label} reused from the last pass");
+                    }
                     let index = walked.read();
                     let reaches = (self.reaches_of)(service, &index);
                     self.slots.fill(service, walked);
@@ -477,10 +512,15 @@ fn service_files(repo_path: &str, service: &Config, scan_root: &std::path::Path)
 /// [`Walked`], when they are exactly what a walk would write now
 /// ([`crate::position_rows::kept_rows`]); otherwise why not. Nothing is
 /// spawned: a service this returns for is not walked (carrick#3027).
+///
+/// The laptop's kept rows are tried first, then `fetched`, the rows of the
+/// service's stored record fetched this run (carrick#3086), through the same
+/// check. With both missing, the miss is the last one tried.
 pub(super) fn reuse(
     repo_path: &str,
     service: &Config,
     commit: &str,
+    fetched: Option<&Path>,
 ) -> Result<Walked, crate::position_rows::Miss> {
     let canonical = super::canonical_repo_path(repo_path);
     let scan_root = PathBuf::from(&canonical);
@@ -492,20 +532,37 @@ pub(super) fn reuse(
     let kept = crate::position_rows::kept_path(
         &super::get_repository_name(&canonical),
         service.service_name.as_deref(),
-    )
-    .ok_or(crate::position_rows::Miss::NotKept)?;
-    let files = service_files(repo_path, service, &scan_root);
-    crate::position_rows::kept_rows(&kept, commit, &scan_root, &files)?;
-    Ok(Walked {
-        rows: Some(Destination::kept(kept)),
-        lands_at: None,
-        service: service.service_name.clone(),
-        scan_root,
-        label,
-        peak_mb: None,
-        asked: true,
-        lost: None,
-    })
+    );
+    // On a laptop the fetch writes beside the kept rows: one file, tried once.
+    let kept_is_fetched = fetched.is_some() && kept.as_deref() == fetched;
+    let fetched = fetched.filter(|_| !kept_is_fetched);
+    let candidates: Vec<(PathBuf, bool)> = kept
+        .into_iter()
+        .map(|kept| (kept, kept_is_fetched))
+        .chain(fetched.map(|fetched| (fetched.to_path_buf(), true)))
+        .collect();
+    let mut miss = crate::position_rows::Miss::NotKept;
+    let mut files = None;
+    for (rows, fetched) in candidates {
+        let files = files.get_or_insert_with(|| service_files(repo_path, service, &scan_root));
+        match crate::position_rows::kept_rows(&rows, commit, &scan_root, files) {
+            Ok(()) => {
+                return Ok(Walked {
+                    rows: Some(Destination::kept(rows)),
+                    lands_at: None,
+                    service: service.service_name.clone(),
+                    scan_root,
+                    label,
+                    peak_mb: None,
+                    asked: true,
+                    lost: None,
+                    fetched,
+                });
+            }
+            Err(error) => miss = error,
+        }
+    }
+    Err(miss)
 }
 
 /// Walk one service's per-position compiler rows: written where `place`
@@ -543,6 +600,7 @@ fn walk(
         peak_mb: None,
         asked: lost.is_some(),
         lost,
+        fetched: false,
     };
     let Some(recipe) = recipe else {
         return no_rows(scan_root, label, None, None);
@@ -585,6 +643,7 @@ fn walk(
         peak_mb,
         asked: true,
         lost: None,
+        fetched: false,
     }
 }
 
@@ -641,6 +700,7 @@ mod tests {
             peak_mb: None,
             asked,
             lost,
+            fetched: false,
         };
         let file = Path::new("/repo/src/a.ts");
         for lost in [
@@ -680,6 +740,7 @@ mod tests {
             peak_mb: Some(13),
             asked: true,
             lost: None,
+            fetched: false,
         }
     }
 
@@ -911,6 +972,7 @@ readline.createInterface({{ input: process.stdin, terminal: false }}).on('line',
             Arc::clone(&slots),
             Arc::new(|_, _| BTreeSet::new()),
             into(store),
+            vec![None; services.len()],
         ));
         let walks: Vec<(usize, u64)> = (0..services.len())
             .map(|service| (service, lane.0.reservation_mb(service)))

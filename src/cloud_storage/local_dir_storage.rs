@@ -24,8 +24,9 @@
 //! it is in eval mode — same contract as `MockStorage`.
 
 use crate::cloud_storage::{
-    CloudRepoData, CloudStorage, JobSubmission, StorageError, TypeReachObject, TypeReachRecord,
-    UploadOutcome, decode_type_reach, read_peer_blob, type_reach,
+    CloudRepoData, CloudStorage, JobSubmission, PositionRowsObject, StorageError, TypeReachObject,
+    TypeReachRecord, UploadOutcome, decode_type_reach, position_rows_match, read_peer_blob,
+    type_reach,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -127,6 +128,15 @@ impl LocalDirStorage {
         ))
     }
 
+    /// Where a service's position-rows record is kept, beside its blob
+    /// (carrick#3086). Not a `.json` file, for the same reason.
+    fn position_rows_path(dir: &Path, data: &CloudRepoData) -> PathBuf {
+        dir.join(format!(
+            "{}.position-rows.jsonl.gz",
+            blob_stem(&data.repo_name, data.service_name.as_deref())
+        ))
+    }
+
     /// The directory the blobs a run reads were stored in.
     fn read_dir(&self) -> &Path {
         match &self.reads {
@@ -200,35 +210,43 @@ impl CloudStorage for LocalDirStorage {
         Ok(UploadOutcome::default())
     }
 
-    /// Writes the object beside the blob, then the blob stamped with what it
-    /// wrote (carrick#3101). An object that cannot be written leaves the blob
-    /// unstamped: the record is best-effort, the index is not.
-    async fn upload_repo_data_with_reach(
+    /// Writes the objects beside the blob, then the blob stamped with what
+    /// it wrote (carrick#3101, carrick#3086). An object that cannot be
+    /// written leaves the blob unstamped for that record: records are
+    /// best-effort, the index is not.
+    async fn upload_repo_data_with_records(
         &self,
         data: &CloudRepoData,
         type_reach: Option<&TypeReachObject>,
+        position_rows: Option<&PositionRowsObject>,
         final_in_run: bool,
     ) -> Result<UploadOutcome, StorageError> {
-        let Some(object) = type_reach else {
-            return self.upload_repo_data(data, final_in_run).await;
-        };
-        let path = Self::type_reach_path(&self.cache_dir, data);
-        match std::fs::write(&path, object.gz()) {
-            Ok(()) => {
-                let mut stamped = data.clone();
-                stamped.type_reach = Some(object.reference().clone());
-                self.upload_repo_data(&stamped, final_in_run).await
-            }
-            Err(e) => {
-                warn!(
+        let mut stamped = data.clone();
+        if let Some(object) = type_reach {
+            let path = Self::type_reach_path(&self.cache_dir, data);
+            match std::fs::write(&path, object.gz()) {
+                Ok(()) => stamped.type_reach = Some(object.reference().clone()),
+                Err(e) => warn!(
                     "Could not write the type-reach record of {} to {}: {e}; storing the \
                      index without it",
                     type_reach::service_id(data),
                     path.display()
-                );
-                self.upload_repo_data(data, final_in_run).await
+                ),
             }
         }
+        if let Some(object) = position_rows {
+            let path = Self::position_rows_path(&self.cache_dir, data);
+            match std::fs::write(&path, object.gz()) {
+                Ok(()) => stamped.position_rows = Some(object.reference().clone()),
+                Err(e) => warn!(
+                    "Could not write the position rows of {} to {}: {e}; storing the index \
+                     without them",
+                    type_reach::service_id(data),
+                    path.display()
+                ),
+            }
+        }
+        self.upload_repo_data(&stamped, final_in_run).await
     }
 
     async fn type_reach_records(
@@ -242,6 +260,18 @@ impl CloudStorage for LocalDirStorage {
                 let bytes = std::fs::read(Self::type_reach_path(self.read_dir(), data)).ok()?;
                 let record = decode_type_reach(&bytes, reference)?;
                 Some((type_reach::service_id(data).to_string(), record))
+            })
+            .collect()
+    }
+
+    async fn position_rows_records(&self, stored: &[CloudRepoData]) -> HashMap<String, Vec<u8>> {
+        stored
+            .iter()
+            .filter_map(|data| {
+                let reference = data.position_rows.as_ref()?;
+                let bytes = std::fs::read(Self::position_rows_path(self.read_dir(), data)).ok()?;
+                position_rows_match(&bytes, reference)
+                    .then(|| (type_reach::service_id(data).to_string(), bytes))
             })
             .collect()
     }
@@ -442,7 +472,7 @@ mod tests {
         let object = TypeReachObject::encode(&serde_json::to_value(&record).unwrap()).unwrap();
 
         store
-            .upload_repo_data_with_reach(&blob, Some(&object), true)
+            .upload_repo_data_with_records(&blob, Some(&object), None, true)
             .await
             .unwrap();
         assert!(dir.path().join("orders__api.type-reach.json.gz").exists());
@@ -458,6 +488,54 @@ mod tests {
         let (stored, _) = store.download_all_repo_data().await.unwrap();
         assert_eq!(stored[0].type_reach, None);
         assert!(store.type_reach_records(&stored).await.is_empty());
+    }
+
+    /// carrick#3086: the rows object sits beside the blob, is stamped on it,
+    /// and is read back checked; it is not read as a blob.
+    #[tokio::test]
+    async fn position_rows_are_kept_beside_the_blob_and_read_back_checked() {
+        use crate::cloud_storage::{PositionRowsObject, PositionRowsRef};
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            LocalDirStorage::new(dir.path().to_path_buf(), CrossRepoReads::CacheDir).unwrap();
+        let blob: CloudRepoData = serde_json::from_value(serde_json::json!({
+            "repo_name": "orders", "service_name": "api",
+            "endpoints": [], "calls": [], "mounts": [], "apps": {},
+            "imported_handlers": [], "function_definitions": {},
+            "last_updated": "2026-10-31T00:00:00Z",
+            "commit_hash": "4f2a1c9"
+        }))
+        .unwrap();
+        let object = PositionRowsObject::from_stored(
+            b"rows".to_vec(),
+            &PositionRowsRef {
+                sha256: String::new(),
+                bytes: 0,
+                walked_by: "0.3.198 abc".to_string(),
+                walked_at: "b".repeat(40),
+            },
+        );
+        store
+            .upload_repo_data_with_records(&blob, None, Some(&object), true)
+            .await
+            .unwrap();
+        assert!(
+            dir.path()
+                .join("orders__api.position-rows.jsonl.gz")
+                .exists()
+        );
+        let (stored, _) = store.download_all_repo_data().await.unwrap();
+        assert_eq!(stored.len(), 1, "the object read as a blob");
+        assert_eq!(stored[0].position_rows.as_ref(), Some(object.reference()));
+        let read = store.position_rows_records(&stored).await;
+        assert_eq!(read.get("api").map(Vec::as_slice), Some(&b"rows"[..]));
+        // Bytes that no longer match the blob's digest read as none.
+        std::fs::write(
+            dir.path().join("orders__api.position-rows.jsonl.gz"),
+            b"other",
+        )
+        .unwrap();
+        assert!(store.position_rows_records(&stored).await.is_empty());
     }
 
     /// The local join runs after every laptop scan, in the same log file. When
