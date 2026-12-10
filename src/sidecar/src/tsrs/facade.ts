@@ -1,0 +1,766 @@
+/**
+ * The tsrs engine's facade: a `ts.TypeChecker`-shaped object, and Type, Symbol,
+ * Signature and IndexInfo objects with the fields and methods the compiler
+ * engine reads, all answered by the tsrs bridge (READY-tsrs-infer D2, T3).
+ *
+ * The facade is handed out where ts-morph hands out its checker (the
+ * `TypeChecker.compilerObject` getter), and only while an `infer` request runs
+ * under the engine (`withFacade`): every other action keeps TypeScript 6.
+ *
+ * What it covers was measured, not read: a census of one infer of an eval
+ * repo's Deno service (T3 step 0) saw 29 checker methods, 21 fields and 14
+ * prototype methods read on compiler objects, and no TypeScript 6 function
+ * other than the checker taking one. Anything else (a method, a field, an
+ * argument the facade cannot place) throws `TypeEngineFallback` with its name,
+ * and the whole request answers on TypeScript 6 (D5).
+ *
+ * Program generations: each TypeScript 6 checker ts-morph hands out (the
+ * unwidened pass rewrites and restores files, which rebuilds the program) is
+ * one tsrs generation, built from the shadow with the program's changed own
+ * files laid over it. Objects from an older generation stay usable: the
+ * bridge re-anchors them when their file is unchanged.
+ *
+ * Positions: a TypeScript 6 node is sent as its file's shadow path and its
+ * UTF-16 span in the shadow's text (an own file's text is the tree's; a
+ * vendored file's is mapped through the shadow's edit map). Declarations come
+ * back the same way and are found again among TypeScript 6's own nodes, so
+ * `declarations` and `valueDeclaration` are nodes ts-morph knows.
+ */
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { ts, TypeChecker as MorphTypeChecker } from 'ts-morph';
+import { shadowLayout } from '../held-shadow.js';
+import { EDITS_FILE, mapSpanFromShadow, mapSpanToShadow, type ShadowEdits } from '../shadow-edits.js';
+import { TypeEngineFallback, type FlagTable, type TsrsBridge } from '../tsrs-bridge.js';
+
+type Loc = [string, number, number, string, string | null, number | null];
+type Handle = number;
+
+/** TypeScript 6's name for a syntax kind (its first, not a `First*`/`Last*` alias). */
+const KIND_NAMES: Record<number, string> = (() => {
+  const out: Record<number, string> = {};
+  for (const [name, value] of Object.entries(ts.SyntaxKind)) {
+    if (typeof value === 'number' && !(value in out) && !/^(First|Last)/.test(name)) out[value] = name;
+  }
+  return out;
+})();
+
+/** The first signal of the request running now: kept even when the code it was thrown into catches it. */
+let signalled: string | undefined;
+
+function fallback(signal: string): never {
+  signalled ??= signal;
+  throw new TypeEngineFallback(signal);
+}
+
+/** Translates one flag enum's numbers between TypeScript 6 and tsrs, bit by bit, by flag name. */
+class FlagMap {
+  private readonly to = new Map<number, number>();
+  private readonly from = new Map<number, number>();
+  private readonly toCache = new Map<number, number>();
+  private readonly fromCache = new Map<number, number>();
+
+  constructor(
+    readonly name: string,
+    ts6: object,
+    tsrs: Record<string, number>
+  ) {
+    for (const [flag, value] of Object.entries(ts6)) {
+      if (typeof value !== 'number' || value <= 0 || (value & (value - 1)) !== 0) continue;
+      const other = tsrs[flag];
+      if (other !== undefined) {
+        this.to.set(value, other);
+        this.from.set(other, value);
+      }
+    }
+  }
+
+  /** TypeScript 6's number as tsrs numbers it; a bit tsrs has no flag for is a signal. */
+  toTsrs(value: number): number {
+    const hit = this.toCache.get(value);
+    if (hit !== undefined) return hit;
+    let out = 0;
+    for (let bit = 1; bit !== 0 && bit <= value; bit = (bit << 1) >>> 0) {
+      if ((value & bit) === 0) continue;
+      const mapped = this.to.get(bit);
+      if (mapped === undefined) fallback(`flag:${this.name}:${bit}`);
+      out |= mapped;
+    }
+    out >>>= 0;
+    this.toCache.set(value, out);
+    return out;
+  }
+
+  /** tsrs's number as TypeScript 6 numbers it; a bit TypeScript 6 has no flag for is left out. */
+  fromTsrs(value: number): number {
+    const hit = this.fromCache.get(value);
+    if (hit !== undefined) return hit;
+    let out = 0;
+    for (let i = 0; i < 32; i++) {
+      const bit = (1 << i) >>> 0;
+      if ((value & bit) !== 0) out |= this.from.get(bit) ?? 0;
+    }
+    this.fromCache.set(value, out);
+    return out;
+  }
+}
+
+/** A facade object reads only what it knows; any other field is a named signal. */
+const STRICT: ProxyHandler<FacadeObject> = {
+  get(target, prop, receiver) {
+    if (typeof prop === 'symbol' || prop in target) return Reflect.get(target, prop, receiver);
+    return fallback(`prop:${target.kindName}.${prop}`);
+  },
+  has(target, prop) {
+    return typeof prop === 'string' ? target.holds(prop) : Reflect.has(target, prop);
+  },
+};
+
+abstract class FacadeObject {
+  abstract readonly kindName: string;
+  constructor(
+    protected readonly f: TsrsFacade,
+    readonly handle: Handle
+  ) {}
+  /** `prop in object`, as TypeScript 6 would answer it for this object. */
+  holds(prop: string): boolean {
+    return prop in this;
+  }
+  get checker(): ts.TypeChecker {
+    return this.f.checker;
+  }
+}
+
+interface TypeInfo {
+  k: 'T';
+  flags: number;
+  objectFlags: number;
+  id: number;
+  intrinsicName?: string;
+  value?: string | number | boolean | { negative: boolean; base10Value: string } | null;
+  isThisType?: boolean;
+}
+
+/** Fields of a type that TypeScript 6 only sets on some types: `in` answers whether this one has it. */
+const TYPE_OPTIONAL = new Set(['intrinsicName', 'value', 'isThisType', 'symbol', 'aliasSymbol', 'aliasTypeArguments', 'types', 'target', 'typeParameters']);
+
+class FacadeType extends FacadeObject {
+  readonly kindName = 'Type';
+  private infoCache: TypeInfo | undefined;
+  private readonly props = new Map<string, unknown>();
+
+  private get info(): TypeInfo {
+    return (this.infoCache ??= this.f.call<TypeInfo>('@info', [{ h: this.handle }]));
+  }
+  private prop<T>(name: string, wrap: (v: unknown) => T): T {
+    if (!this.props.has(name)) this.props.set(name, wrap(this.f.call('@prop', [{ h: this.handle }, name])));
+    return this.props.get(name) as T;
+  }
+  override holds(prop: string): boolean {
+    if (TYPE_OPTIONAL.has(prop)) return (this as unknown as Record<string, unknown>)[prop] !== undefined;
+    return prop in this;
+  }
+
+  get flags(): number {
+    return this.f.typeFlags.fromTsrs(this.info.flags);
+  }
+  get objectFlags(): number {
+    return this.f.objectFlags.fromTsrs(this.info.objectFlags);
+  }
+  get id(): number {
+    return this.info.id;
+  }
+  get intrinsicName(): string | undefined {
+    return this.info.intrinsicName;
+  }
+  get value(): unknown {
+    return this.info.value ?? undefined;
+  }
+  get isThisType(): boolean | undefined {
+    return this.info.isThisType;
+  }
+  get symbol(): ts.Symbol | undefined {
+    return this.prop('symbol', (v) => this.f.symbolOrUndefined(v));
+  }
+  get aliasSymbol(): ts.Symbol | undefined {
+    return this.prop('aliasSymbol', (v) => this.f.symbolOrUndefined(v));
+  }
+  get aliasTypeArguments(): readonly ts.Type[] | undefined {
+    return this.prop('aliasTypeArguments', (v) => (v === null ? undefined : this.f.types(v)));
+  }
+  get types(): ts.Type[] | undefined {
+    return this.prop('types', (v) => (v === null ? undefined : this.f.types(v)));
+  }
+  get target(): ts.Type | undefined {
+    return this.prop('target', (v) => (v === null ? undefined : this.f.type(v as Handle)));
+  }
+  get typeParameters(): ts.TypeParameter[] | undefined {
+    return this.prop('typeParameters', (v) => (v === null ? undefined : (this.f.types(v) as ts.TypeParameter[])));
+  }
+
+  // TypeScript 6's `TypeObject` methods (services), over the facade checker.
+  getFlags(): ts.TypeFlags {
+    return this.flags;
+  }
+  getSymbol(): ts.Symbol | undefined {
+    return this.symbol;
+  }
+  getProperties(): ts.Symbol[] {
+    return this.f.checker.getPropertiesOfType(this as unknown as ts.Type);
+  }
+  getProperty(name: string): ts.Symbol | undefined {
+    return this.f.checker.getPropertyOfType(this as unknown as ts.Type, name);
+  }
+  getApparentProperties(): ts.Symbol[] {
+    return this.f.checker.getAugmentedPropertiesOfType(this as unknown as ts.Type);
+  }
+  getCallSignatures(): readonly ts.Signature[] {
+    return this.f.checker.getSignaturesOfType(this as unknown as ts.Type, ts.SignatureKind.Call);
+  }
+  getConstructSignatures(): readonly ts.Signature[] {
+    return this.f.checker.getSignaturesOfType(this as unknown as ts.Type, ts.SignatureKind.Construct);
+  }
+  getStringIndexType(): ts.Type | undefined {
+    return this.f.checker.getIndexTypeOfType(this as unknown as ts.Type, ts.IndexKind.String);
+  }
+  getNumberIndexType(): ts.Type | undefined {
+    return this.f.checker.getIndexTypeOfType(this as unknown as ts.Type, ts.IndexKind.Number);
+  }
+  getNonNullableType(): ts.Type {
+    return this.f.checker.getNonNullableType(this as unknown as ts.Type);
+  }
+  isUnion(): boolean {
+    return (this.flags & ts.TypeFlags.Union) !== 0;
+  }
+  isIntersection(): boolean {
+    return (this.flags & ts.TypeFlags.Intersection) !== 0;
+  }
+  isUnionOrIntersection(): boolean {
+    return (this.flags & ts.TypeFlags.UnionOrIntersection) !== 0;
+  }
+  isLiteral(): boolean {
+    return (this.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral | ts.TypeFlags.BigIntLiteral)) !== 0;
+  }
+  isStringLiteral(): boolean {
+    return (this.flags & ts.TypeFlags.StringLiteral) !== 0;
+  }
+  isNumberLiteral(): boolean {
+    return (this.flags & ts.TypeFlags.NumberLiteral) !== 0;
+  }
+  isTypeParameter(): boolean {
+    return (this.flags & ts.TypeFlags.TypeParameter) !== 0;
+  }
+}
+
+interface SymbolInfo {
+  k: 'S';
+  name: string;
+  escapedName: string;
+  flags: number;
+  declarations: Array<Loc | null>;
+  valueDeclaration: Loc | null;
+}
+
+class FacadeSymbol extends FacadeObject {
+  readonly kindName = 'Symbol';
+  private infoCache: SymbolInfo | undefined;
+  private declarationsCache: ts.Declaration[] | undefined | null = null;
+  private valueDeclarationCache: ts.Declaration | undefined | null = null;
+
+  private get info(): SymbolInfo {
+    return (this.infoCache ??= this.f.call<SymbolInfo>('@info', [{ h: this.handle }]));
+  }
+  override holds(prop: string): boolean {
+    if (prop === 'declarations' || prop === 'valueDeclaration') return (this as unknown as Record<string, unknown>)[prop] !== undefined;
+    return prop in this;
+  }
+
+  get flags(): number {
+    return this.f.symbolFlags.fromTsrs(this.info.flags);
+  }
+  get name(): string {
+    return this.info.name;
+  }
+  get escapedName(): ts.__String {
+    return this.info.escapedName as ts.__String;
+  }
+  get declarations(): ts.Declaration[] | undefined {
+    if (this.declarationsCache === null) {
+      const list = this.info.declarations.map((loc) => this.f.declaration(loc));
+      this.declarationsCache = list.length === 0 ? undefined : list;
+    }
+    return this.declarationsCache;
+  }
+  get valueDeclaration(): ts.Declaration | undefined {
+    if (this.valueDeclarationCache === null) {
+      const loc = this.info.valueDeclaration;
+      this.valueDeclarationCache = loc === null ? undefined : this.f.declaration(loc);
+    }
+    return this.valueDeclarationCache;
+  }
+
+  getName(): string {
+    return this.name;
+  }
+  getEscapedName(): ts.__String {
+    return this.escapedName;
+  }
+  getFlags(): ts.SymbolFlags {
+    return this.flags;
+  }
+  getDeclarations(): ts.Declaration[] | undefined {
+    return this.declarations;
+  }
+}
+
+interface SignatureInfo {
+  k: 'G';
+  declaration: Loc | null;
+}
+
+class FacadeSignature extends FacadeObject {
+  readonly kindName = 'Signature';
+  private infoCache: SignatureInfo | undefined;
+  private declarationCache: ts.SignatureDeclaration | undefined | null = null;
+  private parametersCache: ts.Symbol[] | undefined;
+
+  private get info(): SignatureInfo {
+    return (this.infoCache ??= this.f.call<SignatureInfo>('@info', [{ h: this.handle }]));
+  }
+  get declaration(): ts.SignatureDeclaration | undefined {
+    if (this.declarationCache === null) {
+      const loc = this.info.declaration;
+      this.declarationCache = loc === null ? undefined : (this.f.declaration(loc) as ts.SignatureDeclaration);
+    }
+    return this.declarationCache;
+  }
+  get parameters(): ts.Symbol[] {
+    return (this.parametersCache ??= this.f.symbols(this.f.call('@prop', [{ h: this.handle }, 'parameters'])));
+  }
+  getDeclaration(): ts.SignatureDeclaration | undefined {
+    return this.declaration;
+  }
+  getParameters(): ts.Symbol[] {
+    return this.parameters;
+  }
+  getReturnType(): ts.Type {
+    return this.f.checker.getReturnTypeOfSignature(this as unknown as ts.Signature);
+  }
+}
+
+interface IndexInfoInfo {
+  k: 'I';
+  isReadonly: boolean;
+  declaration: Loc | null;
+}
+
+class FacadeIndexInfo extends FacadeObject {
+  readonly kindName = 'IndexInfo';
+  private infoCache: IndexInfoInfo | undefined;
+  private get info(): IndexInfoInfo {
+    return (this.infoCache ??= this.f.call<IndexInfoInfo>('@info', [{ h: this.handle }]));
+  }
+  get keyType(): ts.Type {
+    return this.f.type(this.f.call<Handle>('@prop', [{ h: this.handle }, 'keyType']));
+  }
+  get type(): ts.Type {
+    return this.f.type(this.f.call<Handle>('@prop', [{ h: this.handle }, 'type']));
+  }
+  get isReadonly(): boolean {
+    return this.info.isReadonly;
+  }
+  get declaration(): ts.IndexSignatureDeclaration | undefined {
+    const loc = this.info.declaration;
+    return loc === null ? undefined : (this.f.declaration(loc) as ts.IndexSignatureDeclaration);
+  }
+}
+
+/** The default flags of TypeScript 6's `typeToString`. */
+const DEFAULT_TYPE_FORMAT = ts.TypeFormatFlags.AllowUniqueESSymbolType | ts.TypeFormatFlags.UseAliasDefinedOutsideCurrentScope;
+
+/**
+ * One engine's facade: the bridge, the TypeScript 6 program the shadow was
+ * written from, and the facade objects handed out so far (one per handle).
+ */
+export class TsrsFacade {
+  readonly typeFlags: FlagMap;
+  readonly objectFlags: FlagMap;
+  readonly symbolFlags: FlagMap;
+  readonly typeFormatFlags: FlagMap;
+  readonly nodeBuilderFlags: FlagMap;
+  readonly checker: ts.TypeChecker;
+  private readonly layout: ReturnType<typeof shadowLayout>;
+  private readonly edits: ShadowEdits;
+  private readonly base: Map<string, ts.SourceFile>;
+  private readonly objects = new Map<Handle, FacadeObject>();
+  private lastTs6: ts.TypeChecker | undefined;
+  private program: ts.Program;
+  private overlay: Record<string, string> = {};
+  private nodeIndex = new WeakMap<ts.SourceFile, Map<string, ts.Node>>();
+  private libIndex = new WeakMap<ts.SourceFile, Map<string, ts.Node[]>>();
+  /** Calls to the bridge, for the engine's log line. */
+  calls = 0;
+
+  constructor(
+    private readonly bridge: TsrsBridge,
+    private readonly scanRoot: string,
+    program: ts.Program
+  ) {
+    const flags: FlagTable = bridge.flags;
+    this.typeFlags = new FlagMap('TypeFlags', ts.TypeFlags, flags.TypeFlags);
+    this.objectFlags = new FlagMap('ObjectFlags', ts.ObjectFlags, flags.ObjectFlags);
+    this.symbolFlags = new FlagMap('SymbolFlags', ts.SymbolFlags, flags.SymbolFlags);
+    this.typeFormatFlags = new FlagMap('TypeFormatFlags', ts.TypeFormatFlags, flags.TypeFormatFlags);
+    this.nodeBuilderFlags = new FlagMap('NodeBuilderFlags', ts.NodeBuilderFlags, flags.NodeBuilderFlags);
+    this.layout = shadowLayout(scanRoot, bridge.shadowDir);
+    this.edits = JSON.parse(fs.readFileSync(path.join(bridge.shadowDir, EDITS_FILE), 'utf8')) as ShadowEdits;
+    this.program = program;
+    this.base = new Map(program.getSourceFiles().map((sf) => [sf.fileName, sf]));
+    this.checker = makeChecker(this);
+  }
+
+  call<T>(method: string, args: unknown[]): T {
+    this.calls += 1;
+    try {
+      return this.bridge.call<T>(method, args);
+    } catch (err) {
+      if (err instanceof TypeEngineFallback) signalled ??= err.signal;
+      throw err;
+    }
+  }
+
+  /**
+   * The facade to hand out in place of TypeScript 6's checker `ts6`: a new
+   * TypeScript 6 checker is a new program, so the bridge builds the generation
+   * that matches it first.
+   */
+  facadeFor(ts6: ts.TypeChecker, program: ts.Program): ts.TypeChecker {
+    if (ts6 !== this.lastTs6) {
+      this.sync(program);
+      this.lastTs6 = ts6;
+    }
+    return this.checker;
+  }
+
+  private sync(program: ts.Program): void {
+    const files = program.getSourceFiles();
+    if (files.length !== this.base.size) fallback('program_files_changed');
+    const overlay: Record<string, string> = {};
+    for (const sf of files) {
+      const base = this.base.get(sf.fileName);
+      if (base === undefined) fallback('program_files_changed');
+      if (base === sf || base.text === sf.text) continue;
+      if (!this.layout.isOwn(sf.fileName)) fallback('vendored_rewrite');
+      overlay[this.layout.shadowPath(sf.fileName)] = sf.text;
+    }
+    this.program = program;
+    const same =
+      Object.keys(overlay).length === Object.keys(this.overlay).length &&
+      Object.entries(overlay).every(([k, v]) => this.overlay[k] === v);
+    if (!same) {
+      this.bridge.rebuild(overlay);
+      this.overlay = overlay;
+    }
+  }
+
+  // ---- objects ----
+
+  private object<T extends FacadeObject>(h: Handle, make: () => T): T {
+    let o = this.objects.get(h);
+    if (o === undefined) {
+      o = new Proxy(make(), STRICT);
+      this.objects.set(h, o);
+    }
+    return o as T;
+  }
+  type(h: Handle): ts.Type {
+    return this.object(h, () => new FacadeType(this, h)) as unknown as ts.Type;
+  }
+  symbol(h: Handle): ts.Symbol {
+    return this.object(h, () => new FacadeSymbol(this, h)) as unknown as ts.Symbol;
+  }
+  signature(h: Handle): ts.Signature {
+    return this.object(h, () => new FacadeSignature(this, h)) as unknown as ts.Signature;
+  }
+  indexInfo(h: Handle): ts.IndexInfo {
+    return this.object(h, () => new FacadeIndexInfo(this, h)) as unknown as ts.IndexInfo;
+  }
+  typeOrUndefined(v: unknown): ts.Type | undefined {
+    return v === null || v === undefined ? undefined : this.type(v as Handle);
+  }
+  symbolOrUndefined(v: unknown): ts.Symbol | undefined {
+    return v === null || v === undefined ? undefined : this.symbol(v as Handle);
+  }
+  types(v: unknown): ts.Type[] {
+    return (v as Handle[]).map((h) => this.type(h));
+  }
+  symbols(v: unknown): ts.Symbol[] {
+    return (v as Handle[]).map((h) => this.symbol(h));
+  }
+
+  // ---- arguments ----
+
+  /** One argument as the bridge reads it. */
+  arg(x: unknown): unknown {
+    if (x === undefined || x === null) return null;
+    if (typeof x !== 'object') return x;
+    if (Array.isArray(x)) return x.map((v) => this.arg(v));
+    if (x instanceof FacadeObject) return { h: x.handle };
+    const o = x as { kind?: unknown; pos?: unknown; flags?: unknown; escapedName?: unknown; declarations?: ts.Declaration[] };
+    if (typeof o.kind === 'number' && typeof o.pos === 'number') return this.nodeArg(x as ts.Node);
+    // A symbol TypeScript 6's binder made (a node's `symbol`): the declaration's own symbol on tsrs.
+    if (o.escapedName !== undefined && o.declarations?.[0] !== undefined) {
+      return { h: this.call<Handle>('@declSymbol', [this.nodeArg(o.declarations[0])]) };
+    }
+    return fallback('raw_compiler_object');
+  }
+
+  /** A TypeScript 6 node as `{n: [shadow path, start, end, kind]}`, UTF-16 in the shadow's text. */
+  nodeArg(node: ts.Node): { n: [string, number, number, string] } {
+    if (node.pos < 0 || node.end < 0) fallback('synthetic_node');
+    const sf = node.kind === ts.SyntaxKind.SourceFile ? (node as ts.SourceFile) : node.getSourceFile();
+    if (sf === undefined) fallback('detached_node');
+    if (this.program.getSourceFile(sf.fileName) !== sf) fallback('node_outside_program');
+    if (this.program.isSourceFileDefaultLibrary(sf)) fallback('library_node');
+    const kind = KIND_NAMES[node.kind];
+    const shadowPath = this.layout.shadowPath(sf.fileName);
+    if (this.layout.isOwn(sf.fileName)) return { n: [shadowPath, node.pos, node.end, kind] };
+    const edits = this.edits[path.relative(this.bridge.shadowDir, shadowPath)];
+    if (edits === undefined) fallback('span_unmapped');
+    const mapped = mapSpanToShadow(edits, node.pos, node.end);
+    if (mapped === 'span_unmapped') fallback('span_unmapped');
+    return { n: [shadowPath, mapped.start, mapped.end, kind] };
+  }
+
+  // ---- declarations back to TypeScript 6 nodes ----
+
+  /** The TypeScript 6 node a declaration location names. */
+  declaration(loc: Loc | null): ts.Declaration {
+    if (loc === null) fallback('declaration_unplaced');
+    const [file, start, end, kind, name, ordinal] = loc;
+    const dir = this.bridge.shadowDir;
+    const own = path.join(dir, 'w') + path.sep;
+    const vendored = path.join(dir, 'v');
+    if (file.startsWith(own)) {
+      const rel = file.slice(own.length);
+      const sf = this.sourceFile([path.join(this.scanRoot, rel), path.join(fs.realpathSync(this.scanRoot), rel)]);
+      return this.nodeAt(sf, start, end, kind);
+    }
+    if (file.startsWith(vendored + path.sep)) {
+      const original = file.slice(vendored.length);
+      const sf = this.sourceFile([original]);
+      const edits = this.edits[path.relative(dir, file)];
+      if (edits === undefined) fallback('declaration_unmapped');
+      const back = mapSpanFromShadow(edits, start, end);
+      if (back === 'span_unmapped') fallback('declaration_unmapped');
+      return this.nodeAt(sf, back.start, back.end, kind);
+    }
+    // A default library file: TypeScript 6 and tsrs ship different texts, so it is found by kind, name and place.
+    const base = path.basename(file);
+    const sf = this.program.getSourceFiles().find((f) => path.basename(f.fileName) === base && this.program.isSourceFileDefaultLibrary(f));
+    if (sf === undefined || name === null || ordinal === null) return fallback('declaration_outside_program');
+    const found = this.libDeclarations(sf).get(`${kind}\0${name}`)?.[ordinal];
+    return found === undefined ? fallback('declaration_not_found') : (found as ts.Declaration);
+  }
+
+  private sourceFile(candidates: string[]): ts.SourceFile {
+    for (const name of candidates) {
+      const sf = this.program.getSourceFile(name);
+      if (sf !== undefined) return sf;
+    }
+    return fallback('declaration_outside_program');
+  }
+
+  private nodeAt(sf: ts.SourceFile, start: number, end: number, kind: string): ts.Declaration {
+    let index = this.nodeIndex.get(sf);
+    if (index === undefined) {
+      index = new Map();
+      const add = (n: ts.Node): void => {
+        const key = `${n.pos}:${n.end}:${KIND_NAMES[n.kind]}`;
+        if (!index!.has(key)) index!.set(key, n);
+        ts.forEachChild(n, add);
+      };
+      add(sf);
+      this.nodeIndex.set(sf, index);
+    }
+    return (index.get(`${start}:${end}:${kind}`) as ts.Declaration | undefined) ?? fallback(`declaration_not_found:${kind}`);
+  }
+
+  private libDeclarations(sf: ts.SourceFile): Map<string, ts.Node[]> {
+    let index = this.libIndex.get(sf);
+    if (index === undefined) {
+      index = new Map();
+      const add = (n: ts.Node): void => {
+        const name = (n as { symbol?: unknown }).symbol !== undefined ? ts.getNameOfDeclaration(n as ts.Declaration) : undefined;
+        if (name !== undefined && (ts.isIdentifier(name) || ts.isPrivateIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name))) {
+          const key = `${KIND_NAMES[n.kind]}\0${name.text}`;
+          index!.set(key, [...(index!.get(key) ?? []), n]);
+        }
+        ts.forEachChild(n, add);
+      };
+      add(sf);
+      this.libIndex.set(sf, index);
+    }
+    return index;
+  }
+
+  // ---- type nodes ----
+
+  /**
+   * `typeToTypeNode` as TypeScript 6 nodes: the bridge's print parsed back,
+   * marked synthesized and single-line like the node builder's own, with the
+   * symbol the node builder wrote on each identifier.
+   */
+  typeNode(text: string, ids: Array<[string, Handle | null]>): ts.TypeNode {
+    const file = ts.createSourceFile('__carrick_type.ts', `type __T = ${text};`, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+    const parseErrors = (file as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics ?? [];
+    const alias = file.statements[0];
+    if (parseErrors.length > 0 || alias === undefined || !ts.isTypeAliasDeclaration(alias)) fallback('type_node_parse');
+    const node = alias.type;
+    let at = 0;
+    const mark = (n: ts.Node): void => {
+      if (ts.isIdentifier(n)) {
+        while (at < ids.length && ids[at][0] !== n.text) at++;
+        if (at < ids.length) {
+          const h = ids[at][1];
+          if (h !== null) (n as ts.Identifier & { symbol?: ts.Symbol }).symbol = this.symbol(h);
+          at++;
+        }
+      }
+      ts.forEachChild(n, mark);
+      (n as { flags: ts.NodeFlags }).flags |= ts.NodeFlags.Synthesized;
+      ts.setEmitFlags(n, ts.EmitFlags.SingleLine);
+      ts.setTextRange(n, { pos: -1, end: -1 });
+    };
+    mark(node);
+    (node as { parent?: ts.Node }).parent = undefined;
+    return node;
+  }
+
+  /** The TypeScript 6 type format flags as tsrs numbers them. */
+  formatFlags(flags: ts.TypeFormatFlags | undefined): number {
+    return this.typeFormatFlags.toTsrs(flags ?? DEFAULT_TYPE_FORMAT);
+  }
+}
+
+/** The facade checker: the methods the census saw, and a signal for any other. */
+function makeChecker(f: TsrsFacade): ts.TypeChecker {
+  const a = (...xs: unknown[]): unknown[] => xs.map((x) => f.arg(x));
+  const T = (h: unknown) => f.typeOrUndefined(h);
+  const methods: Record<string, (...args: never[]) => unknown> = {
+    getTypeAtLocation: (node: ts.Node) => f.type(f.call('getTypeAtLocation', a(node))),
+    getTypeOfSymbolAtLocation: (s: ts.Symbol, node: ts.Node) => T(f.call('getTypeOfSymbolAtLocation', a(s, node))),
+    getTypeOfSymbol: (s: ts.Symbol) => f.type(f.call('getTypeOfSymbol', a(s))),
+    getDeclaredTypeOfSymbol: (s: ts.Symbol) => f.type(f.call('getDeclaredTypeOfSymbol', a(s))),
+    getPropertiesOfType: (t: ts.Type) => f.symbols(f.call('getPropertiesOfType', a(t))),
+    getAugmentedPropertiesOfType: (t: ts.Type) => f.symbols(f.call('getAugmentedPropertiesOfType', a(t))),
+    getPropertyOfType: (t: ts.Type, name: string) => f.symbolOrUndefined(f.call('getPropertyOfType', a(t, name))),
+    getSignaturesOfType: (t: ts.Type, kind: ts.SignatureKind) =>
+      f.call<Handle[]>('getSignaturesOfType', a(t, kind)).map((h) => f.signature(h)),
+    getTypeArguments: (t: ts.TypeReference) => f.types(f.call('getTypeArguments', a(t))),
+    getNonNullableType: (t: ts.Type) => f.type(f.call('getNonNullableType', a(t))),
+    getResolvedSignature: (node: ts.CallLikeExpression, candidates?: unknown, argumentCount?: unknown) => {
+      if (candidates !== undefined || argumentCount !== undefined) fallback('getResolvedSignature:candidates');
+      return f.signature(f.call('getResolvedSignature', a(node)));
+    },
+    getAwaitedType: (t: ts.Type) => T(f.call('getAwaitedType', a(t))),
+    getReturnTypeOfSignature: (s: ts.Signature) => f.type(f.call('getReturnTypeOfSignature', a(s))),
+    getSymbolAtLocation: (node: ts.Node) => f.symbolOrUndefined(f.call('getSymbolAtLocation', a(node))),
+    getAliasedSymbol: (s: ts.Symbol) => f.symbol(f.call('getAliasedSymbol', a(s))),
+    resolveName: (name: string, location: ts.Node | undefined, meaning: ts.SymbolFlags, excludeGlobals: boolean) =>
+      f.symbolOrUndefined(f.call('resolveName', [name, f.arg(location), f.symbolFlags.toTsrs(meaning), !!excludeGlobals])),
+    getExportsOfModule: (s: ts.Symbol) => f.symbols(f.call('getExportsOfModule', a(s))),
+    getIndexTypeOfType: (t: ts.Type, kind: ts.IndexKind) => T(f.call('getIndexTypeOfType', a(t, kind))),
+    getIndexInfosOfType: (t: ts.Type) => f.call<Handle[]>('getIndexInfosOfType', a(t)).map((h) => f.indexInfo(h)),
+    getSignatureFromDeclaration: (d: ts.SignatureDeclaration) => f.signature(f.call('getSignatureFromDeclaration', a(d))),
+    getShorthandAssignmentValueSymbol: (node: ts.Node | undefined) =>
+      f.symbolOrUndefined(f.call('getShorthandAssignmentValueSymbol', a(node))),
+    isTypeAssignableTo: (s: ts.Type, t: ts.Type) => f.call<boolean>('isTypeAssignableTo', a(s, t)),
+    isArrayType: (t: ts.Type) => f.call<boolean>('isArrayType', a(t)),
+    isTupleType: (t: ts.Type) => f.call<boolean>('isTupleType', a(t)),
+    getUnionType: (types: ts.Type[], reduction?: unknown) => {
+      if (reduction !== undefined) fallback('getUnionType:reduction');
+      return f.type(f.call('getUnionType', [a(...types)]));
+    },
+    getFullyQualifiedName: (s: ts.Symbol) => f.call<string>('getFullyQualifiedName', a(s)),
+    typeToString: (t: ts.Type, enclosing?: ts.Node, flags?: ts.TypeFormatFlags) =>
+      f.call<string>('typeToString', [f.arg(t), f.arg(enclosing), f.formatFlags(flags)]),
+    typeToTypeNode: (t: ts.Type, enclosing: ts.Node | undefined, flags: ts.NodeBuilderFlags | undefined, internalFlags?: number, tracker?: object) => {
+      if (internalFlags) fallback('typeToTypeNode:internalFlags');
+      // A tracker that only withholds the module-specifier host (print-type.ts) changes the print form, which
+      // T4 matches; a tracker with callbacks of its own would expect to be called.
+      if (tracker !== undefined && Object.values(tracker).some((v) => typeof v === 'function')) fallback('typeToTypeNode:tracker');
+      const out = f.call<{ text: string; ids: Array<[string, Handle | null]> }>('typeToTypeNode', [
+        f.arg(t),
+        f.arg(enclosing),
+        f.nodeBuilderFlags.toTsrs(flags ?? 0),
+      ]);
+      return f.typeNode(out.text, out.ids);
+    },
+  };
+  return new Proxy(methods, {
+    get(target, prop) {
+      if (typeof prop === 'symbol') return undefined;
+      const m = target[prop];
+      return m ?? fallback(`method:${prop}`);
+    },
+  }) as unknown as ts.TypeChecker;
+}
+
+// ---- where the facade is handed out ----
+
+let active: TsrsFacade | undefined;
+let installed = false;
+
+/**
+ * Hand out `facade` in place of TypeScript 6's checker while `run` runs. The
+ * ts-morph getter is wrapped once; outside `run` it answers TypeScript 6's
+ * checker as before.
+ */
+export function withFacade<T>(facade: TsrsFacade, programOf: () => ts.Program, run: () => T): T {
+  if (!installed) {
+    const getter = Object.getOwnPropertyDescriptor(MorphTypeChecker.prototype, 'compilerObject')?.get;
+    if (getter === undefined) fallback('ts_morph_seam_missing');
+    Object.defineProperty(MorphTypeChecker.prototype, 'compilerObject', {
+      configurable: true,
+      get(this: MorphTypeChecker) {
+        const ts6 = getter.call(this) as ts.TypeChecker;
+        return active === undefined ? ts6 : active.facadeFor(ts6, currentProgram!());
+      },
+    });
+    installed = true;
+  }
+  const outer = active;
+  const outerProgram = currentProgram;
+  active = facade;
+  currentProgram = programOf;
+  try {
+    return run();
+  } finally {
+    active = outer;
+    currentProgram = outerProgram;
+  }
+}
+
+let currentProgram: (() => ts.Program) | undefined;
+
+/**
+ * `run` with the facade handed out: its results, or the first signal any
+ * call raised. The signal wins even when the inference caught the throw and
+ * carried on (a per-item `catch` would otherwise turn it into a missing
+ * answer), so no answer that touched a fall-back is kept.
+ */
+export function answerOnTsrs<T>(facade: TsrsFacade, programOf: () => ts.Program, run: () => T): { results: T } | { signal: string } {
+  const outer = signalled;
+  signalled = undefined;
+  try {
+    const results = withFacade(facade, programOf, run);
+    return signalled === undefined ? { results } : { signal: signalled };
+  } catch (err) {
+    if (err instanceof TypeEngineFallback) return { signal: err.signal };
+    return { signal: `error:${err instanceof Error ? err.message.slice(0, 80) : String(err)}` };
+  } finally {
+    signalled = outer;
+  }
+}

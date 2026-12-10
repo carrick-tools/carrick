@@ -30,10 +30,12 @@ describe('loadTsrsAddon', () => {
   });
 
   it('reports the version of an addon that loads', () => {
-    assert.deepStrictEqual(loadTsrsAddon('/a/carrick-tsrs.node', host({})), {
-      available: true,
-      version: '0.0.0+tsrs.7.1.0-rc.3',
-    });
+    const status = loadTsrsAddon('/a/carrick-tsrs.node', host({}));
+    assert.strictEqual(status.available, true);
+    if (status.available) {
+      assert.strictEqual(status.version, '0.0.0+tsrs.7.1.0-rc.3');
+      assert.strictEqual(status.addon.version(), '0.0.0+tsrs.7.1.0-rc.3');
+    }
   });
 
   it('names addon_load_failed when the load throws or the addon has no version', () => {

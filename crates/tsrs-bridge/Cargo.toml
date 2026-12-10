@@ -44,6 +44,9 @@ tsrs_compiler = "=7.1.0-rc.3"
 tsrs_core = "=7.1.0-rc.3"
 tsrs_tsoptions = "=7.1.0-rc.3"
 tsrs_vfs = "=7.1.0-rc.3"
+# The facade's calls cross as JSON; the flag tables are read through bitflags' own list.
+serde_json = "1"
+bitflags = "2"
 mimalloc-safe = { version = "0.1.67", features = ["v3", "no_thp"], optional = true }
 
 # napi 3, N-API version 4 (Node 10.16+; the sidecar runs on Node 24).
