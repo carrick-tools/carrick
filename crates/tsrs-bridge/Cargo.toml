@@ -29,10 +29,7 @@ mimalloc = ["dep:mimalloc-safe"]
 # The Node addon: the N-API exports the compiler engine's sidecar loads. Off by
 # default so `cargo test` links without a Node host (the N-API symbols only
 # exist inside one). CI's addon build passes `--features addon`.
-# Inside Node the addon takes plain pointers: tsrs's compressed pointers need
-# one fixed 32 GiB address range, and on Linux arm64 Node has already mapped
-# part of it, so the first build aborted the process (golden-a, 10 Dec).
-addon = ["dep:napi", "dep:napi-derive", "dep:napi-build", "tsrs_core/plain-ptrs"]
+addon = ["dep:napi", "dep:napi-derive", "dep:napi-build"]
 
 [dependencies]
 # Every tsrs crate is pinned with `=` and moved together, in one PR, under the
@@ -73,3 +70,12 @@ debug = 0
 
 [profile.dev]
 debug = "line-tables-only"
+
+# On Linux arm64 tsrs takes plain pointers: its compressed pointers need one
+# fixed 32 GiB address range (68-100 GiB there), which Node has already mapped
+# in part, so the addon's first build aborted the process (golden-a, 10 Dec).
+# Elsewhere the range is free, and plain pointers grow tsrs's thread-locals
+# past what a dlopen'd library may take on Linux x64 (CI, 10 Dec: "cannot allocate memory
+# in static TLS block").
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+tsrs_core = { version = "=7.1.0-rc.3", features = ["plain-ptrs"] }
