@@ -22,6 +22,7 @@ import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { parseRequest } from './validators.js';
 import { ProjectLoader } from './project-loader.js';
+import { tsrsAddonStatus } from './tsrs-addon.js';
 import { TypeBundler } from './bundler.js';
 import { TypeInferrer } from './type-inferrer.js';
 import { DefinitionResolver } from './definition-resolver.js';
@@ -281,10 +282,15 @@ function handleInit(request: SidecarRequest & { action: 'init' }): InitResponse 
 
     log(`Initialization complete in ${initTimeMs}ms`);
 
+    const addon = tsrsAddonStatus();
     return {
       request_id: request.request_id,
       status: 'ready',
       init_time_ms: initTimeMs,
+      type_engine_available: addon.available,
+      ...(addon.available
+        ? { type_engine_version: addon.version }
+        : { type_engine_signal: addon.signal }),
     };
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
