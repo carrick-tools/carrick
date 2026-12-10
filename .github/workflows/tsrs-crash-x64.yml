@@ -10,6 +10,11 @@ permissions:
   actions: read
 jobs:
   crash:
+    name: crash (${{ matrix.engine }})
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [ts6, tsrs]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -47,7 +52,7 @@ jobs:
       - name: 300 runs
         run: |
           set -u
-          export CARRICK_TYPE_ENGINE=tsrs CARRICK_TSRS_ADDON="$RUNNER_TEMP/addon/carrick-tsrs.node"
+          export CARRICK_TYPE_ENGINE=${{ matrix.engine }} CARRICK_TSRS_ADDON="$RUNNER_TEMP/addon/carrick-tsrs.node"
           SC="$PWD/src/sidecar/dist/src/index.js"; FX="$RUNNER_TEMP/fx"
           # control: TypeScript 6 on the same request, for the answer's shape only
           CARRICK_TYPE_ENGINE=ts6 node .github/tsrs-crash/run.mjs "$SC" "$FX" > "$RUNNER_TEMP/ts6.txt" 2>&1 || true
