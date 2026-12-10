@@ -62,6 +62,31 @@ describe('write_shadow (held compiler program)', () => {
     assert.deepEqual(nativeErrors(shadow.tsconfig, path.join(out, 'w')), []);
   });
 
+  it('(e) keeps a vendored import of an ambient module, and the repo\'s `types` names, checkable', () => {
+    // `@types/node` declares `node:events` as an ambient module: TypeScript 6 resolves the name to no
+    // file. A vendored package importing it must still read the declared type, not `any`.
+    const repo = scratch('held-shadow-e-repo-');
+    const write = (rel: string, text: string): void => {
+      fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
+      fs.writeFileSync(path.join(repo, rel), text);
+    };
+    write('tsconfig.json', JSON.stringify({ compilerOptions: { module: 'NodeNext', moduleResolution: 'NodeNext', target: 'ES2022', strict: true, noEmit: true, skipLibCheck: true, types: ['node'] }, include: ['src'] }));
+    write('node_modules/@types/node/package.json', JSON.stringify({ name: '@types/node', version: '0.0.0', types: 'index.d.ts' }));
+    write('node_modules/@types/node/index.d.ts', 'declare module "node:events" { export class EventEmitter { count: string; } }\n');
+    write('node_modules/emitting/package.json', JSON.stringify({ name: 'emitting', version: '0.0.0', types: 'index.d.ts' }));
+    write('node_modules/emitting/index.d.ts', 'import { EventEmitter } from "node:events";\nexport declare function make(): EventEmitter;\n');
+    write('src/a.ts', 'import { make } from "emitting";\nexport const n: number = make().count;\n');
+    const out = scratch('held-shadow-e-out-');
+    const shadow = writeShadow(repo, out);
+    const vendored = fs.readFileSync(path.join(out, 'v', repo, 'node_modules', 'emitting', 'index.d.ts'), 'utf8');
+    assert.match(vendored, /from "node:events"/);
+    assert.equal(shadow.unresolved, 0);
+    const expected = loaderErrors(repo);
+    assert.deepEqual(expected, ['src/a.ts:2:TS2322'], 'the string member read as a number');
+    // nativeErrors also fails on a config-level error such as TS2688 for an unfindable `types` name.
+    assert.deepEqual(nativeErrors(shadow.tsconfig, path.join(out, 'w')), expected);
+  });
+
   it('(f) answers the same files from two working directories', () => {
     // One neutral directory, and the sidecar's own, which has real `@types` above it.
     const first = writeShadow(FIXTURE, scratch('held-shadow-f1-'), os.tmpdir());
