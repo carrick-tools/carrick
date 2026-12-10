@@ -483,6 +483,79 @@ pub fn kept_path_from(
     Some(dir.join(format!("{}.jsonl.gz", blob_stem(repo_name, service_name))))
 }
 
+/// Where the rows fetched from `service`'s stored record go (carrick#3086):
+/// beside the laptop's kept rows when [`KEPT_DIR_ENV`] is set, so a later
+/// re-check of the same hosted copy reads them without fetching again
+/// (READY-K K-D11); otherwise in `temp`, the run's own directory for them.
+pub fn fetched_path_from(
+    kept: Option<&Path>,
+    temp: &Path,
+    repo_name: &str,
+    service_name: Option<&str>,
+) -> PathBuf {
+    let name = format!("{}.jsonl.gz", blob_stem(repo_name, service_name));
+    match kept.filter(|dir| !dir.as_os_str().is_empty()) {
+        Some(dir) => dir.join(name),
+        None => temp.join(name),
+    }
+}
+
+/// The run's directory for fetched rows under `temp`: the scan process's
+/// own temp dir, never the scanned tree, removed when the run ends.
+pub fn fetched_dir(temp: &Path) -> PathBuf {
+    temp.join(format!("carrick-fetched-positions-{}", std::process::id()))
+}
+
+/// Whether `rows` already holds a record of a walk by `walked_by` stated at
+/// `commit`: a fetch of the same stored record again would write the same
+/// two lines.
+pub fn holds_record(rows: &Path, walked_by: &str, commit: &str) -> bool {
+    rows.is_file()
+        && std::fs::read_to_string(walked_at_path(rows))
+            .is_ok_and(|record| record == format!("{walked_by}\n{commit}\n"))
+}
+
+/// Write a stored record's rows at `to` with the record beside them that
+/// [`kept_rows`] reads: walked by `walked_by` (the build that walked them),
+/// stated at `commit` (the stored blob's, which the service is carried at).
+/// The rows land whole and the record last, as [`land`] does. The bytes are
+/// data: [`kept_rows`] re-reads and re-hashes every file before any use.
+/// Whether both landed.
+pub fn write_fetched(to: &Path, gz: &[u8], walked_by: &str, commit: &str) -> bool {
+    let record = walked_at_path(to);
+    let _ = std::fs::remove_file(&record);
+    let partial = partial_path(to);
+    let written = to
+        .parent()
+        .map_or(Ok(()), create_private_dir)
+        .and_then(|()| std::fs::write(&partial, gz))
+        .and_then(|()| std::fs::rename(&partial, to))
+        .and_then(|()| std::fs::write(&record, format!("{walked_by}\n{commit}\n")));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+        let _ = std::fs::remove_file(to);
+        let _ = std::fs::remove_file(&record);
+        return false;
+    }
+    true
+}
+
+/// `dir` and its parents, the last one readable by this user alone.
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if dir
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("carrick-fetched-"))
+        {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
 /// Which build wrote a rows file: the walk's own code is part of this binary.
 fn walk_stamp() -> String {
     let build = match crate::cloud_storage::ScannerBuild::current() {

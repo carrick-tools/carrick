@@ -469,6 +469,268 @@ fn kept_rows_are_byte_identical_to_a_walk_of_the_same_service() {
     assert_eq!(arm(false), arm(true));
 }
 
+/// The client's stored blob file in `store`.
+fn client_blob_path(store: &Path) -> PathBuf {
+    fs::read_dir(store)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with("__client.json"))
+        .expect("the full scan stored the client's blob")
+}
+
+/// The client's position-rows record beside its blob, where the local store
+/// keeps it (carrick#3086).
+fn client_record_path(store: &Path) -> PathBuf {
+    let blob = client_blob_path(store);
+    let name = blob.file_name().unwrap().to_string_lossy().to_string();
+    blob.with_file_name(name.replace(".json", ".position-rows.jsonl.gz"))
+}
+
+/// Store the client's rows as a stamped build's upload stores them: the
+/// walk's file byte for byte beside its blob, and the blob naming its digest,
+/// length and the two lines of its walk record, `walked_by` replaced when
+/// given. A debug build is unstamped and stores no record itself. Then the
+/// rows the scan kept between passes go: a runner keeps none.
+fn store_client_record(store: &Path, walked_by: Option<&str>) {
+    use sha2::Digest;
+    let kept = kept_client_rows(store);
+    let gz = fs::read(&kept).unwrap();
+    let mut record = kept.as_os_str().to_owned();
+    record.push(".at");
+    let record = fs::read_to_string(PathBuf::from(record)).unwrap();
+    let mut lines = record.lines();
+    let (stamp, at) = (lines.next().unwrap(), lines.next().unwrap());
+    fs::write(client_record_path(store), &gz).unwrap();
+    let blob_path = client_blob_path(store);
+    let mut blob: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&blob_path).unwrap()).unwrap();
+    blob["position_rows"] = serde_json::json!({
+        "sha256": format!("{:x}", sha2::Sha256::digest(&gz)),
+        "bytes": gz.len(),
+        "walked_by": walked_by.unwrap_or(stamp),
+        "walked_at": at,
+    });
+    fs::write(&blob_path, serde_json::to_string(&blob).unwrap()).unwrap();
+    fs::remove_dir_all(store.join("positions")).unwrap();
+}
+
+/// A full scan with the client's record stored as `walked_by` says
+/// (`store_client_record`), then a change to the app alone, scanned
+/// `--changed-only` at debug; what it stored and printed. `tamper` runs on
+/// the store before the second scan.
+fn carried_with_record(
+    walked_by: Option<&str>,
+    tamper: impl FnOnce(&Path),
+    env: &[(&str, &str)],
+) -> (Vec<(String, serde_json::Value)>, String, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = committed_copy(tmp.path());
+    let store = tempfile::tempdir().unwrap();
+    scan(&repo, store.path(), &[], false);
+    store_client_record(store.path(), walked_by);
+    tamper(store.path());
+    change_the_app(&repo);
+    let (scoped, printed) = scan_with(
+        &repo,
+        store.path(),
+        &["--changed-only", "--verbose"],
+        false,
+        env,
+    );
+    (scoped, printed, store)
+}
+
+/// carrick#3086: a carried service whose rows the runner keeps nowhere is
+/// filled from its stored record, fetched, and not walked; it states the
+/// same rows as the scan that walks it.
+#[test]
+fn a_carried_service_s_fetched_rows_are_used_not_walked() {
+    if !sidecar_built() {
+        return;
+    }
+    let (fetched, printed, _store) = carried_with_record(None, |_| {}, &[]);
+    assert!(
+        line_of(&printed, "Walk client started: ").is_none(),
+        "{printed}"
+    );
+    assert!(
+        line_of(
+            &printed,
+            "Position rows for service client reused from its stored record"
+        )
+        .is_some(),
+        "{printed}"
+    );
+    assert!(
+        line_of(&printed, "position rows: fetched 1 of 1 stored services").is_some(),
+        "{printed}"
+    );
+    // The arm that walks it: no record stored, nothing kept.
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = committed_copy(tmp.path());
+    let store = tempfile::tempdir().unwrap();
+    scan(&repo, store.path(), &[], false);
+    fs::remove_dir_all(store.path().join("positions")).unwrap();
+    change_the_app(&repo);
+    let (walked, printed) = scan_with(
+        &repo,
+        store.path(),
+        &["--changed-only"],
+        false,
+        &[("RUST_LOG", "info")],
+    );
+    assert!(
+        line_of(&printed, "Walk client started: ").is_some(),
+        "{printed}"
+    );
+    for service in ["app", "client"] {
+        assert_eq!(
+            sourced_call_rows(blob_of(&fetched, service)),
+            sourced_call_rows(blob_of(&walked, service)),
+            "{service}"
+        );
+    }
+    assert_app_rows(&fetched);
+}
+
+/// carrick#3086: a stored record another build walked is fetched and walked
+/// again, as kept rows from another build are.
+#[test]
+fn fetched_rows_with_another_build_are_walked() {
+    if !sidecar_built() {
+        return;
+    }
+    let (scoped, printed, _store) = carried_with_record(Some("0.0.1 another-build"), |_| {}, &[]);
+    assert!(
+        line_of(&printed, "Walk client started: ").is_some(),
+        "{printed}"
+    );
+    assert!(
+        line_of(
+            &printed,
+            "Position rows for service client not reused: OtherBuild"
+        )
+        .is_some(),
+        "{printed}"
+    );
+    assert_app_rows(&scoped);
+}
+
+/// carrick#3086: stored bytes that are not what the blob names are never
+/// written for the walk to read: the service is walked.
+#[test]
+fn fetched_rows_whose_bytes_do_not_match_the_ref_are_walked() {
+    if !sidecar_built() {
+        return;
+    }
+    let (scoped, printed, _store) = carried_with_record(
+        None,
+        |store| {
+            let path = client_record_path(store);
+            let mut gz = fs::read(&path).unwrap();
+            gz.push(0);
+            fs::write(&path, gz).unwrap();
+        },
+        &[],
+    );
+    assert!(
+        line_of(&printed, "position rows: fetched 0 of 1 stored services").is_some(),
+        "{printed}"
+    );
+    assert!(
+        line_of(&printed, "Walk client started: ").is_some(),
+        "{printed}"
+    );
+    assert_app_rows(&scoped);
+}
+
+/// carrick#3086: the rows a fetch fills the client with are the rows a walk
+/// of it writes, byte for byte, and the scan states the same call rows.
+#[test]
+fn fetched_rows_are_byte_identical_to_a_walk() {
+    if !sidecar_built() {
+        return;
+    }
+    let (fetched, printed, store) = carried_with_record(None, |_| {}, &[]);
+    assert!(
+        line_of(&printed, "Walk client started: ").is_none(),
+        "{printed}"
+    );
+    let fetched_rows = unzipped(&client_record_path(store.path()));
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = committed_copy(tmp.path());
+    let walk_store = tempfile::tempdir().unwrap();
+    scan(&repo, walk_store.path(), &[], false);
+    fs::remove_dir_all(walk_store.path().join("positions")).unwrap();
+    change_the_app(&repo);
+    let walked = scan(&repo, walk_store.path(), &["--changed-only"], false);
+    assert_eq!(
+        (
+            fetched_rows,
+            sourced_call_rows(blob_of(&fetched, "app")),
+            sourced_call_rows(blob_of(&fetched, "client")),
+        ),
+        (
+            unzipped(&kept_client_rows(walk_store.path())),
+            sourced_call_rows(blob_of(&walked, "app")),
+            sourced_call_rows(blob_of(&walked, "client")),
+        )
+    );
+}
+
+/// carrick#3086 (READY-K K-D11): on a laptop the fetched rows go beside its
+/// kept rows, so a later re-check of the same stored copy reads them without
+/// fetching again.
+#[test]
+fn a_laptop_keeps_fetched_rows_and_fetches_them_once() {
+    if !sidecar_built() {
+        return;
+    }
+    let kept_dir = tempfile::tempdir().unwrap();
+    let kept = kept_dir.path().to_string_lossy().to_string();
+    let env = [("CARRICK_KEPT_POSITIONS_DIR", kept.as_str())];
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = committed_copy(tmp.path());
+    let store = tempfile::tempdir().unwrap();
+    scan(&repo, store.path(), &[], false);
+    store_client_record(store.path(), None);
+    for (pass, fetches) in [(1, true), (2, false)] {
+        let main = repo.join("services/app/src/main.ts");
+        let mut text = fs::read_to_string(&main).unwrap();
+        text.push_str(&format!(
+            "\nexport function more{pass}(): number {{\n  return 1;\n}}\n"
+        ));
+        fs::write(&main, text).unwrap();
+        run_git(&repo, &["add", "-A"]);
+        run_git(&repo, &["commit", "-q", "-m", "app only"]);
+        let (scoped, printed) = scan_with(
+            &repo,
+            store.path(),
+            &["--changed-only", "--verbose"],
+            false,
+            &env,
+        );
+        assert_eq!(
+            line_of(&printed, "position rows: fetched 1 of 1 stored services").is_some(),
+            fetches,
+            "pass {pass}:\n{printed}"
+        );
+        assert!(
+            line_of(&printed, "Walk client started: ").is_none(),
+            "pass {pass}:\n{printed}"
+        );
+        assert!(
+            fs::read_dir(kept_dir.path()).unwrap().any(|entry| entry
+                .unwrap()
+                .path()
+                .to_string_lossy()
+                .ends_with("__client.jsonl.gz")),
+            "pass {pass}: the fetched rows are kept"
+        );
+        assert_app_rows(&scoped);
+    }
+}
+
 /// Each call row of a blob as `file:line METHOD path source`.
 fn sourced_call_rows(blob: &serde_json::Value) -> Vec<String> {
     let mut rows: Vec<String> = blob["calls"]

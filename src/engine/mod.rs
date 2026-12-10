@@ -1825,6 +1825,17 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             }),
         )
     });
+    // The stored walk rows of every service this run may fill instead of
+    // walking (carrick#3086), fetched once, before any walk starts. Kept
+    // until the run ends: the carrier re-sends the same bytes on restamp.
+    let fetched_rows = fetch_position_rows(
+        storage,
+        &repo_name,
+        &services,
+        previous_generations,
+        &rows_to_fetch(&scan_index, &scopes),
+    )
+    .await;
     let mut outcomes = {
         let clean_commit =
             (!git_state.dirty && !git_state.commit.is_empty()).then(|| git_state.commit.clone());
@@ -1900,6 +1911,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             std::sync::Arc::new(move |repo: &str, service: Option<&str>| {
                 crate::position_rows::destination(should_upload, repo, service)
             }),
+            fetched_rows.paths.clone(),
         );
         scan.walk_and_analyze(jobs, &plan, lane).await
     };
@@ -3202,6 +3214,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 uploads_to_hosted_index(),
                 &mut type_reach,
                 &mut position_rows,
+                &fetched_rows.bytes,
             )
             .await,
         );
@@ -4759,6 +4772,7 @@ async fn written_carried<T: CloudStorage + Sync>(
     hosted: bool,
     type_reach: &mut TypeReachObjects,
     position_rows: &mut PositionRowsObjects,
+    fetched: &HashMap<String, Vec<u8>>,
 ) -> Vec<CloudRepoData> {
     let mut written = Vec::new();
     // The stored blob of each carried service written to the hosted index.
@@ -4801,7 +4815,7 @@ async fn written_carried<T: CloudStorage + Sync>(
         written.push(refreshed);
     }
     carry_type_reach_records(storage, &with_record, type_reach).await;
-    carry_position_rows(storage, with_rows, position_rows).await;
+    carry_position_rows(storage, with_rows, fetched, position_rows).await;
     written
 }
 
@@ -4813,14 +4827,16 @@ async fn written_carried<T: CloudStorage + Sync>(
 /// Source order: this run's own walk of the service when it has one, else
 /// the stored object read back with its stored `walked_by` and `walked_at`
 /// (the claim "this service's inputs did not change" is the restamp's own),
-/// else none, named in one warn line. `stored` are the blobs as stored. One
-/// info line says how long the whole move took.
+/// else none, named in one warn line. `stored` are the blobs as stored. A
+/// stored object this run already fetched ([`fetch_position_rows`]) is not
+/// read again. One info line says how long the whole move took.
 async fn carry_position_rows<T: CloudStorage + Sync>(
     storage: &T,
     stored: Vec<(
         CloudRepoData,
         Option<crate::cloud_storage::PositionRowsObject>,
     )>,
+    fetched: &HashMap<String, Vec<u8>>,
     position_rows: &mut PositionRowsObjects,
 ) {
     if stored.is_empty() {
@@ -4834,12 +4850,29 @@ async fn carry_position_rows<T: CloudStorage + Sync>(
             Some(object) => {
                 position_rows.insert(key(&data), object);
             }
-            None if data.position_rows.is_some() => unread.push(data),
-            None => warn!(
-                "scope: {} written without position rows: neither this run nor its stored \
-                 index has any; a pull request scan walks it until its next analysis",
-                crate::cloud_storage::type_reach_service_id(&data)
-            ),
+            None => match (
+                fetched.get(crate::cloud_storage::type_reach_service_id(&data)),
+                data.position_rows.as_ref(),
+            ) {
+                (Some(bytes), Some(reference))
+                    if crate::cloud_storage::position_rows_match(bytes, reference) =>
+                {
+                    position_rows.insert(
+                        key(&data),
+                        crate::cloud_storage::PositionRowsObject::from_stored(
+                            bytes.clone(),
+                            reference,
+                        ),
+                    );
+                }
+                (_, Some(_)) => unread.push(data),
+                (_, None) => warn!(
+                    "scope: {} written without position rows: neither this run nor its \
+                     stored index has any; a pull request scan walks it until its next \
+                     analysis",
+                    crate::cloud_storage::type_reach_service_id(&data)
+                ),
+            },
         }
     }
     let mut records = if unread.is_empty() {
@@ -4867,6 +4900,158 @@ async fn carry_position_rows<T: CloudStorage + Sync>(
         position_rows.len(),
         started.elapsed().as_millis()
     );
+}
+
+/// The whole fetch's deadline: past it, nothing fetched is used and every
+/// service is walked as before (READY-K section 6).
+const POSITION_ROWS_FETCH_DEADLINE: Duration = Duration::from_secs(20);
+
+/// Which declared services this run asks the stored walk rows of
+/// (carrick#3086): every service carried at the commit its stored copy was
+/// written at, which [`walk_lane::reuse`] can fill instead of walking. One
+/// list, so a pull request's re-read services join it in one place.
+fn rows_to_fetch(
+    scan_index: &[Option<usize>],
+    scopes: &[crate::change_scope::Scope],
+) -> Vec<usize> {
+    scan_index
+        .iter()
+        .enumerate()
+        .filter(|(index, analysed)| {
+            analysed.is_none()
+                && matches!(
+                    scopes.get(*index),
+                    Some(crate::change_scope::Scope::Carried {
+                        main_changed: false,
+                        ..
+                    })
+                )
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The stored walk rows this run fetched: per declared service, the rows
+/// file written for [`walk_lane::reuse`] with its record; by service id, the
+/// bytes as stored, for the carrier to re-send on restamp without a second
+/// read. The run's temporary directory for them goes when this is dropped.
+struct FetchedRows {
+    paths: Vec<Option<PathBuf>>,
+    bytes: HashMap<String, Vec<u8>>,
+    temporary: Option<PathBuf>,
+}
+
+impl Drop for FetchedRows {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.temporary {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Fetch the stored walk rows of the declared services at `wanted`
+/// (carrick#3086): one read for all of them under
+/// [`POSITION_ROWS_FETCH_DEADLINE`], each checked against its blob's digest
+/// and length by the store, then written with the record
+/// [`crate::position_rows::kept_rows`] reads: the stored `walked_by`, and the
+/// stored blob's commit, which a carried service is carried at. On a laptop
+/// the rows go beside its kept rows, and a record already there is not
+/// fetched again (READY-K K-D11). Any miss leaves the service out: it is
+/// walked, as before.
+async fn fetch_position_rows<T: CloudStorage + Sync>(
+    storage: &T,
+    repo_name: &str,
+    services: &[Config],
+    generations: &[CloudRepoData],
+    wanted: &[usize],
+) -> FetchedRows {
+    let mut fetched = FetchedRows {
+        paths: vec![None; services.len()],
+        bytes: HashMap::new(),
+        temporary: None,
+    };
+    let kept = std::env::var_os(crate::position_rows::KEPT_DIR_ENV)
+        .map(PathBuf::from)
+        .filter(|dir| !dir.as_os_str().is_empty());
+    let temp = crate::position_rows::fetched_dir(&std::env::temp_dir());
+    let mut asked: Vec<(usize, &CloudRepoData, PathBuf)> = Vec::new();
+    for &index in wanted {
+        let Some(stored) = services
+            .get(index)
+            .and_then(|service| previous_generation(generations, repo_name, service))
+        else {
+            continue;
+        };
+        let Some(reference) = &stored.position_rows else {
+            continue;
+        };
+        let path = crate::position_rows::fetched_path_from(
+            kept.as_deref(),
+            &temp,
+            repo_name,
+            services[index].service_name.as_deref(),
+        );
+        if kept.is_some()
+            && crate::position_rows::holds_record(&path, &reference.walked_by, &stored.commit_hash)
+        {
+            fetched.paths[index] = Some(path);
+            continue;
+        }
+        asked.push((index, stored, path));
+    }
+    if asked.is_empty() {
+        return fetched;
+    }
+    if kept.is_none() {
+        fetched.temporary = Some(temp);
+    }
+    let started = Instant::now();
+    let blobs: Vec<CloudRepoData> = asked
+        .iter()
+        .map(|(_, stored, _)| (*stored).clone())
+        .collect();
+    let mut records = match tokio::time::timeout(
+        POSITION_ROWS_FETCH_DEADLINE,
+        storage.position_rows_records(&blobs),
+    )
+    .await
+    {
+        Ok(records) => records,
+        Err(_) => {
+            debug!(
+                "position rows: the fetch passed {} s; every service is walked",
+                POSITION_ROWS_FETCH_DEADLINE.as_secs()
+            );
+            return fetched;
+        }
+    };
+    let mut bytes_total = 0usize;
+    let mut landed = 0usize;
+    for (index, stored, path) in asked.iter() {
+        let id = crate::cloud_storage::type_reach_service_id(stored);
+        let (Some(bytes), Some(reference)) = (records.remove(id), stored.position_rows.as_ref())
+        else {
+            continue;
+        };
+        if crate::position_rows::write_fetched(
+            path,
+            &bytes,
+            &reference.walked_by,
+            &stored.commit_hash,
+        ) {
+            bytes_total += bytes.len();
+            landed += 1;
+            fetched.paths[*index] = Some(path.clone());
+            fetched.bytes.insert(id.to_string(), bytes);
+        }
+    }
+    debug!(
+        "position rows: fetched {landed} of {} stored services ({} KB, {} ms)",
+        asked.len(),
+        bytes_total / 1024,
+        started.elapsed().as_millis()
+    );
+    fetched
 }
 
 /// The record each analysed service of this run sends: the rows its own
@@ -20589,6 +20774,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             false,
             &mut local_reach,
             &mut local_rows,
+            &HashMap::new(),
         )
         .await;
         assert!(
@@ -20600,8 +20786,17 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
 
         let mut reach = TypeReachObjects::new();
         let mut rows = PositionRowsObjects::new();
-        let written =
-            written_carried(&storage, carried(), &b, false, true, &mut reach, &mut rows).await;
+        let written = written_carried(
+            &storage,
+            carried(),
+            &b,
+            false,
+            true,
+            &mut reach,
+            &mut rows,
+            &HashMap::new(),
+        )
+        .await;
         assert_eq!(written.len(), 2);
         for (blob, (_, record)) in written.iter().zip(&stored) {
             assert_eq!(blob.commit_hash, b);
@@ -20707,6 +20902,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             true,
             &mut reach,
             &mut rows,
+            &HashMap::new(),
         )
         .await;
         assert_eq!(written[0].commit_hash, y);
@@ -20770,6 +20966,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             true,
             &mut reach,
             &mut rows,
+            &HashMap::new(),
         )
         .await;
         assert_eq!(rows.get(&key_of(&stored)), Some(&fresh));
@@ -20782,6 +20979,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             true,
             &mut reach,
             &mut rows,
+            &HashMap::new(),
         )
         .await;
         assert!(rows.is_empty());

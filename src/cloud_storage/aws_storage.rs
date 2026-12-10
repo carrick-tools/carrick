@@ -2072,17 +2072,26 @@ impl AwsStorage {
     /// a record (carrick#3086), the same call and GET as the type-reach
     /// read, each checked against its blob's digest and length.
     async fn read_position_rows(&self, stored: &[CloudRepoData]) -> HashMap<String, Vec<u8>> {
-        let mut records = HashMap::new();
-        for (data, reference, url) in self
+        let urls = self
             .record_urls(
                 "get-position-rows",
                 "position rows; each service is walked",
                 stored,
                 |data| data.position_rows.as_ref(),
             )
-            .await
-        {
-            match self.fetch_record_bytes(&url).await {
+            .await;
+        // At most four reads at once (READY-K section 6).
+        let mut fetched = Vec::with_capacity(urls.len());
+        for batch in urls.chunks(4) {
+            let bodies = futures::future::join_all(
+                batch.iter().map(|(_, _, url)| self.fetch_record_bytes(url)),
+            )
+            .await;
+            fetched.extend(batch.iter().zip(bodies));
+        }
+        let mut records = HashMap::new();
+        for ((data, reference, _), bytes) in fetched {
+            match bytes {
                 Some(bytes) if position_rows_match(&bytes, reference) => {
                     records.insert(super::type_reach::service_id(data).to_string(), bytes);
                 }
