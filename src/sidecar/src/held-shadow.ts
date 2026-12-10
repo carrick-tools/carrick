@@ -44,7 +44,7 @@ import {
   graphqlReachableFields,
   graphqlRootLeaf,
   graphqlScalarWireRule,
-  judgeTscPath,
+  nativeTscPath,
   jsonWireDeclarations,
   jsonWireRule,
   judgeTolerances,
@@ -102,13 +102,6 @@ export interface ShadowResult {
   native_tsc: string | null;
 }
 
-/** The platform package's executable, `@typescript/typescript-<platform>-<arch>/lib/tsc`. */
-const NATIVE_TSC = /[\\/]@typescript[\\/]typescript-[^\\/]+[\\/]lib[\\/]tsc(\.exe)?$/;
-
-/** `judgeTscPath()` when it is the native executable, else null (no held compiler). */
-export function nativeTscPath(tscPath: string = judgeTscPath()): string | null {
-  return NATIVE_TSC.test(tscPath) ? tscPath : null;
-}
 
 /**
  * The compiler's internal members the loader's program carries and its public

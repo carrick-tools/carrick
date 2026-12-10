@@ -41,7 +41,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import ts from 'typescript';
-import { boundedSys, checkoutRootOf, isInsideCheckout, realOf, untrustedReadBound } from './checkout.js';
+import { boundedSys, checkoutRootOf, isInsideCheckout, realOf, realPathReader, untrustedReadBound } from './checkout.js';
 import { sidecarCompilerOptions } from './compiler-options.js';
 import { ProjectGraph, type ServiceProject } from './project-references.js';
 
@@ -73,21 +73,6 @@ export interface ReferenceRedirect {
 }
 
 const DECLARATION = /\.d\.[cm]?ts$/;
-
-/** `realOf`, cached per directory: the resolver asks about many files in few directories. */
-function realPaths(): (p: string) => string {
-  const dirs = new Map<string, string>();
-  return (p) => {
-    const abs = path.resolve(p);
-    const dir = path.dirname(abs);
-    let real = dirs.get(dir);
-    if (real === undefined) {
-      real = realOf(dir);
-      dirs.set(dir, real);
-    }
-    return path.join(real, path.basename(abs));
-  };
-}
 
 /** The directory every input sits under, as TypeScript computes it. */
 function commonDirectory(files: readonly string[], ignoreCase: boolean): string | undefined {
@@ -137,7 +122,7 @@ export function referenceRedirect(
   { ambiguousUnresolved = false }: { ambiguousUnresolved?: boolean } = {}
 ): ReferenceRedirect | undefined {
   if (references.length === 0) return undefined;
-  const realOf = realPaths();
+  const realOf = realPathReader();
   const ignoreCase = !ts.sys.useCaseSensitiveFileNames;
   /** Real path of an output -> its source. */
   const outputs = new Map<string, string>();

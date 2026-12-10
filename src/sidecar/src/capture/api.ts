@@ -9,6 +9,7 @@
  */
 
 import type { ResultLabel } from './result-label.js';
+import type { NativeCompiler } from './native-tsc.js';
 import type TypeReasons from './type-reasons.json';
 
 export type { ResultLabel };
@@ -561,6 +562,13 @@ export interface CaptureStubOptions {
   backfillTexts?: Record<string, string>;
   /** Where the backfilled stub is written; required with `backfillTexts`. */
   backfillOutDir?: string;
+  /**
+   * The native compiler for the declaration emit and the self-check's
+   * diagnostics (carrick#3133). Defaults to the engine `CARRICK_CAPTURE_ENGINE`
+   * names, where it is installed (`captureCompiler`); `null` keeps both steps
+   * on TypeScript 6. Tests pin either.
+   */
+  nativeCompiler?: NativeCompiler | null;
 }
 
 // ===========================================================================

@@ -65,6 +65,14 @@ import { placeEmittedTree, surfaceModuleInTree } from './outside-root.js';
 import { WriteGuard } from './guarded-fs.js';
 import { sidecarCompilerOptions } from './compiler-options.js';
 import { forgetWarmFiles, warmFilesFor, warmFilesKept } from './warm-files.js';
+import {
+  captureCompiler,
+  nativeLabel,
+  runPinnedNativeTsc,
+  tsconfigCompilerOptions,
+  typescript6Steps,
+  type NativeCompiler,
+} from './native-tsc.js';
 import typeReasons from './type-reasons.json' with { type: 'json' };
 import { boundedCompilerHost, boundedSys, isInsideCheckout, untrustedReadBound, type ReadBound } from './checkout.js';
 
@@ -112,7 +120,7 @@ export {
 } from './site-node.js';
 // v2 check core ("tsc as the judge"). Same bundle, same seam: the sidecar
 // reaches it only through this door (index.js).
-export { runCheck, judgeTscPath } from './check.js';
+export { runCheck, judgeTscPath, nativeTscPath } from './check.js';
 export type { CheckProgress } from './check.js';
 export {
   absentBodyApplies,
@@ -366,6 +374,9 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
   // hands the compiler a file the bound refuses (carrick#4076).
   const bound = untrustedReadBound(repoRoot, [...stubDirs, ...(deno?.readRoots ?? [])]);
   deno?.bindReadBound(bound);
+  // The native compiler for the declaration emit and the self-check's
+  // diagnostics (carrick#3133), held to the same bound.
+  const native = opts.nativeCompiler === undefined ? captureCompiler(bound) : (opts.nativeCompiler ?? undefined);
   if (deno) {
     parsed = deno.parsed;
     errors.push(...deno.diagnostics);
@@ -527,6 +538,8 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
       ? sharingHost(programHost(emitOptions, deno, bound) ?? ts.createCompilerHost(emitOptions), (file) => path.resolve(file) === entryPath)
       : programHost(emitOptions, deno, bound),
     staging,
+    native,
+    label: packageName,
   };
   let first: SurfaceEmit;
   const analysisErrors = analysis.errors;
@@ -631,6 +644,8 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
     nodeModules: installedModules,
     compilerHost,
     outsideSources: written.outsideSources,
+    native,
+    label: packageName,
   });
   let aliases: CaptureAliasRecord[];
   let secondAliases: CaptureAliasRecord[] | undefined;
@@ -691,6 +706,10 @@ interface EmitContext {
   /** Released (set undefined) once every surface is emitted. */
   host: ts.CompilerHost | undefined;
   staging: string;
+  /** The native compiler the emit may run on (carrick#3133). */
+  native: NativeCompiler | undefined;
+  /** Names the service in the run log. */
+  label: string;
 }
 
 /** One surface's declaration emit, after the partial-emit demotion. */
@@ -726,6 +745,8 @@ function emitSurface(resolved: ResolvedAnchor[], ctx: EmitContext): SurfaceEmit 
       host: ctx.host,
       staging: ctx.staging,
       entryDir: ctx.entryDir,
+      native: ctx.native,
+      label: ctx.label,
     });
   } finally {
     if (fs.existsSync(ctx.entryPath)) ctx.guard.unlink(ctx.entryPath);
@@ -1236,20 +1257,19 @@ function emitDeclarations(args: {
   staging: string;
   /** The directory the entry sits in (`options.rootDir`). */
   entryDir: string;
+  /** The native compiler that may write the declarations (carrick#3133). */
+  native?: NativeCompiler;
+  label?: string;
 }): DeclarationEmit {
-  const emitted = new Map<string, string>();
-  const declarationSources = new Map<string, string>();
-  const sourceByEmitted = new Map<string, string>();
   const program = ts.createProgram(args.rootNames, sidecarCompilerOptions(args.options), args.host);
-  const emitResult = program.emit(
-    undefined,
-    (fileName, text, _bom, _error, sources) => {
-      emitted.set(fileName, text);
-      if (sources?.[0]) sourceByEmitted.set(path.relative(args.staging, fileName).split(path.sep).join('/'), sources[0].fileName);
-    },
-    undefined,
-    /* emitOnlyDtsFiles */ true
-  );
+  const native = args.native ? nativeEmitDeclarations(program, { ...args, native: args.native }) : undefined;
+  if (native) return native;
+  const emitted = new Map<string, string>();
+  const sourceByEmitted = new Map<string, string>();
+  const emitResult = typescript6Steps.emit(program, (fileName, text, _bom, _error, sources) => {
+    emitted.set(fileName, text);
+    if (sources?.[0]) sourceByEmitted.set(path.relative(args.staging, fileName).split(path.sep).join('/'), sources[0].fileName);
+  });
   // emitSkipped is PER-PROGRAM even when only one file's declaration emit
   // failed (e.g. TS4023 from a hand-rolled ambient stub shadowing a real
   // package): every other file's .d.ts was still written to the callback.
@@ -1258,21 +1278,299 @@ function emitDeclarations(args: {
   if (emitResult.emitSkipped && emitted.size === 0) {
     throw new Error('declaration emit was skipped');
   }
+  return {
+    emitted,
+    ...declarationInputs(program, args.entryDir, sourceByEmitted),
+    partial: emitResult.emitSkipped,
+    diagnostics: emitResult.diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n')),
+  };
+}
+
+/**
+ * The input declaration files inside `entryDir` (outside any `node_modules`),
+ * which ship verbatim, each added to `sourceByEmitted` under its own path.
+ */
+function declarationInputs(
+  program: ts.Program,
+  entryDir: string,
+  sourceByEmitted: Map<string, string>
+): { declarationSources: Map<string, string>; sourceByEmitted: Map<string, string> } {
+  const declarationSources = new Map<string, string>();
   for (const sourceFile of program.getSourceFiles()) {
     if (!sourceFile.isDeclarationFile) continue;
     const abs = path.resolve(sourceFile.fileName);
-    const rel = path.relative(args.entryDir, abs).split(path.sep).join('/');
+    const rel = path.relative(entryDir, abs).split(path.sep).join('/');
     if (rel.startsWith('..') || rel.includes('node_modules/')) continue;
     declarationSources.set(rel, sourceFile.getFullText());
     sourceByEmitted.set(rel, abs);
   }
-  return {
-    emitted,
-    declarationSources,
-    sourceByEmitted,
-    partial: emitResult.emitSkipped,
-    diagnostics: emitResult.diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n')),
+  return { declarationSources, sourceByEmitted };
+}
+
+/** The declaration file a source's emit is named, by the source's extension. */
+const DECLARATION_EXTENSION: Readonly<Record<string, string>> = {
+  '.ts': '.d.ts',
+  '.tsx': '.d.ts',
+  '.mts': '.d.mts',
+  '.cts': '.d.cts',
+  '.js': '.d.ts',
+  '.jsx': '.d.ts',
+  '.mjs': '.d.mts',
+  '.cjs': '.d.cts',
+};
+
+/**
+ * The declaration emit on the native compiler (carrick#3133), for the program
+ * TypeScript 6 built through the capture's host; undefined, with the reason
+ * logged, wherever its answer could differ from TypeScript 6's emit:
+ * - the options: `declarationDir` or `outFile` move where declarations go; an
+ *   option with no tsconfig form; an option the native compiler refuses
+ *   (`target: ES5`, `moduleResolution: node10`); `esModuleInterop: false`,
+ *   which TypeScript 7 removed, when the program namespace-imports a module
+ *   whose `export =` may be callable (`esModuleInterop` changes that type, and
+ *   so what its declaration prints, #3141);
+ * - the program: the native run read other files or resolved a specifier
+ *   elsewhere (`runPinnedNativeTsc`);
+ * - the output: any diagnostic (TypeScript 6 would emit partially), or a set
+ *   of declarations other than one per source TypeScript 6 would emit, each
+ *   under the emit's rootDir.
+ * The emitted text may differ from TypeScript 6's in quote style only.
+ */
+function nativeEmitDeclarations(
+  program: ts.Program,
+  args: { rootNames: string[]; staging: string; entryDir: string; native: NativeCompiler; label?: string }
+): DeclarationEmit | undefined {
+  const label = args.label ?? path.basename(args.entryDir);
+  const fallBack = (reason: string): undefined => {
+    console.error(`[sidecar] capture ${label}: declaration emit on TypeScript ${ts.version}: ${reason}`);
+    return undefined;
   };
+  const options = program.getCompilerOptions();
+  for (const name of ['declarationDir', 'outFile'] as const) {
+    if (options[name] !== undefined) return fallBack(`the options set ${name}`);
+  }
+  // Each source TypeScript 6 would emit, and where its declaration goes.
+  const expected = new Map<string, string>();
+  for (const sf of program.getSourceFiles()) {
+    if (!sourceFileMayBeEmitted(sf, program)) continue;
+    const rel = path.relative(args.entryDir, path.resolve(sf.fileName));
+    const ext = path.extname(rel);
+    const out = DECLARATION_EXTENSION[ext];
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return fallBack(`source ${sf.fileName} sits outside the emit's rootDir`);
+    if (!out) return fallBack(`no declaration name for ${sf.fileName}`);
+    expected.set(rel.slice(0, -ext.length) + out, sf.fileName);
+  }
+  const { compilerOptions, unconverted } = tsconfigCompilerOptions(options);
+  if (unconverted.length > 0) return fallBack(`options ${unconverted.join(', ')} have no tsconfig form`);
+  if (options.esModuleInterop === false) {
+    const hazard = interopHazard(program);
+    if (hazard) return fallBack(`esModuleInterop is false and ${hazard}`);
+    compilerOptions.esModuleInterop = true;
+  }
+  compilerOptions.allowSyntheticDefaultImports = (ts as unknown as { getAllowSyntheticDefaultImports(o: ts.CompilerOptions): boolean }).getAllowSyntheticDefaultImports(options);
+  // The in-process program finds `@types` from the project's config; this
+  // tsconfig sits elsewhere, so the roots it would read are stated.
+  if (options.typeRoots === undefined) {
+    compilerOptions.typeRoots =
+      ts.getEffectiveTypeRoots(options, { getCurrentDirectory: () => ts.sys.getCurrentDirectory() }) ?? [];
+  }
+  const out = WriteGuard.scratch('carrick-capture-v2-native-');
+  try {
+    compilerOptions.outDir = out.dir;
+    const run = runPinnedNativeTsc({
+      compiler: args.native,
+      program,
+      compilerOptions,
+      rootNames: args.rootNames,
+      configDir: out.dir,
+      writeFile: (file, text) => out.guard.writeFile(file, text),
+      unlink: (file) => out.guard.unlink(file),
+    });
+    if (!run.ok) return fallBack(run.reason);
+    if (run.diagnostics.length > 0) {
+      const first = run.diagnostics[0];
+      return fallBack(`the native emit reported TS${first.code} in ${first.abs}`);
+    }
+    const emitted = new Map<string, string>();
+    const sourceByEmitted = new Map<string, string>();
+    const written: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(p);
+        else written.push(path.relative(out.dir, p));
+      }
+    };
+    walk(out.dir);
+    // A pin is a `paths` entry, and the declaration emit names modules
+    // through `paths` too: a specifier the emit wrote (not copied from the
+    // source) that is a pin could not have been TypeScript 6's choice, and a
+    // type a pin made nameable could have been an error there (TS2883).
+    const pins = new Set('pins' in run ? run.pins : []);
+    for (const rel of written) {
+      const source = expected.get(rel);
+      if (!source) return fallBack(`the native emit wrote ${rel}, which TypeScript 6 would not`);
+      const text = fs.readFileSync(path.join(out.dir, rel), 'utf8');
+      const sourceFile = program.getSourceFile(source);
+      const own = sourceFile ? collectSpecifiers(sourceFile.text) : new Set<string>();
+      const pinned = [...collectSpecifiers(text)].find((spec) => pins.has(spec) && !own.has(spec));
+      if (pinned) return fallBack(`the native emit named '${pinned}' through a pin in ${rel}`);
+      emitted.set(path.join(args.staging, rel), text);
+      sourceByEmitted.set(rel.split(path.sep).join('/'), source);
+    }
+    if (emitted.size !== expected.size) {
+      const missing = [...expected.keys()].find((rel) => !emitted.has(path.join(args.staging, rel)));
+      return fallBack(`the native emit wrote no ${missing}`);
+    }
+    console.error(`[sidecar] capture ${label}: declaration emit on ${nativeLabel(args.native)}`);
+    return {
+      emitted,
+      ...declarationInputs(program, args.entryDir, sourceByEmitted),
+      partial: false,
+      diagnostics: [],
+    };
+  } finally {
+    out.guard.remove(out.dir);
+  }
+}
+
+/** Whether TypeScript 6 writes a declaration for `sf` (its own rule). */
+function sourceFileMayBeEmitted(sf: ts.SourceFile, program: ts.Program): boolean {
+  const internal = ts as unknown as {
+    sourceFileMayBeEmitted(sf: ts.SourceFile, host: ts.Program, forceDtsEmit: boolean): boolean;
+  };
+  return !program.isSourceFileDefaultLibrary(sf) && internal.sourceFileMayBeEmitted(sf, program, false);
+}
+
+/**
+ * Where `esModuleInterop` could change a type the declaration emit prints:
+ * a namespace import or export (`import * as m`, `export * as m`), or an
+ * `import()` call, of a module declared `export =` whose exported entity may
+ * be callable or constructable (a function, a class, a variable, an
+ * expression, a JavaScript module, an ambient module). Under the flag that
+ * namespace loses its call and construct signatures (#3141). A module whose
+ * `export =` names only types and namespaces reads the same either way.
+ * Undefined when the program has no such use.
+ */
+function interopHazard(program: ts.Program): string | undefined {
+  const internal = program as unknown as {
+    getResolvedModule(
+      sf: ts.SourceFile,
+      name: string,
+      mode: ts.ResolutionMode
+    ): { resolvedModule?: { resolvedFileName: string } } | undefined;
+  };
+  // Ambient module name -> whether a declaration of it has a callable `export =`.
+  const ambient = new Map<string, boolean>();
+  for (const sf of program.getSourceFiles()) {
+    for (const statement of sf.statements) {
+      if (!ts.isModuleDeclaration(statement) || !ts.isStringLiteral(statement.name)) continue;
+      const body = statement.body && ts.isModuleBlock(statement.body) ? statement.body.statements : undefined;
+      const callable = body ? mayExportCallable(body) : false;
+      ambient.set(statement.name.text, (ambient.get(statement.name.text) ?? false) || callable);
+    }
+  }
+  const verdicts = new Map<string, boolean>();
+  const callableExportEquals = (sf: ts.SourceFile, spec: ts.StringLiteralLike): boolean => {
+    const resolved = internal.getResolvedModule(sf, spec.text, program.getModeForUsageLocation(sf, spec))?.resolvedModule;
+    if (!resolved) return ambient.get(spec.text) ?? false;
+    const target = program.getSourceFile(resolved.resolvedFileName);
+    if (!target) return true;
+    let verdict = verdicts.get(target.fileName);
+    if (verdict === undefined) {
+      verdict = /\.[cm]?jsx?$/.test(target.fileName) || mayExportCallable(target.statements);
+      verdicts.set(target.fileName, verdict);
+    }
+    return verdict;
+  };
+  for (const sf of program.getSourceFiles()) {
+    if (program.isSourceFileDefaultLibrary(sf)) continue;
+    let found: string | undefined;
+    // A declaration file has no calls: a namespace import there reads the
+    // same either way unless a `typeof` query names it.
+    const queried = sf.isDeclarationFile ? typeQueryRoots(sf) : undefined;
+    const visit = (node: ts.Node): void => {
+      if (found) return;
+      if (
+        ts.isImportDeclaration(node) &&
+        node.importClause?.namedBindings &&
+        ts.isNamespaceImport(node.importClause.namedBindings) &&
+        (!queried || queried.has(node.importClause.namedBindings.name.text)) &&
+        ts.isStringLiteralLike(node.moduleSpecifier) &&
+        callableExportEquals(sf, node.moduleSpecifier)
+      ) {
+        found = node.moduleSpecifier.text;
+        return;
+      }
+      if (
+        ts.isExportDeclaration(node) &&
+        node.exportClause &&
+        ts.isNamespaceExport(node.exportClause) &&
+        node.moduleSpecifier &&
+        ts.isStringLiteralLike(node.moduleSpecifier) &&
+        callableExportEquals(sf, node.moduleSpecifier)
+      ) {
+        found = node.moduleSpecifier.text;
+        return;
+      }
+      if (
+        ts.isCallExpression(node) &&
+        node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+        node.arguments[0] &&
+        ts.isStringLiteralLike(node.arguments[0]) &&
+        callableExportEquals(sf, node.arguments[0])
+      ) {
+        found = node.arguments[0].text;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+    if (found) return `${sf.fileName} namespace-imports '${found}', whose export = may be callable`;
+  }
+  return undefined;
+}
+
+/** The leftmost name of every `typeof` query in a file. */
+function typeQueryRoots(sf: ts.SourceFile): Set<string> {
+  const roots = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isTypeQueryNode(node)) {
+      let name: ts.EntityName = node.exprName;
+      while (ts.isQualifiedName(name)) name = name.left;
+      roots.add(name.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return roots;
+}
+
+/** Whether a module's `export =`, among `statements`, may name something callable. */
+function mayExportCallable(statements: readonly ts.Statement[]): boolean {
+  const assignment = statements.find(
+    (s): s is ts.ExportAssignment => ts.isExportAssignment(s) && s.isExportEquals === true
+  );
+  if (!assignment) return false;
+  if (!ts.isIdentifier(assignment.expression)) return true;
+  const name = assignment.expression.text;
+  for (const statement of statements) {
+    if (
+      (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement) || ts.isModuleDeclaration(statement)) &&
+      ts.isIdentifier(statement.name) &&
+      statement.name.text === name
+    ) {
+      continue;
+    }
+    if (ts.isEnumDeclaration(statement) && statement.name.text === name) continue;
+    const declares =
+      ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name?.text === name) ||
+      (ts.isVariableStatement(statement) &&
+        statement.declarationList.declarations.some((d) => ts.isIdentifier(d.name) && d.name.text === name)) ||
+      (ts.isImportEqualsDeclaration(statement) && statement.name.text === name);
+    if (declares) return true;
+  }
+  return false;
 }
 
 /**

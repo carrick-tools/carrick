@@ -82,6 +82,21 @@ export function realOf(p: string): string {
   }
 }
 
+/** `realOf`, cached per directory: a resolver asks about many files in few directories. */
+export function realPathReader(): (p: string) => string {
+  const dirs = new Map<string, string>();
+  return (p) => {
+    const abs = path.resolve(p);
+    const dir = path.dirname(abs);
+    let real = dirs.get(dir);
+    if (real === undefined) {
+      real = realOf(dir);
+      dirs.set(dir, real);
+    }
+    return path.join(real, path.basename(abs));
+  };
+}
+
 function within(real: string, root: string): boolean {
   return real === root || real.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 }
