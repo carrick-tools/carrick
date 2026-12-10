@@ -18,6 +18,7 @@
  */
 
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { parseRequest } from './validators.js';
@@ -44,6 +45,7 @@ import { changedFileRefusals, setChangedTexts } from './changed-files.js';
 import { writeShadow } from './held-shadow.js';
 import { tsrsEngine, tsrsEngineSelected } from './tsrs-shadow.js';
 import { answerOnTsrs } from './tsrs/facade.js';
+import { bridgeStatsLines, saveFallbackResponse, type BridgeStats } from './tsrs-diagnostics.js';
 import { findSite } from './site-find.js';
 import {
   type AnswerKey,
@@ -489,6 +491,7 @@ function inferOnTsrs<T>(groups: Map<string, unknown>, inferAll: () => T[]): T[] 
   const loader = initializedLoader();
   const used = tsrsEngine(loader, log);
   let signal: string;
+  let engineRan = false;
   if ('signal' in used) signal = used.signal;
   // The shadow is the loader's default program: another project's program (a monorepo package) is not in it.
   else if ([...groups.keys()].some((key) => key !== '')) signal = 'not_default_program';
@@ -497,12 +500,25 @@ function inferOnTsrs<T>(groups: Map<string, unknown>, inferAll: () => T[]): T[] 
     const answered = answerOnTsrs(used.facade, program, inferAll);
     if (!('signal' in answered)) {
       log(`infer engine: tsrs (${used.facade.calls} bridge call(s))`);
+      logBridgeStats(used.bridge);
       return answered.results;
     }
     signal = answered.signal;
+    engineRan = true;
+    logBridgeStats(used.bridge);
   }
   log(`infer engine: ts6 (${signal})`);
-  return inferAll();
+  const results = inferAll();
+  // Only a request the engine started is worth keeping (a lossy fall-back is compared with a clean run).
+  const saved = engineRan ? saveFallbackResponse(results, signal, fs.realpathSync(os.tmpdir())) : undefined;
+  if (saved) log(`infer engine: fall-back response saved to ${saved}`);
+  return results;
+}
+
+/** One log line per counter row; a session's cumulative counters (a scan sends one infer per process). */
+function logBridgeStats(bridge: { stats(): BridgeStats | undefined }): void {
+  const stats = bridge.stats();
+  if (stats) for (const line of bridgeStatsLines(stats)) log(line);
 }
 
 /**

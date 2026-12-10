@@ -9,6 +9,7 @@
  */
 
 import { tsrsAddonStatus, type TsrsAddon } from './tsrs-addon.js';
+import type { BridgeStats } from './tsrs-diagnostics.js';
 
 /** A named reason to leave the request on TypeScript 6. */
 export class TypeEngineFallback extends Error {
@@ -18,7 +19,7 @@ export class TypeEngineFallback extends Error {
   }
 }
 
-type Native = Required<Pick<TsrsAddon, 'flagTable' | 'open' | 'rebuild' | 'call' | 'close'>>;
+type Native = Required<Pick<TsrsAddon, 'flagTable' | 'open' | 'rebuild' | 'call' | 'close'>> & Pick<TsrsAddon, 'stats'>;
 
 /** Single-bit flag names and values per flag enum, as tsrs numbers them. */
 export type FlagTable = Record<'TypeFlags' | 'ObjectFlags' | 'SymbolFlags' | 'TypeFormatFlags' | 'NodeBuilderFlags', Record<string, number>>;
@@ -56,6 +57,13 @@ export class TsrsBridge {
   /** One checker call; arguments and answer are the engine's JSON shapes. */
   call<T>(method: string, args: unknown[]): T {
     return answer<T>(this.native.call(method, JSON.stringify(args)));
+  }
+
+  /** The session's counters, or undefined from an addon that does not count. */
+  stats(): BridgeStats | undefined {
+    const json = this.native.stats?.();
+    const parsed = json === undefined ? null : (JSON.parse(json) as BridgeStats | null);
+    return parsed ?? undefined;
   }
 
   close(): void {

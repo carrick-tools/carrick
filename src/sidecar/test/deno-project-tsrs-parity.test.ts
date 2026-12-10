@@ -109,6 +109,9 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
     assert.strictEqual(ts6.frame.status, 'success', JSON.stringify(ts6.frame.errors));
     assert.match(tsrs.stderr, /infer engine: tsrs \(/, `no tsrs engine line in:\n${tsrs.stderr.split('\n').filter((l) => /engine|tsrs/.test(l)).join('\n')}`);
     assert.doesNotMatch(tsrs.stderr, /infer engine: ts6/);
+    // The session's counters reach the log: calls per method with their time, and the re-anchorings.
+    assert.match(tsrs.stderr, /tsrs bridge: \d+ call\(s\), \d+ms in the engine, \d+ms across the addon boundary, \d+ build\(s\); re-anchored \d+ handle\(s\)/);
+    assert.match(tsrs.stderr, /tsrs bridge method: \S+ count=\d+ us=\d+/);
     const answers = (f: Frame) => new Map((f.inferred_types ?? []).map((t) => [t.alias, t]));
     const want = answers(ts6.frame);
     const got = answers(tsrs.frame);
@@ -128,6 +131,12 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
       assert.match(fell.stderr, new RegExp(`infer engine: ts6 \\(forced_at_call at ${at}\\)`), at);
       assert.deepStrictEqual(fell.frame.inferred_types, ts6.frame.inferred_types, at);
       assert.deepStrictEqual(fell.frame.errors, ts6.frame.errors, at);
+      // The response the fall-back gave is kept in the run's temp folder, and the log names the file.
+      const saved = /fall-back response saved to (\S+)/.exec(fell.stderr)?.[1];
+      assert.ok(saved?.startsWith(tmp), `no saved response path under ${tmp} in:\n${fell.stderr}`);
+      const kept = JSON.parse(fs.readFileSync(saved as string, 'utf8')) as { signal: string; response: unknown };
+      assert.match(kept.signal, /forced_at_call/);
+      assert.ok(Array.isArray(kept.response) && kept.response.length > 0, 'the saved response holds the answers');
     }
   });
 });
