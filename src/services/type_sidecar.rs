@@ -772,6 +772,13 @@ impl CaptureWarmup {
         }
         (!self.dead).then_some(&self.process)
     }
+
+    /// The process itself, for the sidecar to take over once the capture was
+    /// asked of it ([`TypeSidecar::adopt`]). The memory it was admitted on is
+    /// let go: it replaces the sidecar's process rather than running beside.
+    pub fn into_process(self) -> TypeSidecar {
+        self.process
+    }
 }
 
 /// Result of a `capture_v2` action (mirrors `CaptureStubResult`).
@@ -5086,6 +5093,36 @@ impl TypeSidecar {
     /// process of another sidecar that did this one's work (carrick#5422).
     pub fn absorb_peak(&self, bytes: u64) {
         self.replaced_peak.fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    /// Go on in `other`'s process, ending this one's: the process a capture
+    /// was asked of holds what reads its stub next (the stub's module
+    /// resolution, kept per process), so every request after the capture
+    /// goes to it, as when the capture ran in this sidecar's own process
+    /// (carrick#5422). `other` is scoped as this one is
+    /// ([`Self::start_capture_warmup`]).
+    pub fn adopt(&self, other: TypeSidecar) {
+        self.kill();
+        self.absorb_peak(other.replaced_peak.load(Ordering::Relaxed));
+        // Swapped, not moved: `other` is dropped holding the ended process.
+        std::mem::swap(
+            &mut *self.child.lock().unwrap(),
+            &mut *other.child.lock().unwrap(),
+        );
+        std::mem::swap(
+            &mut *self.stdin.lock().unwrap(),
+            &mut *other.stdin.lock().unwrap(),
+        );
+        std::mem::swap(
+            &mut *self.responses.lock().unwrap(),
+            &mut *other.responses.lock().unwrap(),
+        );
+        std::mem::swap(
+            &mut *self.evidence.lock().unwrap(),
+            &mut *other.evidence.lock().unwrap(),
+        );
+        *self.state.lock().unwrap() = other.state.lock().unwrap().clone();
+        self.death_noted.store(false, Ordering::SeqCst);
     }
 
     /// Write the compiler's rows for each call, member access, comparison
