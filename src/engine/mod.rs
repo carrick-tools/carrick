@@ -6556,10 +6556,11 @@ async fn analyze_current_repo_incremental(
             // dispatched and replayed counts once it knows them.
             let agent_service = AgentService::new();
             let (summaries_sender, summaries) = tokio::sync::oneshot::channel();
+            let (asks_out, compose) = tokio::sync::oneshot::channel();
             let file_orchestrator = FileOrchestrator::new(agent_service.clone())
                 .deferring_model(setup.deferred.is_some())
                 .with_request_summaries(crate::agents::file_orchestrator::SummarySource::later(
-                    summaries,
+                    summaries, asks_out,
                 ));
 
             let PromptInputs {
@@ -6679,6 +6680,7 @@ async fn analyze_current_repo_incremental(
                     sidecar,
                     &semantics_root,
                     summaries_sender,
+                    compose,
                 )),
                 crate::phase_timing::timed(async {
                     settled_from(library_handed, library_ask.as_ref(), early_answer).await
@@ -15104,6 +15106,11 @@ async fn compose_summaries(
     sidecar: Option<&TypeSidecar>,
     service_root: &Path,
     summaries: tokio::sync::oneshot::Sender<crate::request_summary::RequestSummaryIndex>,
+    // Told by the analysis once the model's first asks are out
+    // ([`crate::agents::file_orchestrator::SummarySource::later`]). Composing
+    // runs the type checker on the join's own task, so it waits for that: the
+    // asks then go on beside it instead of after it.
+    asks_out: tokio::sync::oneshot::Receiver<()>,
 ) -> (
     Option<Vec<crate::client_semantics::ClientSemanticsEntry>>,
     (
@@ -15113,7 +15120,7 @@ async fn compose_summaries(
     crate::fallback_tally::ServiceFallbacks,
     Vec<crate::request_summary::CallerStop>,
 ) {
-    let settled = settling.settled().await;
+    let (settled, _) = tokio::join!(settling.settled(), asks_out);
     let index = summarize_requests(inputs, settled.as_deref(), sidecar, service_root);
     // Where the summaries place each request's rows, and what each function
     // hands its caller (carrick#4371): both read by the site pass.
@@ -16909,6 +16916,7 @@ async fn analyze_current_repo(
     // Composed here rather than in discovery: the library semantics they read
     // through exist only once detection has answered (carrick#1564).
     let (summaries_sender, summaries) = tokio::sync::oneshot::channel();
+    let (asks_out, compose) = tokio::sync::oneshot::channel();
     // One index for this service's join passes and, below, its type requests
     // and anchor stamps (carrick#1416).
     let service_modules = service_module_index(repo_path, config);
@@ -16940,7 +16948,7 @@ async fn analyze_current_repo(
             &graphql_producer_hints,
             &graphql_consumer_hints,
             &normalizer,
-            crate::agents::file_orchestrator::SummarySource::later(summaries),
+            crate::agents::file_orchestrator::SummarySource::later(summaries, asks_out),
             crate::agents::file_orchestrator::FactFileSource::later(fact_files),
             document_sites,
         )),
@@ -16950,6 +16958,7 @@ async fn analyze_current_repo(
             sidecar,
             &service_root,
             summaries_sender,
+            compose,
         )),
         crate::phase_timing::timed(async {
             settled_from(own_library, library_ask.as_ref(), early_answer).await

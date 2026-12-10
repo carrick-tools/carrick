@@ -123,6 +123,15 @@ impl AskedAhead {
         Some(answer)
     }
 
+    /// Whether an answer is held under `key`, in flight or not, and not yet
+    /// taken.
+    pub fn holds(&self, key: &AheadKey) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(key)
+    }
+
     /// Requests the lane sent.
     pub fn asked(&self) -> usize {
         self.asked.load(Ordering::SeqCst)
