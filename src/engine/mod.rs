@@ -1592,6 +1592,15 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     // the PR's own change leaves alone (F1), and the comparison with main
     // reads it below.
     let pr_base = pr_run.then(|| pr_base_commit(repo_path)).flatten();
+    // A pull request run that writes nothing replays main's stored setup for
+    // a service whose manifests its own change leaves alone (E4).
+    register_pr_setup_base(
+        repo_path,
+        pr_base
+            .as_deref()
+            .filter(|_| pr_carries_main_changed(pr_run, should_upload)),
+        changes.as_deref(),
+    );
     let planned = changes
         .as_deref()
         .filter(|_| crate::change_scope::requested())
@@ -5720,16 +5729,34 @@ fn manifest_hash_text(path: &Path, content: &str) -> String {
 /// manifest matches `legacy`, a version-only bump matches `current`, and a
 /// real dependency change matches neither. Drop `legacy` once no stored blob
 /// predates 0.3.140.
+///
+/// `pr_left_alone` is a pull request run's answer that its own change leaves
+/// every one of these manifests as its fork point held them
+/// ([`pr_leaves_manifests_alone`]). Main's stored setup then stands whatever
+/// main changed in them since: the run compares the pull request with main,
+/// and asking again would only answer for main's later commits, at the cost
+/// of a detection and six guidance calls per service (E4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SetupHashes {
     pub(crate) current: String,
     pub(crate) legacy: String,
+    pub(crate) pr_left_alone: bool,
 }
 
 impl SetupHashes {
-    /// Whether a stored `package_json_hash` was computed from these manifests.
+    /// Whether a stored `package_json_hash` stands for these manifests: it was
+    /// computed from them, or the pull request leaves them as main had them.
     pub(crate) fn match_stored(&self, stored: Option<&str>) -> bool {
-        stored.is_some_and(|stored| stored == self.current || stored == self.legacy)
+        stored.is_some_and(|stored| {
+            stored == self.current || stored == self.legacy || self.pr_left_alone
+        })
+    }
+
+    /// Whether `stored` stands only because the pull request leaves these
+    /// manifests alone: main changed them since the pull request's fork.
+    pub(crate) fn stands_for_pr_only(&self, stored: Option<&str>) -> bool {
+        self.pr_left_alone
+            && stored.is_some_and(|stored| stored != self.current && stored != self.legacy)
     }
 
     /// One hash standing for both, for tests that name the manifests by a label.
@@ -5738,6 +5765,7 @@ impl SetupHashes {
         Self {
             current: hash.to_string(),
             legacy: hash.to_string(),
+            pr_left_alone: false,
         }
     }
 }
@@ -5751,7 +5779,107 @@ fn workspace_setup_hashes(
     Ok(SetupHashes {
         current: manifest_set_hash(packages, repo_path, manifest_hash_text)?,
         legacy: manifest_set_hash(packages, repo_path, |_, content| content.to_string())?,
+        pr_left_alone: pr_leaves_manifests_alone(packages, repo_path),
     })
+}
+
+/// What a pull request run's own change touched, for the setup gate: every
+/// path that differs between the pull request's fork point and the working
+/// tree, relative to the git top level.
+#[derive(Debug)]
+struct PrSetupBase {
+    /// The git top level, canonical.
+    top: PathBuf,
+    changed: HashSet<String>,
+    /// The pull request deletes a manifest. A deleted file is in no service's
+    /// inputs on disk, so no service can tell it was one of its own: every
+    /// service asks as before.
+    deletes_manifest: bool,
+}
+
+/// Each repository's [`PrSetupBase`] for this process's run, by canonical
+/// path. Every reader of the setup gate (the queue that asks ahead, the
+/// incremental branch, the full analysis, the answers read ahead) computes
+/// [`SetupHashes`] through [`workspace_setup_hashes`], so they read one answer.
+fn pr_setup_bases() -> &'static std::sync::Mutex<HashMap<String, std::sync::Arc<PrSetupBase>>> {
+    static BASES: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<String, std::sync::Arc<PrSetupBase>>>,
+    > = std::sync::OnceLock::new();
+    BASES.get_or_init(Default::default)
+}
+
+/// Read, once per run, what a pull request's own change touched, from the
+/// run's one change listing (`changes`) against the fork point of `pr_base`.
+/// `pr_base` is `None` on any run that is not a pull request run writing
+/// nothing; then, or when git cannot name the fork or list the change, the
+/// setup gate compares hashes alone, as before.
+fn register_pr_setup_base(
+    repo_path: &str,
+    pr_base: Option<&str>,
+    changes: Option<&crate::change_scope::ChangedSince>,
+) {
+    let base = pr_base.zip(changes).and_then(|(pr_base, changes)| {
+        let fork = changes.fork_point(pr_base).ok()?;
+        let listed = changes.since(&fork).ok()?;
+        let top = crate::git_state::toplevel(repo_path).ok()?;
+        let top = top.canonicalize().unwrap_or(top);
+        let deletes_manifest = listed.iter().any(|change| {
+            change.status == 'D'
+                && Path::new(&change.path).file_name().is_some_and(|name| {
+                    name == "package.json" || name == "deno.json" || name == "deno.jsonc"
+                })
+        });
+        Some(PrSetupBase {
+            top,
+            changed: listed.into_iter().map(|change| change.path).collect(),
+            deletes_manifest,
+        })
+    });
+    let key = canonical_repo_path(repo_path);
+    let mut bases = pr_setup_bases()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match base {
+        Some(base) => {
+            bases.insert(key, std::sync::Arc::new(base));
+        }
+        None => {
+            bases.remove(&key);
+        }
+    }
+}
+
+/// Whether this run is a pull request run whose own change leaves every
+/// manifest input of `packages` as its fork point held it. `false` whenever
+/// that cannot be read: an input outside the repository or missing from disk,
+/// or no [`PrSetupBase`] for the run.
+fn pr_leaves_manifests_alone(packages: &Packages, repo_path: &str) -> bool {
+    let Some(base) = pr_setup_bases()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&canonical_repo_path(repo_path))
+        .cloned()
+    else {
+        return false;
+    };
+    if base.deletes_manifest {
+        return false;
+    }
+    let root = Path::new(repo_path);
+    let Ok(inputs) = crate::deno_support::resolution_inputs(root, &packages.source_paths) else {
+        return false;
+    };
+    !inputs.is_empty()
+        && inputs.iter().all(|input| {
+            let Ok(input) = root.join(input).canonicalize() else {
+                return false;
+            };
+            input.strip_prefix(&base.top).is_ok_and(|relative| {
+                !base
+                    .changed
+                    .contains(&relative.to_string_lossy().replace('\\', "/"))
+            })
+        })
 }
 
 /// Hash discovered manifests and Deno resolution inputs (sorted by relative path)
@@ -6335,6 +6463,12 @@ async fn analyze_current_repo_incremental(
                         extraction_config,
                     } => {
                         debug!("Reusing cached framework detection and guidance");
+                        if setup_hashes.stands_for_pr_only(prev.package_json_hash.as_deref()) {
+                            info!(
+                                "setup: {} replays main's stored detection and guidance: this pull request changes none of its manifests",
+                                config.service_name.as_deref().unwrap_or("(root)")
+                            );
+                        }
                         // Both asks below are ones another service with the
                         // same lists asks identically: each takes its turn.
                         // The re-ask's wait for its turn is deliberately

@@ -232,9 +232,32 @@ fn gate_reason_of(gate: &Gate<'_>, keep_types: bool) -> Option<String> {
 /// the ones main stored, as serialised JSON. Both blobs carry them in the
 /// `cached_*` fields the setup stamps.
 pub(crate) fn setup_differs(stored: &CloudRepoData, this_run: &CloudRepoData) -> bool {
-    json(&stored.cached_detection) != json(&this_run.cached_detection)
-        || json(&stored.cached_guidance) != json(&this_run.cached_guidance)
-        || json(&stored.cached_extraction_config) != json(&this_run.cached_extraction_config)
+    !setup_difference(stored, this_run).is_empty()
+}
+
+/// Which of the `cached_*` setup fields differ between main's stored copy and
+/// this run, by field name, in a fixed order; empty when none does.
+pub(crate) fn setup_difference(
+    stored: &CloudRepoData,
+    this_run: &CloudRepoData,
+) -> Vec<&'static str> {
+    [
+        (
+            "cached_detection",
+            json(&stored.cached_detection) != json(&this_run.cached_detection),
+        ),
+        (
+            "cached_guidance",
+            json(&stored.cached_guidance) != json(&this_run.cached_guidance),
+        ),
+        (
+            "cached_extraction_config",
+            json(&stored.cached_extraction_config) != json(&this_run.cached_extraction_config),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(field, differs)| differs.then_some(field))
+    .collect()
 }
 
 /// A value as serialised JSON, `Null` when it does not serialise.
@@ -973,11 +996,21 @@ pub(crate) fn decide_service(
     files: &FileReach,
 ) -> ReachDecision {
     let config_json = serde_json::to_string(facts.config).ok();
+    let differing = facts
+        .stored
+        .map(|stored| setup_difference(stored, this_run))
+        .unwrap_or_default();
+    // Said once per service, here: which input made the reach whole.
+    if !differing.is_empty() {
+        tracing::info!(
+            "type_reach: {} setup differs from main's stored copy in {}",
+            facts.label,
+            differing.join(", ")
+        );
+    }
     let inputs = Inputs {
         gate: gate_of(context, facts, config_json.as_deref()),
-        setup_differs: facts
-            .stored
-            .is_some_and(|stored| setup_differs(stored, this_run)),
+        setup_differs: !differing.is_empty(),
         manifest: this_run.type_manifest.as_deref().unwrap_or_default(),
         request_files,
         repo_path: facts.repo_path,
@@ -2003,6 +2036,23 @@ mod tests {
         let mut configured = stored();
         configured.cached_extraction_config = Some(Default::default());
         assert!(setup_differs(&main, &configured));
+    }
+
+    /// The info line names which input differed (E4): nothing named it before.
+    #[test]
+    fn setup_difference_names_each_field_that_differs() {
+        let main = stored();
+        assert!(setup_difference(&main, &stored()).is_empty());
+        let mut both = stored();
+        both.cached_detection = Some(Default::default());
+        both.cached_extraction_config = Some(Default::default());
+        assert_eq!(
+            setup_difference(&main, &both),
+            ["cached_detection", "cached_extraction_config"]
+        );
+        let mut guided = stored();
+        guided.cached_guidance = Some(crate::local_mode::offline_guidance());
+        assert_eq!(setup_difference(&main, &guided), ["cached_guidance"]);
     }
 
     #[test]
