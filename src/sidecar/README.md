@@ -132,6 +132,7 @@ Frames are written by the work itself, between units, except for `check_v2`, who
 |---|---|---|
 | `init` | — | Point the sidecar at a repo/service root |
 | `capture_v2` | no | Emit a per-service declaration stub package |
+| `warm_capture` | no | Read ahead of a capture the files its analysis program is built from |
 | `check_v2` | no | Typecheck matched pairs across captured stubs |
 | `infer` | yes | Resolve the type at a set of locators |
 | `retype_check` | yes | Judge untyped consumer calls by retyping them with the producer's response |
@@ -348,6 +349,27 @@ Response (`result` is a `CaptureStubResult`, abbreviated here):
     "errors": []
   }
 }
+```
+
+#### `warm_capture` - Read a capture's files ahead of it (carrick#5422)
+
+Asked of a process the next `capture_v2` will be asked of, while the service's types are resolved in another. It builds the program over `files` under the options the capture's analysis program will use (the named tsconfig's own), binds it, and keeps the parsed files; the capture finds each already read, as long as it builds under the same options, and drops them once its anchors are read. Nothing is written to disk. A Deno service, a service with no tsconfig, or a request with no readable file keeps nothing and says why in `skipped`; the capture then reads as it always did. Answered once the files are read, with no progress frames.
+
+```json
+{
+  "request_id": "2",
+  "action": "warm_capture",
+  "repo_root": "/absolute/path/to/repo/services/orders-api",
+  "scan_root": "/absolute/path/to/repo",
+  "tsconfig_path": "tsconfig.json",
+  "files": ["src/routes/orders.ts", "src/routes/billing.ts"]
+}
+```
+
+Response:
+
+```json
+{ "request_id": "2", "status": "success", "kept": 412 }
 ```
 
 #### `check_v2` - Judge matched pairs
