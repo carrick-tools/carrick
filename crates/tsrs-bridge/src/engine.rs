@@ -903,10 +903,9 @@ impl Engine {
                             | TypeFormatFlags::UseAliasDefinedOutsideCurrentScope
                     }
                 };
-                json!(
-                    self.checker()?
-                        .type_to_string_ex_exported(t, encl, flags, None)
-                )
+                let c = self.checker()?;
+                c.no_host_module_specifiers = false;
+                json!(c.type_to_string_ex_exported(t, encl, flags, None))
             }
             "typeToTypeNode" => self.type_to_type_node(a)?,
             // The symbol TypeScript 6's binder gave a declaration, for a symbol the engine was handed that did not
@@ -1002,7 +1001,8 @@ impl Engine {
             tf |= TypeFormatFlags::NoTruncation;
         }
         // Argument 3 is TypeScript 6's tracker with no module-resolver host (print-type.ts): the builder then
-        // writes a module as the file that declares it. Set for this print only.
+        // writes a module as the file that declares it. Set at the start of every print that reads it, so a print
+        // that panicked cannot leave it on.
         let no_host = matches!(a.get(3), Some(Arg::V(Value::Bool(true))));
         let c = self.checker()?;
         c.no_host_module_specifiers = no_host;

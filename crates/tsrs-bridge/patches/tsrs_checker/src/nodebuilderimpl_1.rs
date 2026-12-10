@@ -1726,6 +1726,8 @@ impl NodeBuilderImpl {
                 return ModuleSpecifierResult { specifier, import_attributes_type: None };
             }
         }
+        // Changed by carrick (patches/tsrs_checker.diff): `no_host_module_specifiers` takes this branch with an
+        // enclosing file too, as TypeScript's builder does when its tracker has no module-resolver host.
         if self.ctx().enclosing_file.get().is_none() || c.no_host_module_specifiers {
             if let Some(specifier) = try_get_ambient_module_name_from_symbol_name(symbol.name()) {
                 return ModuleSpecifierResult { specifier, import_attributes_type: None };

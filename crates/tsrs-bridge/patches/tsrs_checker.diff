@@ -1,6 +1,5 @@
-diff --color -ru a/src/checker.rs tsrs_checker/src/checker.rs
---- a/src/checker.rs	2026-12-10 21:12:22
-+++ b/src/checker.rs	2026-12-10 21:12:43
+--- a/src/checker.rs
++++ b/src/checker.rs
 @@ -1118,6 +1118,9 @@
  
  pub struct Checker {
@@ -27,14 +26,15 @@ diff --color -ru a/src/checker.rs tsrs_checker/src/checker.rs
              program: base.program,
              compiler_options: base.compiler_options,
              files: base.files,
-diff --color -ru a/src/nodebuilderimpl_1.rs tsrs_checker/src/nodebuilderimpl_1.rs
---- a/src/nodebuilderimpl_1.rs	2026-12-10 21:12:22
-+++ b/src/nodebuilderimpl_1.rs	2026-12-10 21:12:43
-@@ -1726,7 +1726,7 @@
+--- a/src/nodebuilderimpl_1.rs
++++ b/src/nodebuilderimpl_1.rs
+@@ -1726,7 +1726,9 @@
                  return ModuleSpecifierResult { specifier, import_attributes_type: None };
              }
          }
 -        if self.ctx().enclosing_file.get().is_none() {
++        // Changed by carrick (patches/tsrs_checker.diff): `no_host_module_specifiers` takes this branch with an
++        // enclosing file too, as TypeScript's builder does when its tracker has no module-resolver host.
 +        if self.ctx().enclosing_file.get().is_none() || c.no_host_module_specifiers {
              if let Some(specifier) = try_get_ambient_module_name_from_symbol_name(symbol.name()) {
                  return ModuleSpecifierResult { specifier, import_attributes_type: None };
