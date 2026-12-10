@@ -1410,6 +1410,54 @@
         "quiet": true,
         "rows": []
       }
+    },
+    {
+      "name": "socket-follows-main-listener-rename",
+      "protocol": "socket",
+      "change": "quiet",
+      "repo": "fleet-desk",
+      "main_moves": {
+        "at": "before_base",
+        "edits": [
+          {"op": "replace", "file": "api/src/realtime.ts", "pairs": [["socket.on(\"vehicle:update\"", "socket.on(\"vehicle:changed\""]]}
+        ]
+      },
+      "edits": [
+        {"op": "replace", "file": "web/src/live.ts", "pairs": [["socket.emit(\"vehicle:update\"", "socket.emit(\"vehicle:changed\""]]}
+      ],
+      "expect": {
+        "title": "no_contract_risks",
+        "conclusion": "success",
+        "quiet": true,
+        "rows": []
+      }
+    },
+    {
+      "name": "http-route-removed-after-main-moved-its-caller",
+      "protocol": "http",
+      "change": "quiet",
+      "repo": "fleet-desk",
+      "main_moves": {
+        "at": "before_base",
+        "edits": [
+          {"op": "replace", "file": "web/src/vehicles-client.ts", "pairs": [["/api/v1/vehicles/${encoded}", "/api/v2/vehicles/${encoded}"]]}
+        ]
+      },
+      "edits": [
+        {"op": "delete", "file": "api/app/routes/api.v1.vehicles.$vehicleId.ts"}
+      ],
+      "expect": {
+        "title": "no_contract_risks",
+        "conclusion": "success",
+        "quiet": true,
+        "rows": [
+          {"kind": "delta_removed", "label": "GET /api/v1/vehicles/:vehicleId"}
+        ]
+      },
+      "known_miss": {
+        "stage": "finding",
+        "issues": ["carrick#5406"]
+      }
     }
   ]
 }

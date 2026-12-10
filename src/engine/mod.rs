@@ -401,6 +401,14 @@ fn event_pull_request_sha(side: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether a pull request carries the services only main changed (F1-T2).
+/// A run that uploads writes what it carries as its own, so a carried copy
+/// that is not the PR's tree would be stored as if it were: only a run that
+/// writes nothing (`!should_upload`) carries them.
+fn pr_carries_main_changed(pr_run: bool, should_upload: bool) -> bool {
+    pr_run && !should_upload
+}
+
 /// The commit this PR run's tree is based on (carrick-cloud#1408): for a
 /// `--pr` run, what `main` read off the checkout (carrick#2229); else the
 /// first parent of the merge commit a `pull_request` run checks out, which is
@@ -1583,7 +1591,9 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     // The commit this pull request's tree is based on: the plan carries what
     // the PR's own change leaves alone (F1), and the comparison with main
     // reads it below.
-    let pr_base = pr_run.then(|| pr_base_commit(repo_path)).flatten();
+    let pr_base = pr_carries_main_changed(pr_run, should_upload)
+        .then(|| pr_base_commit(repo_path))
+        .flatten();
     let planned = changes
         .as_deref()
         .filter(|_| crate::change_scope::requested())
@@ -1816,6 +1826,12 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 None => {
                     ended.push(None);
                     at.push(match scopes.get(index) {
+                        // A service main changed since its stored copy is
+                        // walked from disk at the PR's tree, which is not
+                        // the commit the copy was stored at: no tag.
+                        Some(crate::change_scope::Scope::Carried {
+                            main_changed: true, ..
+                        }) => None,
                         Some(crate::change_scope::Scope::Carried { commit, .. }) => {
                             Some(commit.clone())
                         }
@@ -17638,6 +17654,16 @@ fn finish_type_check(
 
 #[cfg(test)]
 mod tests {
+    /// F1-T2: a pull request run that uploads carries nothing for main's
+    /// sake, as the rows it carried would be stored as this run's own.
+    #[test]
+    fn only_a_pr_run_that_writes_nothing_carries_what_main_changed() {
+        assert!(pr_carries_main_changed(true, false));
+        assert!(!pr_carries_main_changed(true, true));
+        assert!(!pr_carries_main_changed(false, false));
+        assert!(!pr_carries_main_changed(false, true));
+    }
+
     use crate::git_state::tests::committed_repo;
 
     fn cloud_key(key: &str) -> bool {

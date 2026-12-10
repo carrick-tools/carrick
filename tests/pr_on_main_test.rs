@@ -2394,9 +2394,29 @@ async fn manifest_seed_payload(name: &str) -> serde_json::Value {
     // of the quiet check, because the miss is the row the quiet check would
     // reject.
     if entry["expect"]["conclusion"] == "success" && seed_stages::declared_stage(&entry).is_none() {
-        assert_no_lost_pairing(&payload);
+        if entry["main_moves"].is_null() {
+            assert_no_lost_pairing(&payload);
+        } else {
+            // A quiet PR on a copy main moved may still lose a pairing the
+            // stale copy held; the row is then never compared (F1-T2).
+            assert_no_certain_lost_pairing(&payload);
+        }
     }
     payload
+}
+
+/// A lost pairing of the payload is never judged certain: each is unjudged
+/// (`on_main_unknown`), not the PR's own.
+fn assert_no_certain_lost_pairing(payload: &serde_json::Value) {
+    for finding in findings_of(payload) {
+        if finding.get("removed").is_some() {
+            assert!(
+                finding.get("on_main") != Some(&serde_json::json!(false))
+                    && finding["on_main_unknown"].is_string(),
+                "a lost pairing judged certain: {finding:#}"
+            );
+        }
+    }
 }
 
 /// The delta rows the manifest says seed `name`'s correct check carries.
@@ -6220,6 +6240,28 @@ async fn seed_graphql_selects_field_main_added() {
 async fn seed_rpc_calls_procedure_main_added() {
     let _serial = SERIAL.lock().await;
     let payload = manifest_seed_payload("rpc-calls-procedure-main-added").await;
+    assert_no_pr_finding(&payload);
+}
+
+/// F1-T2 review, socket: main renamed `api`'s listener after its index and
+/// the PR renames `web`'s emit to match. `api` is carried at main's copy and
+/// still listens at the old name; the orphan that makes is the stale copy's,
+/// and the removed sender names `web`, which the PR did read.
+#[tokio::test]
+async fn seed_socket_follows_main_listener_rename() {
+    let _serial = SERIAL.lock().await;
+    let payload = manifest_seed_payload("socket-follows-main-listener-rename").await;
+    assert_no_pr_finding(&payload);
+}
+
+/// F1-T2 review, HTTP: main moved `web`'s call to a new version after its
+/// index and the PR deletes the old route. `web` is carried at main's copy
+/// and still calls the old path; the missing endpoint that makes is the
+/// stale copy's, though the removed route names `api`, which the PR read.
+#[tokio::test]
+async fn seed_http_route_removed_after_main_moved_its_caller() {
+    let _serial = SERIAL.lock().await;
+    let payload = manifest_seed_payload("http-route-removed-after-main-moved-its-caller").await;
     assert_no_pr_finding(&payload);
 }
 

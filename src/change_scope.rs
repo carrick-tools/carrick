@@ -4076,6 +4076,46 @@ mod tests {
         );
     }
 
+    /// F1-D6: main changed `web` after its index (it would be carried at its
+    /// stored copy), and the PR edits a file `web` imports from `api`. `web`
+    /// reads the PR's edit, so it is read again with `api`, not carried.
+    #[test]
+    fn a_pull_request_reads_again_a_service_that_imports_what_it_edited() {
+        let (repo, a, services) = workspace();
+        let blobs = stored_at(&services, &a);
+        // Main changes `web`'s own file after its index: the PR's base.
+        let base = commit_edit(
+            repo.path(),
+            "apps/web/src/checkout.ts",
+            "import type { Order } from \"../../api/src/types\";\nexport const o: Order | null = null;\nexport const m = 1;\n",
+        );
+        // The PR edits the file `web` imports, in `api`.
+        commit_edit(
+            repo.path(),
+            "apps/api/src/types.ts",
+            "export interface Order { id: number; total: number }\n",
+        );
+        let repo_path = repo.path().to_string_lossy().into_owned();
+        let on_pr = plan_in(
+            &repo_path,
+            &services,
+            &ChangedSince::new(&repo_path, &services, &names_of(&services)),
+            |service| {
+                blobs
+                    .iter()
+                    .find(|blob| blob.service_name == service.service_name)
+            },
+            this_scanner(),
+            None,
+            Some(&base),
+        );
+        assert_eq!(
+            carried(&on_pr.scopes),
+            [false, false, true],
+            "api (edited) and web (imports the edit) are read; worker is carried"
+        );
+    }
+
     /// A per-edit re-check analyses the services it names and carries every
     /// other one, even one that imports the edited file; unset, the rule is the
     /// change-scope rule (carrick#3198).
