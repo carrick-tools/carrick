@@ -53,21 +53,28 @@ export function mapSpanToShadow(
 }
 
 /**
- * The tree's span for the shadow's span `[start, end)` of a file with `edits`
- * (the reverse of `mapSpanToShadow`), or `span_unmapped` when the span
- * overlaps an edit's new text.
+ * A node's span across the shadow's edits, either way (`to` the shadow, or
+ * back `from` it): a node may hold an edit whole (a method whose `import("...")`
+ * type was pinned), so only an end that falls inside an edited range cannot
+ * be placed (`span_unmapped`).
  */
-export function mapSpanFromShadow(
+export function mapNodeSpan(
   edits: readonly ShadowEdit[],
   start: number,
-  end: number
+  end: number,
+  direction: 'to' | 'from'
 ): { start: number; end: number } | 'span_unmapped' {
-  let delta = 0;
-  for (const edit of edits) {
-    const shadowStart = edit.orig_start + delta;
-    const shadowEnd = shadowStart + edit.new_text.length;
-    if (shadowEnd <= start) delta += edit.new_text.length - (edit.orig_end - edit.orig_start);
-    else if (shadowStart < end) return 'span_unmapped';
-  }
-  return { start: start - delta, end: end - delta };
+  const place = (pos: number): number | undefined => {
+    let delta = 0;
+    for (const edit of edits) {
+      const editStart = direction === 'to' ? edit.orig_start : edit.orig_start + delta;
+      const editEnd = direction === 'to' ? edit.orig_end : editStart + edit.new_text.length;
+      if (editEnd <= pos) delta += edit.new_text.length - (edit.orig_end - edit.orig_start);
+      else if (editStart < pos) return undefined;
+      else break;
+    }
+    return direction === 'to' ? pos + delta : pos - delta;
+  };
+  const [s, e] = [place(start), place(end)];
+  return s === undefined || e === undefined ? 'span_unmapped' : { start: s, end: e };
 }

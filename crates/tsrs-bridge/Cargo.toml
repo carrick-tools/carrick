@@ -29,7 +29,10 @@ mimalloc = ["dep:mimalloc-safe"]
 # The Node addon: the N-API exports the compiler engine's sidecar loads. Off by
 # default so `cargo test` links without a Node host (the N-API symbols only
 # exist inside one). CI's addon build passes `--features addon`.
-addon = ["dep:napi", "dep:napi-derive", "dep:napi-build"]
+# Inside Node the addon takes plain pointers: tsrs's compressed pointers need
+# one fixed 32 GiB address range, and on Linux arm64 Node has already mapped
+# part of it, so the first build aborted the process (golden-a, 10 Dec).
+addon = ["dep:napi", "dep:napi-derive", "dep:napi-build", "tsrs_core/plain-ptrs"]
 
 [dependencies]
 # Every tsrs crate is pinned with `=` and moved together, in one PR, under the
