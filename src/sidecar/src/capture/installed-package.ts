@@ -337,6 +337,16 @@ interface EntryExports {
 const moduleExportsCache = new Map<string, EntryExports>();
 
 /**
+ * Forget every installed package's exports this process read. A workspace
+ * package linked under `node_modules` is the repo's own source, which a
+ * diff set as text (changed-files.ts) can change.
+ */
+export function forgetInstalledPackageExports(): void {
+  declarationKeysCache.clear();
+  moduleExportsCache.clear();
+}
+
+/**
  * Exports of `entryFile`: by exported name (with the real files declaring it)
  * and by declaration identity (the file and the name the declaration carries
  * there, whatever name the entry exports it under).

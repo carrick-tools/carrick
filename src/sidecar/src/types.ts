@@ -463,6 +463,25 @@ export interface AddProgramFilesRequest extends BaseRequest {
   files: string[];
 }
 
+/** How a diff changed a file, as `git diff --name-status` letters name it. */
+export type ChangeKind = 'modified' | 'added' | 'deleted' | 'renamed';
+
+/** One file a diff changed. */
+export interface ChangedFile {
+  /** Absolute, or relative to the init'd root. A rename names its new path. */
+  path: string;
+  change: ChangeKind;
+}
+
+/**
+ * Set the text of a diff's changed files, already on disk, in the programs
+ * this process has built (changed-files.ts).
+ */
+export interface ApplyChangedFilesRequest extends BaseRequest {
+  action: 'apply_changed_files';
+  files: ChangedFile[];
+}
+
 /**
  * Write one row for each call, member access, comparison and identifier in
  * each of a service's source files to a gzip JSON-lines file (carrick#2405).
@@ -1104,6 +1123,7 @@ export type SidecarRequest =
   | ReachGraphRequest
   | ReachRequest
   | AddProgramFilesRequest
+  | ApplyChangedFilesRequest
   | PositionRowsRequest
   | ImplementationsRequest;
 
@@ -1440,6 +1460,28 @@ export interface ReachResponse extends BaseResponse {
 export interface AddProgramFilesResponse extends BaseResponse {
   /** How many of the given files were added. */
   added?: number;
+  errors?: string[];
+}
+
+/** A changed file a text edit cannot express, and why. */
+export interface ChangedFileRefusal {
+  path: string;
+  reason: string;
+}
+
+/**
+ * Response for apply_changed_files. `applied: false` with `refused` changed
+ * nothing: the caller answers the diff with a cold process.
+ */
+export interface ApplyChangedFilesResponse extends BaseResponse {
+  applied?: boolean;
+  refused?: ChangedFileRefusal[];
+  /** Files whose text was set in a built program. */
+  files?: number;
+  /** Built programs rebuilt. */
+  programs?: number;
+  /** The rebuild of those programs and their checkers. */
+  rebuilt_ms?: number;
   errors?: string[];
 }
 
@@ -1816,6 +1858,7 @@ export type SidecarResponse =
   | ReachGraphResponse
   | ReachResponse
   | AddProgramFilesResponse
+  | ApplyChangedFilesResponse
   | PositionRowsResponse
   | ImplementationsResponse
   | ErrorResponse;

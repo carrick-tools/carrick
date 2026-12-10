@@ -131,7 +131,7 @@ export interface FileChange {
   after: string;
 }
 
-const SOURCE_EXTENSION = /\.(?:[cm]?[jt]sx?)$/i;
+export const SOURCE_EXTENSION = /\.(?:[cm]?[jt]sx?)$/i;
 
 /** The source a missing side of an added or deleted file reads as. */
 const EMPTY_MODULE = 'export {};';

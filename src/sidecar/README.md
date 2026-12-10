@@ -120,7 +120,7 @@ Frames are written by the work itself, between units, except for `check_v2`, who
 
 ### Which actions need a project
 
-`init` resolves a project; `bundle`, `infer`, `retype_check`, `retype_prescreen`, `verify_client_semantics`, `verify_library_claims`, `list_library_surface`, `list_program_files`, `write_shadow`, `add_program_files`, `position_rows` and `implementations` read it and fail with `Sidecar not initialized` without it. The project itself is built lazily by the first of those requests, not by `init`; `list_program_files` never builds it.
+`init` resolves a project; `bundle`, `infer`, `retype_check`, `retype_prescreen`, `verify_client_semantics`, `verify_library_claims`, `list_library_surface`, `list_program_files`, `write_shadow`, `add_program_files`, `apply_changed_files`, `position_rows` and `implementations` read it and fail with `Sidecar not initialized` without it. The project itself is built lazily by the first of those requests, not by `init`; `list_program_files` never builds it.
 
 `capture_v2`, `check_v2`, `resolve_definitions`, `health` and `shutdown` are stateless — they build whatever they need from the request and do not touch the init'd project.
 
@@ -143,6 +143,7 @@ Frames are written by the work itself, between units, except for `check_v2`, who
 | `write_shadow` | yes | Writes the program as a shadow tree for a held-open TypeScript 7 compiler (`out_dir`, outside the checkout) |
 | `find_site` | no | The node an old text's span named, found again in a new text by the slot it sat in (a call's n-th child, a `return`'s expression, an arrow body), nearest the old position; reads no program and no disk |
 | `add_program_files` | yes | Add files to the program in a given order |
+| `apply_changed_files` | yes | Set a diff's modified files, already on disk, in every built program; refuses a diff a text edit cannot express |
 | `reach_graph` | yes | The import graph of every built program (builds the default one first), without statement texts, paths relative to the scan root |
 | `reach` | no | The files a set of edits can reach in a `reach_graph` graph: `{ reached, augmented, exports_moved }` |
 | `position_rows` | yes | Write the compiler's rows for every call, member access, comparison and identifier of a service's files (record-only) |
@@ -987,6 +988,29 @@ Response:
 ```
 
 To give a second process the first one's program, send the first one's `list_program_files` answer to the second one's `add_program_files` before the second one answers any other request. Both processes then build from the same roots in the same order, so they hold the same files in the same order. A process that has already added files keeps them where they are.
+
+#### `apply_changed_files` - Answer a diff from programs built for its base
+
+The caller puts a diff's files on disk in the tree the process was started on, then names each one with how the diff changed it (`modified`, `added`, `deleted` or `renamed`; a path is absolute or relative to the init'd root). Each modified TypeScript or JavaScript source file is read from disk and set as text in every program the process has built that holds it, and those programs are rebuilt in this request. Later `infer`, `implementations` and `capture_v2` requests then answer as a process started on the changed tree would. A program not built yet, and a file no built program holds, are read from disk when they are needed. The process logs `program rebuilt in N ms after M files`.
+
+```json
+{
+  "request_id": "16",
+  "action": "apply_changed_files",
+  "files": [{ "path": "src/orders.ts", "change": "modified" }]
+}
+```
+
+Response:
+```json
+{ "request_id": "16", "status": "success", "applied": true, "files": 1, "programs": 1, "rebuilt_ms": 412 }
+```
+
+A diff that a text edit cannot express is refused whole and changes nothing. The caller then answers it with a fresh process. Refused: an added, deleted or renamed file; any file that is not TypeScript or JavaScript source, except prose such as `.md` and `.txt` (manifests, lockfiles, tsconfigs, `deno.json`, schemas, JSON); every source file of a service resolved through a Deno module graph; and a modified file that is not on disk.
+
+```json
+{ "request_id": "16", "status": "success", "applied": false, "refused": [{ "path": "src/new.ts", "reason": "added file" }] }
+```
 
 Both actions read the default project, the one that types every file no referenced project owns. A file a referenced project owns (carrick#1604) is in that project's program from its tsconfig, so `add_program_files` skips it, and no request adds files to that program.
 

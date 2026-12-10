@@ -555,6 +555,15 @@ export class ProjectLoader {
   }
 
   /**
+   * Drop every program this loader has built; the next request builds each
+   * again from disk.
+   */
+  releaseAllProjects(): void {
+    this.project = null;
+    this.ownerProjects.clear();
+  }
+
+  /**
    * Get the ts-morph Project, building it on first call.
    *
    * @returns The Project instance
