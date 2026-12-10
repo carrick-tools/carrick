@@ -465,7 +465,10 @@ function handleInfer(request: SidecarRequest & { action: 'infer' }): InferRespon
 
     // Under the tsrs engine the process's shadow is written here, before the first read. The bridge is
     // not built (T3), so the request still reads on TypeScript 6 whatever this answers.
-    if (tsrsEngineSelected()) tsrsEngine(initializedLoader(), log);
+    if (tsrsEngineSelected()) {
+      const used = tsrsEngine(initializedLoader(), log);
+      if ('signal' in used) log(`infer engine: ts6 (${used.signal})`);
+    }
 
     // One count for the request, whichever programs its items span.
     let done = 0;

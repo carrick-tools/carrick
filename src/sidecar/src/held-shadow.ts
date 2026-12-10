@@ -253,11 +253,10 @@ export function writeShadow(
     for (const edit of edits) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end);
     rewritten += edits.length;
     const out = shadowPath(file);
-    if (edits.length > 0) {
-      editMap[path.relative(outDir, out)] = [...edits]
-        .reverse()
-        .map((e) => ({ orig_start: e.start, orig_end: e.end, new_text: e.text }));
-    }
+    // An entry for every vendored file, empty when nothing was edited: a file with no entry is not in the shadow.
+    editMap[path.relative(outDir, out)] = [...edits]
+      .reverse()
+      .map((e) => ({ orig_start: e.start, orig_end: e.end, new_text: e.text }));
     guard.mkdir(path.dirname(out));
     guard.writeFile(out, text);
     vendored++;

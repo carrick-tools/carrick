@@ -13,11 +13,26 @@ export interface ShadowEdit {
   new_text: string;
 }
 
-/** Shadow-relative path of a vendored file (`v/<absolute path>`) to its edits, ascending and non-overlapping. */
+/** Shadow-relative path of every vendored file (`v/<absolute path>`) to its edits, ascending and non-overlapping; empty when it has none. */
 export type ShadowEdits = Record<string, ShadowEdit[]>;
 
 /** The file in the shadow's root. */
 export const EDITS_FILE = 'edits.json';
+
+/**
+ * The shadow's span for the tree's span `[start, end)` of the vendored file at
+ * `key` (`v/<absolute path>`), or `span_unmapped` when the file has no entry
+ * (it is not in the shadow) or the span overlaps an edit.
+ */
+export function mapFileSpan(
+  edits: ShadowEdits,
+  key: string,
+  start: number,
+  end: number
+): { start: number; end: number } | 'span_unmapped' {
+  const list = edits[key];
+  return list === undefined ? 'span_unmapped' : mapSpanToShadow(list, start, end);
+}
 
 /**
  * The shadow's span for the tree's span `[start, end)` of a file with `edits`,
