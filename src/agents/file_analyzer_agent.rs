@@ -942,6 +942,7 @@ fn prompt_fingerprint(user_message: &str) -> String {
 /// This agent sends the full content of a file to the LLM along with patterns
 /// derived from framework guidance. The LLM acts purely as a pattern matcher
 /// and alias resolver.
+#[derive(Clone)]
 pub struct FileAnalyzerAgent {
     agent_service: AgentService,
 }
@@ -1053,7 +1054,7 @@ impl FileAnalyzerAgent {
         file_path: &str,
         prompt: &AnalysisPrompt,
         guidance: &FrameworkGuidance,
-    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error>> {
+    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error + Send + Sync>> {
         self.send_prompt(file_path, None, prompt, guidance).await
     }
 
@@ -1071,7 +1072,7 @@ impl FileAnalyzerAgent {
         part: &str,
         prompt: &AnalysisPrompt,
         guidance: &FrameworkGuidance,
-    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error>> {
+    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error + Send + Sync>> {
         self.send_prompt(file_path, Some(part), prompt, guidance)
             .await
     }
@@ -1082,7 +1083,7 @@ impl FileAnalyzerAgent {
         part: Option<&str>,
         prompt: &AnalysisPrompt,
         guidance: &FrameworkGuidance,
-    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error>> {
+    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error + Send + Sync>> {
         let user_message = prompt.text.clone();
         // Present only when every guidance answer carried an id; without one
         // the cloud keys the whole message, exactly as it did before

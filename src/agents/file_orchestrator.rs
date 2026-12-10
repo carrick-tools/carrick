@@ -418,6 +418,34 @@ struct PartedFile<'a> {
     wrapper_imports: &'a BTreeMap<String, Vec<usize>>,
 }
 
+/// A file's whole ask, sent on a task of its own before the analysis's
+/// dispatch reaches it ([`FileOrchestrator::send_first_asks`]).
+struct SentWhole {
+    answer: tokio::task::JoinHandle<
+        Result<FileAnalysisResult, Box<dyn std::error::Error + Send + Sync>>,
+    >,
+    prompt_bytes: usize,
+}
+
+impl Drop for SentWhole {
+    /// An ask whose analysis was dropped before it read the answer is
+    /// stopped with it, as an ask made inline would be.
+    fn drop(&mut self) {
+        self.answer.abort();
+    }
+}
+
+/// Ends with the analysis however it ends: tells the engine it may compose
+/// the summaries ([`SummarySource::asks_out`]), so an analysis that returns
+/// before its asks never leaves the composing waiting on it.
+struct AsksOutOnExit<'a>(&'a SummarySource);
+
+impl Drop for AsksOutOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.asks_out();
+    }
+}
+
 impl PartedFile<'_> {
     /// Whether the file's prompt carries a GraphQL section, where a type can
     /// be the thing a row locates.
@@ -1612,26 +1640,56 @@ pub enum SummarySource {
     /// Sent by the engine once the service's library semantics are settled.
     /// The engine always sends: a dropped sender is a bug, never an empty
     /// index, because an empty index would silently drop every summary row.
-    Later(std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<RequestSummaryIndex>>>),
+    Later {
+        summaries: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<RequestSummaryIndex>>>,
+        /// Told once the model's first asks are out, or once none will be:
+        /// the engine composes the summaries only then. Composing runs the
+        /// type checker on the analysis's own task, so composed first it
+        /// held every ask back until it ended. Dropped untold (an analysis
+        /// that ends early) it tells the same.
+        asks_out: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    },
 }
 
 impl SummarySource {
-    /// Summaries that arrive over `receiver`.
-    pub fn later(receiver: tokio::sync::oneshot::Receiver<RequestSummaryIndex>) -> Self {
-        Self::Later(std::sync::Mutex::new(Some(receiver)))
+    /// Summaries that arrive over `summaries`, composed once `asks_out` is
+    /// told the model's first asks are out.
+    pub fn later(
+        summaries: tokio::sync::oneshot::Receiver<RequestSummaryIndex>,
+        asks_out: tokio::sync::oneshot::Sender<()>,
+    ) -> Self {
+        Self::Later {
+            summaries: std::sync::Mutex::new(Some(summaries)),
+            asks_out: std::sync::Mutex::new(Some(asks_out)),
+        }
+    }
+
+    /// The model's first asks are out, or none will be: the summaries may
+    /// be composed. Said once; later calls say nothing.
+    fn asks_out(&self) {
+        if let Self::Later { asks_out, .. } = self
+            && let Some(asks_out) = asks_out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            let _ = asks_out.send(());
+        }
     }
 
     /// The summaries, waiting for them if they are still being composed.
     /// Read once per analysis.
     async fn take(&self) -> RequestSummaryIndex {
+        // Nothing composes them before this is said.
+        self.asks_out();
         match self {
             Self::Ready(summaries) => summaries
                 .lock()
                 .expect("the summary lock is never poisoned")
                 .take()
                 .expect("an analysis reads its request summaries once"),
-            Self::Later(receiver) => {
-                let receiver = receiver
+            Self::Later { summaries, .. } => {
+                let receiver = summaries
                     .lock()
                     .expect("the summary receiver lock is never poisoned")
                     .take()
@@ -1994,25 +2052,85 @@ impl FileOrchestrator {
             Ok(Asking::Parts(plan)) => self.ask_parts(file, guidance, *plan).await,
             Err(too_large) => Err(Box::new(too_large)),
             Ok(Asking::Whole(prompt)) => {
-                match self
+                let answered = self
                     .file_analyzer
                     .analyze_prompt(file.prompt_path, &prompt, guidance)
+                    .await;
+                self.after_whole(file, guidance, answered, prompt.text.len())
                     .await
-                {
-                    Err(error) => {
-                        if let Some(verdict) = cut_verdict(error.as_ref()).cloned() {
-                            self.ask_in_parts(file, guidance, verdict).await
-                        } else if let Some(verdict) = size_verdict(error.as_ref()).cloned() {
-                            self.ask_smaller(file, guidance, &verdict, prompt.text.len())
-                                .await
-                        } else {
-                            Err(error)
-                        }
-                    }
-                    answered => answered,
+            }
+        }
+    }
+
+    /// What `file`'s whole ask came to, once its answer is in: the answer,
+    /// or the file asked again in parts or smaller on the cloud's verdict
+    /// that its answer or its request does not fit, or the failure.
+    async fn after_whole(
+        &self,
+        file: &PartedFile<'_>,
+        guidance: &crate::agents::framework_guidance_agent::FrameworkGuidance,
+        answered: Result<FileAnalysisResult, Box<dyn std::error::Error + Send + Sync>>,
+        prompt_bytes: usize,
+    ) -> Result<FileAnalysisResult, Box<dyn std::error::Error>> {
+        match answered {
+            Ok(answer) => Ok(answer),
+            Err(error) => {
+                if let Some(verdict) = cut_verdict(error.as_ref()).cloned() {
+                    self.ask_in_parts(file, guidance, verdict).await
+                } else if let Some(verdict) = size_verdict(error.as_ref()).cloned() {
+                    self.ask_smaller(file, guidance, &verdict, prompt_bytes)
+                        .await
+                } else {
+                    Err(error)
                 }
             }
         }
+    }
+
+    /// Send the whole asks of the first `depth` of `files` now, each on a
+    /// task of its own, so they go on while this analysis's task is held by
+    /// other work (the summaries the engine composes once the asks are out
+    /// run the type checker on it). Only a file asked whole, and not held by
+    /// a lane's ask ahead, is sent: its bytes and its retries are the ones
+    /// [`Self::ask_file`] sends, and [`Self::after_whole`] reads the outcome.
+    /// Keyed by `path_str`.
+    fn send_first_asks<'f>(
+        &self,
+        files: impl Iterator<Item = (&'f str, PartedFile<'f>)>,
+        guidance: &crate::agents::framework_guidance_agent::FrameworkGuidance,
+        ahead: Option<&crate::agents::asked_ahead::AskedAhead>,
+        depth: usize,
+    ) -> HashMap<String, SentWhole> {
+        let mut sent = HashMap::new();
+        for (path_str, file) in files.take(depth) {
+            if let Some(ahead) = ahead
+                && let Some((key, _)) = self.asked_ahead_as(&file, guidance)
+                && ahead.holds(&key)
+            {
+                continue;
+            }
+            let Ok(Asking::Whole(prompt)) = self.asking(&file, guidance) else {
+                continue;
+            };
+            let analyzer = self.file_analyzer.clone();
+            let guidance = guidance.clone();
+            let prompt_path = file.prompt_path.to_string();
+            let prompt_bytes = prompt.text.len();
+            let carried = crate::current_service::Carried::capture();
+            let answer = tokio::spawn(carried.future(async move {
+                analyzer
+                    .analyze_prompt(&prompt_path, &prompt, &guidance)
+                    .await
+            }));
+            sent.insert(
+                path_str.to_string(),
+                SentWhole {
+                    answer,
+                    prompt_bytes,
+                },
+            );
+        }
+        sent
     }
 
     /// What `file`'s answer asked ahead is held under (carrick#3131), and
@@ -2523,6 +2641,13 @@ impl FileOrchestrator {
         let guidance = guidance
             .get(&Protocol::Http)
             .ok_or("missing HTTP guidance: guidance map must contain the http protocol")?;
+        // Where the time before, during and after the model's asks goes,
+        // stated as one `answers:` line at the end (`model join` names the
+        // whole branch only). The join's branches share one task, so a lap
+        // that awaits (`facts`, `asks`) also holds whatever time another
+        // branch's own work held the task meanwhile.
+        let mut laps = crate::phase_timing::Laps::start();
+        let _asks_out = AsksOutOnExit(&self.request_summaries);
 
         let mut file_results: HashMap<String, FileAnalysisResult> = HashMap::new();
         // Files that raise no candidate and still hold request-summary rows,
@@ -3573,7 +3698,9 @@ impl FileOrchestrator {
         // answer (carrick#2613). Awaited here, after the serial scan above
         // has run beside the ask, and before the passes below read the
         // candidates. When the engine sent none, nothing is chosen here.
+        laps.lap("scan");
         let fact_files = self.fact_files.take().await;
+        laps.lap("facts");
         if let Some(facts) = fact_files.as_ref() {
             use crate::request_summary::fact_files::Followed;
             // D4: a candidate only the register signals raised is kept where
@@ -3754,6 +3881,7 @@ impl FileOrchestrator {
         // another file would import. Keyed by canonical file path. The whole
         // (size-capped) file is the context snippet: wrappers are small client
         // modules, and slicing exact function spans buys little over the cap.
+        laps.lap("select");
         let mut wrapper_map: HashMap<PathBuf, WrapperModule> = HashMap::new();
         for pf in &pending {
             // Rescued files (graphql/messaging fall-throughs) carry no HTTP
@@ -3813,12 +3941,16 @@ impl FileOrchestrator {
                 member_cache.insert(canonical, index);
             }
         }
+        laps.lap("wrappers");
 
         // The repo's workspace package map, built once: which SOURCE file a
         // `@scope/pkg` specifier names is a property of the whole tree's
         // manifests (carrick#666). Empty for a repo with no workspace members,
         // where the package-surface join below is a no-op.
         let workspace_packages = WorkspaceIndex::build(repo_root);
+        laps.lap("packages");
+        // The member join's share of the `imports` lap below.
+        let mut members = std::time::Duration::ZERO;
         // The published surface of each package specifier, memoized across
         // every importer: a package name resolves the same from every file, so
         // this is repo-wide rather than per-consumer.
@@ -3918,6 +4050,7 @@ impl FileOrchestrator {
                 // member for the site. Only a file with candidates can have a
                 // site to resolve, so a rescued or candidate-less file
                 // triggers no parse.
+                let members_started = std::time::Instant::now();
                 let joinable = &pf.candidate_map;
                 if !joinable.is_empty() {
                     let nearest: BTreeSet<PathBuf> =
@@ -4047,8 +4180,10 @@ impl FileOrchestrator {
                         }
                     }
                 }
+                members += members_started.elapsed();
             }
         }
+        laps.lap("imports");
 
         // Rescue or finalize the deferred zero-candidate skips: a file that
         // imports a wrapper module is force-analyzed with the wrapper's source
@@ -4209,6 +4344,7 @@ impl FileOrchestrator {
             })
             .collect();
         let member_homes = Self::member_homes(&member_cache, &analysed);
+        laps.lap("rescue");
 
         // PHASE 1c (#218 — cross-file env-alias resolution). A consumer that
         // builds its URLs from an imported config-object property
@@ -4251,6 +4387,7 @@ impl FileOrchestrator {
                 );
             }
         }
+        laps.lap("aliases");
 
         // PHASE 1d: the deterministic layer. Every HTTP candidate, plus the
         // routes and same-file wrapper sites that raise none, resolved into
@@ -4546,9 +4683,29 @@ impl FileOrchestrator {
             _ => None,
         };
         let ahead = ahead.as_deref();
+        // The files the dispatch below starts with are sent now, on tasks of
+        // their own, and only then may the engine compose the summaries:
+        // that work holds this task, and the asks go on beside it.
+        let first_asks = std::sync::Mutex::new(
+            self.send_first_asks(
+                to_dispatch
+                    .iter()
+                    .map(|pf| (pf.path_str.as_str(), pf.parted())),
+                guidance,
+                ahead,
+                concurrency,
+            ),
+        );
+        self.request_summaries.asks_out();
+        let first_asks = &first_asks;
+        laps.lap("prepare");
         let dispatched: Vec<(PendingFile, Result<FileAnalysisResult, ModelAnswer>)> =
             futures::stream::iter(to_dispatch.into_iter().map(|pf| async move {
                 let file = pf.parted();
+                let sent = first_asks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&pf.path_str);
                 // The answer asked ahead for the same bytes, waited for while
                 // it is in flight, is the file's answer: it was asked as this
                 // file is asked below. It is counted as dispatched, because
@@ -4560,10 +4717,24 @@ impl FileOrchestrator {
                     },
                     None => None,
                 };
-                let asked: Result<FileAnalysisResult, Box<dyn std::error::Error>> = match held {
-                    Some(answer) => Ok(answer),
-                    None => self.ask_file(&file, guidance).await,
-                };
+                let asked: Result<FileAnalysisResult, Box<dyn std::error::Error>> =
+                    match (held, sent) {
+                        (Some(answer), _) => Ok(answer),
+                        (None, Some(mut sent)) => {
+                            let answered =
+                                match (&mut sent.answer).await {
+                                    Ok(answered) => answered,
+                                    Err(stopped) if stopped.is_panic() => {
+                                        std::panic::resume_unwind(stopped.into_panic())
+                                    }
+                                    Err(stopped) => Err(Box::new(stopped)
+                                        as Box<dyn std::error::Error + Send + Sync>),
+                                };
+                            self.after_whole(&file, guidance, answered, sent.prompt_bytes)
+                                .await
+                        }
+                        (None, None) => self.ask_file(&file, guidance).await,
+                    };
                 let result = asked.map_err(|e| {
                     // Recorded here, where the error is still typed: this
                     // file has no analysis in the index, and the run must
@@ -4603,6 +4774,7 @@ impl FileOrchestrator {
             .buffer_unordered(concurrency)
             .collect()
             .await;
+        laps.lap("asks");
         if let Some(ahead) = ahead {
             tracing::info!(
                 "{}",
@@ -5283,6 +5455,9 @@ impl FileOrchestrator {
         // engine's rebuild of the graph reads them the same way.
         stats.mount_prefixes_corroborated = corroborated.len();
         stats.mount_prefixes_unread -= corroborated.len();
+        laps.lap("join");
+        laps.within("imports", "of which members", members);
+        laps.log("answers");
 
         Ok(FileCentricAnalysisResult {
             file_results,

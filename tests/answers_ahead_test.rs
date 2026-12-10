@@ -25,7 +25,9 @@ mod fact_files;
 use async_trait::async_trait;
 use carrick::agent_service::{self, AgentService};
 use carrick::agents::asked_ahead::{AheadRole, AheadSlot};
-use carrick::agents::file_orchestrator::{FileCentricAnalysisResult, FileOrchestrator};
+use carrick::agents::file_orchestrator::{
+    FileCentricAnalysisResult, FileOrchestrator, SummarySource,
+};
 use carrick::agents::framework_guidance_agent::{
     FrameworkGuidance, PatternExample, ProtocolGuidance,
 };
@@ -34,6 +36,7 @@ use carrick::engine::run_analysis_engine_with_sidecar;
 use carrick::engine::service_workers::{SERVICE_CONCURRENCY_ENV as WIDTH_ENV, take_schedules};
 use carrick::framework_detector::DetectionResult;
 use carrick::operation::Protocol;
+use carrick::request_summary::RequestSummaryIndex;
 use serial_test::serial;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -575,6 +578,79 @@ async fn a_pub_sub_publisher_asked_ahead_is_taken() {
         analysed.stats.files_model_dispatched,
         main.stats.files_model_dispatched
     );
+}
+
+/// The summaries are composed on the analysis's own task, and composing
+/// runs the type checker there: a large service's took 27 s, and its
+/// model's asks waited for it. So the analysis sends its first asks on
+/// tasks of their own and only then lets the summaries be composed: the asks
+/// go on while composing holds the task. An ask that has to be asked again
+/// (here a file whose answer did not fit, asked again in parts) is asked by
+/// the analysis once composing lets go, as before; and each file is asked
+/// with the same requests as a run whose summaries are in hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn the_first_asks_go_on_while_the_summaries_are_composed() {
+    offline();
+    let mut cut_file =
+        "import makeTable from \"fixture-table\";\nconst table = makeTable();\n".to_string();
+    for at in 0..4 {
+        cut_file.push_str(&format!(
+            "table.get(\"/composed/c{at}\", (req: any, res: any) => res.send({{ ok: {at} }}));\n"
+        ));
+    }
+    let routes = Routes::of(vec![
+        ("a".to_string(), cut_file),
+        ("b".to_string(), Routes::source("composed", "b")),
+    ]);
+    agent_service::inject_mock_envelope(ROUTE, &Routes::marker("a"), 1, &cut());
+    let (main, main_asks) = routes.analyze_counting(AheadRole::None).await;
+    assert!(main_asks > 2, "the cut file is asked again in parts");
+
+    agent_service::inject_mock_envelope(ROUTE, &Routes::marker("a"), 1, &cut());
+    let facts = fact_files::walked(&routes.root).await;
+    let (summaries, composed) = tokio::sync::oneshot::channel();
+    let (asks_out, told) = tokio::sync::oneshot::channel();
+    let orchestrator = FileOrchestrator::new(AgentService::new())
+        .with_fact_files(fact_files::source(&facts))
+        .with_request_summaries(SummarySource::later(composed, asks_out));
+    let before = requests_to(ROUTE);
+    let compose = async {
+        told.await.expect("the analysis says its asks are out");
+        // Composing holds this task, as the type checker's work does.
+        let holding = Instant::now();
+        let mut sent = requests_to(ROUTE) - before;
+        while sent < 2 && holding.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+            sent = requests_to(ROUTE) - before;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let sent = requests_to(ROUTE) - before;
+        let _ = summaries.send(RequestSummaryIndex::default());
+        sent
+    };
+    let (analysed, sent_while_composing) =
+        tokio::join!(routes.analyze_with(AheadRole::None, orchestrator), compose);
+
+    assert_eq!(
+        sent_while_composing, 2,
+        "both first asks went out while composing held the task, and the \
+         cut file's parts waited for it"
+    );
+    assert_eq!(
+        requests_to(ROUTE) - before,
+        main_asks,
+        "each file asked with the same requests"
+    );
+    let raw = |result: &FileCentricAnalysisResult| -> BTreeMap<String, String> {
+        result
+            .raw_model_results
+            .iter()
+            .map(|(file, answer)| (file.clone(), serde_json::to_string(answer).unwrap()))
+            .collect()
+    };
+    assert_eq!(raw(&analysed), raw(&main), "the answers are the answers");
+    assert_eq!(losses(), 0);
 }
 
 /// The review of carrick#3131: once nothing more is wanted for a service
