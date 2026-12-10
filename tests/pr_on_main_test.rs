@@ -2378,6 +2378,10 @@ async fn manifest_seed_payload(name: &str) -> serde_json::Value {
         "{name} is retired: drop its tests"
     );
     let repo = entry["repo"].as_str().unwrap().to_string();
+    // A seed whose main moved after its index is scanned as the runner scans
+    // a pull request, `--changed-only`, so the services its PR leaves alone
+    // are carried at main's copy (F1).
+    let _changed_only = (!entry["main_moves"].is_null()).then(ChangedOnly::on);
     let payload = seed_payload_moved(
         &repo,
         &|dir| apply_main_moves(dir, name),
@@ -2935,6 +2939,42 @@ async fn seed_payload(repo_name: &str, change: impl Fn(&Path)) -> serde_json::Va
 /// Main moves nothing after its index.
 fn main_unmoved(_: &Path) {}
 
+/// Whether the next seed PR scans run `--changed-only`, as the runner scans
+/// every pull request. Set only by [`ChangedOnly`]; main's scans never take it.
+static PR_CHANGED_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The seed PR scans made while it is held run `--changed-only` (F1).
+struct ChangedOnly;
+
+impl ChangedOnly {
+    fn on() -> Self {
+        PR_CHANGED_ONLY.store(true, std::sync::atomic::Ordering::SeqCst);
+        ChangedOnly
+    }
+}
+
+impl Drop for ChangedOnly {
+    fn drop(&mut self) {
+        PR_CHANGED_ONLY.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// `--changed-only` for one scan, cleared after it whatever happens.
+struct Requested;
+
+impl Requested {
+    fn on() -> Self {
+        carrick::change_scope::set_requested(true);
+        Requested
+    }
+}
+
+impl Drop for Requested {
+    fn drop(&mut self) {
+        carrick::change_scope::set_requested(false);
+    }
+}
+
 /// As `seed_payload`; with `pair`, the A/B of carrick#3103 too: the PR is
 /// scanned with the type-reach decision off (every service re-typed whole)
 /// and then on, and the two posted results must be the same. The on run is
@@ -3022,6 +3062,9 @@ async fn seed_payload_from(
         type_reach: Arc::new(Mutex::new(reach.clone())),
     };
     let _cassettes = Cassettes::from(&seed_cassettes(&repo));
+    let _changed_only = PR_CHANGED_ONLY
+        .load(std::sync::atomic::Ordering::SeqCst)
+        .then(Requested::on);
     pr_payload(&store, &repo).await
 }
 
@@ -6062,6 +6105,133 @@ async fn seed_socket_sender_renamed_main_moved_elsewhere() {
     );
     assert_eq!(row["on_main"], false, "{row:#}");
     assert_eq!(row["removed"]["service"], "web", "{row:#}");
+}
+
+/// F1-T2: main moved `ops` after its index and the PR edits only `web`. The
+/// PR run, `--changed-only` as the runner scans it, reads `web` again and
+/// carries `api` and `ops` at main's copy: re-reading `ops` would show main's
+/// commit, not the PR's. `web`'s new break with `api` names no service main
+/// moved, so it is compared with main and is the PR's.
+#[tokio::test]
+async fn a_pr_re_reads_only_what_it_changed_when_main_moved_another_service() {
+    let _serial = SERIAL.lock().await;
+    main_snapshot().await;
+    let _changed_only = ChangedOnly::on();
+    let (analysed, carried) = carrick::change_scope::planned_services();
+    let payload = seed_payload_moved(
+        "fleet-desk",
+        &|dir| apply_main_moves(dir, "http-break-main-moved-elsewhere"),
+        |dir| {
+            edit(
+                dir,
+                "web/src/vehicles-client.ts",
+                &[("mileage: number;", "odometer: number;")],
+            );
+            edit(
+                dir,
+                "web/src/mileage.ts",
+                &[("return vehicle.mileage;", "return vehicle.odometer;")],
+            );
+        },
+        false,
+    )
+    .await;
+    assert_eq!(
+        carrick::change_scope::planned_services(),
+        (analysed + 1, carried + 2),
+        "one service analysed (web), two carried (api, ops)"
+    );
+    let finding = seed_finding(
+        &payload,
+        "type_mismatch",
+        "GET",
+        "/api/v1/vehicles/:vehicleId",
+        Some("web/src/mileage.ts:4"),
+    );
+    assert_eq!(finding["on_main"], false, "{finding:#}");
+}
+
+/// F1-T2: main changed `api`'s response after its index and the PR updates
+/// `web` to it. `api` is carried at main's copy, which is not main at the
+/// PR's base, so the finding the stale copy makes is not compared with main:
+/// comparing it would charge the PR with main's own change.
+#[tokio::test]
+async fn a_service_main_moved_is_carried_and_never_compared() {
+    let _serial = SERIAL.lock().await;
+    main_snapshot().await;
+    let _changed_only = ChangedOnly::on();
+    let name = "http-follows-main-contract-change";
+    let (analysed, carried) = carrick::change_scope::planned_services();
+    let payload = seed_payload_moved(
+        "fleet-desk",
+        &|dir| apply_main_moves(dir, name),
+        |dir| apply_seed(dir, name),
+        false,
+    )
+    .await;
+    assert_eq!(
+        carrick::change_scope::planned_services(),
+        (analysed + 1, carried + 2),
+        "one service analysed (web), two carried (api, ops)"
+    );
+    let findings = findings_of(&payload);
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.get("on_main") != Some(&serde_json::json!(false))),
+        "no finding is the PR's: {findings:#?}"
+    );
+    // The carried copy of `api` still returns `mileage`, so `web`'s call
+    // makes a finding; it names `api`, which main moved.
+    let finding = seed_finding(
+        &payload,
+        "type_mismatch",
+        "GET",
+        "/api/v1/vehicles/:vehicleId",
+        Some("web/src/mileage.ts:4"),
+    );
+    assert_eq!(
+        finding["on_main_unknown"], "main_index_stale",
+        "{finding:#}"
+    );
+}
+
+/// F1-T2 guard: main renamed a field of `api`'s response after its index,
+/// and the PR updates `web` to the new name. Correct: nothing to flag.
+#[tokio::test]
+async fn seed_http_follows_main_contract_change() {
+    let _serial = SERIAL.lock().await;
+    let payload = manifest_seed_payload("http-follows-main-contract-change").await;
+    assert_no_pr_finding(&payload);
+}
+
+/// F1-T2 guard: main added a field to `api`'s printed schema after its index,
+/// and `web`'s document selects it. Correct: nothing to flag.
+#[tokio::test]
+async fn seed_graphql_selects_field_main_added() {
+    let _serial = SERIAL.lock().await;
+    let payload = manifest_seed_payload("graphql-selects-field-main-added").await;
+    assert_no_pr_finding(&payload);
+}
+
+/// F1-T2 guard: main added a procedure to `api`'s router after its index,
+/// and `web` calls it. Correct: nothing to flag.
+#[tokio::test]
+async fn seed_rpc_calls_procedure_main_added() {
+    let _serial = SERIAL.lock().await;
+    let payload = manifest_seed_payload("rpc-calls-procedure-main-added").await;
+    assert_no_pr_finding(&payload);
+}
+
+/// No finding of the payload is marked as the PR's own (`on_main: false`).
+fn assert_no_pr_finding(payload: &serde_json::Value) {
+    let findings = findings_of(payload);
+    assert!(
+        findings
+            .iter()
+            .all(|f| f.get("on_main") != Some(&serde_json::json!(false))),
+        "no finding is the PR's: {findings:#?}"
+    );
 }
 
 /// F1-D15: main added a route to `ops` after its index whose path also

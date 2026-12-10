@@ -1345,6 +1345,71 @@
         ]
       },
       "known_miss": {"stage": "shown", "issues": ["carrick-cloud#2829", "carrick-cloud#3438"]}
+    },
+    {
+      "name": "http-follows-main-contract-change",
+      "protocol": "http",
+      "change": "quiet",
+      "repo": "fleet-desk",
+      "main_moves": {
+        "at": "before_base",
+        "edits": [
+          {"op": "replace", "file": "api/app/routes/api.v1.vehicles.$vehicleId.ts", "pairs": [["mileage: number;", "distance: number;"], ["mileage: 1200", "distance: 1200"]]}
+        ]
+      },
+      "edits": [
+        {"op": "replace", "file": "web/src/vehicles-client.ts", "pairs": [["mileage: number;", "distance: number;"]]},
+        {"op": "replace", "file": "web/src/mileage.ts", "pairs": [["return vehicle.mileage;", "return vehicle.distance;"]]}
+      ],
+      "expect": {
+        "title": "no_contract_risks",
+        "conclusion": "success",
+        "quiet": true,
+        "rows": []
+      }
+    },
+    {
+      "name": "graphql-selects-field-main-added",
+      "protocol": "graphql",
+      "change": "quiet",
+      "repo": "parcel-desk",
+      "main_moves": {
+        "at": "before_base",
+        "edits": [
+          {"op": "replace", "file": "api/dist/schema.graphql", "pairs": [["  total: Int\n", "  total: Int\n  pieces: Int\n"]]},
+          {"op": "replace", "file": "api/src/server.ts", "pairs": [["    total: { type: GraphQLInt },\n", "    total: { type: GraphQLInt }, pieces: { type: GraphQLInt },\n"], ["  total: number | null;\n}", "  total: number | null; pieces: number | null;\n}"]]}
+        ]
+      },
+      "edits": [
+        {"op": "replace", "file": "web/src/graphql/consignment.gql", "pairs": [["    total\n", "    total\n    pieces\n"]]}
+      ],
+      "expect": {
+        "title": "no_contract_risks",
+        "conclusion": "success",
+        "quiet": true,
+        "rows": []
+      }
+    },
+    {
+      "name": "rpc-calls-procedure-main-added",
+      "protocol": "trpc",
+      "change": "quiet",
+      "repo": "rpc-shelf",
+      "main_moves": {
+        "at": "before_base",
+        "edits": [
+          {"op": "replace", "file": "api/src/router.ts", "pairs": [["    add: t.procedure.input({ title: \"string\" }).mutation(() => ({ id: \"2\" })),\n", "    add: t.procedure.input({ title: \"string\" }).mutation(() => ({ id: \"2\" })),\n    put: t.procedure.input({ title: \"string\" }).mutation(() => ({ id: \"3\" })),\n"]]}
+        ]
+      },
+      "edits": [
+        {"op": "replace", "file": "web/src/shelf.ts", "pairs": [["  return { all, one, gone };", "  const put = await client.shelf.put.mutate({ title: \"x\" });\n  return { all, one, gone, put };"]]}
+      ],
+      "expect": {
+        "title": "no_contract_risks",
+        "conclusion": "success",
+        "quiet": true,
+        "rows": []
+      }
     }
   ]
 }
