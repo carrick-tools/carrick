@@ -158,13 +158,24 @@ jobs:
             exit 1
           fi
 
+      # Both files at the artifact's root: upload-artifact keeps the folders
+      # above a file when its paths differ, and the manifest and
+      # fetch-build.sh read the artifact's top level.
+      - name: Stage the binary and the addon side by side
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/artifact"
+          cp "$BIN" "$RUNNER_TEMP/artifact/carrick"
+          cp "${{ steps.addon.outputs.path }}" "$RUNNER_TEMP/artifact/carrick-tsrs.node"
+
       - name: Upload the binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: carrick-${{ matrix.platform }}-${{ needs.resolve.outputs.sha }}
           path: |
-            ${{ env.BIN }}
-            ${{ steps.addon.outputs.path }}
+            ${{ runner.temp }}/artifact/carrick
+            ${{ runner.temp }}/artifact/carrick-tsrs.node
           if-no-files-found: error
           retention-days: 14
 
