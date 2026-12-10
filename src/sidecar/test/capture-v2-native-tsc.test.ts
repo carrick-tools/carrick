@@ -446,6 +446,47 @@ describe('capture v2: a Deno graph with npm: specifiers emits and self-checks na
   });
 });
 
+describe('capture v2: a Deno graph with a node_modules folder self-checks natively (carrick#5433)', { skip: SKIP || (!hasDeno && 'deno is not installed') }, () => {
+  // The self-check's tsconfig sits in the stub, whose `node_modules` link
+  // points at the repo's. A `/// <reference types="node" />` in a package the
+  // stub reaches then found the repo's `@types/node` natively, through the
+  // default type roots beside the tsconfig, where TypeScript 6 had looked
+  // only from its own working directory.
+  let root: string;
+  let native: Counted;
+  let ts6: Counted;
+
+  before(() => {
+    root = tempDir('carrick-capture-5433-deno-');
+    const repo = path.join(root, 'repo');
+    writeTree(repo, {
+      'deno.json': JSON.stringify({
+        nodeModulesDir: 'auto',
+        imports: { 'undici-types': 'npm:undici-types@7.19.2', '@types/node': 'npm:@types/node@25.6.0' },
+      }),
+      'main.ts': 'import type { FormData } from "undici-types";\nexport interface Upload { body: FormData; name: string }\n',
+    });
+    const installed = spawnSync('deno', ['install'], { cwd: repo, encoding: 'utf8' });
+    assert.strictEqual(installed.status, 0, installed.stderr);
+    assert.ok(fs.existsSync(path.join(repo, 'node_modules', '@types', 'node')), 'the repo has its own @types/node');
+    ({ native, ts6 } = bothWays(root, {
+      repoRoot: repo,
+      serviceName: 'deno-modules-svc',
+      anchors: [{ kind: 'symbol', alias: 'Endpoint_upload_Request', symbol_name: 'Upload', source_file: 'main.ts', anchor_origin: 'llm-symbol' }],
+    }));
+  });
+  after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  it('reads the self-check diagnostics from the native compiler', () => {
+    assert.strictEqual(native.result.success, true, native.result.errors.join('; '));
+    assert.strictEqual(native.diagnosticsCalls, 0, native.log);
+  });
+
+  it('gives every alias the record TypeScript 6 gives it, and the same stub up to quote style', () => {
+    assertSameCapture(native, ts6);
+  });
+});
+
 describe('pinned native run (carrick#3141)', { skip: SKIP }, () => {
   let dir: string;
   before(() => {
@@ -506,6 +547,55 @@ describe('pinned native run (carrick#3141)', { skip: SKIP }, () => {
     const answer = run(program);
     assert.strictEqual(answer.ok, false);
     assert.match(!answer.ok ? answer.reason : '', /did not read .*dep[12]|'dep' from/);
+  });
+
+  it('reads type references from the type roots TypeScript 6 read, not from beside its own tsconfig (carrick#5433)', () => {
+    // The tsconfig's folder holds `node_modules/@types/fixture5433`; the
+    // TypeScript 6 program's working directory does not, so TypeScript 6
+    // leaves the reference unresolved and the native run must too.
+    const configDir = path.join(dir, 'beside-config');
+    writeTree(configDir, { 'node_modules/@types/fixture5433/index.d.ts': 'declare const fixture5433: number;\n' });
+    const root = path.join(dir, 'src/refs.ts');
+    fs.writeFileSync(root, '/// <reference types="fixture5433" />\nexport type R = string;\n');
+    const program = ts.createProgram([root], options, ts.createCompilerHost(options));
+    const answer = runPinnedNativeTsc({
+      compiler: NATIVE!,
+      program,
+      compilerOptions: { ...tsconfigCompilerOptions(options).compilerOptions },
+      rootNames: [root],
+      configDir,
+      writeFile: (file, text) => fs.writeFileSync(file, text),
+      unlink: (file) => fs.unlinkSync(file),
+    });
+    assert.ok(answer.ok, !answer.ok ? answer.reason : '');
+    assert.ok(!answer.program.files.some((f) => f.includes('fixture5433')), answer.program.files.join('\n'));
+  });
+
+  it('refuses before running where a specifier resolves per importer and the native resolution would not (carrick#5433)', () => {
+    // `dep` is v1 from a.ts and v2 from b.ts, from a cache no node_modules
+    // walk reaches: a `paths` pin is one answer for every importer.
+    const program = programWith((spec, from) =>
+      spec === 'npm:zod@3.22.4'
+        ? path.join(dir, 'cache/zod/index.d.ts')
+        : spec === 'dep'
+          ? path.join(dir, from.endsWith('a.ts') ? 'cache/dep1/index.d.ts' : 'cache/dep2/index.d.ts')
+          : undefined
+    );
+    let spawned = 0;
+    const answer = runPinnedNativeTsc({
+      compiler: NATIVE!,
+      program,
+      compilerOptions: { ...tsconfigCompilerOptions(options).compilerOptions },
+      rootNames: [path.join(dir, 'src/a.ts'), path.join(dir, 'src/b.ts')],
+      configDir: dir,
+      writeFile: () => {
+        spawned++;
+      },
+      unlink: () => {},
+    });
+    assert.strictEqual(answer.ok, false);
+    assert.match(!answer.ok ? answer.reason : '', /'dep' from .*a\.ts resolved to .*dep1.* on TypeScript 6, and no pin can say it/);
+    assert.strictEqual(spawned, 0, 'no tsconfig was written: the native compiler never ran');
   });
 
   it('refuses to stand in where a specifier TypeScript 6 left unresolved resolves natively', () => {

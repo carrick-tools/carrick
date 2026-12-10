@@ -333,7 +333,10 @@ interface InternalSourceFile {
  * not, is left to the native compiler's own resolution; the comparison then
  * says whether it agreed.
  */
-export function typescript6Program(program: ts.Program): ComparedProgram & { pins: Record<string, string[]> } {
+export function typescript6Program(program: ts.Program): ComparedProgram & {
+  pins: Record<string, string[]>;
+  unpinned: UnpinnedSite[];
+} {
   const internal = program as unknown as InternalProgram;
   const real = realPathReader();
   const files = new Set<string>();
@@ -355,8 +358,10 @@ export function typescript6Program(program: ts.Program): ComparedProgram & { pin
     return real(path.resolve(sf.fileName));
   };
   const edges = new Map<string, string>();
-  // Bare specifier -> every file it resolved to ('' for unresolved).
+  // Bare specifier -> every file it resolved to ('' for unresolved), and
+  // every site that names it.
   const bare = new Map<string, Set<string>>();
+  const sites = new Map<string, UnpinnedSite[]>();
   for (const sf of program.getSourceFiles()) {
     if (program.isSourceFileDefaultLibrary(sf)) continue;
     const importer = real(path.resolve(sf.fileName));
@@ -373,6 +378,9 @@ export function typescript6Program(program: ts.Program): ComparedProgram & { pin
         const seen = bare.get(node.text) ?? new Set<string>();
         seen.add(to ?? '');
         bare.set(node.text, seen);
+        const named = sites.get(node.text) ?? [];
+        named.push({ importer: path.resolve(sf.fileName), realImporter: importer, spec: node.text, mode, to });
+        sites.set(node.text, named);
       }
     }
     for (const ref of sf.typeReferenceDirectives) {
@@ -385,12 +393,56 @@ export function typescript6Program(program: ts.Program): ComparedProgram & { pin
     }
   }
   const pins: Record<string, string[]> = {};
+  const unpinned: UnpinnedSite[] = [];
   for (const [spec, targets] of bare) {
-    if (targets.size !== 1) continue;
+    if (targets.size !== 1) {
+      unpinned.push(...(sites.get(spec) ?? []));
+      continue;
+    }
     const [only] = targets;
     if (only) pins[spec] = [only];
   }
-  return { files: [...files].sort(), libs: [...libs].sort(), edges, pins };
+  return { files: [...files].sort(), libs: [...libs].sort(), edges, pins, unpinned };
+}
+
+/** One site of a bare specifier no `paths` pin can serve: TypeScript 6
+ * resolved it to different files from different importers, or from some
+ * importers to nothing. */
+export interface UnpinnedSite {
+  /** The importer as the program named it, and its real path. */
+  importer: string;
+  realImporter: string;
+  spec: string;
+  mode: ts.ResolutionMode;
+  /** The real path TypeScript 6 resolved it to, or undefined. */
+  to: string | undefined;
+}
+
+/**
+ * The first site of `unpinned` whose native resolution would differ from
+ * TypeScript 6's, as `why` text, or undefined when every one would agree.
+ * The native compiler resolves such a site by its own lookup (a Deno graph's
+ * per-package dependencies, read through a host, are not on disk where a
+ * `node_modules` walk finds them), which TypeScript 6's resolver predicts
+ * without a host. A prediction only: the program comparison after the run
+ * stays the test. It spares the native run a program it would be refused
+ * for (carrick#5433).
+ */
+export function unpinnableSite(
+  unpinned: readonly UnpinnedSite[],
+  options: ts.CompilerOptions
+): string | undefined {
+  const real = realPathReader();
+  const cache = ts.createModuleResolutionCache(ts.sys.getCurrentDirectory(), (f) => f, options);
+  for (const site of unpinned) {
+    const resolved = ts.resolveModuleName(site.spec, site.importer, options, ts.sys, cache, undefined, site.mode)
+      .resolvedModule?.resolvedFileName;
+    const native = resolved ? real(path.resolve(resolved)) : undefined;
+    if (native !== site.to) {
+      return `'${site.spec}' from ${site.realImporter} resolved to ${site.to ?? 'nothing'} on TypeScript 6, and no pin can say it: the native compiler would resolve it to ${native ?? 'nothing'}`;
+    }
+  }
+  return undefined;
 }
 
 /** Why the native run's program is not the TypeScript 6 program, or undefined
@@ -454,11 +506,22 @@ export function runPinnedNativeTsc(args: {
   extra?: string[];
 }): NativeRun | (Extract<NativeRun, { ok: true }> & { pins: string[] }) {
   const ts6 = typescript6Program(args.program);
+  const programOptions = args.program.getCompilerOptions();
+  // The type roots TypeScript 6 looked in (`types`, `/// <reference
+  // types>`), stated: the default is relative to the tsconfig, and this one
+  // sits elsewhere (a stub carries a `node_modules` link, carrick#5433).
+  const typeRoots =
+    args.compilerOptions.typeRoots ??
+    ts.getEffectiveTypeRoots(programOptions, { getCurrentDirectory: () => args.program.getCurrentDirectory() }) ??
+    [];
+  const unpinnable = unpinnableSite(ts6.unpinned, { ...programOptions, typeRoots: typeRoots as string[] });
+  if (unpinnable) return { ok: false, reason: unpinnable };
   const userPaths = (args.compilerOptions.paths as Record<string, string[]> | undefined) ?? {};
   // Exact keys win over patterns in `paths`, so a pin overrides a user
   // pattern for that one specifier only.
   const compilerOptions = {
     ...args.compilerOptions,
+    typeRoots,
     lib: libNames(ts6.libs),
     paths: { ...userPaths, ...ts6.pins },
   };

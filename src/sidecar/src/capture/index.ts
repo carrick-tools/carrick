@@ -1381,12 +1381,6 @@ function nativeEmitDeclarations(
     compilerOptions.esModuleInterop = true;
   }
   compilerOptions.allowSyntheticDefaultImports = (ts as unknown as { getAllowSyntheticDefaultImports(o: ts.CompilerOptions): boolean }).getAllowSyntheticDefaultImports(options);
-  // The in-process program finds `@types` from the project's config; this
-  // tsconfig sits elsewhere, so the roots it would read are stated.
-  if (options.typeRoots === undefined) {
-    compilerOptions.typeRoots =
-      ts.getEffectiveTypeRoots(options, { getCurrentDirectory: () => ts.sys.getCurrentDirectory() }) ?? [];
-  }
   const out = WriteGuard.scratch('carrick-capture-v2-native-');
   try {
     compilerOptions.outDir = realOf(out.dir);
