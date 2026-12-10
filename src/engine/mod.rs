@@ -1601,6 +1601,9 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             .filter(|_| pr_carries_main_changed(pr_run, should_upload)),
         changes.as_deref(),
     );
+    // A pull request run that writes nothing takes the implementations
+    // answers main's index saved for calls its change cannot move.
+    register_saved_answers_reuse(repo_path, pr_carries_main_changed(pr_run, should_upload));
     let planned = changes
         .as_deref()
         .filter(|_| crate::change_scope::requested())
@@ -5801,6 +5804,73 @@ struct PrSetupBase {
 /// path. Every reader of the setup gate (the queue that asks ahead, the
 /// incremental branch, the full analysis, the answers read ahead) computes
 /// [`SetupHashes`] through [`workspace_setup_hashes`], so they read one answer.
+fn saved_answers_reuse_repos() -> &'static std::sync::Mutex<BTreeSet<String>> {
+    static REPOS: std::sync::OnceLock<std::sync::Mutex<BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    REPOS.get_or_init(Default::default)
+}
+
+/// Whether this run of `repo_path` may take saved implementations answers:
+/// set once per run, `true` only for a pull request run that writes nothing
+/// ([`pr_carries_main_changed`]).
+fn register_saved_answers_reuse(repo_path: &str, reuses: bool) {
+    let key = canonical_repo_path(repo_path);
+    let mut repos = saved_answers_reuse_repos()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if reuses {
+        repos.insert(key);
+    } else {
+        repos.remove(&key);
+    }
+}
+
+/// The saved implementations answers this service's ask may take: on a run
+/// registered to reuse them, for a service whose change reaches a known set
+/// of files, from the stored blob's own record when this build made it at
+/// that blob's commit. `None` asks every call, as a writing run always does.
+fn saved_answers_reuse<'a>(
+    repo_path: &'a str,
+    stored: &'a CloudRepoData,
+    reach: Option<&'a type_reach::FileReach>,
+) -> Option<crate::request_summary::saved_implementations::Reuse<'a>> {
+    let reuses = saved_answers_reuse_repos()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&canonical_repo_path(repo_path));
+    if !reuses {
+        return None;
+    }
+    let Some(type_reach::FileReach::Reached { files, .. }) = reach else {
+        return None;
+    };
+    crate::request_summary::saved_implementations::Reuse::new(
+        stored.implementation_answers.as_ref()?,
+        files,
+        repo_path,
+        crate::position_rows::clean_walk_stamp().as_deref(),
+        &stored.commit_hash,
+    )
+}
+
+/// Save the implementations answers of a whole ask on the blob, made by
+/// this build at the blob's commit. A dirty or unstamped build saves none.
+fn attach_saved_implementations(
+    cloud_data: &mut CloudRepoData,
+    extractions: &ProtocolExtractions,
+    repo_path: &str,
+) {
+    cloud_data.implementation_answers =
+        crate::position_rows::clean_walk_stamp().and_then(|stamp| {
+            crate::request_summary::saved_implementations::SavedImplementations::of(
+                &extractions.implementation_answers,
+                repo_path,
+                &stamp,
+                &cloud_data.commit_hash,
+            )
+        });
+}
+
 fn pr_setup_bases() -> &'static std::sync::Mutex<HashMap<String, std::sync::Arc<PrSetupBase>>> {
     static BASES: std::sync::OnceLock<
         std::sync::Mutex<HashMap<String, std::sync::Arc<PrSetupBase>>>,
@@ -6387,6 +6457,7 @@ async fn analyze_current_repo_incremental(
             // The implementations are asked once, before the intents start,
             // and read by every walk below: the fact layer's and the call
             // graph's (carrick#2432 slice B).
+            let saved_reuse = saved_answers_reuse(repo_path, prev, file_reach.as_ref());
             let (own_library, implementations) = library_beside_implementations(
                 library_ask.as_ref().filter(|_| ahead.is_none()),
                 || {
@@ -6395,10 +6466,19 @@ async fn analyze_current_repo_incremental(
                         sidecar,
                         Path::new(repo_path),
                         crate::phase_timing::Phase::Cache,
+                        saved_reuse.as_ref(),
                     )
                 },
             )
             .await;
+            if saved_reuse.is_some() {
+                info!(
+                    "implementations: {} took {} saved answer(s) and asked {}",
+                    config.service_name.as_deref().unwrap_or("(root)"),
+                    implementations.reused,
+                    implementations.asked
+                );
+            }
             let intents = IntentsInFlight::start(
                 AgentService::new(),
                 function_definitions,
@@ -6791,6 +6871,7 @@ async fn analyze_current_repo_incremental(
             );
             protocol_extractions.library = library;
             protocol_extractions.implementations_unanswered = implementations.unanswered.clone();
+            protocol_extractions.implementation_answers = implementations.answered_queries.clone();
             let server_claims = server_claims_of(&claims, &semantics_root);
             laps.lap("library");
             let declarations = settled_declarations(
@@ -6953,6 +7034,7 @@ async fn analyze_current_repo_incremental(
             );
             attach_external_call_candidates(&mut cloud_data, repo_path, &files, config, workspace);
             attach_sdk_surface(&mut cloud_data, repo_path, config);
+            attach_saved_implementations(&mut cloud_data, &protocol_extractions, repo_path);
             crate::phase_timing::mark(crate::phase_timing::Phase::Surface);
 
             // Populate cache fields. The cache holds the MODEL's answers, not
@@ -7687,6 +7769,12 @@ struct ProtocolExtractions {
     /// The calls through an interface member whose implementations ask got no
     /// answer ([`crate::request_summary::implementations::Implementations::unanswered`]).
     implementations_unanswered: Vec<(PathBuf, u32, u32)>,
+    /// Every implementations question of a whole ask with its answer, saved
+    /// on the blob ([`attach_saved_implementations`]).
+    implementation_answers: Vec<(
+        crate::services::type_sidecar::ImplementationsQuery,
+        crate::services::type_sidecar::ImplementationsAnswer,
+    )>,
     /// The rows and possible calls the decided sites come to (carrick#2439,
     /// [`site_rows_of`]). Empty, and off, until the site pass reads them.
     site: crate::site_rows::SiteRows,
@@ -8125,6 +8213,7 @@ fn scan_protocol_extractions(
         .collect();
     let event_bus = crate::event_emitter::scan_files(files, &sockets, service_modules, &transports);
     ProtocolExtractions {
+        implementation_answers: Vec::new(),
         graphql,
         sockets,
         event_bus,
@@ -9110,21 +9199,26 @@ fn implementations_for(
     sidecar: Option<&TypeSidecar>,
     scan_root: &Path,
     before: crate::phase_timing::Phase,
+    saved: Option<&crate::request_summary::saved_implementations::Reuse<'_>>,
 ) -> crate::request_summary::implementations::Implementations {
-    use crate::request_summary::implementations::{Implementations, implementations_of};
+    use crate::request_summary::implementations::{Implementations, implementations_reusing};
     let started = Instant::now();
     let mut asked_for = std::time::Duration::ZERO;
     let found = match sidecar {
         Some(sidecar) if inputs.positions.is_some() => {
             let found = crate::phase_timing::implementations_ask(before, || {
-                implementations_of(inputs, |queries| {
-                    // The compiler engine's one request: the first of a
-                    // process pays the program build.
-                    let asked = Instant::now();
-                    let answers = sidecar.implementations(queries, scan_root);
-                    asked_for = asked.elapsed();
-                    answers
-                })
+                implementations_reusing(
+                    inputs,
+                    |query| saved.and_then(|reuse| reuse.answer(query)),
+                    |queries| {
+                        // The compiler engine's one request: the first of a
+                        // process pays the program build.
+                        let asked = Instant::now();
+                        let answers = sidecar.implementations(queries, scan_root);
+                        asked_for = asked.elapsed();
+                        answers
+                    },
+                )
             });
             debug!(
                 asked = found.asked,
@@ -13107,6 +13201,7 @@ fn build_cloud_data_from_mount_graph(
     );
 
     CloudRepoData {
+        implementation_answers: None,
         repo_name: repo_name.to_string(),
         service_name,
         endpoints,
@@ -16729,6 +16824,7 @@ async fn analyze_current_repo(
                 sidecar,
                 Path::new(repo_path),
                 crate::phase_timing::Phase::Model,
+                None,
             )
         })
         .await;
@@ -16943,6 +17039,7 @@ async fn analyze_current_repo(
     );
     protocol_extractions.library = library;
     protocol_extractions.implementations_unanswered = implementations.unanswered.clone();
+    protocol_extractions.implementation_answers = implementations.answered_queries.clone();
     let server_claims = server_claims_of(&claims, &service_root);
     laps.lap("library");
     let declarations = settled_declarations(
@@ -17098,6 +17195,7 @@ async fn analyze_current_repo(
     let analysis_result = analysis_result;
     attach_external_call_candidates(&mut cloud_data, repo_path, &files, config, workspace);
     attach_sdk_surface(&mut cloud_data, repo_path, config);
+    attach_saved_implementations(&mut cloud_data, &protocol_extractions, repo_path);
     crate::phase_timing::mark(crate::phase_timing::Phase::Surface);
 
     // Read before the manifest: a leaf row's type is asked at its call
@@ -20054,6 +20152,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
     /// A blank service payload, named, with nothing resolved.
     fn service_data(repo: &str, service: Option<&str>) -> CloudRepoData {
         CloudRepoData {
+            implementation_answers: None,
             repo_name: repo.to_string(),
             service_name: service.map(str::to_string),
             endpoints: vec![],
@@ -21086,6 +21185,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         );
 
         let mut data = CloudRepoData {
+            implementation_answers: None,
             repo_name: "acme-app".to_string(),
             service_name: None,
             endpoints: vec![op("src/routes/orders.ts:18")],
@@ -21410,6 +21510,7 @@ unfollowed_member_calls_total: 0,
         };
 
         let test_data = CloudRepoData {
+            implementation_answers: None,
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![endpoint.clone()],
@@ -21476,6 +21577,7 @@ unfollowed_member_calls_total: 0,
         use crate::packages::Packages;
 
         let test_data = vec![CloudRepoData {
+            implementation_answers: None,
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -21574,6 +21676,7 @@ unfollowed_member_calls_total: 0,
         };
 
         let test_data = vec![CloudRepoData {
+            implementation_answers: None,
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![endpoint.clone()],
@@ -22493,6 +22596,7 @@ unfollowed_member_calls_total: 0,
         }
 
         let data = CloudRepoData {
+            implementation_answers: None,
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -22564,6 +22668,7 @@ unfollowed_member_calls_total: 0,
         );
 
         let data = CloudRepoData {
+            implementation_answers: None,
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -22641,6 +22746,7 @@ unfollowed_member_calls_total: 0,
             let mut file_results = HashMap::new();
             file_results.insert("src/big.ts".to_string(), result);
             CloudRepoData {
+                implementation_answers: None,
                 repo_name: "orders-svc".to_string(),
                 service_name: None,
                 endpoints: vec![],
@@ -22741,6 +22847,7 @@ unfollowed_member_calls_total: 0,
         const MAX_PAYLOAD_BYTES: usize = 5 * 1024 * 1024; // mirrors the guard
 
         let base = CloudRepoData {
+            implementation_answers: None,
             repo_name: "consumer-svc".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -22975,6 +23082,7 @@ unfollowed_member_calls_total: 0,
         );
 
         let data = CloudRepoData {
+            implementation_answers: None,
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -23222,6 +23330,7 @@ unfollowed_member_calls_total: 0,
         packages.internal_names = crate::packages::collect_internal_package_names(&fixture);
 
         let mut data = CloudRepoData {
+            implementation_answers: None,
             repo_name: "svc".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -23372,6 +23481,7 @@ unfollowed_member_calls_total: 0,
         ];
 
         let mut data = CloudRepoData {
+            implementation_answers: None,
             repo_name: "svc".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -23505,6 +23615,7 @@ unfollowed_member_calls_total: 0,
         );
 
         let data = CloudRepoData {
+            implementation_answers: None,
             repo_name: "svc".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -36573,6 +36684,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             member_start: 0,
         };
         let extractions = ProtocolExtractions {
+            implementation_answers: Vec::new(),
             graphql: crate::graphql::GraphqlExtraction {
                 producers: vec![graphql_producer],
                 ..Default::default()
@@ -37449,6 +37561,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         );
 
         let extractions = ProtocolExtractions {
+            implementation_answers: Vec::new(),
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql,
             sockets: Default::default(),
@@ -37493,6 +37606,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             1,
         );
         let extractions = ProtocolExtractions {
+            implementation_answers: Vec::new(),
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql,
             sockets: Default::default(),
@@ -37986,6 +38100,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         use crate::operation::{GraphqlOperationKind, SocketDirection};
 
         let extractions = ProtocolExtractions {
+            implementation_answers: Vec::new(),
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction {
                 producers: vec![graphql_op(
@@ -38084,6 +38199,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         )
         .consumers;
         let extractions = ProtocolExtractions {
+            implementation_answers: Vec::new(),
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql,
             sockets: crate::socket_io::SocketExtraction::default(),
@@ -38155,6 +38271,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             Some("./types/payment"),
         );
         let extractions = ProtocolExtractions {
+            implementation_answers: Vec::new(),
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction::default(),
             sockets: crate::socket_io::SocketExtraction {
@@ -38428,6 +38545,7 @@ io.on("bare:in", (event) => {});
         );
         read.line = 14;
         let extractions = ProtocolExtractions {
+            implementation_answers: Vec::new(),
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction::default(),
             sockets: crate::socket_io::SocketExtraction {
@@ -38510,6 +38628,7 @@ io.on("bare:in", (event) => {});
             })
             .collect();
         ProtocolExtractions {
+            implementation_answers: Vec::new(),
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction::default(),
             sockets: crate::socket_io::SocketExtraction {
@@ -39244,6 +39363,7 @@ io.on("bare:in", (event) => {});
         let publish_file = "payments-svc/events/orders.ts";
 
         let mut extractions = ProtocolExtractions {
+            implementation_answers: Vec::new(),
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction::default(),
             sockets: crate::socket_io::SocketExtraction {
@@ -39679,6 +39799,7 @@ io.on("bare:in", (event) => {});
     fn graphql_symbol_request_alias_matches_manifest_alias() {
         let consumer = graphql_consumer_op("order", Some("OrderView"), Some("./types"));
         let extractions = ProtocolExtractions {
+            implementation_answers: Vec::new(),
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction {
                 producers: vec![],
@@ -39825,6 +39946,7 @@ io.on("bare:in", (event) => {});
         producer.resolver_line = Some(38);
 
         let extractions = ProtocolExtractions {
+            implementation_answers: Vec::new(),
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction {
                 producers: vec![producer.clone()],
@@ -39894,6 +40016,7 @@ io.on("bare:in", (event) => {});
 
         // A producer without a merged resolver location yields no infer request.
         let bare = ProtocolExtractions {
+            implementation_answers: Vec::new(),
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction {
                 producers: vec![graphql_op(
@@ -40606,6 +40729,7 @@ io.on("bare:in", (event) => {});
         bundled_types: &str,
     ) -> CloudRepoData {
         CloudRepoData {
+            implementation_answers: None,
             repo_name: repo_name.to_string(),
             service_name: service_name.map(str::to_string),
             endpoints: vec![],

@@ -563,6 +563,7 @@ mod tests {
         graph.endpoints = rows;
         let (endpoints, _) = crate::cloud_storage::mount_graph_to_api_details(&graph);
         let mut data = CloudRepoData {
+            implementation_answers: None,
             repo_name: "orders".to_string(),
             service_name: None,
             endpoints,

@@ -25,6 +25,7 @@ fn create_test_repo_data(repo_name: &str, commit_hash: &str) -> CloudRepoData {
     packages.resolve_dependencies();
 
     CloudRepoData {
+        implementation_answers: None,
         repo_name: repo_name.to_string(),
         service_name: None,
         endpoints: vec![],

@@ -204,6 +204,7 @@ impl CloudStorage for MockStorage {
             // Create mock repos for testing
             let mock_repos = vec![
                 CloudRepoData {
+                    implementation_answers: None,
                     repo_name: "repo-a".to_string(),
                     service_name: None,
                     endpoints: vec![],
@@ -255,6 +256,7 @@ impl CloudStorage for MockStorage {
                     pair_outcomes: None,
                 },
                 CloudRepoData {
+                    implementation_answers: None,
                     repo_name: "repo-b".to_string(),
                     service_name: None,
                     endpoints: vec![],
