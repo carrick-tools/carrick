@@ -989,6 +989,7 @@ fn anchored_delta(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn main_copy_against_base(
     repo_path: &str,
     base: Option<String>,
