@@ -13811,9 +13811,10 @@ fn capture_roots(repo_path: &str, config: &Config) -> (PathBuf, String) {
 /// service's own (carrick#5422).
 ///
 /// It is a second process beside the one resolving, so it is started only
-/// where the run's ledger admits one more at the size of the service's own
-/// reservation: under the pass's count and inside its memory budget, as
-/// another service would be. Otherwise the capture starts its fresh process
+/// where the run's ledger has room for one more at the size of the service's
+/// own reservation inside the memory the run read (the count of services at
+/// once is not asked: it is this service's work, run beside itself).
+/// Otherwise the capture starts its fresh process
 /// after the types, as it always did. Nothing it reads changes what the
 /// capture writes: the files are the ones the capture reads from disk.
 fn start_capture_warmup(

@@ -152,6 +152,11 @@ pub struct Plan {
     /// ([`SERVICE_CONCURRENCY_ENV`], a dispatched run, a fixed width) or
     /// the free memory could not be read (then one at a time).
     budget_mb: Option<u64>,
+    /// What the reservations of a service and its second process
+    /// ([`Ledger::try_take_beside`]) may add up to: the free memory less
+    /// headroom, read even where the count alone decides admission. `None`
+    /// when it could not be read, and for a plan that was never asked.
+    beside_mb: Option<u64>,
     /// Why, for the width line.
     why: String,
 }
@@ -181,14 +186,22 @@ impl Plan {
         cores: usize,
         forced: Option<usize>,
     ) -> Self {
+        let beside_mb =
+            available.map(|available| available.mb.saturating_sub(machine::HEADROOM_MB));
         if dispatching {
-            return Self::count(1, "a dispatched run analyses one at a time");
+            return Self {
+                beside_mb,
+                ..Self::count(1, "a dispatched run analyses one at a time")
+            };
         }
         if let Some(count) = forced {
-            return Self::count(
-                count,
-                &format!("asked for by {SERVICE_CONCURRENCY_ENV}; the budget is not read"),
-            );
+            return Self {
+                beside_mb,
+                ..Self::count(
+                    count,
+                    &format!("asked for by {SERVICE_CONCURRENCY_ENV}; the budget is not read"),
+                )
+            };
         }
         let most = cores
             .saturating_sub(1)
@@ -199,6 +212,7 @@ impl Plan {
                 Plan {
                     most_at_once: most,
                     budget_mb: Some(budget),
+                    beside_mb,
                     why: format!(
                         "budget {budget} MB (limit from {}), at most {most} at once",
                         available.source.as_str()
@@ -215,6 +229,7 @@ impl Plan {
         Plan {
             most_at_once: count,
             budget_mb: None,
+            beside_mb: None,
             why: format!("at most {count} at once: {why}"),
         }
     }
@@ -322,16 +337,18 @@ impl Ledger {
     }
 
     /// Take `reservation_mb` for a second process of a service already in
-    /// flight, when the pass's plan would let one more start (carrick#5422):
-    /// under its count and inside its budget, never as of right. `None` when
-    /// no pass is admitting, or none holds a service, so the one asking is
-    /// not on this ledger and nothing here says what fits. The reservation
-    /// is given back when the guard is dropped.
+    /// flight, when what the ledger holds and it add up to no more than the
+    /// memory the plan read (carrick#5422), never as of right. The count of
+    /// services at once is not asked: this is the same service's work, run
+    /// beside itself. `None` when no pass is admitting, when none holds a
+    /// service (the one asking is not on this ledger), or when the plan read
+    /// no memory, as the pass that analyses a service again alone after a
+    /// memory death. The reservation is given back when the guard is dropped.
     pub fn try_take_beside(&'static self, reservation_mb: u64) -> Option<Beside> {
         let plan = self.plan.lock().ok()?.clone()?;
+        let budget = plan.beside_mb?;
         let mut held = self.held.lock().ok()?;
-        if held.in_flight == 0 || !plan.may_start(reservation_mb, held.in_flight, held.reserved_mb)
-        {
+        if held.in_flight == 0 || held.reserved_mb + reservation_mb > budget {
             return None;
         }
         held.in_flight += 1;
@@ -835,8 +852,9 @@ mod tests {
 
     const GB: u64 = 1024;
 
-    /// carrick#5422: a service's second process is admitted as another
-    /// service would be, never as of right, and gives its room back.
+    /// carrick#5422: a service's second process is admitted while the
+    /// reservations fit the memory the plan read, never as of right, and
+    /// gives its room back.
     #[test]
     fn a_second_process_is_admitted_like_a_service_and_gives_its_room_back() {
         static LEDGER: Ledger = Ledger::new();
@@ -863,16 +881,31 @@ mod tests {
         assert_eq!(LEDGER.in_flight(), 0);
     }
 
-    /// carrick#5422: under the pass's count a second process is refused
-    /// whatever the memory.
+    /// carrick#5422: the count of services does not refuse a second process,
+    /// and a plan that read no memory does.
     #[test]
-    fn a_second_process_is_refused_at_the_count() {
+    fn a_second_process_is_asked_of_memory_and_not_of_the_count() {
         static LEDGER: Ledger = Ledger::new();
-        let plan = Plan::count(1, "the test's");
-        LEDGER.note_plan(&plan);
-        assert!(LEDGER.try_take(&plan, 1, true));
+        // A run held to one service at a time still has the memory it read.
+        let one_at_a_time = Plan::new(
+            true,
+            Some(machine::Available {
+                mb: 20 * GB,
+                source: machine::MemorySource::Env,
+            }),
+            8,
+            None,
+        );
+        LEDGER.note_plan(&one_at_a_time);
+        assert!(LEDGER.try_take(&one_at_a_time, 8 * GB, true));
+        let second = LEDGER.try_take_beside(8 * GB);
+        assert!(second.is_some(), "the count is not asked");
+        drop(second);
+        // The pass that runs a service again alone read none.
+        let alone = Plan::alone();
+        LEDGER.note_plan(&alone);
         assert!(LEDGER.try_take_beside(1).is_none());
-        LEDGER.give_back(1);
+        LEDGER.give_back(8 * GB);
     }
 
     /// What the budget holds of services with no stored peak, one row per
