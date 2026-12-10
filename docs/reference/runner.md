@@ -181,6 +181,8 @@ A changed **GraphQL schema file** (carrick#5424, `catalogue_gives` in
 - its root fields are the same but its types changed, and the service's
   stored index holds a GraphQL call;
 - the service declares `graphqlSchemas` or serves a printed schema;
+- a file the service reads imports a schema file by a path that is not
+  relative (an alias or a bare path);
 - either version of the file cannot be read, or there is no stored index to
   check.
 
