@@ -122,6 +122,7 @@ describe('capture bundle seam (pinned decision 11a)', () => {
           base === 'retype.ts' ||
           base === 'default-library.ts' ||
           base === 'held-shadow.ts' ||
+          base === 'tsrs-shadow.ts' ||
           base === 'site-find.ts' ||
           base === 'type-structural-expander.ts' ||
           base === 'stated-params.ts'
@@ -137,7 +138,8 @@ describe('capture bundle seam (pinned decision 11a)', () => {
           // library's file system builds its base project with the same
           // options (carrick#3509). The held-compiler shadow writes through
           // the guard and finds the native compiler the judge runs and the site finder reuses the capture's
-          // exact-text finder. The structural print reads a GraphQL
+          // exact-text finder. The tsrs engine's shadow directory goes through the
+          // guard and sweeps the capture's way (dead processes' leftovers). The structural print reads a GraphQL
           // response's SDL leaves through the probe's one lookup
           // (carrick#4403). The stated-params labels read a send's status
           // through the one reply-status reader.
