@@ -1439,6 +1439,40 @@ pub fn tracked_schema_files(repo_root: &Path) -> BTreeSet<PathBuf> {
         .collect()
 }
 
+/// What the schema catalogue ([`SchemaCatalogue::build`]) reads from one
+/// schema file's text, and all it reads: its root operation fields, the
+/// identities a document in any service is attributed against, and the
+/// types it states, which a consumer's selection is read against when the
+/// file is served. The change scope reads a changed schema file through it
+/// (`change_scope::catalogue_gives`), so both answer "what does a schema file
+/// give every service" with one reader.
+pub struct CatalogueReading {
+    /// Canonical keys (`graphql|query|order`) of its root operation fields.
+    pub root_keys: BTreeSet<String>,
+    /// The types it states; `None` when it states no type system definition
+    /// (an executable document, an empty file, text that is not GraphQL).
+    pub types: Option<crate::graphql_selection::SchemaFile>,
+}
+
+impl CatalogueReading {
+    pub fn of(content: &str, file: &Path) -> Self {
+        Self {
+            root_keys: extract_from_document_text(content, file, 1)
+                .producers
+                .iter()
+                .map(|op| op.key.canonical())
+                .collect(),
+            types: crate::graphql_selection::SchemaFile::parse(content),
+        }
+    }
+
+    /// Whether the catalogue reads nothing from it: the file gives no
+    /// service's documents or selections anything.
+    pub fn gives_nothing(&self) -> bool {
+        self.root_keys.is_empty() && self.types.is_none()
+    }
+}
+
 impl SchemaCatalogue {
     /// Read every schema file the repository holds and mark each one served
     /// or external. `services` are this scan's services. One the repo
@@ -1468,16 +1502,16 @@ impl SchemaCatalogue {
             .chain(tracked.difference(&served))
             .filter_map(|file| {
                 let content = std::fs::read_to_string(repo_root.join(file)).ok()?;
+                let CatalogueReading {
+                    root_keys,
+                    types: schema,
+                } = CatalogueReading::of(&content, file);
                 if served.contains(file)
-                    && let Some(schema) = crate::graphql_selection::SchemaFile::parse(&content)
+                    && let Some(schema) = schema
                 {
                     served_schemas.push((file.clone(), schema));
                 }
-                let root_keys: HashSet<String> = extract_from_document_text(&content, file, 1)
-                    .producers
-                    .iter()
-                    .map(|op| op.key.canonical())
-                    .collect();
+                let root_keys: HashSet<String> = root_keys.into_iter().collect();
                 if root_keys.is_empty() {
                     return None;
                 }
