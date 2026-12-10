@@ -1591,9 +1591,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     // The commit this pull request's tree is based on: the plan carries what
     // the PR's own change leaves alone (F1), and the comparison with main
     // reads it below.
-    let pr_base = pr_carries_main_changed(pr_run, should_upload)
-        .then(|| pr_base_commit(repo_path))
-        .flatten();
+    let pr_base = pr_run.then(|| pr_base_commit(repo_path)).flatten();
     let planned = changes
         .as_deref()
         .filter(|_| crate::change_scope::requested())
@@ -1608,7 +1606,11 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                     cache_version: CACHE_VERSION,
                     asks_model: !crate::local_mode::no_model(),
                 },
-                pr_base.as_deref(),
+                // The comparison with main reads the base whatever the run
+                // writes; carrying for it is for a run that writes nothing.
+                pr_base
+                    .as_deref()
+                    .filter(|_| pr_carries_main_changed(pr_run, should_upload)),
             )
         });
     let (scopes, pr_reads): (Vec<crate::change_scope::Scope>, _) = match planned {
