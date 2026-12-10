@@ -245,6 +245,9 @@ pub(crate) mod implementations;
 /// The implementations answers a writing scan saves, and when a pull
 /// request run may take one instead of asking.
 pub(crate) mod saved_implementations;
+/// The library verification answer a writing scan saves, and when a pull
+/// request run may take it instead of asking.
+pub(crate) mod saved_library_verdicts;
 
 // The routes a hand-written dispatch states (carrick#2474 R4a): record-only,
 // logged by a scan with the receiver trace on and dropped.

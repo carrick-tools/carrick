@@ -1094,6 +1094,15 @@ pub struct CloudRepoData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub implementation_answers:
         Option<crate::request_summary::saved_implementations::SavedImplementations>,
+    /// The service's library verification answer (the request and one
+    /// verdict per check), saved by a writing scan with the build and commit
+    /// that asked it: a pull request run whose request is the same takes it
+    /// instead of asking again
+    /// ([`crate::request_summary::saved_library_verdicts`]). `None` on a
+    /// blob written before the field, or with nothing to save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_verdicts:
+        Option<crate::request_summary::saved_library_verdicts::SavedLibraryVerdicts>,
 }
 
 /// The measured memory peaks of one service's analysis (carrick#3083), in MB.
@@ -1318,6 +1327,7 @@ impl CloudRepoData {
             type_reach: None,
             pair_outcomes: None,
             implementation_answers: None,
+            library_verdicts: None,
         }
     }
 }
@@ -2220,6 +2230,43 @@ mod tests {
         let written = serde_json::to_value(&blob).unwrap();
         assert_eq!(written["implementation_answers"], record);
     }
+
+    /// A blob written before the saved library verdicts reads, one with
+    /// none writes no key, and one with a record reads back as written.
+    #[test]
+    fn a_blob_without_library_verdicts_reads_and_none_writes_no_key() {
+        let json = serde_json::json!({
+            "repo_name": "orders",
+            "endpoints": [], "calls": [], "mounts": [], "apps": {},
+            "imported_handlers": [], "function_definitions": {},
+            "last_updated": "2026-10-31T00:00:00Z",
+            "commit_hash": "4f2a1c9"
+        });
+        let mut blob: CloudRepoData = serde_json::from_value(json).unwrap();
+        assert_eq!(blob.library_verdicts, None);
+        let written = serde_json::to_value(&blob).unwrap();
+        assert!(written.get("library_verdicts").is_none());
+        let record = serde_json::json!({
+            "made_by": "0.3.200 abc",
+            "made_at": "a".repeat(40),
+            "checks": [{
+                "claim_id": "@fixture/bus:bus:send:0",
+                "package": "@fixture/bus",
+                "export": "bus",
+                "role": "broker",
+                "receiver": "export",
+                "claim": {"kind": "make", "form": "call", "member": "createBus"}
+            }],
+            "verdicts": [{
+                "claim_id": "@fixture/bus:bus:send:0",
+                "receiver": "export",
+                "verdict": "verified"
+            }]
+        });
+        blob.library_verdicts = Some(serde_json::from_value(record.clone()).unwrap());
+        let written = serde_json::to_value(&blob).unwrap();
+        assert_eq!(written["library_verdicts"], record);
+    }
     use super::*;
     use crate::services::type_sidecar::InferKind;
 
@@ -2935,6 +2982,7 @@ mod tests {
     fn empty_repo(repo_name: &str, service_name: Option<&str>) -> CloudRepoData {
         CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: repo_name.to_string(),
             service_name: service_name.map(String::from),
             endpoints: vec![],

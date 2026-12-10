@@ -31,9 +31,42 @@ use serde::{Deserialize, Serialize};
 
 use crate::services::type_sidecar::{ImplementationsAnswer, ImplementationsQuery};
 
-/// The most a service's saved answers may take in its blob, serialized.
-/// Over it the blob saves none and a pull request run asks every call.
-pub const SAVED_IMPLEMENTATIONS_CAP_BYTES: usize = 2 * 1024 * 1024;
+/// The most one record of a service's saved answers may take in its blob,
+/// serialized (each record kind on its own). Over it the blob saves none of
+/// that kind and a pull request run asks as before.
+pub const SAVED_ANSWERS_CAP_BYTES: usize = 2 * 1024 * 1024;
+
+/// Whether `record` fits [`SAVED_ANSWERS_CAP_BYTES`]; over it, the run log
+/// says so for `what` and nothing of it is saved. One that does not
+/// serialize does not fit.
+pub(crate) fn within_cap<T: Serialize>(record: &T, what: &str) -> bool {
+    let Ok(bytes) = serde_json::to_vec(record).map(|json| json.len()) else {
+        return false;
+    };
+    if bytes > SAVED_ANSWERS_CAP_BYTES {
+        tracing::info!(
+            bytes,
+            cap = SAVED_ANSWERS_CAP_BYTES,
+            "{what}: the answers are over the cap; none saved"
+        );
+        return false;
+    }
+    true
+}
+
+/// Whether saved answers stamped `made_by` at `made_at` may be read by
+/// `this_build` (`None` for a build that is not stamped and clean, which
+/// reads none) against the blob stored at `stored_commit`: the same build,
+/// at that very commit. A blob restamped to a later commit without a scan
+/// keeps its old `made_at`, so its answers are never read.
+pub(crate) fn made_here(
+    made_by: &str,
+    made_at: &str,
+    this_build: Option<&str>,
+    stored_commit: &str,
+) -> bool {
+    this_build == Some(made_by) && made_at == stored_commit
+}
 
 /// One service's saved implementations answers, as the blob holds them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +98,7 @@ fn worth_saving(answer: &ImplementationsAnswer) -> bool {
 impl SavedImplementations {
     /// The record of `answered` (every question of a whole ask, with its
     /// answer), made by `made_by` at `made_at`. `None` when nothing is worth
-    /// saving or the record would pass [`SAVED_IMPLEMENTATIONS_CAP_BYTES`].
+    /// saving or the record would pass [`SAVED_ANSWERS_CAP_BYTES`].
     pub fn of(
         answered: &[(ImplementationsQuery, ImplementationsAnswer)],
         scan_root: &str,
@@ -106,16 +139,7 @@ impl SavedImplementations {
             answers,
             calls,
         };
-        let bytes = serde_json::to_vec(&saved).map(|json| json.len()).ok()?;
-        if bytes > SAVED_IMPLEMENTATIONS_CAP_BYTES {
-            tracing::info!(
-                bytes,
-                cap = SAVED_IMPLEMENTATIONS_CAP_BYTES,
-                "implementations: the answers are over the cap; none saved"
-            );
-            return None;
-        }
-        Some(saved)
+        within_cap(&saved, "implementations").then_some(saved)
     }
 
     /// The saved answer of the call at `start..end` of `file` (relative to
@@ -154,7 +178,7 @@ impl<'a> Reuse<'a> {
         this_build: Option<&str>,
         stored_commit: &str,
     ) -> Option<Self> {
-        if this_build != Some(saved.made_by.as_str()) || saved.made_at != stored_commit {
+        if !made_here(&saved.made_by, &saved.made_at, this_build, stored_commit) {
             return None;
         }
         let mut words_in_reach = HashSet::new();

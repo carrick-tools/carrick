@@ -3445,6 +3445,77 @@ mod tests {
         );
     }
 
+    /// A pull request run whose request is main's takes main's saved
+    /// verification answer, sends nothing and states main's rows. A file in
+    /// the reach that uses an export main's sites did not adds checks to the
+    /// request, so the whole request is asked.
+    #[test]
+    fn a_saved_answer_states_the_same_rows_and_a_grown_request_is_asked() {
+        use crate::request_summary::saved_library_verdicts::{
+            LibraryReuse, SavedLibraryVerdicts, verify_reusing,
+        };
+        const BUILD: &str = "0.3.200 0123456789abcdef0123456789abcdef01234567";
+        const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let exports = [bus(), command_claims()];
+        let outside = ("src/orders.ts", BUS_SERVICE);
+        let main_sites = sites_of(&[outside]);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut answered = None;
+        let main = read(&main_sites, &exports, None, |checks| {
+            let (answer, how) = verify_reusing(
+                checks,
+                None,
+                verifier(&asked, |check| !check.claim_id.contains(":send:")),
+            );
+            answered = how.answered;
+            answer
+        });
+        let (checks, verdicts) = answered.expect("main asked");
+        let record = SavedLibraryVerdicts::of(&checks, &verdicts, BUILD, COMMIT).expect("saved");
+        let internal = std::collections::BTreeSet::new();
+        let reuse = LibraryReuse::new(&record, &internal, Some(BUILD), COMMIT).expect("made here");
+
+        let mut took = false;
+        let pr = read(&main_sites, &exports, None, |checks| {
+            let (answer, how) = verify_reusing(checks, Some(&reuse), |_| {
+                panic!("main's request is not asked again")
+            });
+            took = how.took;
+            answer
+        });
+        assert!(took);
+        assert!(!main.rows.is_empty());
+        assert_eq!(pr.rows, main.rows);
+        assert_eq!(saved(&pr), saved(&main));
+
+        let reached = (
+            "src/send.ts",
+            "import { SendCommand } from \"@fixture/queue\";\n\
+            export function literal() {\n\
+            \x20 return new SendCommand({ QueueUrl: \"orders\", Body: \"x\" });\n\
+            }\n",
+        );
+        let grown_sites = sites_of(&[outside, reached]);
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut took = true;
+        let grown = read(&grown_sites, &exports, None, |checks| {
+            let (answer, how) = verify_reusing(checks, Some(&reuse), verifier(&sent, all));
+            took = how.took;
+            answer
+        });
+        assert!(!took);
+        assert!(
+            sent.borrow().len() > checks.len(),
+            "the whole request is asked"
+        );
+        assert!(
+            grown
+                .rows
+                .iter()
+                .any(|row| row.file.ends_with("src/send.ts"))
+        );
+    }
+
     /// The saved sites of a reading: line, reason, kind and role.
     fn saved(rows: &LibraryRows) -> Vec<(u32, Stop, Option<&'static str>, Option<&'static str>)> {
         let mut saved: Vec<_> = rows

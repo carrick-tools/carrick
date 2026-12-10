@@ -5837,38 +5837,76 @@ fn saved_answers_reuse<'a>(
     stored: &'a CloudRepoData,
     reach: Option<&'a type_reach::FileReach>,
 ) -> Option<crate::request_summary::saved_implementations::Reuse<'a>> {
-    let reuses = saved_answers_reuse_repos()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(&canonical_repo_path(repo_path));
-    if !reuses {
-        return None;
-    }
-    let Some(type_reach::FileReach::Reached { files, .. }) = reach else {
-        return None;
-    };
     crate::request_summary::saved_implementations::Reuse::new(
         stored.implementation_answers.as_ref()?,
-        files,
+        reuse_reach(repo_path, reach)?,
         repo_path,
         crate::position_rows::clean_walk_stamp().as_deref(),
         &stored.commit_hash,
     )
 }
 
-/// Save the implementations answers of a whole ask on the blob, made by
-/// this build at the blob's commit. A dirty or unstamped build saves none.
+/// The reach saved answers are judged against: R, on a run registered to
+/// reuse them ([`register_saved_answers_reuse`]) for a service whose change
+/// reaches a known set of files. `None` asks as a writing run does.
+fn reuse_reach<'a>(
+    repo_path: &str,
+    reach: Option<&'a type_reach::FileReach>,
+) -> Option<&'a BTreeSet<String>> {
+    let reuses = saved_answers_reuse_repos()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&canonical_repo_path(repo_path));
+    match reach {
+        Some(type_reach::FileReach::Reached { files, .. }) if reuses => Some(files),
+        _ => None,
+    }
+}
+
+/// The saved library verification answer this service may take: on a run
+/// and a service [`reuse_reach`] lets through, from the stored blob's own
+/// record when this build made it at that blob's commit
+/// ([`crate::request_summary::saved_library_verdicts`]). `None` asks.
+fn saved_library_reuse<'a>(
+    repo_path: &str,
+    stored: &'a CloudRepoData,
+    reach: Option<&type_reach::FileReach>,
+    internal: &'a BTreeSet<String>,
+) -> Option<crate::request_summary::saved_library_verdicts::LibraryReuse<'a>> {
+    reuse_reach(repo_path, reach)?;
+    crate::request_summary::saved_library_verdicts::LibraryReuse::new(
+        stored.library_verdicts.as_ref()?,
+        internal,
+        crate::position_rows::clean_walk_stamp().as_deref(),
+        &stored.commit_hash,
+    )
+}
+
+/// Save the implementations answers of a whole ask, and the library
+/// verification answer, on the blob, made by this build at the blob's
+/// commit. A dirty or unstamped build saves none.
 fn attach_saved_implementations(
     cloud_data: &mut CloudRepoData,
     extractions: &ProtocolExtractions,
     repo_path: &str,
 ) {
-    cloud_data.implementation_answers =
-        crate::position_rows::clean_walk_stamp().and_then(|stamp| {
-            crate::request_summary::saved_implementations::SavedImplementations::of(
-                &extractions.implementation_answers,
-                repo_path,
-                &stamp,
+    let stamp = crate::position_rows::clean_walk_stamp();
+    cloud_data.implementation_answers = stamp.as_deref().and_then(|stamp| {
+        crate::request_summary::saved_implementations::SavedImplementations::of(
+            &extractions.implementation_answers,
+            repo_path,
+            stamp,
+            &cloud_data.commit_hash,
+        )
+    });
+    cloud_data.library_verdicts = stamp
+        .as_deref()
+        .zip(extractions.library_verdicts.as_ref())
+        .and_then(|(stamp, (checks, verdicts))| {
+            crate::request_summary::saved_library_verdicts::SavedLibraryVerdicts::of(
+                checks,
+                verdicts,
+                stamp,
                 &cloud_data.commit_hash,
             )
         });
@@ -6866,13 +6904,38 @@ async fn analyze_current_repo_incremental(
                 analysis.builds_graphql_schema_in_code,
             );
             laps.lap("scans");
-            let (library, claims, unready) = library_rows(
+            // A pull request run that writes nothing takes main's saved
+            // library verification answer for the very request main asked.
+            let saved_library = saved_library_reuse(
+                repo_path,
+                prev,
+                file_reach.as_ref(),
+                &packages.internal_names,
+            );
+            let (library, claims, unready, verified) = library_rows(
                 &request_inputs,
                 library_ask.as_deref(),
                 library_answer,
                 sidecar,
                 &semantics_root,
+                saved_library.as_ref(),
             );
+            if reuse_reach(repo_path, file_reach.as_ref()).is_some() {
+                info!(
+                    "library: {} {} the saved verification answer ({} check(s))",
+                    config.service_name.as_deref().unwrap_or("(root)"),
+                    if verified.took {
+                        "took"
+                    } else {
+                        "did not take"
+                    },
+                    verified
+                        .answered
+                        .as_ref()
+                        .map_or(0, |(checks, _)| checks.len())
+                );
+            }
+            protocol_extractions.library_verdicts = verified.answered;
             protocol_extractions.library = library;
             protocol_extractions.implementations_unanswered = implementations.unanswered.clone();
             protocol_extractions.implementation_answers = implementations.answered_queries.clone();
@@ -7352,7 +7415,16 @@ async fn analyze_current_repo_incremental(
                 // Resolve per-endpoint definitions from the capture stub tree
                 // (a kept service has no stub dir: its definitions are main's)
                 if let (Some(sidecar), Some(stub_dir)) = (sidecar, stub_dir.as_deref()) {
-                    resolve_per_endpoint_definitions(sidecar, &mut cloud_data, stub_dir);
+                    resolve_per_endpoint_definitions(
+                        sidecar,
+                        &mut cloud_data,
+                        stub_dir,
+                        &|alias| {
+                            reached_only
+                                .as_ref()
+                                .is_some_and(|only| only.carries(alias))
+                        },
+                    );
                 }
                 if kept_main.is_none() {
                     stamp_service_type_loss(&mut cloud_data);
@@ -7845,6 +7917,12 @@ struct ProtocolExtractions {
         crate::services::type_sidecar::ImplementationsQuery,
         crate::services::type_sidecar::ImplementationsAnswer,
     )>,
+    /// The library verification request and its answer, saved on the blob
+    /// ([`attach_saved_implementations`]); `None` when none was had.
+    library_verdicts: Option<(
+        Vec<crate::services::type_sidecar::LibraryCheck>,
+        Vec<crate::services::type_sidecar::SemanticsResult>,
+    )>,
     /// The rows and possible calls the decided sites come to (carrick#2439,
     /// [`site_rows_of`]). Empty, and off, until the site pass reads them.
     site: crate::site_rows::SiteRows,
@@ -8284,6 +8362,7 @@ fn scan_protocol_extractions(
     let event_bus = crate::event_emitter::scan_files(files, &sockets, service_modules, &transports);
     ProtocolExtractions {
         implementation_answers: Vec::new(),
+        library_verdicts: None,
         graphql,
         sockets,
         event_bus,
@@ -8904,17 +8983,20 @@ fn first_discovery(
 /// the store answered, each verified by the sidecar from `from_dir`. The
 /// packages the scan ends without are recorded for the summary and the
 /// upload ([`crate::scan_health::record_library_packages`]). Nothing
-/// asked reads nothing.
+/// asked reads nothing. The verification takes main's saved answer when
+/// `saved` takes this request ([`read_library_rows`]).
 fn library_rows(
     inputs: &crate::request_summary::RequestSummaryInputs,
     ask: Option<&LibraryAsk>,
     settled: crate::library_store::Settled,
     sidecar: Option<&TypeSidecar>,
     from_dir: &Path,
+    saved: Option<&crate::request_summary::saved_library_verdicts::LibraryReuse<'_>>,
 ) -> (
     crate::library_claims::LibraryRows,
     Vec<crate::library_claims::ExportClaims>,
     Option<BTreeSet<String>>,
+    crate::request_summary::saved_library_verdicts::Verified,
 ) {
     let Some(ask) = ask else {
         return Default::default();
@@ -8935,11 +9017,15 @@ fn library_rows(
             failed: settled.build_failed,
         });
     }
-    (
-        read_library_rows(inputs, &ask.sites, &settled.exports, sidecar, from_dir),
-        settled.exports,
-        unready,
-    )
+    let (rows, verified) = read_library_rows(
+        inputs,
+        &ask.sites,
+        &settled.exports,
+        sidecar,
+        from_dir,
+        saved,
+    );
+    (rows, settled.exports, unready, verified)
 }
 
 /// The settled server-framework claims a service's `infer` request reads
@@ -9842,7 +9928,12 @@ fn read_library_rows(
     claims: &[crate::library_claims::ExportClaims],
     sidecar: Option<&TypeSidecar>,
     from_dir: &Path,
-) -> crate::library_claims::LibraryRows {
+    saved: Option<&crate::request_summary::saved_library_verdicts::LibraryReuse<'_>>,
+) -> (
+    crate::library_claims::LibraryRows,
+    crate::request_summary::saved_library_verdicts::Verified,
+) {
+    use crate::request_summary::saved_library_verdicts::{Verified, verify_reusing};
     let Some(sidecar) = sidecar else {
         // No run mode skips the engine by design: it was not found, did not
         // start or did not get ready. Say so once, and save each site the
@@ -9851,26 +9942,33 @@ fn read_library_rows(
             "library reader skipped: no compiler engine, so no library row is stated and each \
              library site is saved unread"
         );
-        return crate::library_claims::read(sites, claims, None, |_| {
+        let rows = crate::library_claims::read(sites, claims, None, |_| {
             Err("no compiler engine".to_string())
         });
+        return (rows, Verified::default());
     };
     if claims.is_empty() {
-        return crate::library_claims::LibraryRows::default();
+        return Default::default();
     }
     let names = crate::request_summary::SiteNames::of(inputs);
-    crate::library_claims::read(sites, claims, Some(&names), |checks| {
-        sidecar
-            .verify_library_claims(from_dir, None, checks)
-            .map(|answer| {
-                crate::scan_health::record_time_limit(
-                    crate::time_limits::TimeLimit::LibraryChecks,
-                    crate::services::type_sidecar::not_reached_in_time(&answer.verdicts),
-                );
-                answer.verdicts
-            })
-            .map_err(|error| error.to_string())
-    })
+    let mut verified = Verified::default();
+    let rows = crate::library_claims::read(sites, claims, Some(&names), |checks| {
+        let (answer, how) = verify_reusing(checks, saved, |checks| {
+            sidecar
+                .verify_library_claims(from_dir, None, checks)
+                .map(|answer| {
+                    crate::scan_health::record_time_limit(
+                        crate::time_limits::TimeLimit::LibraryChecks,
+                        crate::services::type_sidecar::not_reached_in_time(&answer.verdicts),
+                    );
+                    answer.verdicts
+                })
+                .map_err(|error| error.to_string())
+        });
+        verified = how;
+        answer
+    });
+    (rows, verified)
 }
 
 /// How many model routes [`withdraw_model_routes_the_code_places_at_definitions`]
@@ -13272,6 +13370,7 @@ fn build_cloud_data_from_mount_graph(
 
     CloudRepoData {
         implementation_answers: None,
+        library_verdicts: None,
         repo_name: repo_name.to_string(),
         service_name,
         endpoints,
@@ -15440,10 +15539,17 @@ fn merge_any_provenance(
 /// Resolve per-endpoint type definitions from the v2 capture stub tree.
 /// Populates `resolved_definition` and `expanded_definition` on each manifest entry.
 /// Non-fatal: if resolution fails, entries keep their None values and the MCP falls back to regex.
+///
+/// An entry `carried` holds is not asked: a pull request run that typed only
+/// its reached aliases puts main's whole row in for it afterwards, the
+/// definitions with it ([`type_reach::ReachedOnly::take_main`]), and this
+/// run's stub does not declare it. Main's row is the saved answer, and the
+/// type reach that carried the alias is the rule that it still holds.
 fn resolve_per_endpoint_definitions(
     sidecar: &TypeSidecar,
     cloud_data: &mut CloudRepoData,
     stub_dir: &Path,
+    carried: &dyn Fn(&str) -> bool,
 ) {
     crate::scan_stage::enter(crate::scan_stage::Stage::Definitions);
     let Some(ref mut manifest) = cloud_data.type_manifest else {
@@ -15452,7 +15558,7 @@ fn resolve_per_endpoint_definitions(
 
     let records = read_capture_records(stub_dir);
     let procedures = procedure_sites(&cloud_data.endpoints, &cloud_data.calls);
-    let aliases = aliases_to_resolve(manifest, &records, &procedures);
+    let aliases = aliases_this_run_resolves(manifest, &records, &procedures, carried);
     let resolved = if aliases.is_empty() {
         Vec::new()
     } else {
@@ -15502,7 +15608,8 @@ fn join_capture_answers(
     count
 }
 
-/// The aliases to ask the capture stub about: every entry in the manifest.
+/// The aliases to ask the capture stub about: every entry in the manifest
+/// but the ones `carried` holds, whose rows main's stand in for.
 ///
 /// The filter this used to carry asked only about entries v1 carried a type
 /// for, plus the ones v1 abstained on with a BARE top type. An entry whose v1
@@ -15532,8 +15639,22 @@ fn join_capture_answers(
 /// takes its base entry's payload. The order is the alias names' order, as
 /// above: an alias is named from its operation, role and kind, so one name
 /// never carries two payloads.
-fn aliases_to_resolve(
+fn aliases_this_run_resolves(
     manifest: &[TypeManifestEntry],
+    records: &HashMap<String, crate::services::type_sidecar::CaptureAliasRecord>,
+    procedures: &[ProcedureSite],
+    carried: &dyn Fn(&str) -> bool,
+) -> Vec<crate::services::type_sidecar::DefinitionAlias> {
+    aliases_to_resolve(
+        manifest.iter().filter(|entry| !carried(&entry.type_alias)),
+        records,
+        procedures,
+    )
+}
+
+/// The aliases [`aliases_this_run_resolves`] asks of every entry it keeps.
+fn aliases_to_resolve<'a>(
+    manifest: impl IntoIterator<Item = &'a TypeManifestEntry>,
     records: &HashMap<String, crate::services::type_sidecar::CaptureAliasRecord>,
     procedures: &[ProcedureSite],
 ) -> Vec<crate::services::type_sidecar::DefinitionAlias> {
@@ -17143,13 +17264,15 @@ async fn analyze_current_repo(
         analysis_result.builds_graphql_schema_in_code,
     );
     laps.lap("scans");
-    let (library, claims, unready) = library_rows(
+    let (library, claims, unready, verified) = library_rows(
         &request_inputs,
         library_ask.as_deref(),
         library_answer,
         sidecar,
         &service_root,
+        None,
     );
+    protocol_extractions.library_verdicts = verified.answered;
     protocol_extractions.library = library;
     protocol_extractions.implementations_unanswered = implementations.unanswered.clone();
     protocol_extractions.implementation_answers = implementations.answered_queries.clone();
@@ -17485,7 +17608,7 @@ async fn analyze_current_repo(
 
     // 6b. Resolve per-endpoint definitions from the capture stub tree
     if let (Some(sidecar), Some(stub_dir)) = (sidecar, stub_dir.as_deref()) {
-        resolve_per_endpoint_definitions(sidecar, &mut cloud_data, stub_dir);
+        resolve_per_endpoint_definitions(sidecar, &mut cloud_data, stub_dir, &|_| false);
     }
     if let Some(stub_dir) = &stub_dir {
         let _ = std::fs::remove_dir_all(stub_dir);
@@ -18177,6 +18300,7 @@ mod tests {
                 settled,
                 None,
                 std::path::Path::new("."),
+                None,
             );
         })
         .await;
@@ -18236,6 +18360,7 @@ mod tests {
                     settled,
                     None,
                     std::path::Path::new("."),
+                    None,
                 );
             })
             .await;
@@ -18303,6 +18428,7 @@ mod tests {
                 settled,
                 None,
                 std::path::Path::new("."),
+                None,
             )
             .2;
         })
@@ -20272,6 +20398,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
     fn service_data(repo: &str, service: Option<&str>) -> CloudRepoData {
         CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: repo.to_string(),
             service_name: service.map(str::to_string),
             endpoints: vec![],
@@ -21304,7 +21431,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         );
 
         let mut data = CloudRepoData {
-            implementation_answers: None,
+            implementation_answers: None, library_verdicts: None,
             repo_name: "acme-app".to_string(),
             service_name: None,
             endpoints: vec![op("src/routes/orders.ts:18")],
@@ -21630,6 +21757,7 @@ unfollowed_member_calls_total: 0,
 
         let test_data = CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![endpoint.clone()],
@@ -21697,6 +21825,7 @@ unfollowed_member_calls_total: 0,
 
         let test_data = vec![CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -21796,6 +21925,7 @@ unfollowed_member_calls_total: 0,
 
         let test_data = vec![CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![endpoint.clone()],
@@ -22716,6 +22846,7 @@ unfollowed_member_calls_total: 0,
 
         let data = CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -22788,6 +22919,7 @@ unfollowed_member_calls_total: 0,
 
         let data = CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -22866,6 +22998,7 @@ unfollowed_member_calls_total: 0,
             file_results.insert("src/big.ts".to_string(), result);
             CloudRepoData {
                 implementation_answers: None,
+                library_verdicts: None,
                 repo_name: "orders-svc".to_string(),
                 service_name: None,
                 endpoints: vec![],
@@ -22967,6 +23100,7 @@ unfollowed_member_calls_total: 0,
 
         let base = CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: "consumer-svc".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -23202,6 +23336,7 @@ unfollowed_member_calls_total: 0,
 
         let data = CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -23450,6 +23585,7 @@ unfollowed_member_calls_total: 0,
 
         let mut data = CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: "svc".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -23601,6 +23737,7 @@ unfollowed_member_calls_total: 0,
 
         let mut data = CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: "svc".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -23735,6 +23872,7 @@ unfollowed_member_calls_total: 0,
 
         let data = CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: "svc".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -29864,6 +30002,39 @@ unfollowed_member_calls_total: 0,
 
     fn alias_names(aliases: &[crate::services::type_sidecar::DefinitionAlias]) -> Vec<String> {
         aliases.iter().map(|a| a.alias.clone()).collect()
+    }
+
+    /// A pull request run that typed only its reached aliases asks the
+    /// definitions of those alone: a carried alias's row, definitions and
+    /// all, is main's, put in after this stage, and this run's stub does not
+    /// declare it. A run that carries nothing asks every entry, as before.
+    #[test]
+    fn definitions_are_asked_for_reached_aliases_and_never_for_carried_ones() {
+        let manifest = vec![consumer_entry("ReachedView"), consumer_entry("CarriedView")];
+        let only = type_reach::ReachedOnly {
+            unsent: BTreeSet::from(["CarriedView".to_string()]),
+            carried: BTreeSet::from(["CarriedView".to_string()]),
+            carried_calls: HashMap::new(),
+            carried_declarations: Vec::new(),
+        };
+        assert_eq!(
+            alias_names(&aliases_this_run_resolves(
+                &manifest,
+                &HashMap::new(),
+                &[],
+                &|alias| only.carries(alias),
+            )),
+            vec!["ReachedView".to_string()]
+        );
+        assert_eq!(
+            alias_names(&aliases_this_run_resolves(
+                &manifest,
+                &HashMap::new(),
+                &[],
+                &|_| false,
+            )),
+            vec!["CarriedView".to_string(), "ReachedView".to_string()]
+        );
     }
 
     /// carrick-cloud#3503: each alias asked about carries its entry's payload
@@ -36069,7 +36240,8 @@ unfollowed_member_calls_total: 0,
         let inputs = discover_request_inputs(dir.path());
         let sites = crate::request_summary::library_sites(&inputs);
         assert!(
-            read_library_rows(&inputs, &sites, &[], None, dir.path())
+            read_library_rows(&inputs, &sites, &[], None, dir.path(), None)
+                .0
                 .rows
                 .is_empty()
         );
@@ -36083,7 +36255,8 @@ unfollowed_member_calls_total: 0,
             .expect("claims"),
         ];
         assert!(
-            read_library_rows(&inputs, &sites, &claims, None, dir.path())
+            read_library_rows(&inputs, &sites, &claims, None, dir.path(), None)
+                .0
                 .rows
                 .is_empty()
         );
@@ -36138,8 +36311,8 @@ unfollowed_member_calls_total: 0,
             .finish();
         let (library, none_asked) = tracing::subscriber::with_default(subscriber, || {
             (
-                read_library_rows(&inputs, &sites, &claims, None, &root),
-                read_library_rows(&inputs, &sites, &[], None, &root),
+                read_library_rows(&inputs, &sites, &claims, None, &root, None).0,
+                read_library_rows(&inputs, &sites, &[], None, &root, None).0,
             )
         });
         assert!(library.rows.is_empty());
@@ -36219,7 +36392,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             }))
             .expect("claims"),
         ];
-        let rows = read_library_rows(&inputs, &sites, &claims, Some(&sidecar), &root);
+        let rows = read_library_rows(&inputs, &sites, &claims, Some(&sidecar), &root, None).0;
         assert_eq!(rows.rows.len(), 1, "the fresh process verified the claim");
     }
 
@@ -36285,7 +36458,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         crate::scan_health::forget_service_losses(Some(SERVICE));
 
         let rows = crate::current_service::sync_scope(Some(SERVICE.to_string()), || {
-            read_library_rows(&inputs, &sites, &claims, Some(&sidecar), &root)
+            read_library_rows(&inputs, &sites, &claims, Some(&sidecar), &root, None).0
         });
         assert!(
             rows.rows.is_empty(),
@@ -36393,7 +36566,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             }))
             .expect("claims"),
         ];
-        let library = read_library_rows(&inputs, &sites, &claims, Some(&sidecar), &root);
+        let library = read_library_rows(&inputs, &sites, &claims, Some(&sidecar), &root, None).0;
         assert!(library.rows.is_empty(), "no verified row either way");
         let mut saved = saved;
         saved.extend(crate::unread_sites::from_scan(
@@ -36805,6 +36978,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         };
         let extractions = ProtocolExtractions {
             implementation_answers: Vec::new(),
+            library_verdicts: None,
             graphql: crate::graphql::GraphqlExtraction {
                 producers: vec![graphql_producer],
                 ..Default::default()
@@ -37682,6 +37856,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
 
         let extractions = ProtocolExtractions {
             implementation_answers: Vec::new(),
+            library_verdicts: None,
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql,
             sockets: Default::default(),
@@ -37727,6 +37902,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         );
         let extractions = ProtocolExtractions {
             implementation_answers: Vec::new(),
+            library_verdicts: None,
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql,
             sockets: Default::default(),
@@ -38221,6 +38397,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
 
         let extractions = ProtocolExtractions {
             implementation_answers: Vec::new(),
+            library_verdicts: None,
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction {
                 producers: vec![graphql_op(
@@ -38320,6 +38497,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         .consumers;
         let extractions = ProtocolExtractions {
             implementation_answers: Vec::new(),
+            library_verdicts: None,
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql,
             sockets: crate::socket_io::SocketExtraction::default(),
@@ -38392,6 +38570,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         );
         let extractions = ProtocolExtractions {
             implementation_answers: Vec::new(),
+            library_verdicts: None,
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction::default(),
             sockets: crate::socket_io::SocketExtraction {
@@ -38666,6 +38845,7 @@ io.on("bare:in", (event) => {});
         read.line = 14;
         let extractions = ProtocolExtractions {
             implementation_answers: Vec::new(),
+            library_verdicts: None,
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction::default(),
             sockets: crate::socket_io::SocketExtraction {
@@ -38749,6 +38929,7 @@ io.on("bare:in", (event) => {});
             .collect();
         ProtocolExtractions {
             implementation_answers: Vec::new(),
+            library_verdicts: None,
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction::default(),
             sockets: crate::socket_io::SocketExtraction {
@@ -39484,6 +39665,7 @@ io.on("bare:in", (event) => {});
 
         let mut extractions = ProtocolExtractions {
             implementation_answers: Vec::new(),
+            library_verdicts: None,
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction::default(),
             sockets: crate::socket_io::SocketExtraction {
@@ -39920,6 +40102,7 @@ io.on("bare:in", (event) => {});
         let consumer = graphql_consumer_op("order", Some("OrderView"), Some("./types"));
         let extractions = ProtocolExtractions {
             implementation_answers: Vec::new(),
+            library_verdicts: None,
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction {
                 producers: vec![],
@@ -40067,6 +40250,7 @@ io.on("bare:in", (event) => {});
 
         let extractions = ProtocolExtractions {
             implementation_answers: Vec::new(),
+            library_verdicts: None,
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction {
                 producers: vec![producer.clone()],
@@ -40137,6 +40321,7 @@ io.on("bare:in", (event) => {});
         // A producer without a merged resolver location yields no infer request.
         let bare = ProtocolExtractions {
             implementation_answers: Vec::new(),
+            library_verdicts: None,
             event_bus: crate::event_emitter::BusExtraction::default(),
             graphql: crate::graphql::GraphqlExtraction {
                 producers: vec![graphql_op(
@@ -40850,6 +41035,7 @@ io.on("bare:in", (event) => {});
     ) -> CloudRepoData {
         CloudRepoData {
             implementation_answers: None,
+            library_verdicts: None,
             repo_name: repo_name.to_string(),
             service_name: service_name.map(str::to_string),
             endpoints: vec![],
