@@ -78,7 +78,7 @@ describe('write_shadow (held compiler program)', () => {
 
   it('(e) keeps a vendored import of an ambient module, and the repo\'s `types` names, checkable', () => {
     // `@types/node` declares `node:events` as an ambient module: TypeScript 6 resolves the name to no
-    // file. A vendored package importing it must still read the declared type, not `any`.
+    // file. A vendored package importing it must still read the declared type, not `any` (#5435).
     const repo = scratch('held-shadow-e-repo-');
     const write = (rel: string, text: string): void => {
       fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });

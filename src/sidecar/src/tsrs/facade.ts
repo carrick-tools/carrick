@@ -30,7 +30,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { ts, TypeChecker as MorphTypeChecker } from 'ts-morph';
-import { shadowLayout, vendoredCopy } from '../held-shadow.js';
+import { ambientModuleNames, shadowLayout, vendoredCopy } from '../held-shadow.js';
 import { EDITS_FILE, mapNodeSpan, type ShadowEdits } from '../shadow-edits.js';
 import { TypeEngineFallback, type FlagTable, type TsrsBridge } from '../tsrs-bridge.js';
 
@@ -427,6 +427,8 @@ export class TsrsFacade {
   private edits: ShadowEdits;
   private readonly baseEdits: ShadowEdits;
   private inProgram: Set<string> | undefined;
+  /** The ambient module names of the program the shadow was written from (a reading adds none). */
+  private readonly ambientModules: Set<string>;
   private readonly base: Map<string, ts.SourceFile>;
   private readonly objects = new Map<Handle, FacadeObject>();
   private lastTs6: ts.TypeChecker | undefined;
@@ -451,6 +453,7 @@ export class TsrsFacade {
     this.layout = shadowLayout(scanRoot, bridge.shadowDir);
     this.baseEdits = JSON.parse(fs.readFileSync(path.join(bridge.shadowDir, EDITS_FILE), 'utf8')) as ShadowEdits;
     this.edits = this.baseEdits;
+    this.ambientModules = ambientModuleNames(program);
     this.program = program;
     this.base = new Map(program.getSourceFiles().map((sf) => [sf.fileName, sf]));
     this.checker = makeChecker(this);
@@ -493,7 +496,7 @@ export class TsrsFacade {
       else {
         // A vendored file a reading rewrote: its copy is made again, specifiers pinned, on this program.
         this.inProgram ??= new Set(files.map((f) => f.fileName));
-        const copy = vendoredCopy(program, sf, this.layout.shadowPath, this.inProgram);
+        const copy = vendoredCopy(program, sf, this.layout.shadowPath, this.inProgram, this.ambientModules);
         overlay[shadowPath] = copy.text;
         edits[path.relative(this.bridge.shadowDir, shadowPath)] = copy.edits;
       }
