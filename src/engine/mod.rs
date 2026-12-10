@@ -62,6 +62,9 @@ mod siblings;
 mod socket_sites;
 pub(crate) mod type_compat_v2;
 pub(crate) mod type_reach;
+/// For the tests that run a reached-only stage's fallback to whole (carrick#3105).
+#[doc(hidden)]
+pub use type_reach::inject_stub_merge_refusal;
 pub(crate) mod upload_boundary;
 mod walk_lane;
 
@@ -7139,8 +7142,16 @@ async fn analyze_current_repo_incremental(
                 }
                 // Main's rows, declarations and stub for the carried aliases,
                 // after every pass above that reads this run's answers.
+                // A stage that lost its types is no partial answer to
+                // complete, and a whole one would lose them again: it stands.
                 if let Some(only) = reached_only.as_ref() {
                     let label = config.service_name.as_deref().unwrap_or("(root)");
+                    if cloud_data.types_degraded.is_some() {
+                        info!(
+                            "type_reach: {label} typed only its reached aliases and lost its types; main's do not stand in"
+                        );
+                        break (stub_dir, type_reach);
+                    }
                     match only.take_main(&mut cloud_data, prev, repo_path) {
                         Ok(()) => type_reach::note_typed(
                             prev.service_name.as_deref().unwrap_or(&prev.repo_name),

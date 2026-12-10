@@ -12,8 +12,10 @@
 //! that moves no package keep reach (carrick#3126).
 //!
 //! The decision is logged, dumped (`CARRICK_TYPE_REACH_DUMP`) and kept for
-//! the run (`type_compat_v2::record_type_reach`). Nothing acts on it yet:
-//! the type stage still types every alias (carrick#3103 is the first reader).
+//! the run (`type_compat_v2::record_type_reach`). A pull request run acts on
+//! it: a service no change reaches keeps main's types (carrick#3103), and a
+//! partly reached one types only its reached aliases while main's types stand
+//! in for the rest ([`ReachedOnly`], carrick#3105).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1158,6 +1160,17 @@ pub(crate) struct ReachedOnly {
     /// Main's stored locators of the carried consumer calls, so the check
     /// retypes them as a whole run would.
     pub carried_calls: std::collections::HashMap<String, super::type_compat_v2::CallLocator>,
+    /// Main's bundle declarations of the carried aliases, as written.
+    pub carried_declarations: Vec<(String, String)>,
+}
+
+/// One refusal of the next stub merge, for the tests that run the fallback
+/// to a whole stage ([`ReachedOnly::take_main`]).
+static REFUSE_NEXT_MERGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Make the next stub merge refuse, once.
+pub fn inject_stub_merge_refusal() {
+    REFUSE_NEXT_MERGE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 impl ReachedOnly {
@@ -1182,6 +1195,21 @@ impl ReachedOnly {
             tracing::info!("type_reach: main's stored stub cannot stand in; typed whole");
             return None;
         }
+        // Read before any request is sent: a bundle that cannot be read is
+        // no stand-in, and the service is typed whole from the start.
+        let carried_declarations = match stored.bundled_types.as_deref() {
+            None => Vec::new(),
+            Some(bundle) => {
+                let Some(declared) = crate::pr_baseline::declarations_by_name(bundle) else {
+                    tracing::info!("type_reach: main's stored bundle does not parse; typed whole");
+                    return None;
+                };
+                declared
+                    .into_iter()
+                    .filter(|(name, _)| unreached.contains(base_alias(name)))
+                    .collect()
+            }
+        };
         let carried_rows: Vec<TypeManifestEntry> = stored
             .type_manifest
             .iter()
@@ -1193,6 +1221,7 @@ impl ReachedOnly {
             unsent,
             carried: unreached.clone(),
             carried_calls: super::type_compat_v2::stored_call_locators(&carried_rows, repo_root),
+            carried_declarations,
         })
     }
 
@@ -1221,6 +1250,9 @@ impl ReachedOnly {
         if self.carried.is_empty() {
             return Ok(());
         }
+        if REFUSE_NEXT_MERGE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err("a refusal was injected".to_string());
+        }
         let main_stub = stored.capture_stub.as_ref().ok_or("main stored no stub")?;
         let this_stub = cloud_data
             .capture_stub
@@ -1235,16 +1267,14 @@ impl ReachedOnly {
                 "{without_twin} carried row(s) have no twin on main"
             ));
         }
-        if let Some(main_bundle) = stored.bundled_types.as_deref() {
-            let declarations = crate::pr_baseline::declarations_by_name(main_bundle)
-                .ok_or("main's bundle does not parse")?;
+        if stored.bundled_types.is_some() {
             let mut bundle = cloud_data.bundled_types.take().unwrap_or_default();
-            for (name, text) in declarations {
-                if self.carries(&name) && !crate::type_manifest::dts_defines_alias(&bundle, &name) {
+            for (name, text) in &self.carried_declarations {
+                if !crate::type_manifest::dts_defines_alias(&bundle, name) {
                     if !bundle.is_empty() && !bundle.ends_with('\n') {
                         bundle.push('\n');
                     }
-                    bundle.push_str(&text);
+                    bundle.push_str(text);
                     bundle.push('\n');
                 }
             }
@@ -3093,6 +3123,7 @@ mod tests {
             unsent: unsent.iter().map(|a| a.to_string()).collect(),
             carried: carried.iter().map(|a| a.to_string()).collect(),
             carried_calls: Default::default(),
+            carried_declarations: Vec::new(),
         }
     }
 
@@ -3264,9 +3295,12 @@ mod tests {
         this.type_manifest = Some(manifest());
         this.capture_stub = Some(stub("export type A = {};\n", &[("A", "ok")], "{}"));
         this.bundled_types = Some("export type A = { new: 2 };".to_string());
-        only(&["B"], &["B"])
-            .take_main(&mut this, &main, "/repo")
-            .unwrap();
+        let mut plan = only(&["B"], &["B"]);
+        plan.carried_declarations = vec![(
+            "B".to_string(),
+            "export type B = { id: string };".to_string(),
+        )];
+        plan.take_main(&mut this, &main, "/repo").unwrap();
         let rows = this.type_manifest.as_ref().unwrap();
         assert_eq!(rows[0].resolved_definition, None, "A is this run's");
         assert_eq!(rows[1].resolved_definition.as_deref(), Some("main B"));

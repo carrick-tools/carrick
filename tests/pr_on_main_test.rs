@@ -6211,6 +6211,35 @@ async fn seed_http_caller_type_moved_through_its_client() {
     assert!(reached.iter().any(|alias| sent.contains(alias)), "{web:#}");
 }
 
+/// The same PR when main's stub cannot stand in (the merge refuses): the
+/// service is typed whole in the same run, and the result is the same.
+#[tokio::test]
+async fn a_refused_stub_merge_types_the_service_whole() {
+    let _serial = SERIAL.lock().await;
+    let name = "http-caller-type-moved-through-its-client";
+    let dump = tempfile::tempdir().unwrap();
+    let _dump = EnvVar::set("CARRICK_TYPE_REACH_DUMP", &dump.path().to_string_lossy());
+    let off = {
+        let _off = EnvVar::set("CARRICK_TYPE_REACH", "off");
+        seed_payload_with("fleet-desk", |dir| apply_seed(dir, name), false).await
+    };
+    carrick::engine::inject_stub_merge_refusal();
+    let on = seed_payload_with("fleet-desk", |dir| apply_seed(dir, name), false).await;
+    assert_eq!(on, off, "the fallback to whole moved the PR result");
+    let web: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dump.path().join("web.json")).unwrap())
+            .unwrap();
+    assert_eq!(web["decided"]["decision"], "partial", "{web:#}");
+    assert!(web.get("typed_reached_only").is_none(), "{web:#}");
+    seed_finding(
+        &on,
+        "type_mismatch",
+        "GET",
+        "/api/v1/vehicles/:vehicleId",
+        Some("web/src/mileage.ts:4"),
+    );
+}
+
 /// The same for a sender `web` renamed: `api`'s listener lost the sender
 /// main paired it with, and main's move in `ops` leaves both comparable.
 #[tokio::test]
