@@ -1700,6 +1700,117 @@ pub(crate) mod tests {
         );
     }
 
+    fn git(repo: &std::path::Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit(repo: &std::path::Path, message: &str) -> String {
+        git(repo, &["add", "-A"]);
+        git(repo, &["commit", "-qm", message]);
+        git(repo, &["rev-parse", "HEAD"])
+    }
+
+    /// A pull request checked out at its own head: main moved a dependency
+    /// after the pull request's fork point (`main`), and the pull request
+    /// edits `pr_edits` alone. Returns the repository, main's tip, and the
+    /// setup main stored there.
+    fn a_pull_request_behind_main(
+        pr_edits: (&str, &str),
+    ) -> (tempfile::TempDir, String, StoredSetup) {
+        let repo = a_service();
+        git(repo.path(), &["init", "-q", "-b", "main"]);
+        git(repo.path(), &["config", "user.email", "t@example.com"]);
+        git(repo.path(), &["config", "user.name", "t"]);
+        git(repo.path(), &["config", "commit.gpgsign", "false"]);
+        let fork = commit(repo.path(), "fork");
+        write(
+            repo.path(),
+            "package.json",
+            r#"{ "name": "a-service", "dependencies": { "express": "4.19.0", "axios": "1.7.0" } }"#,
+        );
+        let main = commit(repo.path(), "main bumps a dependency");
+        let (_, main_hash, _) = as_the_scan_reads_it(repo.path());
+        git(repo.path(), &["checkout", "-q", "-b", "pr", &fork]);
+        write(repo.path(), pr_edits.0, pr_edits.1);
+        commit(repo.path(), "the pull request");
+        let stored = StoredSetup {
+            package_json_hash: Some(main_hash),
+            ..complete()
+        };
+        (repo, main, stored)
+    }
+
+    fn register_pr(repo: &std::path::Path, base: &str) {
+        let repo_path = repo.to_string_lossy();
+        let changes = crate::change_scope::ChangedSince::new(&repo_path, &[], &[]);
+        super::super::register_pr_setup_base(&repo_path, Some(base), Some(&changes));
+    }
+
+    /// E4: a pull request whose own change leaves the manifests alone replays
+    /// main's stored setup even though main moved them since its fork point:
+    /// nothing is asked ahead, and the loop's own decision is the replay.
+    /// Before, the hash of the pull request's (older) manifests missed main's
+    /// and every such service asked detection and guidance again.
+    #[test]
+    fn a_pull_request_that_leaves_the_manifests_alone_replays_mains_setup() {
+        let (repo, main, stored) = a_pull_request_behind_main((
+            "src/server.ts",
+            "import express from \"express\";\nexport const app = express();\n",
+        ));
+        let repo_path = repo.path().to_string_lossy().to_string();
+        let canonical = super::super::canonical_repo_path(&repo_path);
+        let packages =
+            super::super::load_packages_for_service(&repo_path, &Config::default()).unwrap();
+        assert!(
+            !super::super::workspace_setup_hashes(&packages, &canonical)
+                .unwrap()
+                .match_stored(stored.package_json_hash.as_deref()),
+            "a push run (no pull request registered) asks again: main's manifests differ"
+        );
+
+        register_pr(repo.path(), &main);
+        let hashes = super::super::workspace_setup_hashes(&packages, &canonical).unwrap();
+        assert!(hashes.stands_for_pr_only(stored.package_json_hash.as_deref()));
+        assert!(matches!(
+            stored.clone().decide(&hashes),
+            SetupAsk::Reuse { .. }
+        ));
+        assert!(
+            read_ask(&repo_path, ahead(Some(stored))).is_none(),
+            "nothing is asked ahead"
+        );
+        super::super::register_pr_setup_base(&repo_path, None, None);
+    }
+
+    /// E4: a pull request that edits a manifest itself asks as before.
+    #[test]
+    fn a_pull_request_that_edits_a_manifest_asks_again() {
+        let (repo, main, stored) = a_pull_request_behind_main((
+            "package.json",
+            r#"{ "name": "a-service", "dependencies": { "express": "4.18.2", "got": "14.0.0" } }"#,
+        ));
+        let repo_path = repo.path().to_string_lossy().to_string();
+        register_pr(repo.path(), &main);
+        assert!(
+            read_ask(&repo_path, ahead(Some(stored))).is_some(),
+            "the pull request's own manifests moved"
+        );
+        super::super::register_pr_setup_base(&repo_path, None, None);
+    }
+
     /// A service whose guidance was deferred asks for the guidance alone, and
     /// what it asks does not depend on its files: its detection is not asked
     /// again, so its sample is not read.
