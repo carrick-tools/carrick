@@ -1,0 +1,14 @@
+tsrs-bridge links the tsrs crates (tsrs_ast, tsrs_astnav, tsrs_checker,
+tsrs_compiler, tsrs_core, tsrs_tsoptions, tsrs_vfs and their dependencies),
+version 7.1.0-rc.3, a Rust port of the TypeScript 7 type checker.
+
+tsrs is Copyright 2026 Max Schwenk and the tsrs contributors, licensed under
+the Apache License, Version 2.0. It is a derivative work of TypeScript,
+Copyright (c) Microsoft Corporation, also licensed under the Apache License,
+Version 2.0, and it embeds TypeScript's lib.*.d.ts files.
+
+You may obtain a copy of the License at
+http://www.apache.org/licenses/LICENSE-2.0
+
+Each crate's own NOTICE and LICENSE files, which carry TypeScript's notices
+for third-party material, ship in the crate source on crates.io.
