@@ -55,6 +55,7 @@ describe('implementations: go-to-implementation where discovery stops (carrick#2
   let repo: string;
   let answers: Answer[];
   let rows: Map<string, Row[]>;
+  let stderr = '';
 
   /** The span of the first occurrence of `text` in `file`. */
   const span = (file: string, text: string): { file: string; start: number; end: number } => {
@@ -115,12 +116,24 @@ describe('implementations: go-to-implementation where discovery stops (carrick#2
         rows.set(file.f, file.r);
       }
     } finally {
+      stderr = client.stderr();
       await client.stop();
     }
   });
 
   after(() => {
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('logs the implementations program once, in the program-built shape, with build and ask times', () => {
+    const lines = [
+      ...stderr.matchAll(
+        /program built in (\d+) ms \((\d+) files; project 0 ms, compiler program (\d+) ms, checker (\d+) ms\), implementations program (\S+(?: \S+)?), ask (\d+) ms/g
+      ),
+    ];
+    assert.strictEqual(lines.length, 1, stderr);
+    assert.ok(Number(lines[0][2]) > 0, 'the program holds files');
+    assert.strictEqual(Number(lines[0][1]), Number(lines[0][3]) + Number(lines[0][4]), 'build is program plus checker');
   });
 
   it('answers once per question, in request order', () => {

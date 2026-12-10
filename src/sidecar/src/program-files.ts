@@ -127,6 +127,19 @@ export interface ProgramBuildTimes {
 }
 
 /**
+ * The `program built in` info line, one shape for every program the sidecar
+ * times: the whole build, the file count and the three parts of it.
+ */
+export function formatProgramBuilt(times: ProgramBuildTimes, projectMs: number, suffix: string): string {
+  const { programMs, checkerMs, files } = times;
+  return (
+    `program built in ${projectMs + programMs + checkerMs} ms ` +
+    `(${files} files; project ${projectMs} ms, compiler program ${programMs} ms, ` +
+    `checker ${checkerMs} ms)${suffix}`
+  );
+}
+
+/**
  * Report what `project`'s first compiler program and its first type checker
  * cost, when the checker first exists. ts-morph builds the program on the
  * first read of `compilerObject` and the checker on the first
