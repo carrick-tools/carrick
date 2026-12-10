@@ -1472,7 +1472,7 @@
         "conclusion": "failure",
         "rows": [
           {"kind": "risk_introduced", "label": "GET /api/v1/vehicles/:vehicleId", "site": "web/src/mileage.ts:4"},
-          {"kind": "risk_introduced", "label": "GET /api/v1/vehicles/:vehicleId", "site": "web/src/vehicles-client.ts:14", "optional": true}
+          {"kind": "risk_introduced", "label": "GET /api/v1/vehicles/:vehicleId", "site": "web/src/vehicles-client.ts:15", "optional": true}
         ]
       }
     }
