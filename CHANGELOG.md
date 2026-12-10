@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.3.199](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.198...carrick-v0.3.199) (2026-12-10)
+
+
+### Features
+
+* **reach:** a changed JSON module reaches its importers instead of going whole ([#5377](https://github.com/carrick-tools/carrick/issues/5377)) ([1d6ded4](https://github.com/carrick-tools/carrick/commit/1d6ded4a2992ee8184027d047e81541f9b15db62))
+* **reach:** write the per-service reach line at info, with where a repo input moved ([#5400](https://github.com/carrick-tools/carrick/issues/5400)) ([e470d7d](https://github.com/carrick-tools/carrick/commit/e470d7d0a4eb01716b77b9d0e52a9b602c46539f))
+
+
+### Bug Fixes
+
+* **pr-check:** a removal main's own commits placed is main's (F1 T3, [#5393](https://github.com/carrick-tools/carrick/issues/5393)) ([#5396](https://github.com/carrick-tools/carrick/issues/5396)) ([a9e2d26](https://github.com/carrick-tools/carrick/commit/a9e2d266dcbbc6c2ba6f566fb9ef271522851db6))
+* **pr-check:** judge main's index per service when main moved since it (F1-T1) ([#5397](https://github.com/carrick-tools/carrick/issues/5397)) ([dfa77e7](https://github.com/carrick-tools/carrick/commit/dfa77e7f3e0f5d6bd7b2fb570ab8bfe6d8900cea))
+* **reach:** a changed schema file no longer makes the type reach whole ([#5404](https://github.com/carrick-tools/carrick/issues/5404)) ([d013c41](https://github.com/carrick-tools/carrick/commit/d013c4182150afa71b79e0d2933df641e1a5fc82))
+
+
+### Performance
+
+* **engine:** retype each consumer service at once, not one after another ([#5376](https://github.com/carrick-tools/carrick/issues/5376)) ([8a03d17](https://github.com/carrick-tools/carrick/commit/8a03d17d1f0deccaae7f4b6adcee3ac1d847913e))
+* **sidecar:** capture self-check reads diagnostics for the stub's own files only ([#5386](https://github.com/carrick-tools/carrick/issues/5386)) ([#5387](https://github.com/carrick-tools/carrick/issues/5387)) ([49db20d](https://github.com/carrick-tools/carrick/commit/49db20deffe5ca1c2e01bdb597b6b9017019f007))
+* **sidecar:** index the Deno resolver's package table once per project ([#5388](https://github.com/carrick-tools/carrick/issues/5388)) ([#5390](https://github.com/carrick-tools/carrick/issues/5390)) ([16a334c](https://github.com/carrick-tools/carrick/commit/16a334c46ee09e02510fb288be235ba8b68bb31a))
+* **sidecar:** keep the Deno resolver's answers across program rebuilds ([#5389](https://github.com/carrick-tools/carrick/issues/5389)) ([#5391](https://github.com/carrick-tools/carrick/issues/5391)) ([ec8739d](https://github.com/carrick-tools/carrick/commit/ec8739d978e59aa278fafd4af74b9260e95b7170))
+* **sidecar:** name implementations without TypeScript's display mapping (R2-3) ([#5403](https://github.com/carrick-tools/carrick/issues/5403)) ([d2b2131](https://github.com/carrick-tools/carrick/commit/d2b2131f7a2d56f204b34c1b1be48ffa54242d49))
+
 ## [0.3.198](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.197...carrick-v0.3.198) (2026-12-09)
 
 
