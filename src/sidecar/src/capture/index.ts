@@ -74,7 +74,7 @@ import {
   type NativeCompiler,
 } from './native-tsc.js';
 import typeReasons from './type-reasons.json' with { type: 'json' };
-import { boundedCompilerHost, boundedSys, isInsideCheckout, untrustedReadBound, type ReadBound } from './checkout.js';
+import { boundedCompilerHost, boundedSys, isInsideCheckout, realOf, untrustedReadBound, type ReadBound } from './checkout.js';
 
 export type { CaptureStubOptions, CaptureStubResult } from './api.js';
 
@@ -1349,11 +1349,24 @@ function nativeEmitDeclarations(
   for (const name of ['declarationDir', 'outFile'] as const) {
     if (options[name] !== undefined) return fallBack(`the options set ${name}`);
   }
+  const realRoot = realOf(args.entryDir);
   // Each source TypeScript 6 would emit, and where its declaration goes.
   const expected = new Map<string, string>();
   for (const sf of program.getSourceFiles()) {
-    if (!sourceFileMayBeEmitted(sf, program)) continue;
-    const rel = path.relative(args.entryDir, path.resolve(sf.fileName));
+    if (!sourceFileMayBeEmitted(sf, program)) {
+      // A source TypeScript 6 leaves unemitted (one reached through
+      // node_modules, a workspace package whose types are its .ts) may be
+      // emitted by the native compiler, beside the source when its real path
+      // sits outside rootDir: inside the scanned repo (carrick#1742).
+      if (!sf.isDeclarationFile && !sf.fileName.endsWith(".json") && !program.isSourceFileDefaultLibrary(sf)) {
+        return fallBack(`the program reads source ${sf.fileName}, which TypeScript 6 does not emit`);
+      }
+      continue;
+    }
+    // Real paths on both sides: the native compiler places a declaration by
+    // the source's real path, and one outside rootDir lands beside the
+    // source, inside the scanned repo (carrick#1748).
+    const rel = path.relative(realRoot, realOf(sf.fileName));
     const ext = path.extname(rel);
     const out = DECLARATION_EXTENSION[ext];
     if (rel.startsWith('..') || path.isAbsolute(rel)) return fallBack(`source ${sf.fileName} sits outside the emit's rootDir`);
@@ -1376,12 +1389,15 @@ function nativeEmitDeclarations(
   }
   const out = WriteGuard.scratch('carrick-capture-v2-native-');
   try {
-    compilerOptions.outDir = out.dir;
+    compilerOptions.outDir = realOf(out.dir);
+    compilerOptions.rootDir = realRoot;
     const run = runPinnedNativeTsc({
       compiler: args.native,
       program,
       compilerOptions,
-      rootNames: args.rootNames,
+      // Real paths, as for rootDir: a root under a symlinked folder would
+      // otherwise sit outside the real rootDir (TS6059).
+      rootNames: args.rootNames.map(realOf),
       configDir: out.dir,
       writeFile: (file, text) => out.guard.writeFile(file, text),
       unlink: (file) => out.guard.unlink(file),

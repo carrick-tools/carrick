@@ -85,8 +85,13 @@ describe('capture self-check: diagnostics for the stub tree only', () => {
     // cannot be spied on; the wiring is read from the pass's own source.
     const text = fs.readFileSync(new URL('../src/capture/self-check.js', import.meta.url), 'utf8');
     const pass = text.slice(text.indexOf('function runSelfCheck('));
-    assert.ok(pass.includes('stubTreeDiagnostics(program, treeFiles)'));
-    assert.ok(!pass.includes('getPreEmitDiagnostics('));
+    // TypeScript 6's diagnostics come through `typescript6Diagnostics`, which
+    // reads `stubTreeDiagnostics`; the native compiler's are filtered to the
+    // tree too (carrick#3133).
+    assert.ok(pass.includes('typescript6Diagnostics(program, treeFiles)'));
+    const ts6 = text.slice(text.indexOf('function typescript6Diagnostics('), text.indexOf('function nativeDiagnostics('));
+    assert.ok(ts6.includes('typescript6Steps.treeDiagnostics(program, treeFiles, stubTreeDiagnostics)'));
+    assert.ok(!text.includes('getPreEmitDiagnostics('));
   });
 
   it('reads byte-equal diagnostics to a whole-program check, on the stub files', () => {
