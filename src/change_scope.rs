@@ -716,11 +716,15 @@ impl CatalogueGives {
     fn quiet_for(self, stored: Option<&CloudRepoData>) -> bool {
         match self {
             CatalogueGives::Nothing => true,
+            // Quiet only for a service whose stored index neither calls nor
+            // serves a GraphQL operation: a server whose schema loads in a
+            // way the readers rule cannot see still serves the changed types.
             CatalogueGives::Types => stored.is_some_and(|stored| {
                 !stored
                     .calls
                     .iter()
-                    .any(|call| call.key.protocol() == crate::operation::Protocol::Graphql)
+                    .chain(&stored.endpoints)
+                    .any(|row| row.key.protocol() == crate::operation::Protocol::Graphql)
             }),
             CatalogueGives::Everything => false,
         }
@@ -5947,6 +5951,15 @@ mod tests {
             ..Default::default()
         });
         assert!(!CatalogueGives::Types.quiet_for(Some(&blob)));
+        let mut server = stored("abcdef1234");
+        server.endpoints.push(crate::analyzer::ApiEndpointDetails {
+            key: OperationKey::graphql(GraphqlOperationKind::Query, "orders"),
+            ..Default::default()
+        });
+        assert!(
+            !CatalogueGives::Types.quiet_for(Some(&server)),
+            "a service serving GraphQL is never quiet on a type change"
+        );
         assert!(CatalogueGives::Nothing.quiet_for(None));
         assert!(!CatalogueGives::Everything.quiet_for(Some(&stored("abcdef1234"))));
     }
