@@ -29,8 +29,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { processIsRunning } from './capture/index.js';
-import { WriteGuard } from './capture/guarded-fs.js';
+import { WriteGuard, processIsRunning } from './capture/index.js';
 import { writeShadow } from './held-shadow.js';
 import type { ProjectLoader } from './project-loader.js';
 import { openTsrsBridge, type TsrsBridge } from './tsrs-bridge.js';
