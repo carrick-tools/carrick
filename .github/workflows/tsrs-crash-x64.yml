@@ -52,7 +52,7 @@ jobs:
           # control: TypeScript 6 on the same request, for the answer's shape only
           CARRICK_TYPE_ENGINE=ts6 node .github/tsrs-crash/run.mjs "$SC" "$FX" > "$RUNNER_TEMP/ts6.txt" 2>&1 || true
           cat "$RUNNER_TEMP/ts6.txt"
-          run1() { node .github/tsrs-crash/run.mjs "$SC" "$FX" > "$RUNNER_TEMP/r.$1" 2> "$RUNNER_TEMP/e.$1"; echo "$? $(cat "$RUNNER_TEMP/r.$1" | tr '\n' ' ')"; }
+          run1() { RESP_OUT="$RUNNER_TEMP/resp.$1" node .github/tsrs-crash/run.mjs "$SC" "$FX" > "$RUNNER_TEMP/r.$1" 2> "$RUNNER_TEMP/e.$1"; echo "$? $(cat "$RUNNER_TEMP/r.$1" | tr '\n' ' ')"; }
           export -f run1; export SC FX RUNNER_TEMP
           seq 1 "$RUNS" | xargs -P 2 -I{} bash -c 'run1 {}' > "$RUNNER_TEMP/all.txt"
           echo "runs: $(wc -l < "$RUNNER_TEMP/all.txt")"
@@ -60,5 +60,16 @@ jobs:
           echo "node exit / status / digest / engine line:"; cut -d' ' -f1-4,6- "$RUNNER_TEMP/all.txt" | sort | uniq -c
           # a process killed by a signal leaves no digest: count those lines too
           echo "runs without a digest: $(grep -vc ' success ' "$RUNNER_TEMP/all.txt" || true)"
+          # any run whose answer differs from the most common one: show how
+          top=$(cut -d' ' -f1-4 "$RUNNER_TEMP/all.txt" | awk '{print $4}' | sort | uniq -c | sort -rn | head -1 | awk '{print $2}')
+          echo "most common digest: $top"
+          for i in $(seq 1 "$RUNS"); do
+            d=$(sed -n "${i}p" "$RUNNER_TEMP/all.txt" | awk '{print $4}')
+            echo "$i $d $(sed -n "${i}p" "$RUNNER_TEMP/all.txt" | cut -c1-90)" >> "$RUNNER_TEMP/idx.txt"
+          done
+          ref=$(grep -m1 " $top " "$RUNNER_TEMP/idx.txt" | cut -d' ' -f1)
+          for i in $(grep -v " $top " "$RUNNER_TEMP/idx.txt" | cut -d' ' -f1); do
+            echo "=== run $i differs from run $ref"; diff "$RUNNER_TEMP/resp.$ref" "$RUNNER_TEMP/resp.$i" | head -60
+          done
           n=$(awk '{print $1}' "$RUNNER_TEMP/all.txt" | grep -vc '^0$' || true)
           [ "$n" = 0 ]

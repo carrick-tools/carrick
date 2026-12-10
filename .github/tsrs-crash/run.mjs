@@ -3,6 +3,7 @@
 // node run.mjs <sidecar index.js> <fixture copy dir>
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 const [sidecar, repo] = process.argv.slice(2);
@@ -20,6 +21,7 @@ const send = (r) => new Promise((resolve) => { waiter = { id: r.request_id, reso
 await send({ action: 'init', request_id: 'init', repo_root: repo });
 const resp = await send({ action: 'infer', request_id: 'infer', requests });
 const { infer_timing, request_id, ...rest } = resp;
+if (process.env.RESP_OUT) fs.writeFileSync(process.env.RESP_OUT, JSON.stringify(rest, null, 1) + '\n' + err.split('\n').filter((l) => /infer engine|tsrs/i.test(l)).join('\n'));
 const eng = (err.match(/infer engine: [^\n]*/) || ['no-engine-line'])[0];
 console.log(`${resp.status === 'success' ? 0 : 3} ${resp.status} ${crypto.createHash('md5').update(JSON.stringify(rest)).digest('hex').slice(0, 12)} ${eng} ${resp.exit ?? ''}`);
 if (resp.status !== 'process_exit') { await send({ action: 'shutdown', request_id: 'bye' }).catch(() => {}); child.kill(); }
