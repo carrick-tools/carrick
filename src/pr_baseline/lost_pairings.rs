@@ -220,11 +220,17 @@ impl Group {
         // Every removal behind the row must be placed: one unplaced is doubt.
         let placed =
             !self.removals.is_empty() && self.removals.iter().all(|(placed, _, _)| *placed);
-        // Judged against the copy of the service the removal is in (F1).
+        // Judged against the copy of both services the row names (F1): a
+        // removal that main's copy holds stale on the surviving side is
+        // as unreadable as one stale on the removed side, since the pairing
+        // it breaks may be one main already moved.
         let decision = decide(
             placed,
             self.by_main,
-            copy.for_sides(&[Some(self.removed_service.as_str())]),
+            copy.for_sides(&[
+                Some(self.removed_service.as_str()),
+                Some(self.service.as_str()),
+            ]),
             service_untouched(untouched, &self.removed_service),
         );
         let (on_main, on_main_unknown) = match decision {
@@ -963,20 +969,26 @@ mod tests {
         Finding::orphaned_endpoint("SERVER->CLIENT", "order:shipped", Some("storefront".into()))
     }
 
-    /// F1: a placed removal is judged by the copy of the service it was
-    /// removed from. Stale for another service, it is the PR's; stale for
-    /// that service, it is not compared. HTTP, socket and pub/sub alike.
+    /// F1: a placed removal is judged by the copy of both services its row
+    /// names. Stale for a service the row does not name, it is the PR's;
+    /// stale for the removed or the surviving service, it is not compared.
+    /// HTTP, socket and pub/sub alike.
     #[test]
     fn a_placed_removal_reads_the_copy_of_its_own_service() {
         let judged = |stale: &str| CopyJudgement {
             stale: [stale.to_string()].into_iter().collect(),
-            ours: ["orders-api".to_string(), "storefront".to_string()]
-                .into_iter()
-                .collect(),
+            ours: [
+                "orders-api".to_string(),
+                "storefront".to_string(),
+                "bystander".to_string(),
+            ]
+            .into_iter()
+            .collect(),
             ..CopyJudgement::default()
         };
         for (stale, want) in [
-            ("storefront", (Some(false), None)),
+            ("bystander", (Some(false), None)),
+            ("storefront", (None, Some(OnMainUnknown::MainIndexStale))),
             ("orders-api", (None, Some(OnMainUnknown::MainIndexStale))),
         ] {
             let (main, run) = http_break(true);

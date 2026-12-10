@@ -401,6 +401,14 @@ fn event_pull_request_sha(side: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether a pull request carries the services only main changed (F1-T2).
+/// A run that uploads writes what it carries as its own, so a carried copy
+/// that is not the PR's tree would be stored as if it were: only a run that
+/// writes nothing (`!should_upload`) carries them.
+fn pr_carries_main_changed(pr_run: bool, should_upload: bool) -> bool {
+    pr_run && !should_upload
+}
+
 /// The commit this PR run's tree is based on (carrick-cloud#1408): for a
 /// `--pr` run, what `main` read off the checkout (carrick#2229); else the
 /// first parent of the merge commit a `pull_request` run checks out, which is
@@ -989,6 +997,7 @@ fn anchored_delta(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn main_copy_against_base(
     repo_path: &str,
     base: Option<String>,
@@ -997,6 +1006,7 @@ fn main_copy_against_base(
     as_uploaded: &[CloudRepoData],
     peers: &[CloudRepoData],
     changes: Option<&crate::change_scope::ChangedSince>,
+    carried_main_changed: &std::collections::BTreeMap<String, bool>,
 ) -> crate::pr_baseline::CopyJudgement {
     let mut reading = None;
     let own;
@@ -1015,6 +1025,11 @@ fn main_copy_against_base(
         main_self,
         base.as_deref(),
         |copy, base| {
+            // A service the plan carried was judged there, by the same rule
+            // (F1-D2): one answer per service.
+            if let Some(changed) = carried_main_changed.get(&crate::pr_baseline::service_id(copy)) {
+                return Some(*changed);
+            }
             let differs = judge.differs(copy, base);
             if differs.is_none() {
                 uncompared.push(crate::pr_baseline::service_id(copy));
@@ -1573,24 +1588,53 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 .collect::<Vec<_>>(),
         ))
     });
-    let scopes: Vec<crate::change_scope::Scope> = if let Some(changes) = changes
+    // The commit this pull request's tree is based on: the plan carries what
+    // the PR's own change leaves alone (F1), and the comparison with main
+    // reads it below.
+    let pr_base = pr_run.then(|| pr_base_commit(repo_path)).flatten();
+    let planned = changes
         .as_deref()
         .filter(|_| crate::change_scope::requested())
-    {
-        crate::change_scope::plan(
-            repo_path,
-            &services,
-            changes,
-            |service| previous_generation(previous_generations, &repo_name, service),
-            crate::change_scope::ThisRun {
-                scanner_version: env!("CARGO_PKG_VERSION"),
-                cache_version: CACHE_VERSION,
-                asks_model: !crate::local_mode::no_model(),
-            },
-        )
-    } else {
-        Vec::new()
+        .map(|changes| {
+            crate::change_scope::plan(
+                repo_path,
+                &services,
+                changes,
+                |service| previous_generation(previous_generations, &repo_name, service),
+                crate::change_scope::ThisRun {
+                    scanner_version: env!("CARGO_PKG_VERSION"),
+                    cache_version: CACHE_VERSION,
+                    asks_model: !crate::local_mode::no_model(),
+                },
+                // The comparison with main reads the base whatever the run
+                // writes; carrying for it is for a run that writes nothing.
+                pr_base
+                    .as_deref()
+                    .filter(|_| pr_carries_main_changed(pr_run, should_upload)),
+            )
+        });
+    let (scopes, pr_reads): (Vec<crate::change_scope::Scope>, _) = match planned {
+        Some(plan) => (plan.scopes, plan.pr),
+        None => (Vec::new(), None),
     };
+    // Each service the plan carried because the PR's own change leaves it
+    // alone, by id, and whether main changed what it reads since its stored
+    // copy: the plan's answer to whether that copy is main at the PR's base,
+    // which the comparison with main reads instead of judging it again.
+    let carried_main_changed: std::collections::BTreeMap<String, bool> = pr_reads
+        .iter()
+        .flat_map(|pr| services.iter().zip(&scopes).zip(&pr.reads))
+        .filter_map(|((service, scope), read)| match (scope, read) {
+            (crate::change_scope::Scope::Carried { main_changed, .. }, None) => Some((
+                service
+                    .service_name
+                    .clone()
+                    .unwrap_or_else(|| repo_name.clone()),
+                *main_changed,
+            )),
+            _ => None,
+        })
+        .collect();
     // Each service's place among the analysed ones, `None` when carried.
     let mut analysed_count = 0;
     let scan_index: Vec<Option<usize>> = (0..services.len())
@@ -1785,7 +1829,13 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 None => {
                     ended.push(None);
                     at.push(match scopes.get(index) {
-                        Some(crate::change_scope::Scope::Carried { commit }) => {
+                        // A service main changed since its stored copy is
+                        // walked from disk at the PR's tree, which is not
+                        // the commit the copy was stored at: no tag.
+                        Some(crate::change_scope::Scope::Carried {
+                            main_changed: true, ..
+                        }) => None,
+                        Some(crate::change_scope::Scope::Carried { commit, .. }) => {
                             Some(commit.clone())
                         }
                         _ => None,
@@ -1870,7 +1920,19 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             let stored = previous_generation(previous_generations, &repo_name, service)
                 .cloned()
                 .expect("a carried service has a stored generation");
-            record_carried_consumer(repo_path, service, &stored);
+            // A copy main changed since is not this tree's code, so the
+            // locators it stored may name other lines here: its calls are
+            // not typed again (F1-D7). No finding naming it is compared with
+            // main.
+            if !matches!(
+                scopes.get(index),
+                Some(crate::change_scope::Scope::Carried {
+                    main_changed: true,
+                    ..
+                })
+            ) {
+                record_carried_consumer(repo_path, service, &stored);
+            }
             runs.push(ServiceRun::carried(service, stored));
             continue;
         };
@@ -2597,7 +2659,6 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             CACHE_VERSION,
         )
     });
-    let pr_base = is_pr_run.then(|| pr_base_commit(repo_path)).flatten();
     // Main's copy by commit, read here because the copy moves into the
     // baseline input below (carrick#2284).
     let main_index = crate::pr_baseline::main_index(&main_self_data);
@@ -2637,6 +2698,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 // The peers alone: this repo's own rows were split off above.
                 &all_repo_data,
                 pr_changes.as_deref(),
+                &carried_main_changed,
             );
             let removals = if surface_unchanged {
                 pr_removals::Removals::default()
@@ -2668,12 +2730,15 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 untouched: pr_base
                     .clone()
                     .zip(pr_changes.clone())
-                    .map(|(base, changes)| PrChange {
-                        repo_path: repo_path.to_string(),
-                        repo_name: repo_name.clone(),
-                        services: services.clone(),
-                        changes,
-                        base,
+                    .map(|(base, changes)| {
+                        PrChange::of(
+                            repo_path,
+                            &repo_name,
+                            &services,
+                            changes,
+                            &base,
+                            pr_reads.clone(),
+                        )
                     }),
                 copy,
                 removals,
@@ -17195,17 +17260,50 @@ struct MainBaselineInput {
     removals: pr_removals::Removals,
 }
 
-/// A pull request's change since its base, for the services of this repo.
+/// A pull request's change since where its branch left its base, for the
+/// services of this repo.
 struct PrChange {
     repo_path: String,
     /// This repo's name: the id of a service with no `service_name`.
     repo_name: String,
     services: Vec<Config>,
     changes: std::sync::Arc<crate::change_scope::ChangedSince>,
+    /// Where the PR's branch left its base, or the base itself when git
+    /// cannot name that (F1-D8, carrick#3697).
     base: String,
+    /// The plan's answer to which services the change reaches, when a
+    /// `--changed-only` plan ran from this fork point (F1-D8).
+    reads: Option<Vec<Option<String>>>,
 }
 
 impl PrChange {
+    fn of(
+        repo_path: &str,
+        repo_name: &str,
+        services: &[Config],
+        changes: std::sync::Arc<crate::change_scope::ChangedSince>,
+        base: &str,
+        planned: Option<crate::change_scope::PrReads>,
+    ) -> Self {
+        let (base, reads) = match planned {
+            Some(planned) => (planned.fork, Some(planned.reads)),
+            None => (
+                changes
+                    .fork_point(base)
+                    .unwrap_or_else(|_| base.to_string()),
+                None,
+            ),
+        };
+        Self {
+            repo_path: repo_path.to_string(),
+            repo_name: repo_name.to_string(),
+            services: services.to_vec(),
+            changes,
+            base,
+            reads,
+        }
+    }
+
     /// Which services load a package whose version the change moved
     /// (carrick#3230). `None` in the set means every service.
     fn reading_moved(&self) -> crate::pr_baseline::ReadingMoved {
@@ -17232,12 +17330,15 @@ impl PrChange {
     /// Which services the change leaves untouched, beside every peer service
     /// (carrick#3170).
     fn untouched(&self, peers: &[CloudRepoData]) -> crate::pr_baseline::Untouched {
-        let untouched = crate::change_scope::untouched_since(
-            &self.repo_path,
-            &self.services,
-            &self.changes,
-            &self.base,
-        );
+        let untouched = match &self.reads {
+            Some(reads) => reads.clone(),
+            None => crate::change_scope::untouched_since(
+                &self.repo_path,
+                &self.services,
+                &self.changes,
+                &self.base,
+            ),
+        };
         crate::pr_baseline::Untouched {
             ours: self
                 .services
@@ -17556,6 +17657,16 @@ fn finish_type_check(
 
 #[cfg(test)]
 mod tests {
+    /// F1-T2: a pull request run that uploads carries nothing for main's
+    /// sake, as the rows it carried would be stored as this run's own.
+    #[test]
+    fn only_a_pr_run_that_writes_nothing_carries_what_main_changed() {
+        assert!(pr_carries_main_changed(true, false));
+        assert!(!pr_carries_main_changed(true, true));
+        assert!(!pr_carries_main_changed(false, false));
+        assert!(!pr_carries_main_changed(false, true));
+    }
+
     use crate::git_state::tests::committed_repo;
 
     fn cloud_key(key: &str) -> bool {
@@ -22165,7 +22276,8 @@ unfollowed_member_calls_total: 0,
                 &main_self,
                 &ours,
                 &[],
-                Some(&changes)
+                Some(&changes),
+                &Default::default()
             )
             .for_all(),
             crate::pr_baseline::MainCopy::Current

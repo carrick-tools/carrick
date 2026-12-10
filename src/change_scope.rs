@@ -21,7 +21,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use tracing::{debug, info};
@@ -38,19 +38,37 @@ pub const NO_CACHE_CONFLICT: &str =
 /// The `close-scan` reason of a `--changed-only` run that writes nothing.
 pub const NO_CHANGE_REASON: &str = "no_change";
 
-fn requested_slot() -> &'static OnceLock<bool> {
-    static REQUESTED: OnceLock<bool> = OnceLock::new();
-    &REQUESTED
+static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Record `--changed-only` for the run.
+pub fn request() {
+    REQUESTED.store(true, Ordering::SeqCst);
 }
 
-/// Record `--changed-only` for the run. A second call is ignored.
-pub fn request() {
-    let _ = requested_slot().set(true);
+/// Set or clear `--changed-only` for the scans that follow in this process.
+/// Only tests call it: they scan one pull request as the runner does, with
+/// `--changed-only`, beside scans that run without it.
+#[doc(hidden)]
+pub fn set_requested(on: bool) {
+    REQUESTED.store(on, Ordering::SeqCst);
 }
 
 /// Whether this run was told `--changed-only`.
 pub fn requested() -> bool {
-    requested_slot().get().copied().unwrap_or(false)
+    REQUESTED.load(Ordering::SeqCst)
+}
+
+/// How many services [`plan`] analysed and carried in this process, in that
+/// order. Read by the tests that prove a pull request re-reads only what it
+/// changed (F1).
+static PLANNED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
+pub fn planned_services() -> (usize, usize) {
+    (
+        PLANNED[0].load(Ordering::SeqCst),
+        PLANNED[1].load(Ordering::SeqCst),
+    )
 }
 
 /// Why a service is analysed rather than carried.
@@ -92,7 +110,12 @@ impl Reason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
     /// Its stored generation, written at `commit`, stands in for it.
-    Carried { commit: String },
+    /// `main_changed`: a pull request's change reaches nothing it reads, but
+    /// main changed something it reads between `commit` and the pull
+    /// request's base (F1). Its stored generation is then not main at the
+    /// base, so no finding naming it is compared with main and its calls are
+    /// not typed again from this tree.
+    Carried { commit: String, main_changed: bool },
     /// It is analysed as a full scan would, for `reason`.
     Analysed {
         reason: Reason,
@@ -938,6 +961,7 @@ fn decide_change(
     }
     Scope::Carried {
         commit: commit.to_string(),
+        main_changed: false,
     }
 }
 
@@ -1792,16 +1816,48 @@ fn recheck_services() -> Option<BTreeSet<String>> {
     serde_json::from_str(&std::env::var(RECHECK_SERVICES_ENV).ok()?).ok()
 }
 
+/// What [`plan`] decided for a scan's services.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// Each service's scope, index for index with the services.
+    pub scopes: Vec<Scope>,
+    /// On a pull request whose fork point git could name: the one answer to
+    /// "did the pull request touch this service" (F1-D8).
+    pub pr: Option<PrReads>,
+}
+
+/// What a pull request's own change reaches, judged from where its branch
+/// left its base.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrReads {
+    /// Where the pull request's branch left its base ([`ChangedSince::fork_point`]).
+    pub fork: String,
+    /// For each service, index for index, the first changed path it reads,
+    /// or `None` when the pull request's change reaches nothing it reads
+    /// ([`untouched_since`]'s answer).
+    pub reads: Vec<Option<String>>,
+}
+
 /// Each service's scope, index for index with `services`, logged one line
 /// per service with a summary and the closure walk's wall time. `changes`
 /// lists what changed since each stored commit.
+///
+/// On a pull request (`pr_base`, the commit its tree is based on), a service
+/// its own change leaves alone is carried at its stored copy, whatever main
+/// changed since that copy (F1): re-reading it would show main's later
+/// commits, not the pull request's, and findings naming a service main
+/// changed are not compared with main anyway. Push scans, `check --changed`
+/// and the per-edit re-check pass no base and judge every service against
+/// its stored copy. Documented in `docs/reference/runner.md` ("What
+/// `--changed-only` analyses").
 pub fn plan<'a>(
     repo_path: &str,
     services: &[Config],
     changes: &ChangedSince,
     stored: impl Fn(&Config) -> Option<&'a CloudRepoData>,
     this_run: ThisRun<'_>,
-) -> Vec<Scope> {
+    pr_base: Option<&str>,
+) -> Plan {
     plan_in(
         repo_path,
         services,
@@ -1809,6 +1865,7 @@ pub fn plan<'a>(
         stored,
         this_run,
         recheck_services().as_ref(),
+        pr_base,
     )
 }
 
@@ -1821,17 +1878,36 @@ fn plan_in<'a>(
     stored: impl Fn(&Config) -> Option<&'a CloudRepoData>,
     this_run: ThisRun<'_>,
     rechecking: Option<&BTreeSet<String>>,
-) -> Vec<Scope> {
+    pr_base: Option<&str>,
+) -> Plan {
     let mut walks = Walks::new(repo_path, changes);
     // The name an unnamed service's id carries, as its blob's `repo_name`
     // does: a re-scan of a linked worktree is named as its repo, not by the
     // worktree's folder (carrick#3595). Read only under a re-check.
     let repo_label = rechecking.map(|_| crate::utils::get_repository_name(repo_path));
+    // A pull request's base and where its branch left it. With no fork point
+    // (a shallow head checkout) every service is judged as on a push.
+    let pr = match (rechecking, pr_base) {
+        (None, Some(base)) => match changes.fork_point(base) {
+            Ok(fork) => Some((base, fork)),
+            Err(reason) => {
+                debug!(
+                    "scope: no fork point for the base {}, so each service is judged against \
+                     its stored copy: {}",
+                    short(base),
+                    reason.trim()
+                );
+                None
+            }
+        },
+        _ => None,
+    };
+    let mut pr_reads = Vec::new();
     let scopes: Vec<Scope> = services
         .iter()
         .map(|service| {
-            let scope = match rechecking {
-                Some(listed) => {
+            let scope = match (rechecking, &pr) {
+                (Some(listed), _) => {
                     let id = service
                         .service_name
                         .as_deref()
@@ -1839,12 +1915,39 @@ fn plan_in<'a>(
                         .unwrap_or(repo_path);
                     recheck_scope(listed.contains(id), stored(service))
                 }
-                None => walks.scope(service, Against::Stored(stored(service), this_run)),
+                (None, Some((base, fork))) => {
+                    let touched = walks.scope(service, Against::Base(fork));
+                    pr_reads.push(match &touched {
+                        Scope::Carried { .. } => None,
+                        Scope::Analysed { detail, .. } => Some(detail.clone()),
+                    });
+                    pr_scope(
+                        &mut walks,
+                        services,
+                        service,
+                        stored(service),
+                        this_run,
+                        base,
+                        touched.is_carried(),
+                    )
+                }
+                (None, None) => walks.scope(service, Against::Stored(stored(service), this_run)),
             };
             let label = service.service_name.as_deref().unwrap_or("(root)");
             match &scope {
-                Scope::Carried { commit } => info!(
+                Scope::Carried {
+                    commit,
+                    main_changed: false,
+                } => info!(
                     "scope: {label} carried (inputs unchanged since {})",
+                    short(commit)
+                ),
+                Scope::Carried {
+                    commit,
+                    main_changed: true,
+                } => info!(
+                    "scope: {label} carried (the PR changes nothing it reads; main changed it \
+                     since its index at {})",
                     short(commit)
                 ),
                 // A stored index that lacks something is a gap in the index: the
@@ -1868,17 +1971,83 @@ fn plan_in<'a>(
         })
         .collect();
     let carried = scopes.iter().filter(|scope| scope.is_carried()).count();
-    info!(
-        "scope: {} analysed, {carried} carried, of {} service(s)",
-        scopes.len() - carried,
-        scopes.len()
-    );
+    let main_changed = scopes
+        .iter()
+        .filter(|scope| {
+            matches!(
+                scope,
+                Scope::Carried {
+                    main_changed: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    PLANNED[0].fetch_add(scopes.len() - carried, Ordering::SeqCst);
+    PLANNED[1].fetch_add(carried, Ordering::SeqCst);
+    if main_changed > 0 {
+        info!(
+            "scope: {} analysed, {carried} carried, of {} service(s), {main_changed} of them \
+             changed on main since their index",
+            scopes.len() - carried,
+            scopes.len()
+        );
+    } else {
+        info!(
+            "scope: {} analysed, {carried} carried, of {} service(s)",
+            scopes.len() - carried,
+            scopes.len()
+        );
+    }
     info!(
         "scope: the closure walk took {:.2}s over {} service(s)",
         walks.closure_took.as_secs_f64(),
         walks.walked
     );
-    scopes
+    Plan {
+        scopes,
+        pr: pr.map(|(_, fork)| PrReads {
+            fork,
+            reads: pr_reads,
+        }),
+    }
+}
+
+/// A service's scope on a pull request (F1-D6). A service the pull request's
+/// own change reaches (`untouched` false), or one its stored copy cannot
+/// stand in for (`stored_gate`, a printed GraphQL schema that moved), is
+/// judged against its stored copy exactly as on a push. Any other is carried
+/// at its stored copy, marked `main_changed` when main changed something it
+/// reads between that copy and `base` ([`Walks::copy_differs`], the answer
+/// [`crate::pr_baseline::main_copy`] reads too). When git cannot list that
+/// gap (the copy's commit is not in the clone), it is judged as on a push.
+fn pr_scope(
+    walks: &mut Walks<'_>,
+    services: &[Config],
+    service: &Config,
+    stored: Option<&CloudRepoData>,
+    this_run: ThisRun<'_>,
+    base: &str,
+    untouched: bool,
+) -> Scope {
+    let on_push = |walks: &mut Walks<'_>| walks.scope(service, Against::Stored(stored, this_run));
+    if !untouched {
+        return on_push(walks);
+    }
+    let config_json = serde_json::to_string(service).ok();
+    let Ok(copy) = stored_gate(stored, this_run, config_json.as_deref()) else {
+        return on_push(walks);
+    };
+    if printed_schemas_moved(service, copy).is_some() {
+        return on_push(walks);
+    }
+    match walks.copy_differs(services, copy, base) {
+        Some(main_changed) => Scope::Carried {
+            commit: copy.commit_hash.clone(),
+            main_changed,
+        },
+        None => on_push(walks),
+    }
 }
 
 /// A service's scope under a per-edit re-check: analysed when the re-check
@@ -1890,6 +2059,7 @@ fn recheck_scope(listed: bool, stored: Option<&CloudRepoData>) -> Scope {
         (true, _) => Scope::analysed(Reason::RecheckScope, "the re-check re-reads this service"),
         (false, Some(stored)) => Scope::Carried {
             commit: stored.commit_hash.clone(),
+            main_changed: false,
         },
         (false, None) => Scope::analysed(Reason::NoStored, "no stored index for this service"),
     }
@@ -2308,11 +2478,7 @@ fn top_relative(top: &Path, path: &Path) -> Option<String> {
 /// service's roots that the service reads: then, and for a copy whose service
 /// this tree does not configure, the whole trees are compared.
 pub struct CopyAgainstBase<'a> {
-    repo_path: &'a str,
     services: &'a [Config],
-    top: Option<PathBuf>,
-    /// The run's one listing of what changed (carrick#3697).
-    changes: &'a ChangedSince,
     /// The closure walks, shared between the copies.
     walks: std::cell::RefCell<Walks<'a>>,
 }
@@ -2320,10 +2486,7 @@ pub struct CopyAgainstBase<'a> {
 impl<'a> CopyAgainstBase<'a> {
     pub fn new(repo_path: &'a str, services: &'a [Config], changes: &'a ChangedSince) -> Self {
         Self {
-            repo_path,
             services,
-            top: crate::git_state::toplevel(repo_path).ok(),
-            changes,
             walks: std::cell::RefCell::new(Walks::new(repo_path, changes)),
         }
     }
@@ -2331,14 +2494,31 @@ impl<'a> CopyAgainstBase<'a> {
     /// Whether `copy` differs from `base` in anything its service reads.
     /// `None` when git cannot list the paths changed between them.
     pub fn differs(&self, copy: &CloudRepoData, base: &str) -> Option<bool> {
+        self.walks
+            .borrow_mut()
+            .copy_differs(self.services, copy, base)
+    }
+}
+
+impl Walks<'_> {
+    /// [`CopyAgainstBase::differs`], on these walks: the one answer to whether
+    /// main's `copy` of a service is main at the pull request's `base`, which
+    /// [`plan`] asks too for a service it carries on a pull request (F1).
+    fn copy_differs(
+        &mut self,
+        services: &[Config],
+        copy: &CloudRepoData,
+        base: &str,
+    ) -> Option<bool> {
         if copy.commit_hash == base {
             return Some(false);
         }
-        self.changes.between(&copy.commit_hash, base).ok()?;
+        let repo_path = self.repo_path;
+        let changes = self.changes;
+        changes.between(&copy.commit_hash, base).ok()?;
         let label = copy.service_name.as_deref().unwrap_or("(root)");
         let whole_tree = |why: &str| {
-            let differs =
-                crate::git_state::differs_under(self.repo_path, &copy.commit_hash, base).ok();
+            let differs = crate::git_state::differs_under(repo_path, &copy.commit_hash, base).ok();
             if differs == Some(true) {
                 debug!(
                     "main's copy: {label} at {} is judged by the whole tree ({why}), which \
@@ -2350,10 +2530,10 @@ impl<'a> CopyAgainstBase<'a> {
             differs
         };
         let (Some(service), Some(top)) = (
-            self.services
+            services
                 .iter()
                 .find(|service| service.service_name == copy.service_name),
-            self.top.as_deref(),
+            self.top.clone(),
         ) else {
             return whole_tree("this tree does not configure it");
         };
@@ -2366,17 +2546,13 @@ impl<'a> CopyAgainstBase<'a> {
             );
             return Some(true);
         }
-        let inputs = {
-            let walks = self.walks.borrow();
-            service_inputs(self.repo_path, top, service, &walks.reads)
-        };
+        let inputs = service_inputs(repo_path, &top, service, &self.reads);
         // The pull request's own changes: from where its branch left `base`
         // to the scanned tree. On a checkout of the PR's head, `base` holds
         // main's later commits, which are no edit of the PR's (carrick#3697).
-        let pr_changes = &self
-            .changes
+        let pr_changes = &changes
             .fork_point(base)
-            .and_then(|fork| self.changes.since(&fork));
+            .and_then(|fork| changes.since(&fork));
         let pr_edits_an_outside_input = match pr_changes {
             Ok(pr_changes) => pr_changes
                 .iter()
@@ -2395,7 +2571,7 @@ impl<'a> CopyAgainstBase<'a> {
                 .any(|change| is_repo_input(&change.path) || inputs.reads(change, &mut |_| false)),
             Err(_) => true,
         };
-        let scope = self.walks.borrow_mut().scope(
+        let scope = self.scope(
             service,
             Against::Between {
                 from: &copy.commit_hash,
@@ -2710,7 +2886,8 @@ mod tests {
         assert_eq!(
             decide_with(Some(&blob), Ok(&changes), api_inputs()),
             Scope::Carried {
-                commit: "abcdef1234".to_string()
+                commit: "abcdef1234".to_string(),
+                main_changed: false,
             }
         );
     }
@@ -2722,7 +2899,8 @@ mod tests {
         assert_eq!(
             decide_with(Some(&blob), Ok(&changes), api_inputs()),
             Scope::Carried {
-                commit: "abcdef1234".to_string()
+                commit: "abcdef1234".to_string(),
+                main_changed: false,
             }
         );
     }
@@ -3056,7 +3234,8 @@ mod tests {
         assert_eq!(
             decide_no_model(&other_release),
             Scope::Carried {
-                commit: "abcdef1234".to_string()
+                commit: "abcdef1234".to_string(),
+                main_changed: false,
             }
         );
         assert_eq!(
@@ -3802,7 +3981,9 @@ mod tests {
                     .find(|blob| blob.service_name == service.service_name)
             },
             this_scanner(),
+            None,
         )
+        .scopes
     }
 
     fn names_of(services: &[Config]) -> Vec<Option<String>> {
@@ -3819,6 +4000,123 @@ mod tests {
 
     fn write_config(repo: &Path) {
         std::fs::write(repo.join("carrick.json"), "{ \"services\": [] }").unwrap();
+    }
+
+    /// F1-D6: on a pull request, a service the PR's own change leaves alone
+    /// is carried at its stored copy, marked `main_changed` when main changed
+    /// what it reads after that copy; a service the PR touches keeps the
+    /// push scan's answer exactly; and a copy whose commit git cannot list
+    /// keeps the push scan's answer too.
+    #[test]
+    fn a_pull_request_carries_what_only_main_changed() {
+        let (repo, a, services) = workspace();
+        let blobs = stored_at(&services, &a);
+        // Main changes `api` after its index: that commit is the PR's base.
+        let base = commit_edit(
+            repo.path(),
+            "apps/api/src/server.ts",
+            "export const server = 2;\n",
+        );
+        // The PR edits `web` alone.
+        commit_edit(
+            repo.path(),
+            "apps/web/src/checkout.ts",
+            "import type { Order } from \"../../api/src/types\";\nexport const o: Order | null = null;\nexport const n = 1;\n",
+        );
+        let repo_path = repo.path().to_string_lossy().into_owned();
+        let plan_with = |blobs: &[CloudRepoData], pr_base: Option<&str>| {
+            plan_in(
+                &repo_path,
+                &services,
+                &ChangedSince::new(&repo_path, &services, &names_of(&services)),
+                |service| {
+                    blobs
+                        .iter()
+                        .find(|blob| blob.service_name == service.service_name)
+                },
+                this_scanner(),
+                None,
+                pr_base,
+            )
+        };
+        let on_push = plan_with(&blobs, None);
+        assert_eq!(on_push.pr, None);
+        let on_pr = plan_with(&blobs, Some(&base));
+        assert_eq!(
+            on_pr.scopes[0],
+            Scope::Carried {
+                commit: a.clone(),
+                main_changed: true,
+            },
+            "api: only main changed it"
+        );
+        assert_eq!(
+            on_pr.scopes[1], on_push.scopes[1],
+            "web: the PR changed it, so the push answer stands"
+        );
+        assert_eq!(reason(&on_pr.scopes[1]), Some(Reason::InputsChanged));
+        assert_eq!(
+            on_pr.scopes[2],
+            Scope::Carried {
+                commit: a.clone(),
+                main_changed: false,
+            },
+            "worker: nobody changed it"
+        );
+        let pr = on_pr.pr.expect("a fork point");
+        assert_eq!(pr.fork, base);
+        assert_eq!(
+            pr.reads.iter().map(Option::is_some).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+
+        // A copy stored at a commit this clone lacks: git cannot list the gap,
+        // so each service keeps the push scan's answer.
+        let missing = stored_at(&services, "0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(
+            plan_with(&missing, Some(&base)).scopes,
+            plan_with(&missing, None).scopes
+        );
+    }
+
+    /// F1-D6: main changed `web` after its index (it would be carried at its
+    /// stored copy), and the PR edits a file `web` imports from `api`. `web`
+    /// reads the PR's edit, so it is read again with `api`, not carried.
+    #[test]
+    fn a_pull_request_reads_again_a_service_that_imports_what_it_edited() {
+        let (repo, a, services) = workspace();
+        let blobs = stored_at(&services, &a);
+        // Main changes `web`'s own file after its index: the PR's base.
+        let base = commit_edit(
+            repo.path(),
+            "apps/web/src/checkout.ts",
+            "import type { Order } from \"../../api/src/types\";\nexport const o: Order | null = null;\nexport const m = 1;\n",
+        );
+        // The PR edits the file `web` imports, in `api`.
+        commit_edit(
+            repo.path(),
+            "apps/api/src/types.ts",
+            "export interface Order { id: number; total: number }\n",
+        );
+        let repo_path = repo.path().to_string_lossy().into_owned();
+        let on_pr = plan_in(
+            &repo_path,
+            &services,
+            &ChangedSince::new(&repo_path, &services, &names_of(&services)),
+            |service| {
+                blobs
+                    .iter()
+                    .find(|blob| blob.service_name == service.service_name)
+            },
+            this_scanner(),
+            None,
+            Some(&base),
+        );
+        assert_eq!(
+            carried(&on_pr.scopes),
+            [false, false, true],
+            "api (edited) and web (imports the edit) are read; worker is carried"
+        );
     }
 
     /// A per-edit re-check analyses the services it names and carries every
@@ -3846,7 +4144,9 @@ mod tests {
                 },
                 this_scanner(),
                 listed,
+                None,
             )
+            .scopes
         };
 
         // Unset: `web` imports the edited file, so it is analysed with `api`.

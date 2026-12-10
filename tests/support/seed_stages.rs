@@ -27,7 +27,9 @@
 //!   payload's `functions.changed` is the comparison's input and the cloud
 //!   renderer owns the row (carrick-cloud#3393);
 //! - the check: finding only; the payload holds a raiser iff the correct
-//!   title is not clean.
+//!   title is not clean. A raiser is a row the renderer posts as the PR's: a
+//!   row the run could not compare with main (`on_main_unknown`) never posts,
+//!   so it is no raiser and no false row (the renderer's V1 rule).
 //!
 //! In a closed-world seed (not `open`) an unexpected raiser or delta row is
 //! wrong at `finding`. The seed's stage is the earliest wrong stage over all
@@ -116,17 +118,26 @@ fn at_site(finding: &Value, site: Option<&str>) -> bool {
     site.is_none_or(|site| call_sites(finding).contains(&site))
 }
 
-/// What makes a correct check not clean: an introduced (or not compared)
-/// type or method risk, a break row the PR introduced, or a file whose
-/// operation changes the delta could not list (`delta.files_not_read`,
-/// carrick#3233). A file read but with `operations_missing` is not a raiser:
-/// the renderer does not treat it as one either.
+/// Whether a finding is one the renderer posts as the PR's: marked
+/// `on_main: false`. A finding the run could not compare with main
+/// (`on_main_unknown`) is counted in the evidence and never posts (the
+/// renderer's V1 rule, `render_pr_comment.ts`): it is neither a raiser nor a
+/// false row, though a row the seed expects still counts it as marked.
+fn posted(finding: &Value) -> bool {
+    finding["on_main"] == false && !truthy(&finding["on_main_unknown"])
+}
+
+/// What makes a correct check not clean: an introduced type or method risk,
+/// a break row the PR introduced, or a file whose operation changes the
+/// delta could not list (`delta.files_not_read`, carrick#3233). A file read
+/// but with `operations_missing` is not a raiser: the renderer does not
+/// treat it as one either.
 fn raisers(payload: &Value) -> Vec<&Value> {
     array(&payload["findings"])
         .iter()
         .filter(|f| match f["kind"].as_str() {
-            Some("type_mismatch" | "method_mismatch") => marked(f),
-            Some("missing_endpoint" | "orphaned_endpoint") => truthy(&f["removed"]) && marked(f),
+            Some("type_mismatch" | "method_mismatch") => posted(f),
+            Some("missing_endpoint" | "orphaned_endpoint") => truthy(&f["removed"]) && posted(f),
             _ => false,
         })
         .chain(
@@ -358,6 +369,7 @@ fn false_rows(rows: &[Value], payload: &Value) -> Vec<(usize, String)> {
             || f["edge_source"] == "candidate"
             || f["verdict_state"] == "unresolved"
             || f["on_main"] == true
+            || truthy(&f["on_main_unknown"])
         {
             continue;
         }
