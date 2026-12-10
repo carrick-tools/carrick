@@ -40,6 +40,9 @@ pub struct MockStorage {
     type_reach: Mutex<HashMap<ReachKey, Vec<u8>>>,
     /// The position-rows objects written beside the blobs (carrick#3086).
     position_rows: Mutex<HashMap<ReachKey, Vec<u8>>>,
+    /// How long a read of the position-rows objects takes, for a test of a
+    /// slow store (carrick#3086).
+    position_rows_read_delay: Mutex<Option<std::time::Duration>>,
 }
 
 impl Default for MockStorage {
@@ -58,7 +61,13 @@ impl MockStorage {
             logs: Mutex::new(Vec::new()),
             type_reach: Mutex::new(HashMap::new()),
             position_rows: Mutex::new(HashMap::new()),
+            position_rows_read_delay: Mutex::new(None),
         }
+    }
+
+    /// Make every read of the position-rows objects take `delay` first.
+    pub fn delay_position_rows_reads(&self, delay: std::time::Duration) {
+        *self.position_rows_read_delay.lock().unwrap() = Some(delay);
     }
 
     /// The failures reported against this storage, in order.
@@ -142,6 +151,10 @@ impl CloudStorage for MockStorage {
     }
 
     async fn position_rows_records(&self, stored: &[CloudRepoData]) -> HashMap<String, Vec<u8>> {
+        let delay = *self.position_rows_read_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         let objects = self.position_rows.lock().unwrap();
         stored
             .iter()

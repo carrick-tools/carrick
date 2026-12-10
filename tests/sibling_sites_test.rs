@@ -644,6 +644,56 @@ fn fetched_rows_whose_bytes_do_not_match_the_ref_are_walked() {
     assert_app_rows(&scoped);
 }
 
+/// carrick#3086: a stored record whose file hashes no longer match the
+/// file's content (the service's own file changed since the stored walk),
+/// with its digest and length otherwise matching the blob, is not reused:
+/// the service is walked.
+#[test]
+fn fetched_rows_of_a_file_changed_since_the_stored_walk_are_walked() {
+    if !sidecar_built() {
+        return;
+    }
+    use sha2::Digest;
+    let (scoped, printed, _store) = carried_with_record(
+        None,
+        |store| {
+            let path = client_record_path(store);
+            let honest = unzipped(&path);
+            let stale = honest.replace("\"h\":\"", "\"h\":\"0");
+            assert_ne!(stale, honest, "the record names file hashes");
+            zip_to(&path, &stale);
+            // The blob names the tampered bytes, so only the file check can
+            // refuse them.
+            let gz = fs::read(&path).unwrap();
+            let blob_path = client_blob_path(store);
+            let mut blob: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&blob_path).unwrap()).unwrap();
+            blob["position_rows"]["sha256"] =
+                serde_json::json!(format!("{:x}", sha2::Sha256::digest(&gz)));
+            blob["position_rows"]["bytes"] = serde_json::json!(gz.len());
+            fs::write(&blob_path, serde_json::to_string(&blob).unwrap()).unwrap();
+        },
+        &[],
+    );
+    assert!(
+        line_of(&printed, "position rows: fetched 1 of 1 stored services").is_some(),
+        "{printed}"
+    );
+    assert!(
+        line_of(
+            &printed,
+            "Position rows for service client not reused: FileChanged"
+        )
+        .is_some(),
+        "{printed}"
+    );
+    assert!(
+        line_of(&printed, "Walk client started: ").is_some(),
+        "{printed}"
+    );
+    assert_app_rows(&scoped);
+}
+
 /// carrick#3086: the rows a fetch fills the client with are the rows a walk
 /// of it writes, byte for byte, and the scan states the same call rows.
 #[test]

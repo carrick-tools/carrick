@@ -4831,7 +4831,7 @@ async fn written_carried<T: CloudStorage + Sync>(
 /// (the claim "this service's inputs did not change" is the restamp's own),
 /// else none, named in one warn line. `stored` are the blobs as stored. A
 /// stored object this run already fetched ([`fetch_position_rows`]) is not
-/// read again. One info line says how long the whole move took.
+/// read again; a read of the rest is under [`POSITION_ROWS_FETCH_DEADLINE`]. One info line says how long the whole move took.
 async fn carry_position_rows<T: CloudStorage + Sync>(
     storage: &T,
     stored: Vec<(
@@ -4877,10 +4877,18 @@ async fn carry_position_rows<T: CloudStorage + Sync>(
             },
         }
     }
+    // Under the fetch's own deadline: a store that was too slow for it is
+    // not asked again without one. A read that passes it leaves each service
+    // to the "not read" warn below.
     let mut records = if unread.is_empty() {
         HashMap::new()
     } else {
-        storage.position_rows_records(&unread).await
+        tokio::time::timeout(
+            POSITION_ROWS_FETCH_DEADLINE,
+            storage.position_rows_records(&unread),
+        )
+        .await
+        .unwrap_or_default()
     };
     for data in &unread {
         let id = crate::cloud_storage::type_reach_service_id(data);
@@ -20934,6 +20942,59 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         assert_eq!(
             crate::position_rows::kept_rows(&kept, &x, &tree, &files),
             Ok(())
+        );
+    }
+
+    /// carrick#3086: the restamp's own re-read of a stored object is under
+    /// the fetch's deadline too. A store that answers slower leaves the
+    /// service without rows (a pull request scan walks it), in the deadline
+    /// and a little over, not after a request's own timeout per batch.
+    #[tokio::test(start_paused = true)]
+    async fn a_restamp_reads_the_stored_rows_under_the_fetch_deadline() {
+        let (x, y) = ("a".repeat(40), "b".repeat(40));
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::write(tree.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        let object = walked_rows(dir.path(), &tree, &x);
+        let storage = crate::cloud_storage::MockStorage::new();
+        let mut stored = service_data("mono", Some("api"));
+        stored.commit_hash = x;
+        storage
+            .upload_repo_data_with_records(&stored, None, Some(&object), true)
+            .await
+            .unwrap();
+        stored.position_rows = Some(object.reference().clone());
+        storage.delay_position_rows_reads(Duration::from_secs(120));
+        let mut rows = PositionRowsObjects::new();
+        let mut reach = TypeReachObjects::new();
+        let started = tokio::time::Instant::now();
+        written_carried(
+            &storage,
+            vec![CarriedWrite {
+                payload: stored.clone(),
+                stored: &stored,
+                label: "api",
+                sdk_unresolved: Vec::new(),
+                head_manifest: None,
+                walked: None,
+            }],
+            &y,
+            false,
+            true,
+            &mut reach,
+            &mut rows,
+            &HashMap::new(),
+        )
+        .await;
+        assert!(
+            started.elapsed() <= POSITION_ROWS_FETCH_DEADLINE + Duration::from_secs(1),
+            "the re-read ran past the deadline: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            rows.is_empty(),
+            "a service whose read timed out takes no rows"
         );
     }
 
