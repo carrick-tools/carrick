@@ -12,3 +12,8 @@ http://www.apache.org/licenses/LICENSE-2.0
 
 Each crate's own NOTICE and LICENSE files, which carry TypeScript's notices
 for third-party material, ship in the crate source on crates.io.
+
+patches/tsrs_checker is the tsrs_checker 7.1.0-rc.3 source with one change
+(patches/tsrs_checker.diff): a `Checker` field that makes the node builder
+write a module as the file that declares it. Its LICENSE and NOTICE are kept
+beside it, unchanged.

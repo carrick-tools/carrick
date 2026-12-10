@@ -1001,10 +1001,15 @@ impl Engine {
         if nb.intersects(NodeBuilderFlags::NoTruncation) {
             tf |= TypeFormatFlags::NoTruncation;
         }
+        // Argument 3 is TypeScript 6's tracker with no module-resolver host (print-type.ts): the builder then
+        // writes a module as the file that declares it. Set for this print only.
+        let no_host = matches!(a.get(3), Some(Arg::V(Value::Bool(true))));
         let c = self.checker()?;
+        c.no_host_module_specifiers = no_host;
         let text = c.type_to_string_ex_exported(t, encl, tf, None);
         let map = P::new(RefCell::new(Default::default()));
         let node = c.type_to_type_node(t, encl, nb | NodeBuilderFlags::IgnoreErrors, Some(map));
+        c.no_host_module_specifiers = false;
         let mut ids: Vec<(String, Option<P<Symbol>>)> = vec![];
         if let Some(node) = node {
             let map = map.borrow();

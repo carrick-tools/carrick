@@ -15,7 +15,9 @@ description = "The compiler engine's bridge to the tsrs crates (the Rust port of
 # one lockfile cannot hold both. Build and test it from this folder (or with
 # `--manifest-path crates/tsrs-bridge/Cargo.toml`); `cargo build` at the repo
 # root never touches it. Its release profile is therefore its own.
+# The vendored `tsrs_checker` (patched in below) is not a member: fmt and clippy leave its source as tsrs wrote it.
 [workspace]
+exclude = ["patches/tsrs_checker"]
 
 [lib]
 # `cdylib` is the addon (`carrick-tsrs.node`); `rlib` keeps `cargo test` and
@@ -77,3 +79,10 @@ debug = "line-tables-only"
 # Elsewhere the range is free and the compressed pointers stay.
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
 tsrs_core = { version = "=7.1.0-rc.3", features = ["plain-ptrs"] }
+
+# The one patch to the tsrs crates (READY-tsrs-infer D4, T4): `tsrs_checker`'s node builder takes TypeScript's
+# no-module-resolver-host branch when `Checker::no_host_module_specifiers` is set, so a print writes each module
+# as the file that declares it, the form print-type.ts asks TypeScript 6 for. The diff beside the crate
+# (patches/tsrs_checker.diff) is the offer to upstream; drop this table when a release ships the option.
+[patch.crates-io]
+tsrs_checker = { path = "patches/tsrs_checker" }

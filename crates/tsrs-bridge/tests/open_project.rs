@@ -37,7 +37,12 @@ fn prints_the_type_of_a_declaration_across_two_files() {
 fn pin_matches_cargo_toml() {
     let manifest = include_str!("../Cargo.toml");
     let want = format!("\"={}\"", tsrs_bridge::TSRS_VERSION);
+    // The `[patch.crates-io]` table points `tsrs_checker` at the vendored copy (T4): that copy's own version is
+    // checked below, and the dependency lines before the table carry the pins.
     let lines: Vec<&str> = manifest
+        .split("[patch.crates-io]")
+        .next()
+        .unwrap()
         .lines()
         .filter(|l| l.trim_start().starts_with("tsrs_"))
         .collect();
@@ -52,6 +57,12 @@ fn pin_matches_cargo_toml() {
             "tsrs dependency is not pinned with `=`: {l}"
         );
     }
+    // The patched crate is the pinned version's source plus T4's diff, so its version is the pin's.
+    let vendored = include_str!("../patches/tsrs_checker/Cargo.toml");
+    assert!(
+        vendored.contains(&format!("version = \"{}\"", tsrs_bridge::TSRS_VERSION)),
+        "patches/tsrs_checker is not the pinned version"
+    );
 }
 
 #[test]
