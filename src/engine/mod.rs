@@ -13825,8 +13825,8 @@ fn start_capture_warmup(
 ) -> Option<crate::services::type_sidecar::CaptureWarmup> {
     let reservation = service_workers::reservation_of_cap(sidecar.recipe().heap_cap_mb());
     let Some(beside) = service_workers::run_ledger().try_take_beside(reservation) else {
-        debug!(
-            "capture warm-up: the run's memory has no room for a second process; the capture follows the types"
+        info!(
+            "capture warm-up: no room for a second process in the run's memory; the capture follows the types"
         );
         return None;
     };
@@ -13841,7 +13841,14 @@ fn start_capture_warmup(
         files,
         Box::new(beside),
     ) {
-        Ok(warmup) => warmup,
+        Ok(warmup) => {
+            if warmup.is_some() {
+                info!(
+                    "capture warm-up: a second process reads the capture's files while the types resolve"
+                );
+            }
+            warmup
+        }
         Err(e) => {
             debug!("capture warm-up: no second process could be started: {e}");
             None
