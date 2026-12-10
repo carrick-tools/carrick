@@ -126,8 +126,10 @@ mod addon {
         // The sidecar calls from its one JS thread: one engine per process. Never dropped at thread exit:
         // tsrs's own thread-locals (its arenas) may already be gone then, and freeing a program without them
         // aborts the process. `close` drops it while they are alive; a process that exits without it lets
-        // the operating system take the memory back.
-        static ENGINE: std::mem::ManuallyDrop<RefCell<Option<Engine>>> =
+        // the operating system take the memory back. Boxed: a library loaded with dlopen gets a small static
+        // TLS block on Linux x64, and the engine held inline (616 bytes) took the addon past it ("cannot
+        // allocate memory in static TLS block", CI, 10 Dec).
+        static ENGINE: std::mem::ManuallyDrop<RefCell<Option<Box<Engine>>>> =
             const { std::mem::ManuallyDrop::new(RefCell::new(None)) };
     }
 
@@ -158,7 +160,7 @@ mod addon {
             answer(guarded(|| {
                 let eng = Engine::open(&shadow_dir)?;
                 let g = eng.generation();
-                *e.borrow_mut() = Some(eng);
+                *e.borrow_mut() = Some(Box::new(eng));
                 Ok(json!(g))
             }))
         })
