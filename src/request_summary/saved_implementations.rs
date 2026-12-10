@@ -138,6 +138,8 @@ pub struct Reuse<'a> {
     scan_root: &'a str,
     /// Every word in the text of a file of R.
     words_in_reach: HashSet<String>,
+    /// How many files of R were read, for the run log.
+    pub read: usize,
 }
 
 impl<'a> Reuse<'a> {
@@ -156,18 +158,26 @@ impl<'a> Reuse<'a> {
             return None;
         }
         let mut words_in_reach = HashSet::new();
+        let mut read = 0;
         for file in reached {
             // A deleted file has no text; any answer naming it is refused
             // by its place in R.
             if let Ok(bytes) = std::fs::read(Path::new(scan_root).join(file)) {
                 words_in_reach.extend(words(&String::from_utf8_lossy(&bytes)));
+                read += 1;
             }
+        }
+        // R names files no read finds under the scan root: its paths and
+        // the saved ones would not be on one base, and no rule would hold.
+        if !reached.is_empty() && read == 0 {
+            return None;
         }
         Some(Reuse {
             saved,
             reached,
             scan_root,
             words_in_reach,
+            read,
         })
     }
 
@@ -184,7 +194,13 @@ impl<'a> Reuse<'a> {
         if let Some(declaration) = &answer.declaration {
             let name = declaration.symbol.as_deref()?;
             // `__call`, `__index`, `__@iterator@12`: no name a search reads.
-            if name.is_empty() || name.starts_with("__") || self.words_in_reach.contains(name) {
+            // A quoted or private name (`'user:created'`, `#send`) is not one
+            // word, so the words of R cannot rule it out.
+            if name.is_empty()
+                || name.starts_with("__")
+                || !name.chars().all(word_char)
+                || self.words_in_reach.contains(name)
+            {
                 return None;
             }
             let moved = std::iter::once(declaration)
@@ -201,9 +217,14 @@ impl<'a> Reuse<'a> {
     }
 }
 
+/// Whether `c` is an identifier character, as [`words`] splits text.
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
 /// The words of `text`: maximal runs of identifier characters.
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+    text.split(|c: char| !word_char(c))
         .filter(|word| !word.is_empty())
         .map(str::to_string)
 }
@@ -312,7 +333,11 @@ mod tests {
 
     #[test]
     fn an_answer_naming_a_reached_file_asks_again() {
-        let dir = tree(&[("src/http.ts", "export const removed = true;\n")]);
+        let dir = tree(&[
+            ("src/http.ts", "export const removed = true;\n"),
+            ("src/ports.ts", "export interface Ports {}\n"),
+            ("src/caller.ts", "export const edited = true;\n"),
+        ]);
         let root = dir.path();
         let saved = saved(
             root,
@@ -366,6 +391,42 @@ mod tests {
         for start in [10, 20, 30] {
             assert_eq!(reuse.answer(&query(root, "src/caller.ts", start)), None);
         }
+    }
+
+    #[test]
+    fn a_member_name_that_is_not_one_word_asks_again() {
+        let dir = tree(&[("src/edit.ts", "export const unrelated = 1;\n")]);
+        let root = dir.path();
+        let saved = saved(
+            root,
+            &[
+                (
+                    "src/caller.ts",
+                    10,
+                    found("user:created", "src/ports.ts", &[]),
+                ),
+                ("src/caller.ts", 20, found("#send", "src/ports.ts", &[])),
+            ],
+        );
+        let reached = reach(&["src/edit.ts"]);
+        let root_text = root.to_string_lossy();
+        let reuse = Reuse::new(&saved, &reached, &root_text, Some(BUILD), COMMIT).unwrap();
+        for start in [10, 20] {
+            assert_eq!(reuse.answer(&query(root, "src/caller.ts", start)), None);
+        }
+    }
+
+    #[test]
+    fn a_reach_whose_files_are_not_under_the_scan_root_reads_none() {
+        let dir = tree(&[]);
+        let root = dir.path();
+        let saved = saved(
+            root,
+            &[("src/caller.ts", 10, found("notify", "src/ports.ts", &[]))],
+        );
+        let reached = reach(&["elsewhere/src/edit.ts"]);
+        let root_text = root.to_string_lossy();
+        assert!(Reuse::new(&saved, &reached, &root_text, Some(BUILD), COMMIT).is_none());
     }
 
     #[test]

@@ -6471,12 +6471,13 @@ async fn analyze_current_repo_incremental(
                 },
             )
             .await;
-            if saved_reuse.is_some() {
+            if let Some(reuse) = &saved_reuse {
                 info!(
-                    "implementations: {} took {} saved answer(s) and asked {}",
+                    "implementations: {} took {} saved answer(s) and asked {} ({} reached files read)",
                     config.service_name.as_deref().unwrap_or("(root)"),
                     implementations.reused,
-                    implementations.asked
+                    implementations.asked,
+                    reuse.read
                 );
             }
             let intents = IntentsInFlight::start(
