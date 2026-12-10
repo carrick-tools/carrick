@@ -1263,10 +1263,12 @@ fn capture_in_a_fresh_process(
         ) {
             Ok(result) => {
                 let stage_ms = target.capture_stage_ms();
+                // The stub resolves only in the process that captured it, so
+                // the sidecar goes on in that one (carrick#5422).
                 if !std::ptr::eq(target, sidecar)
-                    && let Some(peak) = target.peak_resident_bytes()
+                    && let Some(warm) = warmed
                 {
-                    sidecar.absorb_peak(peak);
+                    sidecar.adopt(warm.into_process());
                 }
                 return Ok((result, stage_ms));
             }
@@ -10422,6 +10424,32 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         assert!(
             sidecar.is_ready(),
             "a live sidecar is left for the rest of the scan"
+        );
+        // The stub resolves only in the process that captured it: the
+        // definitions asked next reach that process (a request to any other
+        // reads the stub with nothing installed, and package types turn `any`).
+        sidecar
+            .resolve_definitions(
+                &warmed.stub_dir,
+                &[crate::services::type_sidecar::DefinitionAlias {
+                    alias: "Only".to_string(),
+                    protocol: ProbeProtocol::Http,
+                    type_kind: crate::cloud_storage::ManifestTypeKind::Response,
+                    side: ManifestRole::Producer,
+                    procedure: false,
+                    graphql_root: None,
+                }],
+                None,
+            )
+            .expect("the definitions answer");
+        let definitions_pid = &logged(&log)
+            .into_iter()
+            .find(|(action, _)| action == "resolve_definitions")
+            .expect("the definitions were asked")
+            .1;
+        assert_eq!(
+            definitions_pid, capture_pid,
+            "the definitions went to the process that captured the stub"
         );
         // Serial asked a fresh process, with no warm-up at all.
         assert!(
