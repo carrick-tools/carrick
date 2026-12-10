@@ -9,6 +9,14 @@
  * one starts. The shadow carries `edits.json`
  * (shadow-edits.ts), the map the bridge reads positions through.
  *
+ * Deno projects only. Non-Deno parity was measured on a pnpm workspace
+ * service's recorded requests (both checkers over the same shadow): the
+ * unwidened pass's reads differ in content (`any` where TypeScript 6 has a
+ * Node built-in type, default type arguments printed another way) and tsrs
+ * reports diagnostics TypeScript 6 does not, so a project that does not
+ * resolve through the Deno module graph answers `not_deno` and stays on
+ * TypeScript 6 until those are fixed.
+ *
  * Fail closed: a shadow that cannot be written, or a bridge that cannot be
  * opened, leaves the request on the TypeScript 6 path, with the signal logged.
  * With the variable unset nothing here runs.
@@ -57,6 +65,7 @@ let engine: Engine | undefined;
  */
 export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void): Engine {
   if (engine) return engine;
+  if (!loader.isDenoProject()) return (engine = { signal: 'not_deno' });
   const tmp = fs.realpathSync(os.tmpdir());
   try {
     sweepDeadShadows(tmp);

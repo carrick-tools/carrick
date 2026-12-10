@@ -205,6 +205,8 @@ export class ProjectLoader {
    * build, so it is there from the first `getProject()` onwards.
    */
   private denoProject: DenoProject | undefined;
+  /** A Deno config was found at init: known before any program is built, unlike `denoProject`. */
+  private denoConfigured = false;
   /** The tsconfig the service names, when the project is built from one. */
   private namedTsconfigPath: string | undefined;
   /**
@@ -294,6 +296,7 @@ export class ProjectLoader {
       else {
         const tsconfigPath = this.findTsConfig();
         const denoConfig = findDenoConfig(this.repoRoot, this.tsconfigPath);
+        this.denoConfigured = denoConfig !== undefined;
 
         if (denoConfig) {
           this.log(`Project will load with Deno config: ${denoConfig.configPath}`);
@@ -610,6 +613,11 @@ export class ProjectLoader {
    */
   isBuilt(key: string): boolean {
     return key === '' ? this.project !== null : this.ownerProjects.has(key);
+  }
+
+  /** Whether init found a Deno config, so the project will resolve through the Deno module graph once built. */
+  isDenoProject(): boolean {
+    return this.denoConfigured;
   }
 
   /**
