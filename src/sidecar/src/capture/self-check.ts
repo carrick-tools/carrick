@@ -52,6 +52,13 @@ import { RESOLUTION_FILE } from './resolution-edges.js';
 import type { WriteGuard } from './guarded-fs.js';
 import { linkInstalledPackages, stubResolutionHost } from './stub-resolution.js';
 import {
+  nativeLabel,
+  runPinnedNativeTsc,
+  tsconfigCompilerOptions,
+  typescript6Steps,
+  type NativeCompiler,
+} from './native-tsc.js';
+import {
   findDisqualifyingTopTypes,
   findUnresolvedPlaceholders,
   isErrorPlaceholder,
@@ -90,6 +97,14 @@ export interface SelfCheckArgs {
    * source's place in the checkout, as the compiler resolved it at emit.
    */
   outsideSources?: Readonly<Record<string, string>>;
+  /**
+   * The native compiler the diagnostics may come from (carrick#3133), held to
+   * what the TypeScript 6 program over the stub resolved; undefined keeps
+   * them on TypeScript 6.
+   */
+  native?: NativeCompiler;
+  /** Names the service in the run log. */
+  label?: string;
 }
 
 interface FileFailures {
@@ -196,6 +211,90 @@ export function stubTreeDiagnostics(program: ts.Program, treeFiles: readonly str
   return diagnostics;
 }
 
+/** One diagnostic the self-check reads, from either compiler. */
+interface SelfCheckDiagnostic {
+  /** Absolute file. */
+  file: string;
+  /** Character offset in the file; read only on the surface. */
+  start: number | undefined;
+  code: number;
+  /** The message chain, flattened with spaces. */
+  message: string;
+}
+
+/** The stub tree's diagnostics from TypeScript 6, in the shape the self-check reads. */
+function typescript6Diagnostics(program: ts.Program, treeFiles: readonly string[]): SelfCheckDiagnostic[] {
+  const out: SelfCheckDiagnostic[] = [];
+  for (const d of typescript6Steps.treeDiagnostics(program, treeFiles, stubTreeDiagnostics)) {
+    if (!d.file) continue;
+    out.push({
+      file: path.resolve(d.file.fileName),
+      start: d.start,
+      code: d.code,
+      message: ts.flattenDiagnosticMessageText(d.messageText, ' '),
+    });
+  }
+  return out;
+}
+
+/**
+ * The stub tree's diagnostics from the native compiler (carrick#3133), placed
+ * in `program`'s files: a (line, column) becomes the offset TypeScript 6
+ * would give. Undefined, with the reason logged, when the native compiler is
+ * not to be used or its program is not `program`.
+ *
+ * The native run checks every file it loads (the stub tree is declarations,
+ * so `skipLibCheck` stays off); only the tree's diagnostics are kept, which is
+ * what `stubTreeDiagnostics` asks TypeScript 6 for.
+ */
+function nativeDiagnostics(
+  args: SelfCheckArgs,
+  program: ts.Program,
+  treeFiles: readonly string[]
+): SelfCheckDiagnostic[] | undefined {
+  const compiler = args.native;
+  if (!compiler) return undefined;
+  const label = args.label ?? path.basename(args.stubDir);
+  const fallBack = (reason: string): undefined => {
+    console.error(`[sidecar] capture ${label}: self-check on TypeScript ${ts.version}: ${reason}`);
+    return undefined;
+  };
+  const { compilerOptions, unconverted } = tsconfigCompilerOptions(SELF_CHECK_OPTIONS);
+  if (unconverted.length > 0) return fallBack(`options ${unconverted.join(', ')} have no tsconfig form`);
+  // TypeScript 7 removed `target: ES5`, the default here. The library files
+  // are named from the TypeScript 6 program, so the target moves no library;
+  // the self-check reads only resolution and name diagnostics, which do not
+  // depend on it.
+  compilerOptions.target = 'es2015';
+  // `esModuleInterop: false`, which TypeScript 7 removed, changes the type of
+  // a namespace import of an `export =` module; it never changes whether a
+  // module or a name resolves, which is all the self-check reads.
+  delete compilerOptions.esModuleInterop;
+  const run = runPinnedNativeTsc({
+    compiler,
+    program,
+    compilerOptions,
+    rootNames: treeFiles,
+    configDir: args.stubDir,
+    writeFile: (file, text) => args.guard.writeFile(file, text),
+    unlink: (file) => args.guard.unlink(file),
+  });
+  if (!run.ok) return fallBack(run.reason);
+  const tree = new Set(treeFiles.map((file) => path.resolve(file)));
+  const placed: SelfCheckDiagnostic[] = [];
+  for (const d of run.diagnostics) {
+    if (!tree.has(d.abs)) continue;
+    const source = program.getSourceFile(d.abs);
+    let start: number | undefined;
+    if (source && d.line >= 1 && d.line <= source.getLineStarts().length) {
+      start = source.getPositionOfLineAndCharacter(d.line - 1, d.col - 1);
+    }
+    placed.push({ file: d.abs, start, code: d.code, message: d.message.split('\n').map((l) => l.trim()).join(' ') });
+  }
+  console.error(`[sidecar] capture ${label}: self-check diagnostics on ${nativeLabel(compiler)}`);
+  return placed;
+}
+
 function runSelfCheck(
   args: SelfCheckArgs,
   treeFiles: string[],
@@ -203,7 +302,8 @@ function runSelfCheck(
 ): SelfCheckPass {
   const program = ts.createProgram(treeFiles, SELF_CHECK_OPTIONS, stubResolutionHost(args, SELF_CHECK_OPTIONS));
   const checker = program.getTypeChecker();
-  const diagnostics = stubTreeDiagnostics(program, treeFiles);
+  // The TypeScript 6 program stays either way: the deep walk asks its checker.
+  const diagnostics = nativeDiagnostics(args, program, treeFiles) ?? typescript6Diagnostics(program, treeFiles);
 
   // A surface holds EVERY alias, and every alias's closure starts there, so
   // a file-granular failure bucket on it blames the whole service for one
@@ -249,9 +349,8 @@ function runSelfCheck(
     return surface && owner ? bucketIn(surface.surfaceFailuresByAlias, owner) : bucketIn(failuresByFile, abs);
   };
   for (const d of diagnostics) {
-    if (!d.file) continue;
-    const abs = path.resolve(d.file.fileName);
-    const msg = ts.flattenDiagnosticMessageText(d.messageText, ' ');
+    const abs = d.file;
+    const msg = d.message;
     // A name the compiler cannot find is the placeholder's cause wherever a
     // type uses it; the record names it beside those positions (carrick#1446).
     const unfound = /Cannot find (?:name|namespace) '([^']+)'/.exec(msg);
@@ -370,7 +469,7 @@ function unresolvedExternalDetail(spec: string): string {
 function repairedNameFailure(
   repaired: Map<string, RepairedFile> | undefined,
   file: string,
-  diagnostic: ts.Diagnostic,
+  diagnostic: SelfCheckDiagnostic,
   message: string
 ): string | undefined {
   if (!repaired || diagnostic.code !== 2304) return undefined;
