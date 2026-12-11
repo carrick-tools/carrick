@@ -6,6 +6,7 @@
  * Nothing here changes an answer.
  */
 
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { WriteGuard } from './capture/index.js';
 
@@ -43,6 +44,13 @@ export function bridgeStatsLines(stats: BridgeStats, top = 10): string[] {
   return lines;
 }
 
+/** Set to `1` to keep the saved responses (for comparing a lossy fall-back with a clean run): nothing then deletes them. */
+export const KEEP_FALLBACK_ENV = 'CARRICK_TSRS_KEEP_FALLBACK';
+
+export function keepFallbackResponses(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env[KEEP_FALLBACK_ENV] === '1';
+}
+
 /** The saved response's name starts with this and ends with the writing process's id and `.json`. */
 export const FALLBACK_PREFIX = 'carrick-tsrs-fallback-';
 
@@ -50,14 +58,14 @@ export const FALLBACK_PREFIX = 'carrick-tsrs-fallback-';
  * Write the response a fall-back answered with to `<dir>/carrick-tsrs-fallback-<pid>.json` and return the
  * path, or undefined when it cannot be written (a log aid never fails a request). The file holds the repo's
  * type text, so the writing process deletes it when it exits, and the next process removes one a kill left
- * (`sweepDeadShadows`).
+ * (`sweepDeadShadows`), unless `CARRICK_TSRS_KEEP_FALLBACK=1` asks to keep them.
  */
 export function saveFallbackResponse(response: unknown, signal: string, dir: string, pid = process.pid): string | undefined {
   try {
     const file = path.join(dir, `${FALLBACK_PREFIX}${pid}.json`);
     // The one file this log aid writes is the only root the guard allows.
     WriteGuard.of({ files: [file] }).writeFile(file, JSON.stringify({ signal, response }));
-    if (pid === process.pid && !removeOnExit.has(file)) {
+    if (pid === process.pid && !keepFallbackResponses() && !removeOnExit.has(file)) {
       removeOnExit.add(file);
       // Sync: `exit` listeners may not do async work, and a missing file is already what we want.
       process.once('exit', () => fs.rmSync(file, { force: true }));

@@ -32,7 +32,7 @@ import * as path from 'node:path';
 import { WriteGuard, processIsRunning } from './capture/index.js';
 import { writeShadow } from './held-shadow.js';
 import type { ProjectLoader } from './project-loader.js';
-import { FALLBACK_PREFIX } from './tsrs-diagnostics.js';
+import { FALLBACK_PREFIX, keepFallbackResponses } from './tsrs-diagnostics.js';
 import { openTsrsBridge, TypeEngineFallback, type TsrsBridge } from './tsrs-bridge.js';
 import { TsrsFacade } from './tsrs/facade.js';
 
@@ -55,7 +55,7 @@ export function sweepDeadShadows(tmp: string): void {
     }
     // A saved fall-back response (holds type text) whose process was killed before its exit handler ran.
     const saved = Number(new RegExp(`^${FALLBACK_PREFIX}(\\d+)\\.json$`).exec(name)?.[1]);
-    if (Number.isInteger(saved) && saved !== process.pid && !processIsRunning(saved)) fs.rmSync(path.join(tmp, name), { force: true });
+    if (Number.isInteger(saved) && saved !== process.pid && !keepFallbackResponses() && !processIsRunning(saved)) fs.rmSync(path.join(tmp, name), { force: true });
   }
 }
 

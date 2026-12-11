@@ -127,7 +127,7 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
     // file a reading rewrote, may leak into the TypeScript 6 answer.
     const ts6 = await run('ts6');
     for (const at of ['40', '400']) {
-      const fell = await run('tsrs', { CARRICK_TSRS_FALLBACK_AT: at });
+      const fell = await run('tsrs', { CARRICK_TSRS_FALLBACK_AT: at, CARRICK_TSRS_KEEP_FALLBACK: '1' });
       assert.match(fell.stderr, new RegExp(`infer engine: ts6 \\(forced_at_call at ${at}\\)`), at);
       assert.deepStrictEqual(fell.frame.inferred_types, ts6.frame.inferred_types, at);
       assert.deepStrictEqual(fell.frame.errors, ts6.frame.errors, at);

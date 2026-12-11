@@ -89,6 +89,21 @@ describe('the saved fall-back response holds repo type text and does not outlive
     }
   });
 
+  it('is kept after the process exits when CARRICK_TSRS_KEEP_FALLBACK=1 asks for it', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-fallback-'));
+    try {
+      const module = new URL('../src/tsrs-diagnostics.js', import.meta.url).href;
+      const child = spawnSync(
+        process.execPath,
+        ['--input-type=module', '-e', `import { saveFallbackResponse } from ${JSON.stringify(module)}; console.log(saveFallbackResponse([], 'x', ${JSON.stringify(dir)}));`],
+        { encoding: 'utf8', env: { ...process.env, CARRICK_TSRS_KEEP_FALLBACK: '1' } }
+      );
+      assert.ok(fs.existsSync(child.stdout.trim()), 'the file stays');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('is removed by the next process when its writer was killed, and kept while its writer runs', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-fallback-'));
     try {
