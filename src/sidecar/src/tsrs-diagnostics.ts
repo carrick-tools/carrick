@@ -6,8 +6,8 @@
  * Nothing here changes an answer.
  */
 
-import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { WriteGuard } from './capture/guarded-fs.js';
 
 /** The engine's counters (crates/tsrs-bridge `Engine::stats_json`). */
 export interface BridgeStats {
@@ -50,7 +50,8 @@ export function bridgeStatsLines(stats: BridgeStats, top = 10): string[] {
 export function saveFallbackResponse(response: unknown, signal: string, dir: string, pid = process.pid): string | undefined {
   try {
     const file = path.join(dir, `carrick-tsrs-fallback-${pid}.json`);
-    fs.writeFileSync(file, JSON.stringify({ signal, response }));
+    // The one file this log aid writes is the only root the guard allows.
+    WriteGuard.of({ files: [file] }).writeFile(file, JSON.stringify({ signal, response }));
     return file;
   } catch {
     return undefined;
