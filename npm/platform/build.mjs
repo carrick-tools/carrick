@@ -15,7 +15,12 @@
 //   node npm/platform/build.mjs \
 //     --platform linux --arch x64 --version 0.3.48 \
 //     --binary target/x86_64-unknown-linux-gnu/release/carrick \
+//     [--addon crates/tsrs-bridge/target/x86_64-unknown-linux-gnu/release/carrick-tsrs.node] \
 //     --out dist/platform
+//
+// `--addon` puts the tsrs addon beside the binary as `bin/carrick-tsrs.node`:
+// the scanner finds it there and names it to the type sidecar through
+// CARRICK_TSRS_ADDON. Only the platforms the addon is built for pass it.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -59,8 +64,12 @@ export function manifest({ platform, arch, version }) {
   };
 }
 
-export function build({ platform, arch, version, binary, out }) {
+/** The addon's file name in the package: what the scanner looks for beside itself. */
+export const ADDON_FILE = "carrick-tsrs.node";
+
+export function build({ platform, arch, version, binary, addon, out }) {
   if (!fs.existsSync(binary)) throw new Error(`no binary at ${binary}`);
+  if (addon !== undefined && !fs.existsSync(addon)) throw new Error(`no addon at ${addon}`);
   const target = path.join(out, `${platform}-${arch}`);
   fs.rmSync(target, { recursive: true, force: true });
   fs.mkdirSync(path.join(target, "bin"), { recursive: true });
@@ -69,6 +78,7 @@ export function build({ platform, arch, version, binary, out }) {
   // The mode survives `npm pack` but not every checkout it came from, so it is
   // set here rather than assumed.
   if (platform !== "win32") fs.chmodSync(path.join(target, "bin", name), 0o755);
+  if (addon !== undefined) fs.copyFileSync(addon, path.join(target, "bin", ADDON_FILE));
   fs.writeFileSync(
     path.join(target, "package.json"),
     `${JSON.stringify(manifest({ platform, arch, version }), null, 2)}\n`,

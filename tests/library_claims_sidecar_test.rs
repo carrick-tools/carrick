@@ -9,7 +9,7 @@
 
 use carrick::services::type_sidecar::{
     BoundName, ClaimOn, ClaimSlot, KeyLabel, LibraryCheck, LibraryClaim, LibraryOp, LibraryRole,
-    MakeForm, NameScope, NameScopeKind, OpName, SemanticsVerdict, TypeSidecar,
+    MakeForm, NameScope, NameScopeKind, OpName, SemanticsVerdict, TypeEngineStatus, TypeSidecar,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -345,5 +345,46 @@ fn the_scanner_structs_round_trip_through_the_real_sidecar() {
             "job Failed name_ambiguous",
             "job.trigger Unchecked maker_unverified",
         ]
+    );
+}
+
+/// The scanner names the tsrs addon to the sidecar through `CARRICK_TSRS_ADDON`
+/// and the sidecar's init answer says what became of it (READY-tsrs-infer T2).
+/// The real addon is loaded by the sidecar's own test in CI's addon job; here a
+/// file that is not an addon proves the path reaches the process.
+#[test]
+fn the_init_answer_says_what_became_of_the_named_addon() {
+    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    assert!(
+        entry.exists(),
+        "build the sidecar first: cd src/sidecar && npm ci && npm run build"
+    );
+    let repo = tempfile::tempdir().unwrap();
+    fixture(repo.path());
+    let not_an_addon = repo.path().join("carrick-tsrs.node");
+    std::fs::write(&not_an_addon, b"this is not a shared library").unwrap();
+    let missing = repo.path().join("nowhere.node");
+
+    let status_with = |addon: Option<&Path>| {
+        let sidecar = TypeSidecar::spawn_with_tsrs_addon(&entry, addon).expect("spawns");
+        sidecar.start_init(repo.path(), None);
+        sidecar
+            .wait_ready(Duration::from_secs(120))
+            .expect("the sidecar initialises on the fixture");
+        sidecar.type_engine_status()
+    };
+    let unavailable = |signal: &str| {
+        Some(TypeEngineStatus::Unavailable {
+            signal: signal.into(),
+        })
+    };
+
+    assert_eq!(status_with(None), unavailable("addon_missing"));
+    assert_eq!(status_with(Some(&missing)), unavailable("addon_missing"));
+    // Init only checks that the file is there; a file that is not an addon
+    // fails at the first infer that selects tsrs, not at init.
+    assert_eq!(
+        status_with(Some(&not_an_addon)),
+        Some(TypeEngineStatus::Present)
     );
 }

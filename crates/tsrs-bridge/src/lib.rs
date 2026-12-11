@@ -100,3 +100,25 @@ pub fn type_of_first_declaration(tsconfig_path: &str, file: &str) -> Result<Stri
     let ty = checker.get_type_at_location(decl.name().ok_or("declaration has no name")?);
     Ok(checker.type_to_string_ex_exported(ty, None, TypeFormatFlags::NoTruncation, None))
 }
+
+/// The version of this bridge's own build, reported next to the tsrs pin so a
+/// loaded addon names exactly what it is.
+pub const BRIDGE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What the loaded addon says it is: `"<bridge version>+tsrs.<tsrs version>"`.
+/// The one string the sidecar reports in its init response.
+pub fn addon_version() -> String {
+    format!("{BRIDGE_VERSION}+tsrs.{TSRS_VERSION}")
+}
+
+#[cfg(feature = "addon")]
+mod addon {
+    use napi_derive::napi;
+
+    /// The addon's identity (see [`super::addon_version`]). T3 adds the checker
+    /// surface beside it.
+    #[napi]
+    pub fn version() -> String {
+        super::addon_version()
+    }
+}

@@ -1264,6 +1264,10 @@ export interface InitResponse extends BaseResponse {
   status: 'ready' | 'error';
   init_time_ms?: number;
   errors?: string[];
+  /** `CARRICK_TSRS_ADDON` names a readable file. The addon is not loaded at init. */
+  type_engine_available?: boolean;
+  /** Why the addon is not in use (`addon_missing`); only when not available. */
+  type_engine_signal?: string;
 }
 
 /**

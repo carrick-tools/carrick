@@ -1,0 +1,93 @@
+name: Build the tsrs addon
+description: >-
+  Compiles crates/tsrs-bridge as the Node addon `carrick-tsrs.node` for one
+  target and proves it loads. Pinned to Rust 1.100, the tsrs crates'
+  `rust-version`, whatever `stable` is (READY-tsrs-infer T1). Linux links
+  against glibc 2.28 with `cargo zigbuild`, as the binary does (carrick#2218),
+  because Node on the user's machine loads this file. Used by build.yml (every
+  PR head and merge-queue commit) and release.yml, so the two cannot drift.
+  Run it on the runner of the target; it does not cross-compile.
+
+inputs:
+  target:
+    description: "the rust target triple, for example x86_64-unknown-linux-gnu"
+    required: true
+  glibc-floor:
+    description: "the oldest glibc the linux addon runs on"
+    required: false
+    default: "2.28"
+
+outputs:
+  path:
+    description: "the built addon, named carrick-tsrs.node"
+    value: ${{ steps.build.outputs.path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust 1.100
+      uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      with:
+        toolchain: "1.100"
+        targets: ${{ inputs.target }}
+
+    # The addon has its own dependency set (its own lockfile), so its own cache.
+    - name: Cache the addon's dependencies
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          crates/tsrs-bridge/target
+        key: ${{ runner.os }}-${{ runner.arch }}-tsrs-addon-${{ inputs.target }}-${{ hashFiles('crates/tsrs-bridge/Cargo.lock') }}
+
+    # Same pins as build-release; skipped when the caller already installed it.
+    - name: Install cargo-zigbuild
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        if ! command -v cargo-zigbuild >/dev/null; then
+          python3 -m venv "$RUNNER_TEMP/zigbuild"
+          "$RUNNER_TEMP/zigbuild/bin/pip" install --quiet ziglang==0.16.0 cargo-zigbuild==0.23.4
+          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
+        fi
+
+    - name: Build the addon
+      id: build
+      shell: bash
+      working-directory: crates/tsrs-bridge
+      env:
+        TARGET: ${{ inputs.target }}
+        GLIBC_FLOOR: ${{ inputs.glibc-floor }}
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS" = "Linux" ]; then
+          cargo +1.100 zigbuild --release --locked --features addon,mimalloc --target "$TARGET.$GLIBC_FLOOR"
+          lib=libtsrs_bridge.so
+        else
+          cargo +1.100 build --release --locked --features addon,mimalloc --target "$TARGET"
+          lib=libtsrs_bridge.dylib
+        fi
+        out="target/$TARGET/release/carrick-tsrs.node"
+        cp "target/$TARGET/release/$lib" "$out"
+        echo "path=crates/tsrs-bridge/$out" >> "$GITHUB_OUTPUT"
+
+    - name: The addon needs no glibc above the floor
+      if: runner.os == 'Linux'
+      shell: bash
+      run: bash scripts/glibc-floor.sh "${{ steps.build.outputs.path }}"
+
+    # A native module is only real once Node has loaded it: the version it
+    # reports is the bridge's plus the tsrs pin.
+    - name: The addon loads and names its pin
+      shell: bash
+      env:
+        ADDON: ${{ steps.build.outputs.path }}
+      run: |
+        set -euo pipefail
+        version=$(node -e 'const m={exports:{}};process.dlopen(m,require("node:path").resolve(process.argv[1]));process.stdout.write(m.exports.version())' "$ADDON")
+        echo "addon version: $version"
+        case "$version" in
+          *+tsrs.7.1.0-rc.3) ;;
+          *) echo "::error::the addon reports '$version', not the tsrs pin in crates/tsrs-bridge/Cargo.toml"; exit 1 ;;
+        esac

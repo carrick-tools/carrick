@@ -17,10 +17,19 @@ description = "The compiler engine's bridge to the tsrs crates (the Rust port of
 # root never touches it. Its release profile is therefore its own.
 [workspace]
 
+[lib]
+# `cdylib` is the addon (`carrick-tsrs.node`); `rlib` keeps `cargo test` and
+# the integration tests linking the plain Rust.
+crate-type = ["cdylib", "rlib"]
+
 [features]
 # The global allocator the spike measured with: mimalloc, no transparent huge
-# pages. The addon build turns it on; plain tests do not need it.
+# pages. The addon build turns it on (it needs cmake); plain tests do not.
 mimalloc = ["dep:mimalloc-safe"]
+# The Node addon: the N-API exports the compiler engine's sidecar loads. Off by
+# default so `cargo test` links without a Node host (the N-API symbols only
+# exist inside one). CI's addon build passes `--features addon`.
+addon = ["dep:napi", "dep:napi-derive", "dep:napi-build"]
 
 [dependencies]
 # Every tsrs crate is pinned with `=` and moved together, in one PR, under the
@@ -36,6 +45,13 @@ tsrs_core = "=7.1.0-rc.3"
 tsrs_tsoptions = "=7.1.0-rc.3"
 tsrs_vfs = "=7.1.0-rc.3"
 mimalloc-safe = { version = "0.1.67", features = ["v3", "no_thp"], optional = true }
+
+# napi 3, N-API version 4 (Node 10.16+; the sidecar runs on Node 24).
+napi = { version = "=3.17.0", default-features = false, features = ["napi4"], optional = true }
+napi-derive = { version = "=3.8.0", optional = true }
+
+[build-dependencies]
+napi-build = { version = "=2.7.0", optional = true }
 
 [dev-dependencies]
 tempfile = "3.0"
