@@ -1215,6 +1215,13 @@ function handlePositionRows(
 ): PositionRowsResponse {
   try {
     const loader = initializedLoader();
+    if (request.program_files) {
+      const programFiles = new Set(request.program_files);
+      const outside = request.files.find((file) => !programFiles.has(file));
+      if (outside !== undefined) {
+        throw new Error(`program_files does not list the walked file ${outside}`);
+      }
+    }
     // Built over programs the walk releases; nothing may read them after it.
     components = new Map();
     let done = 0;
@@ -1224,6 +1231,7 @@ function handlePositionRows(
     const result = writePositionRows({
       loader,
       files: request.files,
+      programFiles: request.program_files,
       scanRoot: request.scan_root,
       outPath: request.out_path,
       service: request.service,
