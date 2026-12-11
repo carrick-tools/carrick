@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.204](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.203...carrick-v0.3.204) (2026-12-11)
+
+
+### Bug Fixes
+
+* **engine:** rewrite module paths before the 320-character cut in row type text ([#5467](https://github.com/carrick-tools/carrick/issues/5467)) ([#5468](https://github.com/carrick-tools/carrick/issues/5468)) ([90506c9](https://github.com/carrick-tools/carrick/commit/90506c9336d3a3cf510ca4c1ffbaea2e47105f23))
+
 ## [0.3.203](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.202...carrick-v0.3.203) (2026-12-11)
 
 
