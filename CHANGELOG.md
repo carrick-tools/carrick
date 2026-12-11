@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.3.202](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.201...carrick-v0.3.202) (2026-12-11)
+
+
+### Features
+
+* **compiler engine:** count the tsrs bridge's calls and re-anchorings, keep a fall-back's response ([#5440](https://github.com/carrick-tools/carrick/issues/5440)) ([73591d9](https://github.com/carrick-tools/carrick/commit/73591d93d37cc94abdd1b698bd4e1f7950df272f))
+* **compiler engine:** go-to-definition on tsrs without the language service (T6) ([#5445](https://github.com/carrick-tools/carrick/issues/5445)) ([ec28999](https://github.com/carrick-tools/carrick/commit/ec289993c5126b9d89a04723c80bff91982ee2fa))
+* **compiler engine:** split the prescreen log line into add time, answer time, reached and carried calls ([#5458](https://github.com/carrick-tools/carrick/issues/5458)) ([0be9505](https://github.com/carrick-tools/carrick/commit/0be9505541b3abdb86179799f115f887e84c66bc))
+* **compiler engine:** the unwidened pass on the tsrs bridge builds no TypeScript 6 program (tsrs T5) ([#5444](https://github.com/carrick-tools/carrick/issues/5444)) ([4f28fc7](https://github.com/carrick-tools/carrick/commit/4f28fc718110f51797f613252e2ac316fa1444a9))
+* **sidecar:** position_rows program_files (walk P4 part 1) ([#5449](https://github.com/carrick-tools/carrick/issues/5449)) ([d886802](https://github.com/carrick-tools/carrick/commit/d886802a5ff8146e2ab16c2231fd44e208dbe73e))
+
+
+### Bug Fixes
+
+* **compiler engine:** a held tsrs engine frees its recipes and facade objects and restarts at its build cap ([#5443](https://github.com/carrick-tools/carrick/issues/5443)) ([fa2905d](https://github.com/carrick-tools/carrick/commit/fa2905d2475510a22924e62fc4f2f31966de4be7))
+* **compiler engine:** tsrs lists inherited members and reads DOM text as TypeScript 6 does ([#5436](https://github.com/carrick-tools/carrick/issues/5436)) ([#5450](https://github.com/carrick-tools/carrick/issues/5450)) ([dbff7ea](https://github.com/carrick-tools/carrick/commit/dbff7ea73fc4dc3cfe096b67047326eb94629329))
+* **npm:** the platform package builder's addon is optional in its types ([#5452](https://github.com/carrick-tools/carrick/issues/5452)) ([5216081](https://github.com/carrick-tools/carrick/commit/5216081be744e512cb6af10a5ab20718c94abe7f))
+
+
+### Performance
+
+* **compiler engine:** stop the implementations walk at the cap and search each node once per ask (carrick[#3374](https://github.com/carrick-tools/carrick/issues/3374)) ([#5457](https://github.com/carrick-tools/carrick/issues/5457)) ([cbd32cb](https://github.com/carrick-tools/carrick/commit/cbd32cb01e5415ee474019d77dc45577b0a3e051))
+
 ## [0.3.201](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.200...carrick-v0.3.201) (2026-12-10)
 
 
