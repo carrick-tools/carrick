@@ -3109,6 +3109,20 @@ fn is_program_built_line(line: &str) -> bool {
     line.contains("program built in ")
 }
 
+/// The compiler engine's lines saying which type engine answered
+/// (`infer engine: ...`, `tsrs shadow written|failed: ...`): printed only when
+/// `CARRICK_TYPE_ENGINE` selects the tsrs engine (src/sidecar/src/index.ts,
+/// `tsrsEngineSelected`), logged at info so a run's log names the engine.
+fn is_engine_choice_line(line: &str) -> bool {
+    let line = line.trim_start();
+    // The engine process prefixes its lines with `[sidecar:<tag>] `.
+    let line = line
+        .strip_prefix('[')
+        .and_then(|r| r.split_once("] "))
+        .map_or(line, |(_, r)| r);
+    line.starts_with("infer engine:") || line.starts_with("tsrs shadow")
+}
+
 /// Whether one stderr line is V8's fatal heap-exhaustion line (`Reached heap
 /// limit`, `Ineffective mark-compacts near heap limit`, and the other forms
 /// all end in `JavaScript heap out of memory`), and not one of the hard size
@@ -3515,7 +3529,7 @@ impl SidecarProcess {
                     if is_heap_limit_line(&line) {
                         evidence.heap_line.store(true, Ordering::SeqCst);
                     }
-                    if is_program_built_line(&line) {
+                    if is_program_built_line(&line) || is_engine_choice_line(&line) {
                         info!("{}", line);
                     } else if !line.trim().is_empty() {
                         debug!("{}", line);
@@ -6822,6 +6836,29 @@ mod tests {
         ));
         assert!(!is_program_built_line(
             "[sidecar:project-loader] Initialization complete in 3ms"
+        ));
+    }
+
+    #[test]
+    fn engine_choice_lines_reach_info_and_plain_lines_do_not() {
+        for line in [
+            "[sidecar:project-loader] infer engine: tsrs (12 bridge call(s), 0 TypeScript 6 program build(s) in the unwidened pass)",
+            "infer engine: ts6 (not_deno)",
+            "infer engine: fall-back response saved to /tmp/carrick-tsrs-fallback-1.json",
+            "tsrs shadow written: /tmp/carrick-tsrs-shadow-1-x (3 own file(s), 40ms)",
+            "[sidecar] tsrs shadow failed: boom",
+        ] {
+            assert!(is_engine_choice_line(line), "{line}");
+        }
+        assert!(!is_engine_choice_line(
+            "[sidecar:project-loader] Initialization complete in 3ms"
+        ));
+        assert!(!is_engine_choice_line("see infer engine: in the docs"));
+        assert!(is_program_built_line(
+            "[sidecar:project-loader] program built in 4210 ms (1830 files)"
+        ));
+        assert!(!is_engine_choice_line(
+            "[sidecar:project-loader] program built in 4210 ms (1830 files)"
         ));
     }
 
