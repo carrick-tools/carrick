@@ -166,8 +166,29 @@ A service is analysed, and the run logs why, when:
 | `commit_missing` | git cannot compare the stored commit, for example because the clone lacks it. |
 | `unresolved_import` | An import in it or in its closure resolves to nothing, is neither a declared dependency nor a runtime builtin, and could name a changed path: for a relative specifier, that path with any extension or a directory index under it; for an alias whose target is missing, anything under the target; for any other bare specifier, a file whose path without its extension ends with the specifier. An unresolved import that could name no changed path is not a reason (carrick#2826): a package that changed shows as a `repo_input_changed`, or as an `inputs_changed` when a dependency-only move moved it. |
 | `extends_unfollowed` | A tsconfig `extends` it reads could not be followed. |
-| `repo_input_changed` | A lockfile, any `package.json`, `pnpm-workspace.yaml`, any `deno.json` or `deno.jsonc`, `.gitattributes` or `.gitmodules`, any `.npmrc`, `.yarnrc`, `.yarnrc.yml` or `bunfig.toml`, any `*.graphql`, `*.gql` or `*.graphqls`, or `carrick.json` changed. Every service is analysed. Three changes are not one: a `carrick.json` the tree holds untracked that names exactly the stored services, a `package.json` that differs from the stored copy only in its top-level `version` (that one is read only by the services that import its package), and a dependency-only move (below). |
+| `repo_input_changed` | A lockfile, any `package.json`, `pnpm-workspace.yaml`, any `deno.json` or `deno.jsonc`, `.gitattributes` or `.gitmodules`, any `.npmrc`, `.yarnrc`, `.yarnrc.yml` or `bunfig.toml`, or `carrick.json` changed. Every service is analysed. Three changes are not one: a `carrick.json` the tree holds untracked that names exactly the stored services, a `package.json` that differs from the stored copy only in its top-level `version` (that one is read only by the services that import its package), and a dependency-only move (below). A changed `*.graphql`, `*.gql` or `*.graphqls` file is a `repo_input_changed` only for the services that read it (below). |
 | `inputs_changed` | A changed file a scan reads is under a root, in the closure, or under an input directory (a README, an image or a changelog there is not read; a test source there counts unless it was edited and still loads the same modules and declares no global or module augmentation), or a path was added or deleted in a directory where one of its imports is looked up. A changed `.gitignore` is judged apart from the repo inputs: it counts for a service when an untracked path under its folder is one the service reads and its walk could enter, or when the service reads the `.gitignore`'s folder whole (a workspace package it enters). Or the service loads a package a dependency-only move moved; the detail is then `<file>: <package>`, the changed manifest or lockfile that moved it. |
+
+A changed **GraphQL schema file** (carrick#5424, `catalogue_gives` in
+`src/change_scope.rs`) is read by a service when:
+
+- the service reads it by path: it is under the service's roots, in its
+  import closure, under a directory it reads whole, or among its declared
+  `graphqlSchemas`;
+- its root operation fields differ before and after the change. Every
+  service's GraphQL documents are checked against every schema's root
+  fields, so every service is analysed;
+- its root fields are the same but its types changed, and the service's
+  stored index holds a GraphQL call;
+- the service declares `graphqlSchemas` or serves a printed schema;
+- a file the service reads imports a schema file by a path that is not
+  relative (an alias or a bare path);
+- either version of the file cannot be read, or there is no stored index to
+  check.
+
+An executable document (operations and fragments only), an empty file, or
+text that is not GraphQL gives other services nothing. Only the services
+that read it by path are analysed.
 
 A **dependency-only move** (carrick#3115, `src/dependency_move.rs`) is a
 change whose repository inputs are all modified `package.json` files that
