@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.203](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.202...carrick-v0.3.203) (2026-12-11)
+
+
+### Features
+
+* **engine:** a push run says what reusing stored answers would take (log only) ([#5464](https://github.com/carrick-tools/carrick/issues/5464)) ([28e190a](https://github.com/carrick-tools/carrick/commit/28e190a98fb62008fdc74995f861f10212233d9f))
+
+
+### Bug Fixes
+
+* **local-mode:** carrick refresh reads the hosted index only and the hook starts no scan ([#5326](https://github.com/carrick-tools/carrick/issues/5326)) ([a03d413](https://github.com/carrick-tools/carrick/commit/a03d413e195a2b5020750da6720bc802030d0afb))
+
+
+### Performance
+
+* **compiler engine:** a tsrs signal hands back one question, not the whole infer request ([#5463](https://github.com/carrick-tools/carrick/issues/5463)) ([d4d5649](https://github.com/carrick-tools/carrick/commit/d4d5649bb4e65f917a19f7e43252d24a67be9be0))
+
 ## [0.3.202](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.201...carrick-v0.3.202) (2026-12-11)
 
 
