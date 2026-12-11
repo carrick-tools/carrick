@@ -33,6 +33,7 @@ import { WriteGuard, processIsRunning } from './capture/index.js';
 import { writeShadow } from './held-shadow.js';
 import type { ProjectLoader } from './project-loader.js';
 import { FALLBACK_PREFIX, keepFallbackResponses } from './tsrs-diagnostics.js';
+import { defaultLibraryTexts } from './default-library.js';
 import { openTsrsBridge, TypeEngineFallback, type TsrsBridge } from './tsrs-bridge.js';
 import { TsrsFacade } from './tsrs/facade.js';
 
@@ -101,7 +102,7 @@ export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void
     log(`tsrs shadow failed: ${err instanceof Error ? err.message : String(err)}`);
     return engine;
   }
-  const opened = openTsrsBridge(dir);
+  const opened = openTsrsBridge(dir, defaultLibraryTexts());
   if ('signal' in opened) return (engine = { signal: opened.signal });
   try {
     // The facade remembers the program the shadow was written from: a file whose text a reading replaces is

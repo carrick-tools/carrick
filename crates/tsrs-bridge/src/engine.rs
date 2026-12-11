@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Once};
 
 use serde_json::{Value, json};
-use tsrs_ast::{Kind, Node, SourceFile, Symbol, SymbolFlags};
+use tsrs_ast::{Kind, Node, SourceFile, SourceFileParseOptions, Symbol, SymbolFlags};
 use tsrs_checker::{
     Checker, Flags as NodeBuilderFlags, IndexInfo, ObjectFlags, Signature, SignatureKind, Type,
     TypeFlags, TypeFormatFlags, UnionReduction,
@@ -33,8 +33,10 @@ use tsrs_compiler::{
     CheckerHandle, CompilerHost, Program, ProgramOptions, ProgramRegions,
     new_cached_fs_compiler_host, new_program,
 };
-use tsrs_core::P;
+use tsrs_contentmapper::{self as contentmapper, Mapper, Project};
 use tsrs_core::context::{CheckerLifetime, Context, with_checker_lifetime};
+use tsrs_core::{P, ensure_script_kind_from_file_name};
+use tsrs_diagnostics::Message;
 use tsrs_tsoptions::{ParseConfigHost, ParsedCommandLine};
 use tsrs_vfs::FS;
 
@@ -115,6 +117,8 @@ pub struct Engine {
     checker: Option<CheckerHandle>,
     /// Shadow path -> text, the files of this generation whose text is not the shadow's.
     overlay: HashMap<String, String>,
+    /// TypeScript 6's text for the bundled library files that differ from it, by the bundled path (see `lib_overlay`).
+    libs: Arc<HashMap<String, &'static str>>,
     /// Per generation, a hash of each overlaid file's text (a node argument is valid on a later
     /// generation only when its file's entry is the same).
     hist: Vec<HashMap<String, u64>>,
@@ -190,6 +194,124 @@ fn hash_text(s: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.hash(&mut h);
     h.finish()
+}
+
+/// The library files the engine reads as TypeScript 6 has them. tsrs bundles TypeScript 7.1's library, and a file
+/// of it can differ from TypeScript 6's in what it declares: `lib.dom.d.ts` lists `"json"` among the request
+/// destinations, which 6.0 does not, so an expanded DOM `Request` printed nine characters longer (#5436).
+/// Where a bundled file and TypeScript 6's of the same name differ in more than comments, the engine parses
+/// TypeScript 6's (`LibHost`). A file that tsrs does not bundle is left out, and so is one whose `/// <reference`
+/// lines differ: those umbrella files (`lib.esnext.d.ts`) name libraries tsrs files under other names. The texts
+/// are kept for the life of the process, as the bundled ones are, so a rebuild parses them in place.
+fn lib_overlay(
+    base: &'static dyn FS,
+    libs: HashMap<String, String>,
+) -> Arc<HashMap<String, &'static str>> {
+    let dir = tsrs_vfs::bundled::default_lib_path();
+    Arc::new(
+        libs.into_iter()
+            .filter_map(|(name, text)| {
+                let path = format!("{dir}/{name}");
+                let ours = base.read_file(&path)?;
+                (references(&ours) == references(&text)
+                    && declarations(&ours) != declarations(&text))
+                .then(|| (path, &*Box::leak(text.into_boxed_str())))
+            })
+            .collect(),
+    )
+}
+
+/// The compiler host with the library files `lib_overlay` chose: they are parsed from TypeScript 6's text, and
+/// everything else is the wrapped host's.
+struct LibHost {
+    inner: Arc<dyn CompilerHost>,
+    libs: Arc<HashMap<String, &'static str>>,
+}
+
+impl CompilerHost for LibHost {
+    fn fs(&self) -> &dyn FS {
+        self.inner.fs()
+    }
+    fn default_library_path(&self) -> &str {
+        self.inner.default_library_path()
+    }
+    fn get_current_directory(&self) -> &str {
+        self.inner.get_current_directory()
+    }
+    fn trace(&self, msg: &'static Message, args: &[&dyn std::fmt::Display]) {
+        self.inner.trace(msg, args)
+    }
+    fn get_source_file(&self, opts: SourceFileParseOptions) -> Option<P<SourceFile>> {
+        match self.libs.get(&opts.file_name) {
+            Some(&text) => {
+                let kind = ensure_script_kind_from_file_name(&opts.file_name);
+                Some(tsrs_parser::parse_source_file_embedded(opts, text, kind))
+            }
+            None => self.inner.get_source_file(opts),
+        }
+    }
+    fn get_content_mapped_source_files(
+        &self,
+        parse_options: SourceFileParseOptions,
+        mapper: &Mapper,
+    ) -> Result<contentmapper::SourceFiles, contentmapper::Error> {
+        self.inner
+            .get_content_mapped_source_files(parse_options, mapper)
+    }
+    fn content_mapper_project(&self) -> Option<Arc<dyn Project>> {
+        self.inner.content_mapper_project()
+    }
+    fn get_resolved_project_reference(
+        &self,
+        file_name: &str,
+        path: tsrs_core::tspath::Path,
+    ) -> Option<P<ParsedCommandLine>> {
+        self.inner.get_resolved_project_reference(file_name, path)
+    }
+}
+
+/// The `/// <reference` lines of a library file.
+fn references(text: &str) -> Vec<&str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("/// <reference"))
+        .collect()
+}
+
+/// A library file's text without comments or any white space: what it declares. Strings are kept whole, so a `//`
+/// inside one is not a comment.
+fn declarations(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() / 2);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' if chars.peek() == Some(&'/') => while chars.next_if(|&n| n != '\n').is_some() {},
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                for n in chars.by_ref() {
+                    if last == '*' && n == '/' {
+                        break;
+                    }
+                    last = n;
+                }
+            }
+            '"' | '\'' | '`' => {
+                out.push(c);
+                while let Some(n) = chars.next() {
+                    out.push(n);
+                    if n == '\\' {
+                        out.extend(chars.next());
+                    } else if n == c {
+                        break;
+                    }
+                }
+            }
+            c if c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn overlay_fs(base: &'static dyn FS, ov: HashMap<String, String>) -> Arc<dyn FS> {
@@ -377,7 +499,7 @@ fn descendants_of_kind(root: P<Node>, kind: Kind) -> Vec<P<Node>> {
 
 impl Engine {
     /// Opens the shadow's `w/tsconfig.json` and builds generation 1.
-    pub fn open(shadow_dir: &str) -> R<Engine> {
+    pub fn open(shadow_dir: &str, libs: HashMap<String, String>) -> R<Engine> {
         ROUTE.call_once(tsrs_core::arena::route_by_owner);
         let cwd = format!("{shadow_dir}/w");
         let base_fs: &'static dyn FS =
@@ -405,6 +527,7 @@ impl Engine {
             regions: None,
             checker: None,
             overlay: HashMap::new(),
+            libs: lib_overlay(base_fs, libs),
             hist: vec![HashMap::new()],
             objs: vec![],
             types: HashMap::new(),
@@ -441,7 +564,7 @@ impl Engine {
         }
         self.regions = None;
         let regions = Arc::new(ProgramRegions::default());
-        let host: Arc<dyn CompilerHost> = new_cached_fs_compiler_host(
+        let inner: Arc<dyn CompilerHost> = new_cached_fs_compiler_host(
             &self.cwd,
             overlay_fs(self.base_fs, overlay.clone()),
             &tsrs_vfs::bundled::default_lib_path(),
@@ -449,6 +572,10 @@ impl Engine {
             None,
             None,
         );
+        let host: Arc<dyn CompilerHost> = Arc::new(LibHost {
+            inner,
+            libs: self.libs.clone(),
+        });
         let mut opts = ProgramOptions::new(self.cfg.clone(), host);
         opts.regions = Some(regions.clone());
         opts.checker_regions = true;
@@ -820,11 +947,11 @@ impl Engine {
             }
             "getPropertiesOfType" => {
                 let t = self.ty(a, 0)?;
+                let props = self.checker()?.get_properties_of_type_exported(t);
                 let v: Vec<Obj> = self
-                    .checker()?
-                    .get_properties_of_type_exported(t)
-                    .iter()
-                    .map(|s| S(*s))
+                    .stable_property_order(t, props)?
+                    .into_iter()
+                    .map(S)
                     .collect();
                 self.many(m, a, v)?
             }
@@ -1092,7 +1219,61 @@ impl Engine {
                 out.push(p);
             }
         }
+        // TypeScript 6 reads the table through `getNamedMembers(table, undefined)`: with no container every member is
+        // sorted by where it is declared, the own members of the type too.
+        tsrs_core::goslices::sort_func(&mut out, |&x, &y| {
+            c.compare_symbols_exported(Some(x), Some(y))
+        });
         Ok(out)
+    }
+
+    /// The members of `t` in the order TypeScript 6 lists them with `stableTypeOrdering`, which every project here
+    /// is built with (`getNamedMembers(members, type.symbol)`, typescript.js): for a class or interface, the members
+    /// declared inside the type's own declarations come first, then every other (inherited) member, each group
+    /// sorted by where it is declared (the file's place in the program, then the position). tsrs lays a class or
+    /// interface out as the own members and then each base's layout as it stands, so a type built on a chain of
+    /// bases lists them in the chain's order, not in declaration order (#5436). Any other object type is sorted
+    /// whole, which tsrs already does; a union or an intersection is left as it is.
+    ///
+    /// "Inside" is TypeScript 6's own test, positions only: the member's `valueDeclaration` lies between the
+    /// `pos` and `end` of one of the container's declarations, in whichever file.
+    fn stable_property_order(&mut self, t: P<Type>, props: &[P<Symbol>]) -> R<Vec<P<Symbol>>> {
+        let c = self.checker()?;
+        let t = c.get_apparent_type_exported(t);
+        if !t.flags().intersects(TypeFlags::Object) {
+            return Ok(props.to_vec());
+        }
+        let container = t.symbol().filter(|s| {
+            s.flags()
+                .intersects(SymbolFlags::Class | SymbolFlags::Interface)
+        });
+        let spans: Vec<(Option<u32>, Option<u32>)> = container
+            .map(|s| {
+                s.declarations()
+                    .iter()
+                    .map(|d| (text_pos(d.pos()), text_pos(d.end())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (mut inside, mut outside): (Vec<P<Symbol>>, Vec<P<Symbol>>) =
+            props.iter().copied().partition(|p| {
+                let Some(decl) = p.value_declaration() else {
+                    return false;
+                };
+                let (Some(pos), Some(end)) = (text_pos(decl.pos()), text_pos(decl.end())) else {
+                    return false;
+                };
+                spans.iter().any(|&(from, to)| {
+                    matches!((from, to), (Some(from), Some(to)) if from <= pos && to >= end)
+                })
+            });
+        for group in [&mut inside, &mut outside] {
+            tsrs_core::goslices::sort_func(group, |&x, &y| {
+                c.compare_symbols_exported(Some(x), Some(y))
+            });
+        }
+        inside.extend(outside);
+        Ok(inside)
     }
 
     /// `typeToTypeNode`: the print and, in print order, every identifier with the symbol the node builder
@@ -1422,5 +1603,36 @@ impl Drop for Engine {
             unsafe { tsrs_compiler::free_unshared_program(old) };
         }
         self.regions = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{declarations, references};
+
+    #[test]
+    fn declarations_ignore_comments_and_spacing_but_not_strings() {
+        let a = "/** docs */\ninterface A {\n  // note\n  x: \"//kept\" | 'b';\n}\n";
+        let b = "interface A { /* other docs */ x:\"//kept\"|'b'; }";
+        assert_eq!(declarations(a), declarations(b));
+        // A union member is a declaration: the text that differs by one is a different file.
+        assert_ne!(
+            declarations(a),
+            declarations("interface A { x: \"//kept\" | 'b' | 'c'; }")
+        );
+        // A quote inside a string does not end it early.
+        assert_eq!(declarations(r#"type T = "a\"//b";"#), r#"typeT="a\"//b";"#);
+    }
+
+    #[test]
+    fn references_are_the_triple_slash_reference_lines_only() {
+        let text = "/// <reference lib=\"es2015\" />\n  /// <reference lib=\"dom\" />\n// not one\ninterface A {}\n";
+        assert_eq!(
+            references(text),
+            [
+                "/// <reference lib=\"es2015\" />",
+                "/// <reference lib=\"dom\" />"
+            ]
+        );
     }
 }

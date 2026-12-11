@@ -30,7 +30,7 @@ export type TsrsAddonStatus =
 export interface TsrsAddon {
   version(): string;
   flagTable?(): string;
-  open?(shadowDir: string): string;
+  open?(shadowDir: string, libs: string): string;
   rebuild?(overlay: string): string;
   call?(method: string, args: string): string;
   close?(): void;

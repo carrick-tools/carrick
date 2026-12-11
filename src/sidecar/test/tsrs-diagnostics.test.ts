@@ -134,14 +134,14 @@ describe('TsrsBridge.stats', () => {
 
   it('reads the addon counters, and none from an addon that does not count or has no engine', () => {
     const { js: _js, ...fromAddon } = stats;
-    const bridge = new TsrsBridge(native(() => JSON.stringify(fromAddon)), '/s');
+    const bridge = new TsrsBridge(native(() => JSON.stringify(fromAddon)), '/s', '{}');
     bridge.call('getTypeAtLocation', []);
     bridge.call('getTypeAtLocation', []);
     const read = bridge.stats();
     assert.deepStrictEqual({ ...read, js: undefined }, { ...fromAddon, js: undefined });
     assert.strictEqual(read?.js?.calls, 2);
     assert.strictEqual(read?.js?.methods[0]?.m, 'getTypeAtLocation');
-    assert.strictEqual(new TsrsBridge(native(), '/s').stats(), undefined);
-    assert.strictEqual(new TsrsBridge(native(() => 'null'), '/s').stats(), undefined);
+    assert.strictEqual(new TsrsBridge(native(), '/s', '{}').stats(), undefined);
+    assert.strictEqual(new TsrsBridge(native(() => 'null'), '/s', '{}').stats(), undefined);
   });
 });

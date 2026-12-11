@@ -41,7 +41,7 @@ fn count_of(stats: &Value, method: &str) -> u64 {
 #[test]
 fn counts_each_call_by_method_and_splits_property_reads() {
     let (dir, a) = shadow();
-    let mut e = Engine::open(dir.path().to_str().unwrap()).unwrap();
+    let mut e = Engine::open(dir.path().to_str().unwrap(), Default::default()).unwrap();
     let node = json!({ "n": [a, 12, 14, "Identifier"] });
     let t = e.call_json("getTypeAtLocation", &json!([node])).unwrap();
     e.call_json("getTypeAtLocation", &json!([node])).unwrap();
@@ -63,7 +63,7 @@ fn counts_each_call_by_method_and_splits_property_reads() {
 #[test]
 fn counts_a_handle_made_again_on_a_later_generation_and_a_failed_one() {
     let (dir, a) = shadow();
-    let mut e = Engine::open(dir.path().to_str().unwrap()).unwrap();
+    let mut e = Engine::open(dir.path().to_str().unwrap(), Default::default()).unwrap();
     let node = json!({ "n": [a, 12, 14, "Identifier"] });
     let t = e.call_json("getTypeAtLocation", &json!([node])).unwrap();
     // A new generation where only b.ts changed: a.ts's handle is made again once, then answered from the table.
@@ -90,7 +90,7 @@ fn counts_a_handle_made_again_on_a_later_generation_and_a_failed_one() {
 #[test]
 fn counting_does_not_change_an_answer() {
     let (dir, a) = shadow();
-    let mut e = Engine::open(dir.path().to_str().unwrap()).unwrap();
+    let mut e = Engine::open(dir.path().to_str().unwrap(), Default::default()).unwrap();
     let node = json!({ "n": [a, 12, 14, "Identifier"] });
     let t = e.call_json("getTypeAtLocation", &json!([node])).unwrap();
     let first = e.call_json("@info", &json!([{ "h": t }])).unwrap();
@@ -103,7 +103,7 @@ fn counting_does_not_change_an_answer() {
 #[test]
 fn keeps_recipes_for_the_generation_before_and_drops_older_ones() {
     let (dir, a) = shadow();
-    let mut e = Engine::open(dir.path().to_str().unwrap()).unwrap();
+    let mut e = Engine::open(dir.path().to_str().unwrap(), Default::default()).unwrap();
     let node = json!({ "n": [a, 12, 14, "Identifier"] });
     let b = a.replace("a.ts", "b.ts");
     let first = e.call_json("getTypeAtLocation", &json!([node])).unwrap();
