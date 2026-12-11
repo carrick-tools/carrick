@@ -22,7 +22,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { TYPE_ENGINE_ENV } from '../src/tsrs-shadow.js';
-import { TSRS_ADDON_ENV } from '../src/tsrs-addon.js';
 import { mapFileSpan, type ShadowEdits } from '../src/shadow-edits.js';
 import { ENGINE_WAIT_MS, SidecarClient } from './helpers.js';
 
