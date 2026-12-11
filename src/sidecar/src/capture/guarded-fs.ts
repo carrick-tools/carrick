@@ -25,6 +25,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { randomBytes } from 'node:crypto';
 
 /** A write or delete the guard refused, or a root it would not accept. */
 export class WriteRefused extends Error {
@@ -122,6 +123,34 @@ export class WriteGuard {
     fs.writeFileSync(p, data);
   }
 
+  /**
+   * Write `p` whole for readers in other processes: the data goes to a name
+   * no other process uses, beside `p`, and is renamed over it. A reader opens
+   * the old file or the new one, never one cut short (carrick#5441).
+   */
+  replaceFile(p: string, data: string | NodeJS.ArrayBufferView): void {
+    const temporary = privateSibling(p);
+    this.settle(temporary, () => this.writeFile(temporary, data), p);
+  }
+
+  /** {@link replaceFile} with a copy of `from` as the data. */
+  replaceWithCopy(from: string, to: string): void {
+    const temporary = privateSibling(to);
+    this.settle(temporary, () => this.copyFile(from, temporary), to);
+  }
+
+  /** Fill `temporary`, then rename it to `target`; a failure leaves neither half behind. */
+  private settle(temporary: string, fill: () => void, target: string): void {
+    try {
+      fill();
+      this.rename(temporary, target);
+    } catch (err) {
+      // Through the guard, so a refused name is never deleted either.
+      try { this.remove(temporary); } catch { /* refused, as the write was */ }
+      throw err;
+    }
+  }
+
   /** `mkdir -p`. A directory that already exists is no write and passes unchecked. */
   mkdir(p: string): void {
     if (isDirectory(p)) return;
@@ -182,6 +211,11 @@ export class WriteGuard {
 }
 
 /** Whether `p` is `root` or lies beneath it. Both are resolved paths. */
+/** A name beside `p` that only this call uses: the process id and random bytes. */
+function privateSibling(p: string): string {
+  return `${p}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+}
+
 function within(root: string, p: string): boolean {
   const rel = path.relative(root, p);
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));

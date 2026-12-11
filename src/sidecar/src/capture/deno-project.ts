@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import { realpathSync } from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { sidecarCompilerOptions } from './compiler-options.js';
 import { rewriteSpecifiers } from './specifiers.js';
@@ -245,7 +245,12 @@ export class DenoProject {
     // shows in `git status` while it exists, and the folder it leaves makes
     // the checkout look like a workspace of its own. It is written, read by
     // `deno info` and removed.
-    const entry = path.join(cache, 'graph.ts');
+    // Each construction names its own root. Processes reading one service at
+    // once share this folder; with one shared `graph.ts`, one process removed
+    // it while another's `deno info` was about to read it, and that one got a
+    // graph of the root alone (one module, its error), resolved most imports
+    // by name and silently lost types (carrick#5441).
+    const entry = path.join(cache, `graph.${process.pid}.${randomBytes(6).toString('hex')}.ts`);
     // A `.carrick/` that Carrick makes here, in a checkout it has not indexed
     // (a git worktree under another checkout, say), ignores itself the way an
     // indexed one does, so git sees nothing of it.
@@ -290,7 +295,7 @@ export class DenoProject {
         ).map(s => s.getFullText(source)).join('\n');
       }
       const globalPath = path.join(cache, 'runtime.d.ts');
-      guard.writeFile(globalPath, text);
+      guard.replaceFile(globalPath, text);
       this.globals.push(globalPath);
     }
     const roots = this.parsed.fileNames.map(f => pathToFileURL(f).href);
@@ -332,7 +337,7 @@ export class DenoProject {
         if (!extension) { this.diagnostics.push(`${module.specifier}: unsupported media type ${module.mediaType}`); continue; }
         local = path.join(cache, 'remote', createHash('sha256').update(module.specifier).digest('hex') + extension);
         guard.mkdir(path.dirname(local));
-        guard.copyFile(module.local, local);
+        guard.replaceWithCopy(module.local, local);
       }
       this.localPaths.set(module.specifier, path.resolve(local));
       this.specifiersByPath.set(path.resolve(local), module.specifier);
@@ -356,7 +361,7 @@ export class DenoProject {
         if (local) this.globals.push(local);
       }
     }
-    guard.writeFile(path.join(cache, 'resolution-diagnostics.json'), JSON.stringify(this.diagnostics, null, 2));
+    guard.replaceFile(path.join(cache, 'resolution-diagnostics.json'), JSON.stringify(this.diagnostics, null, 2));
     this.parsed.fileNames.push(...this.globals);
   }
 

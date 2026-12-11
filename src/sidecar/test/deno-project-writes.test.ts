@@ -56,7 +56,7 @@ describe('Deno project writes', { skip: !hasDeno }, () => {
       assert.deepEqual(after.filter(p => p.startsWith('app/')), before.filter(p => p.startsWith('app/')), 'the service folder is untouched');
       assert.equal(fs.existsSync(path.join(service, '.carrick')), false);
       assert.ok(after.some(p => /^\.carrick\/deno\/[0-9a-f]+\/$/.test(p)), after.join('\n'));
-      assert.equal(after.some(p => p.endsWith('graph.ts')), false, 'the graph root is removed once Deno has read it');
+      assert.equal(after.some(p => /graph[^/]*\.ts$/.test(p)), false, 'the graph root is removed once Deno has read it');
       // The folder a re-check may create holds nothing git would track.
       assert.equal(fs.readFileSync(path.join(root, '.carrick', '.gitignore'), 'utf8').split('\n').includes('*'), true);
     } finally {
@@ -81,6 +81,40 @@ describe('Deno project writes', { skip: !hasDeno }, () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
       fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  // carrick#5441: processes reading one service at once (a sidecar pool, the
+  // position-rows process) share the cache folder. One of them rewrote the
+  // shared files in place and removed the graph root they shared, so another,
+  // reading at that moment, saw an empty file and lost the types behind it.
+  it('a second reader of the same service rewrites no file in place and removes none it did not write', () => {
+    const { root, service } = workspace();
+    try {
+      const first = new DenoProject(findDenoConfig(service)!, service);
+      assert.deepEqual(first.diagnostics, []);
+      // Another process's graph root, not yet read by its Deno, as a root
+      // named the way any construction names its own.
+      fs.writeFileSync(path.join(first.cacheDir, 'graph.ts'), 'import "./theirs.ts";\n');
+      const held = new Map<string, fs.BigIntStats>();
+      for (const rel of listing(first.cacheDir).filter(p => !p.endsWith('/'))) {
+        held.set(rel, fs.statSync(path.join(first.cacheDir, rel), { bigint: true }));
+      }
+      assert.ok(held.has('runtime.d.ts') && held.has('resolution-diagnostics.json'), [...held.keys()].join('\n'));
+      const second = new DenoProject(findDenoConfig(service)!, service);
+      assert.deepEqual(second.diagnostics, []);
+      assert.equal(second.cacheDir, first.cacheDir);
+      for (const [rel, before] of held) {
+        const file = path.join(first.cacheDir, rel);
+        assert.ok(fs.existsSync(file), `${rel} was removed`);
+        const after = fs.statSync(file, { bigint: true });
+        // The same file must be untouched; a rewrite must be a new file renamed over it.
+        if (after.ino === before.ino) assert.equal(after.mtimeNs, before.mtimeNs, `${rel} was rewritten in place`);
+      }
+      assert.equal(fs.readFileSync(path.join(first.cacheDir, 'graph.ts'), 'utf8'), 'import "./theirs.ts";\n');
+      assert.deepEqual(listing(first.cacheDir).filter(p => p.endsWith('.tmp')), [], 'no temporary file is left');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 
