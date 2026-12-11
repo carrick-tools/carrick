@@ -169,6 +169,15 @@ async fn main() {
     if let Some(parsed) = local_mode::cli::parse(&argv) {
         match parsed {
             Ok(command) => {
+                // Before anything is logged, written or spawned: a scan of a
+                // repository runs only where Carrick builds the index
+                // (carrick#5321).
+                if let Some(name) = command.scan_name()
+                    && !carrick::internal_scan::allowed()
+                {
+                    errln!("carrick {name}: {}", carrick::internal_scan::REFUSAL);
+                    std::process::exit(2);
+                }
                 // Only the writing commands log. `touch` and `check` run on
                 // every edit an editor makes: a run banner, a log file and a
                 // spinner are all noise in a hook's output, and the errors
@@ -198,6 +207,13 @@ async fn main() {
     }
 
     let args = CliArgs::parse();
+    // `carrick <path>` scans the repository: only where Carrick builds the
+    // index (carrick#5321). After the parse, so `--help` and `--version`
+    // still answer, and before the log, the runner flags or anything else.
+    if !carrick::internal_scan::allowed() {
+        errln!("carrick: {}", carrick::internal_scan::REFUSAL);
+        std::process::exit(2);
+    }
     // Before anything reads a repository name or decides to upload, so every
     // reader sees one answer for the whole run (carrick#2207). A usage error,
     // exit 2: `docs/reference/runner.md`.

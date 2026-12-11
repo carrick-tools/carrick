@@ -789,22 +789,24 @@ fn miss_reason_in(owner: &Owner, miss: &Miss, worktree: bool) -> String {
         };
         return format!(
             "re-reading {subject} ({} indexed files) took longer than {took} against this index, so \
-             it is not re-checked in this worktree or the checkout's other worktrees until `carrick \
-             refresh`; the compiler engine still checks edits here.",
+             it is not re-checked in this worktree or the checkout's other worktrees until this \
+             machine's index moves to a newer commit of main; the compiler engine still checks \
+             edits here.",
             miss.files
         );
     }
     match owner {
         Owner::Service(service) => format!(
             "re-reading {service} ({} indexed files) took longer than {took} against this index, so \
-             edits in {service} are not re-checked until `carrick refresh`. Run `carrick check \
-             --changed` before you finish.",
+             edits in {service} are not re-checked until this machine's index moves to a newer \
+             commit of main. Run `carrick check --changed` before you finish.",
             miss.files
         ),
         Owner::File { file, .. } => format!(
             "re-reading services that read {file} ({} indexed files) took longer than {took} \
-             against this index, so edits to {file} are not re-checked until `carrick refresh`. \
-             Run `carrick check --changed` before you finish.",
+             against this index, so edits to {file} are not re-checked until this machine's \
+             index moves to a newer commit of main. Run `carrick check --changed` before you \
+             finish.",
             miss.files
         ),
     }
@@ -4214,7 +4216,10 @@ mod tests {
     fn the_miss_reason_for_a_shared_file_names_the_file_and_the_fresh_read() {
         let reason = miss_reason(&shared(), &miss(5));
         assert!(reason.contains("shared/types.ts"), "{reason}");
-        assert!(reason.contains("carrick refresh"), "{reason}");
+        // `carrick refresh` alone does not clear a miss: only a newer index
+        // does (carrick#5321).
+        assert!(!reason.contains("carrick refresh"), "{reason}");
+        assert!(reason.contains("newer commit of main"), "{reason}");
         assert!(reason.contains("carrick check --changed"), "{reason}");
     }
 

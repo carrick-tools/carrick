@@ -789,8 +789,8 @@ fn changed_files(
             // The files the work changed here are ones the caller asked
             // about, so count them: a repo the index does not hold is a
             // check that covered none of them.
-            let mut reason = "not in the index, or the index is not bound to this folder; run \
-                 `carrick init` or `carrick refresh`"
+            let mut reason = "not in the index, or the index is not bound to this folder; \
+                 `carrick status` says why, and `carrick init` sets up a folder with no index"
                 .to_string();
             match crate::git_state::main_base(&text) {
                 Ok((_, base)) => {
@@ -856,8 +856,7 @@ fn changed_files(
         if files.len() < sources.len() {
             entry.unchecked = sources.len() - files.len();
             entry.skipped = Some(format!(
-                "{} changed file(s) are in no indexed service; run `carrick init` or \
-                 `carrick refresh`",
+                "{} changed file(s) are in no indexed service and were not checked",
                 entry.unchecked
             ));
         }
@@ -885,7 +884,7 @@ fn named_files(root: &Path, index: &LocalIndex, files: &[PathBuf]) -> (Vec<Chang
             main_branch: None,
             base: None,
             files: Vec::new(),
-            skipped: Some(format!("{reason}; run `carrick init` or `carrick refresh`")),
+            skipped: Some(format!("{reason}, so it was not checked")),
             unchecked: 1,
             no_base: false,
             rescan: None,
@@ -2105,12 +2104,11 @@ impl ChangedOutput {
         }
         let other_build = self.other_build();
         if other_build > 0 {
-            // `refresh` indexes the working tree, so one run on a branch would
-            // take the branch's own new problems in as already indexed.
+            // The index is the hosted one, so its build is the cloud's and no
+            // command here rewrites it with this one (carrick#5321).
             out.push_str(&format!(
                 "not checked: {} the index was written by carrick {}, and this is carrick {}, \
-                 which may read them differently. Run `carrick refresh` on the main branch, then \
-                 check again.\n",
+                 which may read them differently.\n",
                 plural(
                     other_build,
                     "problem above looks new only because",

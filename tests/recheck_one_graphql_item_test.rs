@@ -13,8 +13,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn carrick() -> &'static str {
-    env!("CARGO_BIN_EXE_carrick")
+/// The binary, with the variable the hidden facts-only build needs: these
+/// tests build their read model with `__local-index`, which nothing a
+/// customer runs can start (carrick#5321).
+fn carrick_command() -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
+    command.env("CARRICK_INTERNAL_SCAN", "1");
+    command
 }
 
 fn fixtures() -> PathBuf {
@@ -130,7 +135,13 @@ fn resolver_workspace() -> tempfile::TempDir {
 }
 
 fn command(root: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(carrick());
+    let mut command = carrick_command();
+    // Every command but the fixture's own build runs as a customer's machine
+    // does, without the internal variable: the edit-time checks (and the
+    // re-scans and joins they start) must work there (carrick#5321).
+    if args.first() != Some(&"__local-index") {
+        command.env_remove("CARRICK_INTERNAL_SCAN");
+    }
     command
         .args(args)
         .arg("--workspace")
@@ -219,7 +230,9 @@ fn recheck_lists_a_graphql_operation_once_and_an_http_route_once() {
     }
     let dir = workspace();
     let root = dir.path();
-    let indexed = command(root, &["refresh"]).output().expect("refresh");
+    let indexed = command(root, &["__local-index"])
+        .output()
+        .expect("__local-index");
     assert!(
         indexed.status.success(),
         "refresh: {}",
@@ -252,7 +265,9 @@ fn recheck_lists_each_resolver_field_once() {
     }
     let dir = resolver_workspace();
     let root = dir.path();
-    let indexed = command(root, &["refresh"]).output().expect("refresh");
+    let indexed = command(root, &["__local-index"])
+        .output()
+        .expect("__local-index");
     assert!(
         indexed.status.success(),
         "refresh: {}",
@@ -283,7 +298,9 @@ fn recheck_answers_from_the_rescanned_copy_when_the_copies_differ() {
     }
     let dir = resolver_workspace();
     let root = dir.path();
-    let indexed = command(root, &["refresh"]).output().expect("refresh");
+    let indexed = command(root, &["__local-index"])
+        .output()
+        .expect("__local-index");
     assert!(
         indexed.status.success(),
         "refresh: {}",

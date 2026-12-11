@@ -193,10 +193,13 @@ export function lockPath(root: string): string {
   return path.join(rechecksDir(root), "runner.lock");
 }
 /**
- * The rebuilds a hook asks the runner for (`askJob`): `refresh` is
- * `carrick refresh`, `forward` is `carrick refresh --hosted-only`.
+ * The rebuild a hook asks the runner for (`askJob`): `forward` is
+ * `carrick refresh`, which reads the hosted index and scans nothing. There is
+ * no job that scans the workspace on this machine (carrick#5321).
  */
-export type Job = "refresh" | "forward";
+export type Job = "forward";
+/** Every job the runner takes, in the order it runs them. */
+export const JOBS: readonly Job[] = ["forward"];
 /** Where a hook asks the runner for `job`. */
 export function requestPath(root: string, job: Job): string {
   return path.join(rechecksDir(root), `${job}.request`);
@@ -606,14 +609,31 @@ function takeJob(root: string, job: Job): "taken" | "none" | "stuck" {
 }
 
 /**
- * The longest one rebuild may run under the lock: a full `carrick refresh`
- * scans every repo, which the CLI already bounds at three hours (its keep-awake
- * cap); the move is a read-in and a join, bounded like `check --changed`.
+ * The longest one `carrick refresh` may run under the lock. The binary alone
+ * decides whether it moves the copy here or reads the hosted index in whole
+ * (`needs_hosted_read`), and a whole read downloads and joins every repo
+ * (carrick#5321), so every refresh gets the whole read's limit; a move ends
+ * long before it. The old local build had three hours; this is a download,
+ * not a scan. 30 minutes is a judgement, unmeasured on a large workspace: a
+ * refresh killed at its limit starts again from nothing, so the limit sits
+ * well above any download we expect rather than near it.
  */
+export const REFRESH_LIMIT_MS = 30 * 60_000;
 const JOB_LIMIT_MS: Record<Job, number> = {
-  refresh: 3 * 60 * 60_000,
-  forward: CHANGED_BUDGET_MS,
+  forward: REFRESH_LIMIT_MS,
 };
+
+/** How often the runner looks for a new edit while a first read runs. */
+const FIRST_READ_POLL_MS = 1_000;
+
+/**
+ * Whether this checkout has no read model yet. A refresh here then runs
+ * beside the edit queue: no re-check can read or rewrite an index that is not
+ * there, so neither can race the refresh's write.
+ */
+export function hasNoReadModel(root: string): boolean {
+  return !fs.existsSync(path.join(root, ".carrick", "index.json"));
+}
 
 // --- the runner ------------------------------------------------------------
 
@@ -800,8 +820,13 @@ export async function runQueue(root: string, options: RunOptions = {}): Promise<
   // An edit returned to the queue because the read model was being rebuilt:
   // this runner stops once the lock goes, rather than take it again at once.
   let requeued = false;
-  const jobs: Job[] = ["refresh", "forward"];
-  const jobWaiting = () => jobs.some((job) => !stuck.has(job) && fs.existsSync(requestPath(root, job)));
+  // A first hosted read in flight (`hasNoReadModel`): it runs beside the queue,
+  // not ahead of it. With no read model here an edit's re-check has nothing to
+  // wait for, so it is answered at once rather than held behind a download
+  // that may take many minutes (carrick#5321). The lock stays held until it
+  // ends, so no second runner starts another.
+  let firstRead: Promise<void> | null = null;
+  const jobWaiting = () => JOBS.some((job) => !stuck.has(job) && fs.existsSync(requestPath(root, job)));
   for (;;) {
     recoverTaken(root, pid, clock(), options.home);
     for (;;) {
@@ -883,30 +908,44 @@ export async function runQueue(root: string, options: RunOptions = {}): Promise<
     }
     // A rebuild asked for (`askJob`), run while this runner holds the lock and
     // no re-check is reading; edits queued while it runs are taken before the
-    // lock goes. The full refresh first: the move then starts from it.
+    // lock goes.
     let ran = false;
-    for (const job of jobs) {
-      const asked = stuck.has(job) ? "none" : takeJob(root, job);
+    for (const job of JOBS) {
+      // While a first read runs, a second ask waits for it to end.
+      const asked = stuck.has(job) || firstRead !== null ? "none" : takeJob(root, job);
       if (asked === "stuck") {
         stuck.add(job);
         log("a rebuild request could not be taken", requestPath(root, job));
       }
       if (asked !== "taken") continue;
+      const first = hasNoReadModel(root);
       const limit = JOB_LIMIT_MS[job] + CALL_SLACK_MS;
       const keep = setInterval(() => touchLock(lockPath(root), pid, clock()), LOCK_TOUCH_MS);
-      const done = await refresh({
+      const running = refresh({
         cwd: root,
         workspace: root,
-        hostedOnly: job === "forward",
         limitMs: limit,
         env: { ...base, CARRICK_NO_KEEP_AWAKE: "1", CARRICK_TIMEOUT_MS: String(limit) },
         bin,
+      }).then((done) => {
+        clearInterval(keep);
+        if (done.failure) log(`the background ${job} failed`, done.failure);
       });
-      clearInterval(keep);
-      if (done.failure) log(`the background ${job} failed`, done.failure);
+      if (first) firstRead = running;
+      else await running;
       ran = true;
     }
     if (ran) continue;
+    // The queue is empty and a first read is still going: wait for it, or for
+    // the next edit, whichever comes first, and go round again.
+    if (firstRead !== null) {
+      const ended = await Promise.race([
+        firstRead.then(() => true),
+        new Promise<false>((resolve) => setTimeout(() => resolve(false), FIRST_READ_POLL_MS)),
+      ]);
+      if (ended) firstRead = null;
+      continue;
+    }
     releaseLock(lockPath(root), pid);
     await options.afterRelease?.();
     // Anything queued between the last look and the release would otherwise

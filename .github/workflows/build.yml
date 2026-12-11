@@ -40,6 +40,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The release-binary smoke scans examples/express-single; scans run only
+  # where this is set (src/internal_scan.rs, carrick#5321).
+  CARRICK_INTERNAL_SCAN: "1"
 
 jobs:
   resolve:

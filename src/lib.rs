@@ -51,6 +51,7 @@ pub mod import_bindings;
 pub mod imported_request_member;
 pub mod in_process_pubsub;
 pub mod intent_generator;
+pub mod internal_scan;
 pub mod invoker;
 pub mod keep_awake;
 pub mod library_claims;

@@ -124,6 +124,12 @@ pub struct ErrorOutput {
     /// cloud" are different answers (carrick#1229).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub analysing: Vec<String>,
+    /// The same as [`StatusOutput::kept_back`], carried on a `not_indexed`
+    /// body too: a hosted read that could read no repo in records why each
+    /// one was not, and "run `carrick refresh`" alone would send the reader
+    /// round the same loop (carrick#5321).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_back: Vec<super::hosted::KeptRepo>,
 }
 
 impl ErrorOutput {
@@ -138,6 +144,7 @@ impl ErrorOutput {
             running_scans: Vec::new(),
             analysing: Vec::new(),
             last_scan: None,
+            kept_back: Vec::new(),
         }
     }
 

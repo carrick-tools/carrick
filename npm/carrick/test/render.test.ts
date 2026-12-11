@@ -1538,3 +1538,24 @@ test("carrick#5284: a moved request row names the body its callers send; a respo
   assert.deepEqual(lines(row({ direction: "request", counterparts: [] })), ["- api/src/items.ts:9: this route POST /items against the request body its callers send agreed in the index and now reads type_mismatch."]);
   assert.deepEqual(lines(row()), [`- api/src/items.ts:9: this route POST /items against ${from} agreed in the index and now reads type_mismatch.`]);
 });
+
+// carrick#5321 review finding 4: a refresh that could read no repo in records
+// why, repo by repo. The session start states that and what to do, never
+// "`carrick refresh` downloads the index", which would do the same again.
+test("a workspace whose hosted index could not be read in says why and what to do", () => {
+  const line =
+    "orders: the hosted index is at 0123456, which this checkout's HEAD does not hold. Run `git pull` on main, or merge main into this branch, then `carrick refresh`.";
+  const said = renderSessionStart({
+    schema: "carrick.status/0",
+    error: "not_indexed",
+    message: "no index",
+    services: [],
+    kept_back: [{ repo: "example/orders", path: "/w/orders", line, reason_short: "not read in yet" }],
+  });
+  assert.match(said, /no index for this workspace yet/);
+  assert.ok(said.includes(line), said);
+  assert.doesNotMatch(said, /downloads the index/);
+
+  const plain = renderSessionStart({ schema: "carrick.status/0", error: "not_indexed", message: "no index", services: [] });
+  assert.match(plain, /downloads the index/, "with no record, the line is as it was");
+});
