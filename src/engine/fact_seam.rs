@@ -64,6 +64,7 @@ pub async fn fact_files_of_tree(
             tsconfig: config.tsconfig.as_deref(),
             scan_root: &repo,
             files: &files,
+            program_files: None,
             out: &out,
             service: label,
         },

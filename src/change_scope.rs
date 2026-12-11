@@ -2372,6 +2372,93 @@ impl ClosureReads {
     }
 }
 
+/// The files whose compiler rows a change to `seeds` can move: the seeds
+/// and every file that imports one of them, directly or through other files
+/// (walk P4). The edges are `service_inputs`' own: the same specifiers, read
+/// through the same resolver, inverted.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ReverseClosure {
+    /// Canonical paths: the seeds, the files that import them through any
+    /// number of imports (type-only imports and re-exports included), and,
+    /// when there is a seed, every file in `unresolved` with its importers.
+    pub files: BTreeSet<PathBuf>,
+    /// Files with an import this resolver cannot place (a relative path it
+    /// finds no file for, or a module no manifest declares). The compiler may
+    /// read it as any file, so the file and its importers are re-read
+    /// whenever anything changed.
+    pub unresolved: BTreeSet<PathBuf>,
+}
+
+/// [`ReverseClosure`] of `seeds` (absolute paths) over the import closure of
+/// `service` at `repo_path`, which includes files outside the service that it
+/// imports (a workspace package).
+pub fn reverse_closure(
+    repo_path: &str,
+    service: &Config,
+    reads: &ClosureReads,
+    seeds: &BTreeSet<PathBuf>,
+) -> ReverseClosure {
+    let root = Path::new(repo_path);
+    let walk =
+        crate::file_finder::walk_service(repo_path, service, &crate::packages::MANIFEST_SKIP_DIRS);
+    let index = crate::workspace_resolver::WorkspaceIndex::build_with_aliases(
+        root,
+        service.alias_scope(root).as_ref(),
+    );
+    let canonical = |path: &Path| reads.canonical(path);
+    let mut seen: BTreeSet<PathBuf> = walk.files.iter().map(|file| canonical(file)).collect();
+    let mut queue: Vec<PathBuf> = walk.files.clone();
+    // Each file, with the files that import it.
+    let mut importers: HashMap<PathBuf, BTreeSet<PathBuf>> = HashMap::new();
+    let mut unresolved: BTreeSet<PathBuf> = BTreeSet::new();
+    while let Some(importer) = queue.pop() {
+        let importer_key = canonical(&importer);
+        for specifier in reads.loaded_specifiers(&importer) {
+            let relative_specifier = specifier.starts_with("./") || specifier.starts_with("../");
+            let Some(target) = index.resolve_module_path(&importer, &specifier) else {
+                // A file the resolver does not read as source (a JSON file, a
+                // stylesheet) is still read: its change moves its importers.
+                let asset = importer
+                    .parent()
+                    .filter(|_| relative_specifier)
+                    .map(|parent| parent.join(specifier.split(['?', '#']).next().unwrap_or("")))
+                    .filter(|file| file.is_file());
+                if let Some(asset) = asset {
+                    importers
+                        .entry(canonical(&asset))
+                        .or_default()
+                        .insert(importer_key.clone());
+                } else if index.names_an_unknown_module(&importer, &specifier)
+                    && !index.declares_types_for(&specifier)
+                {
+                    unresolved.insert(importer_key.clone());
+                }
+                continue;
+            };
+            importers
+                .entry(canonical(&target))
+                .or_default()
+                .insert(importer_key.clone());
+            if seen.insert(canonical(&target)) {
+                queue.push(target);
+            }
+        }
+    }
+    let mut files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut pending: Vec<PathBuf> = seeds.iter().map(|seed| canonical(seed)).collect();
+    if !pending.is_empty() {
+        pending.extend(unresolved.iter().cloned());
+    }
+    while let Some(file) = pending.pop() {
+        if files.insert(file.clone())
+            && let Some(by) = importers.get(&file)
+        {
+            pending.extend(by.iter().cloned());
+        }
+    }
+    ReverseClosure { files, unresolved }
+}
+
 /// What `service` reads on the tree at `repo_path`, relative to the
 /// repository's top level `top`. `reads` keeps what one file read gives, for
 /// the next service whose walk reaches the same file.
@@ -3806,6 +3893,108 @@ mod tests {
         for file in ["apps/api/src/types.ts", "apps/api/src/globals.d.ts"] {
             assert!(inputs.files.contains(file), "{file} in {:?}", inputs.files);
         }
+    }
+
+    /// Walk P4: a change to a hub reaches every file that imports it through
+    /// any number of imports (a direct importer, an indirect one, one behind
+    /// a barrel's `export *`, and one that imports only its types), and no
+    /// file that does not.
+    #[test]
+    fn the_reverse_closure_of_a_hub_is_every_file_that_imports_it_through_any_depth() {
+        let (repo, _) = committed_repo(&[
+            ("package.json", r#"{ "name": "api" }"#),
+            (
+                "hub.ts",
+                "export type Hub = { id: string };\nexport function hub(): Hub { return { id: 'a' }; }\n",
+            ),
+            (
+                "a.ts",
+                "import { hub } from './hub';\nexport const a = hub();\n",
+            ),
+            ("b.ts", "import { a } from './a';\nexport const b = a;\n"),
+            ("barrel.ts", "export * from './hub';\n"),
+            (
+                "c.ts",
+                "import { hub } from './barrel';\nexport const c = hub();\n",
+            ),
+            ("d.ts", "export const d = 1;\n"),
+            (
+                "e.ts",
+                "import type { Hub } from './hub';\nexport type E = Hub;\n",
+            ),
+        ]);
+        let repo_path = std::fs::canonicalize(repo.path())
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let service: Config = serde_json::from_value(serde_json::json!({ "name": "api" })).unwrap();
+        let seeds: BTreeSet<PathBuf> = [Path::new(&repo_path).join("hub.ts")].into();
+        let closure = reverse_closure(&repo_path, &service, &ClosureReads::default(), &seeds);
+        let names: BTreeSet<String> = closure
+            .files
+            .iter()
+            .map(|file| {
+                file.strip_prefix(&repo_path)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        let expected: BTreeSet<String> = ["hub.ts", "a.ts", "b.ts", "barrel.ts", "c.ts", "e.ts"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(names, expected);
+        assert!(closure.unresolved.is_empty(), "{:?}", closure.unresolved);
+        // With nothing changed, nothing is reached.
+        let none = reverse_closure(
+            &repo_path,
+            &service,
+            &ClosureReads::default(),
+            &BTreeSet::new(),
+        );
+        assert!(none.files.is_empty());
+    }
+
+    /// Walk P4: a file with an import the resolver cannot place may read any
+    /// changed file, so it and its importers join the closure of any change.
+    #[test]
+    fn a_file_with_an_unplaced_import_and_its_importers_join_any_change() {
+        let (repo, _) = committed_repo(&[
+            ("package.json", r#"{ "name": "api" }"#),
+            ("changed.ts", "export const changed = 1;\n"),
+            (
+                "odd.ts",
+                "import { x } from './not-here';\nexport const odd = x;\n",
+            ),
+            (
+                "user.ts",
+                "import { odd } from './odd';\nexport const user = odd;\n",
+            ),
+            ("alone.ts", "export const alone = 1;\n"),
+        ]);
+        let repo_path = std::fs::canonicalize(repo.path())
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let service: Config = serde_json::from_value(serde_json::json!({ "name": "api" })).unwrap();
+        let seeds: BTreeSet<PathBuf> = [Path::new(&repo_path).join("changed.ts")].into();
+        let closure = reverse_closure(&repo_path, &service, &ClosureReads::default(), &seeds);
+        let names: BTreeSet<String> = closure
+            .files
+            .iter()
+            .map(|file| {
+                file.strip_prefix(&repo_path)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        let expected: BTreeSet<String> = ["changed.ts", "odd.ts", "user.ts"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(names, expected);
     }
 
     /// Services that reach the same file share one read of it: the closure

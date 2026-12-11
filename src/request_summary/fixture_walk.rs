@@ -270,6 +270,7 @@ fn rows_of(
             tsconfig: Some("tsconfig.json"),
             scan_root: repo,
             files: &files,
+            program_files: None,
             out: &out,
             service,
         },
