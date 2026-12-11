@@ -202,23 +202,30 @@ fn hash_text(s: &str) -> u64 {
 /// Where a bundled file and TypeScript 6's of the same name differ in more than comments, the engine parses
 /// TypeScript 6's (`LibHost`). A file that tsrs does not bundle is left out, and so is one whose `/// <reference`
 /// lines differ: those umbrella files (`lib.esnext.d.ts`) name libraries tsrs files under other names. The texts
-/// are kept for the life of the process, as the bundled ones are, so a rebuild parses them in place.
+/// are chosen once per process and kept for its life, as the bundled ones are, so a rebuild parses them in place.
 fn lib_overlay(
     base: &'static dyn FS,
     libs: HashMap<String, String>,
 ) -> Arc<HashMap<String, &'static str>> {
-    let dir = tsrs_vfs::bundled::default_lib_path();
-    Arc::new(
-        libs.into_iter()
-            .filter_map(|(name, text)| {
-                let path = format!("{dir}/{name}");
-                let ours = base.read_file(&path)?;
-                (references(&ours) == references(&text)
-                    && declarations(&ours) != declarations(&text))
-                .then(|| (path, &*Box::leak(text.into_boxed_str())))
-            })
-            .collect(),
-    )
+    // Chosen once per process: the texts are leaked, and a restart at the build cap opens the engine again.
+    static CHOSEN: std::sync::OnceLock<Arc<HashMap<String, &'static str>>> =
+        std::sync::OnceLock::new();
+    CHOSEN
+        .get_or_init(|| {
+            let dir = tsrs_vfs::bundled::default_lib_path();
+            Arc::new(
+                libs.into_iter()
+                    .filter_map(|(name, text)| {
+                        let path = format!("{dir}/{name}");
+                        let ours = base.read_file(&path)?;
+                        (references(&ours) == references(&text)
+                            && declarations(&ours) != declarations(&text))
+                        .then(|| (path, &*Box::leak(text.into_boxed_str())))
+                    })
+                    .collect(),
+            )
+        })
+        .clone()
 }
 
 /// The compiler host with the library files `lib_overlay` chose: they are parsed from TypeScript 6's text, and
@@ -906,6 +913,12 @@ impl Engine {
         rows.sort_by(|x, y| y.1.1.cmp(&x.1.1).then_with(|| x.0.cmp(y.0)));
         let calls: u64 = rows.iter().map(|r| r.1.0).sum();
         let us: u64 = rows.iter().map(|r| r.1.1).sum();
+        let mut lib_names: Vec<&str> = self
+            .libs
+            .keys()
+            .map(|p| p.rsplit('/').next().unwrap_or(p))
+            .collect();
+        lib_names.sort_unstable();
         json!({
             "methods": rows.iter().map(|r| json!({ "m": r.0, "count": r.1.0, "us": r.1.1 })).collect::<Vec<_>>(),
             "calls": calls,
@@ -918,6 +931,7 @@ impl Engine {
             "handles_reused": self.stats.handles_reused,
             "builds": self.builds,
             "recipes": self.recipes.len(),
+            "lib_overlay": lib_names,
         })
     }
 
