@@ -903,10 +903,9 @@ impl Engine {
                             | TypeFormatFlags::UseAliasDefinedOutsideCurrentScope
                     }
                 };
-                json!(
-                    self.checker()?
-                        .type_to_string_ex_exported(t, encl, flags, None)
-                )
+                let c = self.checker()?;
+                c.no_host_module_specifiers = false;
+                json!(c.type_to_string_ex_exported(t, encl, flags, None))
             }
             "typeToTypeNode" => self.type_to_type_node(a)?,
             // The symbol TypeScript 6's binder gave a declaration, for a symbol the engine was handed that did not
@@ -1001,10 +1000,16 @@ impl Engine {
         if nb.intersects(NodeBuilderFlags::NoTruncation) {
             tf |= TypeFormatFlags::NoTruncation;
         }
+        // Argument 3 is TypeScript 6's tracker with no module-resolver host (print-type.ts): the builder then
+        // writes a module as the file that declares it. Set at the start of every print that reads it, so a print
+        // that panicked cannot leave it on.
+        let no_host = matches!(a.get(3), Some(Arg::V(Value::Bool(true))));
         let c = self.checker()?;
+        c.no_host_module_specifiers = no_host;
         let text = c.type_to_string_ex_exported(t, encl, tf, None);
         let map = P::new(RefCell::new(Default::default()));
         let node = c.type_to_type_node(t, encl, nb | NodeBuilderFlags::IgnoreErrors, Some(map));
+        c.no_host_module_specifiers = false;
         let mut ids: Vec<(String, Option<P<Symbol>>)> = vec![];
         if let Some(node) = node {
             let map = map.borrow();

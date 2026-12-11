@@ -32,6 +32,7 @@ import * as path from 'node:path';
 import { ts, TypeChecker as MorphTypeChecker } from 'ts-morph';
 import { ambientModuleNames, shadowLayout, vendoredCopy } from '../held-shadow.js';
 import { EDITS_FILE, mapNodeSpan, type ShadowEdits } from '../shadow-edits.js';
+import { printForm, unshadowPaths, type Unshadow } from './print-form.js';
 import { TypeEngineFallback, type FlagTable, type TsrsBridge } from '../tsrs-bridge.js';
 
 /**
@@ -429,6 +430,7 @@ export class TsrsFacade {
   readonly nodeBuilderFlags: FlagMap;
   readonly checker: ts.TypeChecker;
   private readonly layout: ReturnType<typeof shadowLayout>;
+  private readonly unshadow: Unshadow;
   /** The shadow's edits for the program the facade answers now: the base's, with a rewritten vendored file's own. */
   private edits: ShadowEdits;
   private readonly baseEdits: ShadowEdits;
@@ -457,6 +459,7 @@ export class TsrsFacade {
     this.typeFormatFlags = new FlagMap('TypeFormatFlags', ts.TypeFormatFlags, flags.TypeFormatFlags);
     this.nodeBuilderFlags = new FlagMap('NodeBuilderFlags', ts.NodeBuilderFlags, flags.NodeBuilderFlags);
     this.layout = shadowLayout(scanRoot, bridge.shadowDir);
+    this.unshadow = unshadowPaths(bridge.shadowDir, scanRoot);
     this.baseEdits = JSON.parse(fs.readFileSync(path.join(bridge.shadowDir, EDITS_FILE), 'utf8')) as ShadowEdits;
     this.edits = this.baseEdits;
     this.ambientModules = ambientModuleNames(program);
@@ -719,7 +722,7 @@ export class TsrsFacade {
    * symbol the node builder wrote on each identifier.
    */
   typeNode(text: string, ids: Array<[string, Handle | null]>): ts.TypeNode {
-    const file = ts.createSourceFile('__carrick_type.ts', `type __T = ${text};`, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+    const file = ts.createSourceFile('__carrick_type.ts', `type __T = ${this.inTreeForm(text)};`, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
     const parseErrors = (file as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics ?? [];
     const alias = file.statements[0];
     if (parseErrors.length > 0 || alias === undefined || !ts.isTypeAliasDeclaration(alias)) fallback('type_node_parse');
@@ -742,6 +745,11 @@ export class TsrsFacade {
     mark(node);
     (node as { parent?: ts.Node }).parent = undefined;
     return node;
+  }
+
+  /** A print in TypeScript 6's form: the tree's paths in `import("...")`, double-quoted literals (print-form.ts). */
+  inTreeForm(text: string): string {
+    return printForm(text, this.unshadow);
   }
 
   /** The TypeScript 6 type format flags as tsrs numbers them. */
@@ -788,16 +796,20 @@ function makeChecker(f: TsrsFacade): ts.TypeChecker {
     getUnionType: (types: ts.Type[], reduction?: number) => f.type(f.call('getUnionType', [a(...types), reduction ?? null])),
     getFullyQualifiedName: (s: ts.Symbol) => f.call<string>('getFullyQualifiedName', a(s)),
     typeToString: (t: ts.Type, enclosing?: ts.Node, flags?: ts.TypeFormatFlags) =>
-      f.call<string>('typeToString', [f.arg(t), f.arg(enclosing), f.formatFlags(flags)]),
+      f.inTreeForm(f.call<string>('typeToString', [f.arg(t), f.arg(enclosing), f.formatFlags(flags)])),
     typeToTypeNode: (t: ts.Type, enclosing: ts.Node | undefined, flags: ts.NodeBuilderFlags | undefined, internalFlags?: number, tracker?: object) => {
       if (internalFlags) fallback('typeToTypeNode:internalFlags');
-      // A tracker that only withholds the module-specifier host (print-type.ts) changes the print form, which
-      // T4 matches; a tracker with callbacks of its own would expect to be called.
+      // A tracker that only withholds the module-specifier host (print-type.ts) is passed on as a flag (the
+      // patched node builder writes each module as its declaring file); a tracker with callbacks of its own
+      // would expect to be called.
       if (tracker !== undefined && Object.values(tracker).some((v) => typeof v === 'function')) fallback('typeToTypeNode:tracker');
       const out = f.call<{ text: string; ids: Array<[string, Handle | null]> }>('typeToTypeNode', [
         f.arg(t),
         f.arg(enclosing),
         f.nodeBuilderFlags.toTsrs(flags ?? 0),
+        // print-type.ts's tracker withholds the module-specifier host: the print names each module as its
+        // declaring file, which the patched node builder does when told.
+        (tracker as { moduleResolverHost?: unknown } | undefined)?.moduleResolverHost === false,
       ]);
       return f.typeNode(out.text, out.ids);
     },

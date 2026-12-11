@@ -8,14 +8,14 @@
  * The fixture covers string-literal unions, generics with defaults, a class
  * hierarchy, a function with properties, promise chains, a barrel re-export,
  * a JSX component, an enum, an index signature, a mapped and a conditional
- * type, and optional and nullable fields. The unwidened reading rewrites and
- * restores files, so the request also crosses program generations.
+ * type, optional and nullable fields, and a type from a file the reading's
+ * file does not import (printed `import("<file>").Level`). The unwidened reading
+ * rewrites and restores files, so the request also crosses program generations.
  *
  * Needs the built addon (`CARRICK_TSRS_ADDON`), so it runs in CI's tsrs bridge
  * job and is skipped elsewhere; with the addon, it needs Deno (the engine is
- * Deno-only, `not_deno` otherwise). Until the module-specifier patch (T4), a print that names
- * another module may differ in its specifier form only, which `printForm`
- * strips from both sides before comparing.
+ * Deno-only, `not_deno` otherwise). Every field is compared as is: the print form
+ * (the module a print names, the quotes) is the same on both engines (T4).
  */
 
 import { describe, it, before, after } from 'node:test';
@@ -45,20 +45,6 @@ interface Frame {
   infer_timing?: unknown;
 }
 
-/**
- * Reads whose print names a module through a re-export: TypeScript 6 writes
- * the declaring file and its own namespace name (`import("<file>").JSXInternal.Element`),
- * tsrs the re-exporting package and the re-exported name (`import("<package>").JSX.Element`).
- * That is the specifier patch's case (T4); until it lands, these compare on
- * every field but the print, and the print's last name.
- */
-const PRINT_FORM_UNTIL_T4 = new Set(['badge']);
-
-/** `import("<anything>").` written the same way on both sides, until T4 makes the specifier form equal. */
-function printForm(value: unknown): unknown {
-  return JSON.parse(JSON.stringify(value).replace(/import\(\\"[^"\\]*\\"\)/g, 'import(<module>)'));
-}
-
 const requests = (repo: string) => {
   const handlers = path.join(repo, 'lib', 'handlers.ts');
   const view = path.join(repo, 'lib', 'view.tsx');
@@ -81,6 +67,8 @@ const requests = (repo: string) => {
     fn(handlers, 36, 'speak'),
     fn(view, 1, 'badge'),
     fn(view, 5, 'badge_props'),
+    fn(path.join(repo, 'lib', 'yard.ts'), 3, 'yard'),
+    fn(path.join(repo, 'lib', 'yard.ts'), 7, 'ranked'),
   ];
 };
 
@@ -121,20 +109,11 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
     assert.strictEqual(ts6.frame.status, 'success', JSON.stringify(ts6.frame.errors));
     assert.match(tsrs.stderr, /infer engine: tsrs \(/, `no tsrs engine line in:\n${tsrs.stderr.split('\n').filter((l) => /engine|tsrs/.test(l)).join('\n')}`);
     assert.doesNotMatch(tsrs.stderr, /infer engine: ts6/);
-    const answers = (f: Frame) => new Map((f.inferred_types ?? []).map((t) => [t.alias, printForm(t)]));
+    const answers = (f: Frame) => new Map((f.inferred_types ?? []).map((t) => [t.alias, t]));
     const want = answers(ts6.frame);
     const got = answers(tsrs.frame);
     assert.deepStrictEqual([...got.keys()].sort(), [...want.keys()].sort());
-    for (const [alias, answer] of want) {
-      if (!PRINT_FORM_UNTIL_T4.has(alias)) {
-        assert.deepStrictEqual(got.get(alias), answer, alias);
-        continue;
-      }
-      const { type_string: wanted, ...rest } = answer as Inferred;
-      const { type_string: gotten, ...gotRest } = got.get(alias) as Inferred;
-      assert.deepStrictEqual(gotRest, rest, alias);
-      assert.strictEqual(gotten?.split('.').pop(), wanted?.split('.').pop(), alias);
-    }
+    for (const [alias, answer] of want) assert.deepStrictEqual(got.get(alias), answer, alias);
     assert.deepStrictEqual(tsrs.frame.errors, ts6.frame.errors);
     // The fixture must reach the readings it was written for, or the equality above is vacuous.
     assert.ok((ts6.frame.inferred_types ?? []).length >= 10, `answers: ${(ts6.frame.inferred_types ?? []).length}`);

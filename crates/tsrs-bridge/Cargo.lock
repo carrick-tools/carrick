@@ -803,8 +803,6 @@ dependencies = [
 [[package]]
 name = "tsrs_checker"
 version = "7.1.0-rc.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49e4419770fb8fe07f17d1d91463ee578e8864194e6a63b9a63bcd2881318f84"
 dependencies = [
  "bitflags",
  "hashbrown",

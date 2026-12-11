@@ -1,0 +1,41 @@
+--- a/src/checker.rs
++++ b/src/checker.rs
+@@ -1118,6 +1118,9 @@
+ 
+ pub struct Checker {
+     pub id: u32,
++    /// carrick patch: write a module the node builder names as the file that declares it, as TypeScript's
++    /// builder does when its symbol tracker has no module-resolver host (see `get_specifier_for_module_symbol`).
++    pub no_host_module_specifiers: bool,
+     pub(crate) program: &'static dyn Program,
+     pub(crate) compiler_options: P<CompilerOptions>,
+     pub(crate) files: &'static [P<SourceFile>],
+@@ -1671,6 +1674,7 @@
+     let (shared_results, shared_track) = crate::sharedresults::join(program);
+     let mut c = Box::new(Checker {
+         id: NEXT_CHECKER_ID.fetch_add(1, Ordering::Relaxed) + 1,
++        no_host_module_specifiers: false,
+         program,
+         compiler_options,
+         files,
+@@ -2226,6 +2230,7 @@
+         let mut c = Box::new(Checker {
+             // Relaxed: the counter only hands out distinct ids (as in new_checker).
+             id: NEXT_CHECKER_ID.fetch_add(1, Ordering::Relaxed) + 1,
++            no_host_module_specifiers: false,
+             program: base.program,
+             compiler_options: base.compiler_options,
+             files: base.files,
+--- a/src/nodebuilderimpl_1.rs
++++ b/src/nodebuilderimpl_1.rs
+@@ -1726,7 +1726,9 @@
+                 return ModuleSpecifierResult { specifier, import_attributes_type: None };
+             }
+         }
+-        if self.ctx().enclosing_file.get().is_none() {
++        // Changed by carrick (patches/tsrs_checker.diff): `no_host_module_specifiers` takes this branch with an
++        // enclosing file too, as TypeScript's builder does when its tracker has no module-resolver host.
++        if self.ctx().enclosing_file.get().is_none() || c.no_host_module_specifiers {
+             if let Some(specifier) = try_get_ambient_module_name_from_symbol_name(symbol.name()) {
+                 return ModuleSpecifierResult { specifier, import_attributes_type: None };
+             }
