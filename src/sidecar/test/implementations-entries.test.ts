@@ -13,7 +13,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ts } from 'ts-morph';
-import { implementationLocations } from '../src/implementations.js';
+import { IMPLEMENTATIONS_CAP, implementationLocations, type WalkStats } from '../src/implementations.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -121,5 +121,69 @@ describe('implementations: entries without the display mapping equal the languag
   it('the action does not call the language service for implementations', () => {
     const source = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'implementations.ts'), 'utf8');
     assert.ok(!source.includes('getImplementationAtPosition('), 'implementations.ts asks TypeScript for entries only');
+  });
+});
+
+/** A program over in-memory files, for the walk's search counts. */
+function programOf(files: Record<string, string>): { program: ts.Program; root: string } {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-impl-walk-')));
+  for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(root, name), text);
+  const program = ts.createProgram(Object.keys(files).map((n) => path.join(root, n)), {
+    strict: true,
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+  });
+  program.getTypeChecker(); // binds the files, which sets the parents the walk reads
+  return { program, root };
+}
+
+const newStats = (): WalkStats => ({ searches: 0, saved: 0 });
+
+describe('implementations: the walk stops at the cap and searches a node once per ask (carrick#3374 C1)', () => {
+  it('past the cap, one search is made, not one per implementer, and the locations name more than the cap', () => {
+    const files: Record<string, string> = {
+      'port.ts': 'export interface Step {\n  run(): void;\n}\n',
+    };
+    for (let i = 0; i < IMPLEMENTATIONS_CAP + 1; i++) {
+      files[`impl${i}.ts`] = `import type { Step } from './port.js';\nexport class Step${i} implements Step { run(): void {} }\n`;
+    }
+    const { program, root } = programOf(files);
+    try {
+      const file = program.getSourceFile(path.join(root, 'port.ts'));
+      assert.ok(file);
+      const position = file.text.indexOf('run');
+      const uncapped = newStats();
+      const all = implementationLocations(program, file, position, { stats: uncapped });
+      assert.strictEqual(all.length, IMPLEMENTATIONS_CAP + 1, 'known positive: the walk finds every implementer');
+      assert.strictEqual(uncapped.searches, IMPLEMENTATIONS_CAP + 2, 'without the cap: the first search and one per implementer');
+      const capped = newStats();
+      const some = implementationLocations(program, file, position, { cap: IMPLEMENTATIONS_CAP, stats: capped });
+      assert.ok(some.length > IMPLEMENTATIONS_CAP, 'more than the cap is certain');
+      assert.strictEqual(capped.searches, 1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('an implementer shared by two declarations is searched once when the memo is shared', () => {
+    const { program, root } = programOf({
+      'ports.ts': 'export interface A {\n  m(): void;\n}\nexport interface B {\n  m(): void;\n}\n',
+      'impl.ts': "import type { A, B } from './ports.js';\nexport class C implements A, B { m(): void {} }\n",
+    });
+    try {
+      const file = program.getSourceFile(path.join(root, 'ports.ts'));
+      assert.ok(file);
+      const stats = newStats();
+      const memo = new Map();
+      const first = implementationLocations(program, file, file.text.indexOf('m()'), { stats, memo });
+      const second = implementationLocations(program, file, file.text.lastIndexOf('m()'), { stats, memo });
+      assert.strictEqual(first.length, 1, 'known positive: A.m has one implementation');
+      assert.strictEqual(second.length, 1);
+      assert.strictEqual(stats.searches, 3, 'A.m, B.m and C.m once');
+      assert.strictEqual(stats.saved, 1, 'the second walk reused C.m');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

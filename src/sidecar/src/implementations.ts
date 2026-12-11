@@ -38,6 +38,24 @@ import type { ImplementationsAnswer, ImplementationsQuery, ImplementationsReason
 /** The most implementations one answer lists. */
 export const IMPLEMENTATIONS_CAP = 16;
 
+/** Counts of the searches one walk makes; counts only. */
+export interface WalkStats {
+  /** Reference searches run (`getReferenceEntriesForNode` calls). */
+  searches: number;
+  /** Searches answered from the memo instead. */
+  saved: number;
+}
+
+/** What `entriesAt` answered for a node, by node id and search position. */
+export type WalkMemo = Map<string, ImplementationEntry[] | undefined>;
+
+/** What a service's ask did, for one info line (carrick#3374). */
+interface AskCounts extends WalkStats {
+  questions: number;
+  declarations: number;
+  overCap: number;
+}
+
 export interface ImplementationsOptions {
   loader: ProjectLoader;
   /** Every name in an answer is relative to it, as in the position rows. */
@@ -69,6 +87,7 @@ export function findImplementations(options: ImplementationsOptions): Implementa
     program.getTypeChecker();
     const checkerMs = Math.round(performance.now() - checkerAt);
     const finder = new ImplementationFinder(program, new PositionWalker(program, paths, loader));
+    const counts = finder.counts;
     const askedAt = performance.now();
     for (const index of indexes) {
       answers[index] = finder.answer(queries[index]);
@@ -79,6 +98,7 @@ export function findImplementations(options: ImplementationsOptions): Implementa
       Math.round(performance.now() - askedAt),
       key
     );
+    loader.logImplementationsCounts(counts, key);
   }
   return answers;
 }
@@ -92,6 +112,9 @@ class ImplementationFinder {
   private readonly checker: ts.TypeChecker;
   /** Answers by declaration: a declaration is searched once, however many calls reach it. */
   private readonly searched = new Map<ts.Declaration, Pick<ImplementationsAnswer, 'implementations' | 'too_many'>>();
+  /** Searches by node, across declarations: within one program a search is a pure function of its node. */
+  private readonly memo: WalkMemo = new Map();
+  readonly counts: AskCounts = { questions: 0, declarations: 0, overCap: 0, searches: 0, saved: 0 };
 
   constructor(
     private readonly program: ts.Program,
@@ -101,6 +124,7 @@ class ImplementationFinder {
   }
 
   answer(query: ImplementationsQuery): ImplementationsAnswer {
+    this.counts.questions++;
     const sourceFile = this.program.getSourceFile(path.resolve(query.file));
     if (!sourceFile) return none('not_in_program');
     const found = positionAt(sourceFile, query.start, query.end);
@@ -125,6 +149,8 @@ class ImplementationFinder {
         return none('checker_threw', named);
       }
       this.searched.set(declaration, searched);
+      this.counts.declarations++;
+      if (searched.too_many) this.counts.overCap++;
     }
     return { declaration: named, ...searched };
   }
@@ -144,7 +170,11 @@ class ImplementationFinder {
     const name = ts.getNameOfDeclaration(declaration) ?? declaration;
     const declaringFile = name.getSourceFile();
     const found = new Map<string, { file: ts.SourceFile; start: number }>();
-    for (const location of implementationLocations(this.program, declaringFile, name.getStart(declaringFile))) {
+    for (const location of implementationLocations(this.program, declaringFile, name.getStart(declaringFile), {
+      cap: IMPLEMENTATIONS_CAP,
+      memo: this.memo,
+      stats: this.counts,
+    })) {
       const file = this.program.getSourceFile(location.fileName);
       if (!file) continue;
       const start = location.textSpan.start;
@@ -181,12 +211,19 @@ class ImplementationFinder {
  * over them are TypeScript's `getImplementationsAtPosition`, step for step;
  * the internals it calls are those of the pinned TypeScript, and
  * implementations.test.ts holds the answers equal to the language service's.
+ *
+ * With a `cap`, the walk stops as soon as more than `cap` distinct locations
+ * are certain (every entry reached or queued will be reached, so the final
+ * set can only grow) and returns what it has, which names more than `cap`.
+ * `memo` keeps a node's search across calls; `stats` counts searches.
  */
 export function implementationLocations(
   program: ts.Program,
   sourceFile: ts.SourceFile,
-  position: number
+  position: number,
+  options: { cap?: number; memo?: WalkMemo; stats?: WalkStats } = {}
 ): Array<{ fileName: string; textSpan: { start: number } }> {
+  const { cap, memo, stats } = options;
   const internal = ts as unknown as TypeScriptInternals;
   const references = internal.FindAllReferences;
   const sourceFiles = program.getSourceFiles();
@@ -205,14 +242,23 @@ export function implementationLocations(
       const symbol = program.getTypeChecker().getSymbolAtLocation(at);
       return symbol?.valueDeclaration && [nodeEntry(symbol.valueDeclaration)];
     }
-    return references.getReferenceEntriesForNode(atPosition, at, program, sourceFiles, NEVER_CANCELLED, {
+    const memoKey = `${internal.getNodeId(at)}@${atPosition}`;
+    if (memo?.has(memoKey)) {
+      if (stats) stats.saved++;
+      return memo.get(memoKey);
+    }
+    if (stats) stats.searches++;
+    const found = references.getReferenceEntriesForNode(atPosition, at, program, sourceFiles, NEVER_CANCELLED, {
       implementations: true,
       use: REFERENCES_USE,
     });
+    memo?.set(memoKey, found);
+    return found;
   };
 
   const entries = entriesAt(node, position);
   let reached: ImplementationEntry[] | undefined;
+  let pastCap: Array<{ fileName: string; textSpan: { start: number } }> | undefined;
   if (
     node.parent.kind === ts.SyntaxKind.PropertyAccessExpression ||
     node.parent.kind === ts.SyntaxKind.BindingElement ||
@@ -223,22 +269,39 @@ export function implementationLocations(
   } else if (entries) {
     const queue = internal.createQueue(entries);
     const seen = new Set<number>();
-    while (!queue.isEmpty()) {
+    // Locations certain to be named: each reached or queued entry is.
+    const certain = new Map<string, { fileName: string; textSpan: { start: number } }>();
+    const certainly = (more: ImplementationEntry[]): boolean => {
+      for (const entry of more) {
+        const location = locationOf(entry);
+        if (program.getSourceFile(location.fileName)) certain.set(`${location.fileName}\u0000${location.textSpan.start}`, location);
+      }
+      return cap !== undefined && certain.size > cap;
+    };
+    let over = certainly(entries);
+    while (!over && !queue.isEmpty()) {
       const entry = queue.dequeue();
       if (!internal.addToSeen(seen, internal.getNodeId(entry.node as ts.Node))) continue;
       (reached ??= []).push(entry);
       const more = entriesAt(entry.node as ts.Node, (entry.node as ts.Node).pos);
-      if (more) queue.enqueue(...more);
+      if (more) {
+        queue.enqueue(...more);
+        over = certainly(more);
+      }
     }
+    if (over) pastCap = [...certain.values()];
   }
-  return (reached ?? []).map((entry) => {
-    if (entry.kind === SPAN_ENTRY) return { fileName: entry.fileName as string, textSpan: entry.textSpan as { start: number } };
-    const at = entry.node as ts.Node;
-    const file = at.getSourceFile();
-    // TypeScript's `getTextSpan`: a string literal's span is inside its quotes.
-    const start = at.getStart(file);
-    return { fileName: file.fileName, textSpan: { start: ts.isStringLiteralLike(at) && at.getEnd() - start > 2 ? start + 1 : start } };
-  });
+  return pastCap ?? (reached ?? []).map(locationOf);
+}
+
+/** An entry's file and span start, as TypeScript's `toImplementationLocation` names them. */
+function locationOf(entry: ImplementationEntry): { fileName: string; textSpan: { start: number } } {
+  if (entry.kind === SPAN_ENTRY) return { fileName: entry.fileName as string, textSpan: entry.textSpan as { start: number } };
+  const at = entry.node as ts.Node;
+  const file = at.getSourceFile();
+  // TypeScript's `getTextSpan`: a string literal's span is inside its quotes.
+  const start = at.getStart(file);
+  return { fileName: file.fileName, textSpan: { start: ts.isStringLiteralLike(at) && at.getEnd() - start > 2 ? start + 1 : start } };
 }
 
 /** TypeScript's `nodeEntry`: a declaration is named by its name. */
@@ -253,7 +316,7 @@ const NODE_ENTRY = 1;
 const REFERENCES_USE = 1;
 const NEVER_CANCELLED: ts.CancellationToken = { isCancellationRequested: () => false, throwIfCancellationRequested: () => {} };
 
-interface ImplementationEntry {
+export interface ImplementationEntry {
   kind: number;
   node?: ts.Node;
   fileName?: string;
