@@ -1217,6 +1217,16 @@ fn rows_reach_with(
     {
         return RowsReach::Whole(format!("moved_file: {}", change.path));
     }
+    // An added file can take the place a specifier of an unchanged file
+    // resolved to, and the scan's resolver and the compiler may then pick
+    // different files: a file added beside a module or a directory of its
+    // name is whole.
+    if let Some(change) = changes
+        .iter()
+        .find(|change| change.status == 'A' && shadows_a_module(repo_path, &change.path))
+    {
+        return RowsReach::Whole(format!("added_file_shadows: {}", change.path));
+    }
     let mut reader = crate::parser::ModuleReader::quiet();
     for change in changes.iter().filter(|change| is_source(&change.path)) {
         let path = std::path::Path::new(repo_path).join(&change.path);
@@ -1246,6 +1256,31 @@ fn rows_reach_with(
             })
             .collect(),
     }
+}
+
+/// Whether the file at `path` (relative to `repo_path`) sits beside a source
+/// file or a directory of its own name, so that an import of that name could
+/// resolve either way.
+fn shadows_a_module(repo_path: &str, path: &str) -> bool {
+    let file = std::path::Path::new(repo_path).join(path);
+    let (Some(dir), Some(stem)) = (
+        file.parent(),
+        file.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned()),
+    ) else {
+        return false;
+    };
+    let stem = stem.trim_end_matches(".d");
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            let other = entry.path();
+            other != file
+                && other
+                    .file_stem()
+                    .is_some_and(|name| name.to_string_lossy().trim_end_matches(".d") == stem)
+                && (other.is_dir() || crate::file_finder::has_source_extension(&other))
+        })
+    })
 }
 
 /// Where a changed repo input (`top`, relative to the repository's top level)
@@ -2626,6 +2661,45 @@ mod tests {
             );
             assert!(reason.starts_with("global_declaration"), "{reason}");
         }
+    }
+
+    /// Walk P4: a file added beside a module or a directory of its name is
+    /// whole; one added alone is partial.
+    #[test]
+    fn rows_reach_is_whole_for_an_added_file_that_shadows_a_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/util")).unwrap();
+        for file in [
+            "src/util/index.ts",
+            "src/util.ts",
+            "src/lonely.ts",
+            "src/a.ts",
+        ] {
+            std::fs::write(root.join(file), MODULE_AFTER).unwrap();
+        }
+        let texts = Texts {
+            before: MODULE_BEFORE,
+            after: MODULE_AFTER,
+        };
+        let repo = root.to_string_lossy().into_owned();
+        let rows = |path: &str| {
+            let case = Case::changing(vec![change('A', path)]);
+            let gate = Gate {
+                off: case.off,
+                stored: case.stored.as_ref(),
+                this_build: case.this_build.clone(),
+                cache_version: CACHE,
+                config_json: case.config_json,
+                record: case.record.as_ref(),
+                scope: None,
+            };
+            rows_reach_with(&gate, &case.changed, &texts, &repo)
+        };
+        assert!(
+            matches!(rows("src/util.ts"), RowsReach::Whole(reason) if reason.starts_with("added_file_shadows"))
+        );
+        assert!(matches!(rows("src/lonely.ts"), RowsReach::Partial { .. }));
     }
 
     #[test]

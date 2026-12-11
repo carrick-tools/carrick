@@ -42202,3 +42202,34 @@ mod declared_alias_tests {
         assert_eq!(asked, manifest);
     }
 }
+
+#[cfg(test)]
+mod rows_to_fetch_tests {
+    use super::*;
+    use crate::change_scope::{Reason, Scope};
+
+    /// Walk P4: a pull request run fetches main's stored rows of its re-read
+    /// services too, to walk only what the change reaches; a push run never
+    /// does, and a carried service is fetched as it always was.
+    #[test]
+    fn a_pull_request_run_fetches_its_re_read_services_rows_and_a_push_run_does_not() {
+        let scopes = [
+            Scope::Analysed {
+                reason: Reason::InputsChanged,
+                detail: "an input changed".to_string(),
+                ruled_out: Default::default(),
+            },
+            Scope::Carried {
+                commit: "abc".to_string(),
+                main_changed: false,
+            },
+            Scope::Carried {
+                commit: "abc".to_string(),
+                main_changed: true,
+            },
+        ];
+        let scan_index = [Some(0), None, None];
+        assert_eq!(rows_to_fetch(&scan_index, &scopes, true), vec![0, 1]);
+        assert_eq!(rows_to_fetch(&scan_index, &scopes, false), vec![1]);
+    }
+}

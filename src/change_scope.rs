@@ -2411,10 +2411,21 @@ pub fn reverse_closure(
     // Each file, with the files that import it.
     let mut importers: HashMap<PathBuf, BTreeSet<PathBuf>> = HashMap::new();
     let mut unresolved: BTreeSet<PathBuf> = BTreeSet::new();
+    // Each workspace package directory a file imports by name, with those
+    // files: the resolver may pick another file than the compiler does (an
+    // `exports` map), so a change anywhere in the package reaches them, as
+    // `service_inputs` reads it.
+    let mut package_importers: HashMap<PathBuf, BTreeSet<PathBuf>> = HashMap::new();
     while let Some(importer) = queue.pop() {
         let importer_key = canonical(&importer);
         for specifier in reads.loaded_specifiers(&importer) {
             let relative_specifier = specifier.starts_with("./") || specifier.starts_with("../");
+            if let Some(package) = index.package_dir_of(&importer, &specifier) {
+                package_importers
+                    .entry(canonical(&root.join(package)))
+                    .or_default()
+                    .insert(importer_key.clone());
+            }
             let Some(target) = index.resolve_module_path(&importer, &specifier) else {
                 // A file the resolver does not read as source (a JSON file, a
                 // stylesheet) is still read: its change moves its importers.
@@ -2450,10 +2461,13 @@ pub fn reverse_closure(
         pending.extend(unresolved.iter().cloned());
     }
     while let Some(file) = pending.pop() {
-        if files.insert(file.clone())
-            && let Some(by) = importers.get(&file)
-        {
-            pending.extend(by.iter().cloned());
+        if files.insert(file.clone()) {
+            pending.extend(importers.get(&file).into_iter().flatten().cloned());
+            for (dir, by) in &package_importers {
+                if file.starts_with(dir) {
+                    pending.extend(by.iter().cloned());
+                }
+            }
         }
     }
     ReverseClosure { files, unresolved }
@@ -3954,6 +3968,55 @@ mod tests {
             &BTreeSet::new(),
         );
         assert!(none.files.is_empty());
+    }
+
+    /// Walk P4: a change anywhere in a workspace package reaches the files
+    /// that import the package by name, even when the entry the resolver picks
+    /// does not import the changed file (the compiler may pick another).
+    #[test]
+    fn a_change_in_a_workspace_package_reaches_its_importers_whatever_the_entry_imports() {
+        let (repo, _) = committed_repo(&[
+            (
+                "package.json",
+                r#"{ "name": "mono", "private": true, "workspaces": ["apps/*", "packages/*"] }"#,
+            ),
+            (
+                "packages/shared/package.json",
+                r#"{ "name": "@fixture/shared", "main": "src/index.ts" }"#,
+            ),
+            ("packages/shared/src/index.ts", "export const x = 1;\n"),
+            ("packages/shared/src/extra.ts", "export const y = 2;\n"),
+            ("apps/api/package.json", r#"{ "name": "api" }"#),
+            (
+                "apps/api/src/job.ts",
+                "import { x } from \"@fixture/shared\";\nexport const job = x;\n",
+            ),
+            ("apps/api/src/alone.ts", "export const alone = 1;\n"),
+        ]);
+        let repo_path = std::fs::canonicalize(repo.path())
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let service: Config = serde_json::from_value(serde_json::json!({
+            "name": "api",
+            "directory": "apps/api",
+        }))
+        .unwrap();
+        let seeds: BTreeSet<PathBuf> =
+            [Path::new(&repo_path).join("packages/shared/src/extra.ts")].into();
+        let closure = reverse_closure(&repo_path, &service, &ClosureReads::default(), &seeds);
+        let names: BTreeSet<String> = closure
+            .files
+            .iter()
+            .map(|file| {
+                file.strip_prefix(&repo_path)
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        assert!(names.contains("apps/api/src/job.ts"), "{names:?}");
+        assert!(!names.contains("apps/api/src/alone.ts"), "{names:?}");
     }
 
     /// Walk P4: a file with an import the resolver cannot place may read any
