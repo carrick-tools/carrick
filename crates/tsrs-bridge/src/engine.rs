@@ -479,6 +479,29 @@ impl Engine {
         Ok(self.generation)
     }
 
+    fn diagnostics(&mut self, path: &str) -> R<Value> {
+        let program = self.program()?;
+        let sf = program
+            .get_source_file(path)
+            .ok_or_else(|| Signal::new("diagnostics_file_not_in_program"))?;
+        let mut found = program.get_syntactic_diagnostics(&self.ctx_api, Some(sf));
+        let checker = self
+            .checker
+            .as_deref_mut()
+            .ok_or_else(|| Signal::new("no_checker"))?;
+        found.extend(program.get_semantic_diagnostics_with_checker(&self.ctx_api, checker, sf));
+        let positions = sf.get_position_map();
+        let list: Vec<Value> = found
+            .iter()
+            .filter(|d| d.file().is_some_and(|f| f == sf))
+            .filter_map(|d| {
+                d.pos()
+                    .map(|p| json!([positions.utf8_to_utf16(p), d.code()]))
+            })
+            .collect();
+        Ok(Value::Array(list))
+    }
+
     fn program(&self) -> R<&'static Program> {
         self.program.ok_or_else(|| Signal::new("no_program"))
     }
@@ -998,6 +1021,9 @@ impl Engine {
                 }
                 Value::Object(by_file)
             }
+            // The syntactic and semantic diagnostics of one file of this generation, as `[start, code]` pairs (start
+            // in UTF-16 units of the shadow's text): the unwidened pass's before and after check (T5).
+            "@diagnostics" => self.diagnostics(&Self::string(a, 0)?)?,
             "@declSymbol" => {
                 let n = self.node(a, 0)?;
                 self.one(m, a, n.symbol().map(S))

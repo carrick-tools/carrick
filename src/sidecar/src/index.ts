@@ -496,10 +496,12 @@ function inferOnTsrs<T>(groups: Map<string, unknown>, inferAll: () => T[]): T[] 
   // The shadow is the loader's default program: another project's program (a monorepo package) is not in it.
   else if ([...groups.keys()].some((key) => key !== '')) signal = 'not_default_program';
   else {
-    const program = () => loader.getProject().getProgram().compilerObject;
-    const answered = answerOnTsrs(used.facade, program, inferAll);
+    const answered = answerOnTsrs(used.facade, inferAll);
     if (!('signal' in answered)) {
-      log(`infer engine: tsrs (${used.facade.calls} bridge call(s))`);
+      log(
+        `infer engine: tsrs (${used.facade.calls} bridge call(s), ` +
+          `${used.facade.programBuildsInPass} TypeScript 6 program build(s) in the unwidened pass)`
+      );
       logBridgeStats(used.bridge);
       return answered.results;
     }

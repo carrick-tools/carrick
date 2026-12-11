@@ -160,9 +160,13 @@ export function externalImportsOf(project: Project): ExternalImports | undefined
 }
 
 /** The program, service root and import record the printer decides library origin from. */
-export function expandOriginOf(project: Project, repoRoot: string): ExpandOrigin {
+export function expandOriginOf(
+  project: Project,
+  repoRoot: string,
+  program: ts.Program = project.getProgram().compilerObject
+): ExpandOrigin {
   return {
-    program: project.getProgram().compilerObject,
+    program,
     repoRoot,
     imports: externalImportsOf(project),
   };

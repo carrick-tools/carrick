@@ -25,6 +25,7 @@
  */
 
 import { Program, type Project, type SourceFile } from 'ts-morph';
+import type { Insertion } from './unwidened.js';
 
 interface ResettableProgram {
   _reset(rootNames: readonly string[], host: unknown): void;
@@ -66,10 +67,27 @@ export function pinProgramRoots(project: Project, resolvedByProject: readonly So
  * resolver stamps the same value in the rebuild, so the program is unchanged
  * and the old one is reused whole.
  */
-export function replaceFileText(sourceFile: SourceFile, text: string): void {
+export function replaceFileText(sourceFile: SourceFile, text: string, insertions?: readonly Insertion[]): void {
   const format = sourceFile.compilerNode.impliedNodeFormat;
   sourceFile.replaceWithText(text);
   (sourceFile.compilerNode as { impliedNodeFormat?: typeof format }).impliedNodeFormat = format;
+  textReplaced?.(sourceFile, text, insertions);
+}
+
+type TextReplacedListener = (file: SourceFile, text: string, insertions?: readonly Insertion[]) => void;
+let textReplaced: TextReplacedListener | undefined;
+
+/**
+ * Tell `listener` of every `replaceFileText` until the returned function is called: the tsrs engine's facade
+ * lays each rewrite over the shadow as a generation of its own, so TypeScript 6 never builds a program for it.
+ * `insertions` are given when the new text is the old with those inserted (a reading's marking).
+ */
+export function onFileTextReplaced(listener: TextReplacedListener): () => void {
+  const outer = textReplaced;
+  textReplaced = listener;
+  return () => {
+    textReplaced = outer;
+  };
 }
 
 /**
