@@ -744,13 +744,37 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # The job stays in `ci-result.needs` and always reports success, because
+      # a skipped job fails the gate. A change that touches none of the files
+      # below skips the steps that build, not the job. A PR is compared with
+      # its base, a merge-queue run with the main tip it was cut from.
+      - name: Does this change touch the tsrs bridge
+        id: touched
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          if [ -z "$BASE" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          files=$(git diff --name-only "$BASE" HEAD)
+          if echo "$files" | grep -Eq '^(crates/tsrs-bridge/|src/sidecar/src/tsrs|src/sidecar/test/.*tsrs|\.github/workflows/ci\.yml$|\.github/workflows/build\.yml$|\.github/actions/build-addon/)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "no tsrs bridge file changed: the build steps are skipped"
+          fi
+
       - name: Install Rust 1.100
+        if: steps.touched.outputs.run == 'true'
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           toolchain: "1.100"
 
       - name: Cache dependencies
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.touched.outputs.run == 'true'
         with:
           path: |
             ~/.cargo/registry
@@ -759,6 +783,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-tsrs-bridge-${{ hashFiles('crates/tsrs-bridge/Cargo.lock') }}
 
       - name: Test the bridge
+        if: steps.touched.outputs.run == 'true'
         working-directory: crates/tsrs-bridge
         run: |
           rustc --version
