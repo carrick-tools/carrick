@@ -139,11 +139,10 @@ describe('go-to-definition on the tsrs engine', { skip: !addon }, () => {
     assert.ok(!('signal' in engine), `engine: ${'signal' in engine ? engine.signal : ''}`);
     const counted = countLanguageService(project);
     const use = () => project.getSourceFileOrThrow(path.join(root, 'use.ts'));
-    const program = () => project.getProgram().compilerObject;
 
     const onTsrs = () => {
       const zero = { ...counted };
-      const tsrs = answerOnTsrs(engine.facade, program, () => lookups(use()));
+      const tsrs = answerOnTsrs(engine.facade, () => lookups(use()));
       const asked = { calls: counted.calls - zero.calls, programs: counted.programs - zero.programs };
       return { tsrs, asked };
     };
