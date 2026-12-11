@@ -18,7 +18,11 @@ export interface BridgeStats {
   reanchors: number;
   reanchor_hits: number;
   reanchor_failed: number;
+  handles_new: number;
+  handles_reused: number;
   builds: number;
+  /** The sidecar's own clock around each native call (JSON in, the crossing, JSON out), by raw method name. */
+  js?: { calls: number; us: number; methods: Array<{ m: string; count: number; us: number }> };
 }
 
 /** The log lines for one session's counters: a summary, then the busiest methods. */
@@ -28,6 +32,13 @@ export function bridgeStatsLines(stats: BridgeStats, top = 10): string[] {
       `${Math.round(stats.wrapper_us / 1000)}ms across the addon boundary, ${stats.builds} build(s); ` +
       `re-anchored ${stats.reanchors} handle(s) (${stats.reanchor_hits} from the table, ${stats.reanchor_failed} failed)`,
   ];
+  lines.push(
+    `tsrs bridge handles: ${stats.handles_new} new, ${stats.handles_reused} reused (${(stats.calls / Math.max(1, stats.handles_new)).toFixed(1)} call(s) per new handle)`
+  );
+  if (stats.js) {
+    lines.push(`tsrs bridge js: ${stats.js.calls} call(s), ${Math.round(stats.js.us / 1000)}ms from the sidecar's side of the boundary`);
+    for (const row of stats.js.methods.slice(0, top)) lines.push(`tsrs bridge js method: ${row.m} count=${row.count} us=${row.us}`);
+  }
   for (const row of stats.methods.slice(0, top)) lines.push(`tsrs bridge method: ${row.m} count=${row.count} us=${row.us}`);
   return lines;
 }

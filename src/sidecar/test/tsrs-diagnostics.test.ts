@@ -24,7 +24,10 @@ const stats: BridgeStats = {
   reanchors: 3,
   reanchor_hits: 7,
   reanchor_failed: 1,
+  handles_new: 11,
+  handles_reused: 44,
   builds: 4,
+  js: { calls: 55, us: 30000, methods: [{ m: '@info', count: 40, us: 20000 }, { m: 'getTypeAtLocation', count: 15, us: 10000 }] },
 };
 
 describe('bridgeStatsLines', () => {
@@ -32,7 +35,13 @@ describe('bridgeStatsLines', () => {
     const lines = bridgeStatsLines(stats, 2);
     assert.match(lines[0], /55 call\(s\), 12ms in the engine, 20ms across the addon boundary, 4 build\(s\)/);
     assert.match(lines[0], /re-anchored 3 handle\(s\) \(7 from the table, 1 failed\)/);
-    assert.deepStrictEqual(lines.slice(1), [
+    assert.strictEqual(lines[1], 'tsrs bridge handles: 11 new, 44 reused (5.0 call(s) per new handle)');
+    assert.strictEqual(lines[2], "tsrs bridge js: 55 call(s), 30ms from the sidecar's side of the boundary");
+    assert.deepStrictEqual(lines.slice(3, 5), [
+      'tsrs bridge js method: @info count=40 us=20000',
+      'tsrs bridge js method: getTypeAtLocation count=15 us=10000',
+    ]);
+    assert.deepStrictEqual(lines.slice(5), [
       'tsrs bridge method: @info:S count=40 us=9000',
       'tsrs bridge method: getTypeAtLocation count=10 us=3000',
     ]);
@@ -71,7 +80,14 @@ describe('TsrsBridge.stats', () => {
     }) as ConstructorParameters<typeof TsrsBridge>[0];
 
   it('reads the addon counters, and none from an addon that does not count or has no engine', () => {
-    assert.deepStrictEqual(new TsrsBridge(native(() => JSON.stringify(stats)), '/s').stats(), stats);
+    const { js: _js, ...fromAddon } = stats;
+    const bridge = new TsrsBridge(native(() => JSON.stringify(fromAddon)), '/s');
+    bridge.call('getTypeAtLocation', []);
+    bridge.call('getTypeAtLocation', []);
+    const read = bridge.stats();
+    assert.deepStrictEqual({ ...read, js: undefined }, { ...fromAddon, js: undefined });
+    assert.strictEqual(read?.js?.calls, 2);
+    assert.strictEqual(read?.js?.methods[0]?.m, 'getTypeAtLocation');
     assert.strictEqual(new TsrsBridge(native(), '/s').stats(), undefined);
     assert.strictEqual(new TsrsBridge(native(() => 'null'), '/s').stats(), undefined);
   });

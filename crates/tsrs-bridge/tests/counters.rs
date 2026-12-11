@@ -53,6 +53,9 @@ fn counts_each_call_by_method_and_splits_property_reads() {
     assert_eq!(count_of(&s, "@info:T"), 1, "{s}");
     assert_eq!(count_of(&s, "@prop:symbol"), 1, "{s}");
     assert_eq!(s["calls"], 4, "{s}");
+    // The first getTypeAtLocation made the literal's handle, the second got the same one back.
+    assert_eq!(s["handles_new"], 1, "{s}");
+    assert_eq!(s["handles_reused"], 1, "{s}");
     assert_eq!(s["reanchors"], 0, "{s}");
     assert_eq!(s["builds"], 1, "{s}");
 }

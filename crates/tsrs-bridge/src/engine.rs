@@ -147,6 +147,9 @@ struct Stats {
     reanchor_hits: u64,
     /// Handles that could not be made again (each is a fall-back signal).
     reanchor_failed: u64,
+    /// Handles made for an object the generation had not handed out yet, and handles answered again for one it had.
+    handles_new: u64,
+    handles_reused: u64,
 }
 
 /// A default library file's named declarations, by place and by name: the two engines bundle different texts
@@ -491,8 +494,10 @@ impl Engine {
             Obj::I(i) => self.infos.get(&i).copied(),
         };
         if let Some(i) = existing {
+            self.stats.handles_reused += 1;
             return self.handle_of(i);
         }
+        self.stats.handles_new += 1;
         let i = self.objs.len() as u32;
         self.objs.push(o);
         match o {
@@ -759,6 +764,8 @@ impl Engine {
             "reanchors": self.stats.reanchors,
             "reanchor_hits": self.stats.reanchor_hits,
             "reanchor_failed": self.stats.reanchor_failed,
+            "handles_new": self.stats.handles_new,
+            "handles_reused": self.stats.handles_reused,
             "builds": self.builds,
         })
     }
