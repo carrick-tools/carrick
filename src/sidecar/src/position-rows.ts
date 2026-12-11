@@ -138,6 +138,8 @@ export interface PositionRowsOptions {
    * declared in a file that is not walked still resolves (walk P4).
    */
   programFiles?: string[];
+  /** Called with each `programFiles` entry that could not be added, and why. */
+  onProgramFileSkipped?: (file: string, reason: string) => void;
   scanRoot: string;
   outPath: string;
   service: string;
@@ -190,6 +192,7 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
     bytes: 0,
     load_ms: 0,
     walk_ms: 0,
+    program_files_skipped: 0,
   };
 
   // Files in request order within each owner's group; groups in the order
@@ -254,8 +257,11 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
       if (project.getSourceFile(file)) continue;
       try {
         project.addSourceFileAtPath(file);
-      } catch {
-        // A program root that went away is not the walk's to report.
+      } catch (err) {
+        // The program is built without this root; say so, so a subset's
+        // missing global is traceable to the file that did not load.
+        counts.program_files_skipped += 1;
+        options.onProgramFileSkipped?.(file, err instanceof Error ? err.message : String(err));
       }
     }
     loadRequiredPackages(project, [...read.values()].filter((f): f is string => f !== undefined));

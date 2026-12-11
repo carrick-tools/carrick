@@ -1436,6 +1436,8 @@ export interface PositionRowsCounts {
   load_ms: number;
   /** Time spent walking the files and writing the rows. */
   walk_ms: number;
+  /** `program_files` entries that could not be added to a program. */
+  program_files_skipped: number;
 }
 
 /**

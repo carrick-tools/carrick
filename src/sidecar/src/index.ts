@@ -1232,6 +1232,7 @@ function handlePositionRows(
       loader,
       files: request.files,
       programFiles: request.program_files,
+      onProgramFileSkipped: (file, reason) => logWarn(`position_rows program_files: skipped ${file}: ${reason}`),
       scanRoot: request.scan_root,
       outPath: request.out_path,
       service: request.service,
@@ -1242,7 +1243,8 @@ function handlePositionRows(
     });
     log(
       `Position rows: ${result.rows} row(s) over ${result.files} file(s), ` +
-        `${result.bytes} byte(s), load ${result.load_ms}ms, walk ${result.walk_ms}ms`
+        `${result.bytes} byte(s), load ${result.load_ms}ms, walk ${result.walk_ms}ms` +
+        (result.program_files_skipped > 0 ? `, ${result.program_files_skipped} program file(s) skipped` : '')
     );
     return { request_id: request.request_id, status: 'success', result };
   } catch (err) {
@@ -1410,6 +1412,10 @@ function writeErrorResponse(requestId: string, error: string): void {
 
 function log(message: string): void {
   console.error(`[sidecar] ${message}`);
+}
+
+function logWarn(message: string): void {
+  console.error(`[sidecar:warn] ${message}`);
 }
 
 function logError(message: string): void {

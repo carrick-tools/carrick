@@ -678,6 +678,9 @@ pub struct PositionRowsCounts {
     pub bytes: u64,
     pub load_ms: u64,
     pub walk_ms: u64,
+    /// `program_files` entries the sidecar could not load.
+    #[serde(default)]
+    pub program_files_skipped: usize,
 }
 
 /// One `implementations` question (carrick#2432): a call that goes through a

@@ -45,6 +45,9 @@ describe('position_rows program_files', () => {
 
   after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
+  let lastStderr = '';
+  let lastSkipped: number | undefined;
+
   async function walk(out: string, files: string[], programFiles?: string[]): Promise<Map<string, FileLine>> {
     const client = new SidecarClient();
     await client.start();
@@ -57,7 +60,7 @@ describe('position_rows program_files', () => {
         scan_root: repo,
       });
       assert.strictEqual(ready.status, 'ready');
-      const answer = await client.send<{ status: string; errors?: string[]; result?: { files: number } }>(
+      const answer = await client.send<{ status: string; errors?: string[]; result?: { files: number; program_files_skipped: number } }>(
         {
           action: 'position_rows',
           request_id: 'rows',
@@ -70,6 +73,8 @@ describe('position_rows program_files', () => {
         60_000
       );
       if (answer.status !== 'success') throw new Error(JSON.stringify(answer.errors));
+      lastSkipped = answer.result?.program_files_skipped;
+      lastStderr = client.stderr();
       const text = zlib.gunzipSync(fs.readFileSync(path.join(dir, 'out', out))).toString('utf8');
       const lines = text.trimEnd().split('\n').slice(1).map((line) => JSON.parse(line) as FileLine);
       assert.deepStrictEqual(lines.map((l) => l.f), files, 'one line per listed file, in request order');
@@ -100,5 +105,14 @@ describe('position_rows program_files', () => {
 
   it('refuses a walked file that program_files does not list', async () => {
     await assert.rejects(walk('bad.gz', ['src/main.ts'], ['src/globals.d.ts']), /program_files does not list/);
+  });
+
+  it('logs a program file that cannot be loaded at warn and counts it', async () => {
+    const missing = 'src/gone.ts';
+    await walk('skip.gz', ['src/main.ts'], [...ALL, missing]);
+    assert.strictEqual(lastSkipped, 1);
+    assert.match(lastStderr, /\[sidecar:warn\] position_rows program_files: skipped .*src\/gone\.ts: /);
+    await walk('noskip.gz', ['src/main.ts'], ALL);
+    assert.strictEqual(lastSkipped, 0);
   });
 });
