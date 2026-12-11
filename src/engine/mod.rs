@@ -14279,6 +14279,9 @@ fn type_reach_object(
         scanner_build: ScannerBuild::current(),
         graph,
         aliases,
+        // Filled by the type-reach decision work (TC-2, G); nothing reads them yet.
+        stage_inputs: None,
+        untracked: Default::default(),
     };
     let encoded = serde_json::to_value(&record)
         .map_err(|e| e.to_string())
@@ -20893,6 +20896,11 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 "Endpoint_1_Response".to_string(),
                 vec!["src/a.ts".to_string()],
             )]),
+            stage_inputs: Some("ab".repeat(32)),
+            untracked: std::collections::BTreeMap::from([(
+                "node_modules/p/index.d.ts".to_string(),
+                "cd".repeat(32),
+            )]),
         };
         let object = TypeReachObject::encode(&serde_json::to_value(&record).unwrap()).unwrap();
         let mut stored = service_data("mono", Some("api"));
@@ -20946,6 +20954,8 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 scanner_build: None,
                 graph: serde_json::json!({ "files": [format!("{service}/a.ts")] }),
                 aliases: Default::default(),
+                stage_inputs: None,
+                untracked: Default::default(),
             };
             let object = TypeReachObject::encode(&serde_json::to_value(&record).unwrap()).unwrap();
             let mut blob = service_data("mono", Some(service));

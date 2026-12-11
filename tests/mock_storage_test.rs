@@ -95,6 +95,8 @@ async fn a_type_reach_record_is_kept_beside_its_blob_and_read_back() {
             "Endpoint_Response".to_string(),
             vec!["src/a.ts".to_string()],
         )]),
+        stage_inputs: None,
+        untracked: BTreeMap::new(),
     };
     let object = TypeReachObject::encode(&serde_json::to_value(&record).unwrap()).unwrap();
 
