@@ -6,7 +6,6 @@
  * Nothing here changes an answer.
  */
 
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { WriteGuard } from './capture/index.js';
 
@@ -64,11 +63,19 @@ export function saveFallbackResponse(response: unknown, signal: string, dir: str
   try {
     const file = path.join(dir, `${FALLBACK_PREFIX}${pid}.json`);
     // The one file this log aid writes is the only root the guard allows.
-    WriteGuard.of({ files: [file] }).writeFile(file, JSON.stringify({ signal, response }));
+    const guard = WriteGuard.of({ files: [file] });
+    guard.writeFile(file, JSON.stringify({ signal, response }));
     if (pid === process.pid && !keepFallbackResponses() && !removeOnExit.has(file)) {
       removeOnExit.add(file);
-      // Sync: `exit` listeners may not do async work, and a missing file is already what we want.
-      process.once('exit', () => fs.rmSync(file, { force: true }));
+      // Sync: `exit` listeners may not do async work. A missing file is already what we want, and a
+      // delete the guard or the disk refuses must not throw out of an exit listener.
+      process.once('exit', () => {
+        try {
+          guard.remove(file);
+        } catch {
+          // left for the next process's sweep
+        }
+      });
     }
     return file;
   } catch {

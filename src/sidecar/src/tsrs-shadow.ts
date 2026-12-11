@@ -55,7 +55,10 @@ export function sweepDeadShadows(tmp: string): void {
     }
     // A saved fall-back response (holds type text) whose process was killed before its exit handler ran.
     const saved = Number(new RegExp(`^${FALLBACK_PREFIX}(\\d+)\\.json$`).exec(name)?.[1]);
-    if (Number.isInteger(saved) && saved !== process.pid && !keepFallbackResponses() && !processIsRunning(saved)) fs.rmSync(path.join(tmp, name), { force: true });
+    if (Number.isInteger(saved) && saved !== process.pid && !keepFallbackResponses() && !processIsRunning(saved)) {
+      const left = path.join(tmp, name);
+      WriteGuard.of({ files: [left] }).remove(left);
+    }
   }
 }
 
