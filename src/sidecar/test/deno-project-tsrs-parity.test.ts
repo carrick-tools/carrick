@@ -173,7 +173,9 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
     // The fall-back reruns the request on the same project and inferrer: nothing tsrs handed out, and no
     // file a reading rewrote, may leak into the TypeScript 6 answer.
     const ts6 = await run('ts6');
-    for (const at of ['40', '400']) {
+    // The fixture's bridge calls 1 to about 1,020 are the request loop, the rest (to about 1,775) the unwidened
+    // pass: 1200 and 1700 land after the rewrite, with generations built and files rewritten.
+    for (const at of ['40', '400', '1200', '1700']) {
       const fell = await run('tsrs', { CARRICK_TSRS_FALLBACK_AT: at, CARRICK_TSRS_KEEP_FALLBACK: '1' });
       assert.match(fell.stderr, new RegExp(`infer engine: ts6 \\(forced_at_call at ${at}\\)`), at);
       assert.deepStrictEqual(fell.frame.inferred_types, ts6.frame.inferred_types, at);

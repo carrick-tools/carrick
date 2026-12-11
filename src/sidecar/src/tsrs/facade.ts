@@ -525,7 +525,9 @@ export class TsrsFacade {
     for (const sf of this.project.getSourceFiles()) {
       const node = sf.compilerNode;
       const base = this.base.get(node.fileName);
-      if (base === undefined || (base === node && !this.touched.has(node.fileName))) continue;
+      // A file the shadow was not written from (one added since): its types are not in the bridge's program.
+      if (base === undefined) fallback('program_files_changed', node.fileName);
+      if (base === node && !this.touched.has(node.fileName)) continue;
       this.touched.set(node.fileName, sf);
       if (node.text === base.text) this.rewrites.delete(node.fileName);
       else if (this.rewrites.get(node.fileName)?.text !== node.text) this.rewrites.set(node.fileName, { text: node.text });
