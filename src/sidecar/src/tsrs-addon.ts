@@ -34,6 +34,7 @@ export interface TsrsAddon {
   rebuild?(overlay: string): string;
   call?(method: string, args: string): string;
   close?(): void;
+  stats?(): string;
 }
 
 /** How the loader reaches the file system and `process.dlopen`; tests replace it. */

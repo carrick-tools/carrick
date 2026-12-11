@@ -130,6 +130,26 @@ pub struct Engine {
     recipes: HashMap<u64, Recipe>,
     reanchored: HashMap<u64, u64>,
     lib_ordinals: HashMap<String, LibIndex>,
+    stats: Stats,
+}
+
+/// What the engine counts about its own use, for one session: the crossings the facade makes (per method,
+/// with the engine's own time in them) and how often an older generation's handle was made again.
+#[derive(Default)]
+struct Stats {
+    /// Method key (`@prop` and `@info` split by what they read) -> (calls, microseconds inside the engine).
+    methods: HashMap<String, (u64, u64)>,
+    /// Microseconds the whole crossing took on the addon side, argument parsing and answer writing included.
+    wrapper_us: u64,
+    /// Handles of an older generation made again on the current one.
+    reanchors: u64,
+    /// Older-generation handles answered from the table of earlier re-anchorings.
+    reanchor_hits: u64,
+    /// Handles that could not be made again (each is a fall-back signal).
+    reanchor_failed: u64,
+    /// Handles made for an object the generation had not handed out yet, and handles answered again for one it had.
+    handles_new: u64,
+    handles_reused: u64,
 }
 
 /// A default library file's named declarations, by place and by name: the two engines bundle different texts
@@ -398,6 +418,7 @@ impl Engine {
             recipes: HashMap::new(),
             reanchored: HashMap::new(),
             lib_ordinals: HashMap::new(),
+            stats: Stats::default(),
         };
         e.build(HashMap::new())?;
         Ok(e)
@@ -473,8 +494,10 @@ impl Engine {
             Obj::I(i) => self.infos.get(&i).copied(),
         };
         if let Some(i) = existing {
+            self.stats.handles_reused += 1;
             return self.handle_of(i);
         }
+        self.stats.handles_new += 1;
         let i = self.objs.len() as u32;
         self.objs.push(o);
         match o {
@@ -511,6 +534,7 @@ impl Engine {
             return Err(Signal::new("handle_unknown"));
         }
         if let Some(&n) = self.reanchored.get(&h) {
+            self.stats.reanchor_hits += 1;
             return self.obj(n);
         }
         let r = self
@@ -518,7 +542,14 @@ impl Engine {
             .get(&h)
             .cloned()
             .ok_or_else(|| Signal::new("stale_handle:no_recipe"))?;
-        let now = self.reanchor(&r)?;
+        let now = match self.reanchor(&r) {
+            Ok(now) => now,
+            Err(signal) => {
+                self.stats.reanchor_failed += 1;
+                return Err(signal);
+            }
+        };
+        self.stats.reanchors += 1;
         self.reanchored.insert(h, now);
         self.obj(now)
     }
@@ -687,14 +718,56 @@ impl Engine {
         Ok(Value::Array(out))
     }
 
-    /// One facade call: `m` with JSON arguments.
+    /// One facade call: `m` with JSON arguments. Counted per method (see [`Engine::stats_json`]).
     pub fn call_json(&mut self, m: &str, args: &Value) -> R<Value> {
+        let started = std::time::Instant::now();
         let a: Vec<Arg> = match args {
             Value::Array(v) => v.iter().map(parse_arg).collect::<R<_>>()?,
             Value::Null => vec![],
             _ => return Err(Signal::new("arg:list")),
         };
-        self.call(m, &a)
+        let answer = self.call(m, &a);
+        let key = match (m, &answer) {
+            ("@prop", _) => match a.get(1) {
+                Some(Arg::V(Value::String(name))) => format!("@prop:{name}"),
+                _ => m.to_string(),
+            },
+            ("@info", Ok(v)) => match v.get("k").and_then(Value::as_str) {
+                Some(kind) => format!("@info:{kind}"),
+                None => m.to_string(),
+            },
+            _ => m.to_string(),
+        };
+        let entry = self.stats.methods.entry(key).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += started.elapsed().as_micros() as u64;
+        answer
+    }
+
+    /// Adds the time the addon spent around one crossing (argument parsing and answer writing included).
+    pub fn note_wrapper_us(&mut self, us: u64) {
+        self.stats.wrapper_us += us;
+    }
+
+    /// The session's counters: calls per method with their microseconds inside the engine (busiest first),
+    /// the crossings' total time on the addon side, the re-anchorings, and the programs built.
+    pub fn stats_json(&self) -> Value {
+        let mut rows: Vec<(&String, &(u64, u64))> = self.stats.methods.iter().collect();
+        rows.sort_by(|x, y| y.1.1.cmp(&x.1.1).then_with(|| x.0.cmp(y.0)));
+        let calls: u64 = rows.iter().map(|r| r.1.0).sum();
+        let us: u64 = rows.iter().map(|r| r.1.1).sum();
+        json!({
+            "methods": rows.iter().map(|r| json!({ "m": r.0, "count": r.1.0, "us": r.1.1 })).collect::<Vec<_>>(),
+            "calls": calls,
+            "engine_us": us,
+            "wrapper_us": self.stats.wrapper_us,
+            "reanchors": self.stats.reanchors,
+            "reanchor_hits": self.stats.reanchor_hits,
+            "reanchor_failed": self.stats.reanchor_failed,
+            "handles_new": self.stats.handles_new,
+            "handles_reused": self.stats.handles_reused,
+            "builds": self.builds,
+        })
     }
 
     fn call(&mut self, m: &str, a: &[Arg]) -> R<Value> {

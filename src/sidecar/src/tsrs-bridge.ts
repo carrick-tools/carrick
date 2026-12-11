@@ -9,6 +9,7 @@
  */
 
 import { tsrsAddonStatus, type TsrsAddon } from './tsrs-addon.js';
+import type { BridgeStats } from './tsrs-diagnostics.js';
 
 /** A named reason to leave the request on TypeScript 6. */
 export class TypeEngineFallback extends Error {
@@ -18,7 +19,7 @@ export class TypeEngineFallback extends Error {
   }
 }
 
-type Native = Required<Pick<TsrsAddon, 'flagTable' | 'open' | 'rebuild' | 'call' | 'close'>>;
+type Native = Required<Pick<TsrsAddon, 'flagTable' | 'open' | 'rebuild' | 'call' | 'close'>> & Pick<TsrsAddon, 'stats'>;
 
 /** Single-bit flag names and values per flag enum, as tsrs numbers them. */
 export type FlagTable = Record<'TypeFlags' | 'ObjectFlags' | 'SymbolFlags' | 'TypeFormatFlags' | 'NodeBuilderFlags', Record<string, number>>;
@@ -33,6 +34,8 @@ function answer<T>(json: string): T {
 export class TsrsBridge {
   readonly flags: FlagTable;
   private gen: number;
+  /** The sidecar's clock around each native call, by raw method name. */
+  private readonly clock = new Map<string, { count: number; ns: bigint }>();
 
   constructor(
     private readonly native: Native,
@@ -55,7 +58,24 @@ export class TsrsBridge {
 
   /** One checker call; arguments and answer are the engine's JSON shapes. */
   call<T>(method: string, args: unknown[]): T {
-    return answer<T>(this.native.call(method, JSON.stringify(args)));
+    const started = process.hrtime.bigint();
+    try {
+      return answer<T>(this.native.call(method, JSON.stringify(args)));
+    } finally {
+      const row = this.clock.get(method) ?? { count: 0, ns: 0n };
+      row.count += 1;
+      row.ns += process.hrtime.bigint() - started;
+      this.clock.set(method, row);
+    }
+  }
+
+  /** The session's counters, or undefined from an addon that does not count. */
+  stats(): BridgeStats | undefined {
+    const json = this.native.stats?.();
+    const parsed = json === undefined ? null : (JSON.parse(json) as BridgeStats | null);
+    if (parsed === null) return undefined;
+    const methods = [...this.clock].map(([m, r]) => ({ m, count: r.count, us: Number(r.ns / 1000n) })).sort((a, b) => b.us - a.us);
+    return { ...parsed, js: { calls: methods.reduce((n, r) => n + r.count, 0), us: methods.reduce((n, r) => n + r.us, 0), methods } };
   }
 
   close(): void {

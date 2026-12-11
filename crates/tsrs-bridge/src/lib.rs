@@ -187,10 +187,22 @@ mod addon {
             let mut e = e.borrow_mut();
             answer(guarded(|| {
                 let eng = e.as_mut().ok_or_else(|| Signal("bridge_not_open".into()))?;
+                let started = std::time::Instant::now();
                 let a: Value =
                     serde_json::from_str(&args).map_err(|_| Signal("arg:json".into()))?;
-                eng.call_json(&method, &a)
+                let out = eng.call_json(&method, &a);
+                eng.note_wrapper_us(started.elapsed().as_micros() as u64);
+                out
             }))
+        })
+    }
+
+    /// The session's counters as JSON (see `Engine::stats_json`); `null` when no engine is open.
+    #[napi]
+    pub fn stats() -> String {
+        ENGINE.with(|e| match e.borrow().as_ref() {
+            Some(eng) => eng.stats_json().to_string(),
+            None => "null".to_string(),
         })
     }
 
