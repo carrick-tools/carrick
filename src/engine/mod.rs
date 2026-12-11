@@ -6172,6 +6172,69 @@ fn register_saved_answers_reuse(repo_path: &str, reuses: bool) {
     }
 }
 
+/// The files of every request the type stage will send, by alias: what the
+/// reach decision reads. Collected as the type stage collects them, which is
+/// deterministic over the same inputs.
+#[allow(clippy::too_many_arguments)]
+fn reach_request_files(
+    file_orchestrator: &FileOrchestrator,
+    merged_results: &HashMap<String, crate::agents::file_analyzer_agent::FileAnalysisResult>,
+    repo_path: &str,
+    mount_graph: &MountGraph,
+    config: &Config,
+    service_modules: &crate::workspace_resolver::WorkspaceIndex,
+    protocol_requests: &[crate::services::type_sidecar::SymbolRequest],
+    protocol_infer: &[crate::services::type_sidecar::InferRequestItem],
+    payload_infer: &[crate::services::type_sidecar::InferRequestItem],
+) -> std::collections::BTreeMap<String, BTreeSet<String>> {
+    let (mut explicit, mut infer, _, body_asks, _) = file_orchestrator
+        .collect_type_requests_and_body_asks(
+            merged_results,
+            repo_path,
+            mount_graph,
+            config,
+            service_modules,
+        );
+    // Every caller row asked at its own call could be typed there
+    // (carrick#4196).
+    infer.extend(body_asks);
+    explicit.extend_from_slice(protocol_requests);
+    infer.extend_from_slice(protocol_infer);
+    crate::site_payloads::take_over(&mut infer, payload_infer);
+    crate::services::type_sidecar::request_files(&explicit, &infer)
+}
+
+/// How many of a whole ask's answers a run that reuses saved ones would have
+/// taken from `stored`, against the reach `reached`: the count behind a push
+/// run's "would" line. Reads the reached files only when the stored record
+/// was made here ([`saved_implementations::Reuse::new`]); `0` otherwise.
+fn would_take_saved_answers(
+    repo_path: &str,
+    stored: &CloudRepoData,
+    reached: &BTreeSet<String>,
+    answered: &[(
+        crate::services::type_sidecar::ImplementationsQuery,
+        crate::services::type_sidecar::ImplementationsAnswer,
+    )],
+) -> usize {
+    let Some(saved) = stored.implementation_answers.as_ref() else {
+        return 0;
+    };
+    let Some(reuse) = crate::request_summary::saved_implementations::Reuse::new(
+        saved,
+        reached,
+        repo_path,
+        crate::position_rows::clean_walk_stamp().as_deref(),
+        &stored.commit_hash,
+    ) else {
+        return 0;
+    };
+    answered
+        .iter()
+        .filter(|(query, _)| reuse.answer(query).is_some())
+        .count()
+}
+
 /// The saved implementations answers this service's ask may take: on a run
 /// registered to reuse them, for a service whose change reaches a known set
 /// of files, from the stored blob's own record when this build made it at
@@ -6865,6 +6928,26 @@ async fn analyze_current_repo_incremental(
                     reuse.read
                 );
             }
+            // A push run asks the whole service as ever and says what a run
+            // that reuses saved answers would have taken: log only, and the
+            // ask above is already sent (carrick#4385).
+            if let Some((_, type_reach::FileReach::Reached { files, .. })) = reach
+                .filter(|context| !context.run.pr_run)
+                .zip(file_reach.as_ref())
+            {
+                let would = would_take_saved_answers(
+                    repo_path,
+                    prev,
+                    files,
+                    &implementations.answered_queries,
+                );
+                info!(
+                    "implementations: {} would take {} saved answer(s) and ask {} (not acted on)",
+                    config.service_name.as_deref().unwrap_or("(root)"),
+                    would,
+                    implementations.asked.saturating_sub(would)
+                );
+            }
             let intents = IntentsInFlight::start(
                 AgentService::new(),
                 function_definitions,
@@ -7399,6 +7482,26 @@ async fn analyze_current_repo_incremental(
             );
 
             enter_stage(crate::scan_stage::Stage::Signatures)?;
+            // A push run says what a run that reuses stored slots outside
+            // the reach would have taken: log only, and the pass below
+            // infers every slot as ever (carrick#4385).
+            if let Some((_, type_reach::FileReach::Reached { files, .. })) = reach
+                .filter(|context| !context.run.pr_run)
+                .zip(file_reach.as_ref())
+            {
+                let would = crate::signature_pass::slots_outside_reach(
+                    &function_definitions,
+                    repo_path,
+                    files,
+                );
+                info!(
+                    "signatures: {} would reuse {} of {} inferred slots in {} files (not acted on)",
+                    config.service_name.as_deref().unwrap_or("(root)"),
+                    would.outside,
+                    would.slots,
+                    would.files
+                );
+            }
             // Compose function signatures, inferring unannotated slots via sidecar.
             populate_function_signatures(
                 signature_sidecar(sidecar),
@@ -7636,20 +7739,17 @@ async fn analyze_current_repo_incremental(
                 .zip(file_reach.as_ref())
             {
                 let reach_started = Instant::now();
-                let (mut explicit, mut infer, _, body_asks, _) = file_orchestrator
-                    .collect_type_requests_and_body_asks(
-                        &merged_results,
-                        repo_path,
-                        &mount_graph,
-                        config,
-                        &service_modules,
-                    );
-                // Every caller row asked at its own call could be typed
-                // there (carrick#4196).
-                infer.extend(body_asks);
-                explicit.extend_from_slice(&protocol_requests);
-                infer.extend_from_slice(&protocol_infer);
-                crate::site_payloads::take_over(&mut infer, &payload_infer);
+                let request_files = reach_request_files(
+                    &file_orchestrator,
+                    &merged_results,
+                    repo_path,
+                    &mount_graph,
+                    config,
+                    &service_modules,
+                    &protocol_requests,
+                    &protocol_infer,
+                    &payload_infer,
+                );
                 type_reach::decide_service(
                     reach_started,
                     context,
@@ -7661,10 +7761,42 @@ async fn analyze_current_repo_incremental(
                         repo_path,
                     },
                     &cloud_data,
-                    &crate::services::type_sidecar::request_files(&explicit, &infer),
+                    &request_files,
                     files,
                 )
             } else {
+                // A push run says what its change would reach and acts on
+                // nothing: the same requests are collected for the count, and
+                // none is sent differently (carrick#4385).
+                if let Some((context, files @ type_reach::FileReach::Reached { .. })) = reach
+                    .filter(|context| !context.run.pr_run)
+                    .zip(file_reach.as_ref())
+                {
+                    let request_files = reach_request_files(
+                        &file_orchestrator,
+                        &merged_results,
+                        repo_path,
+                        &mount_graph,
+                        config,
+                        &service_modules,
+                        &protocol_requests,
+                        &protocol_infer,
+                        &payload_infer,
+                    );
+                    type_reach::log_would_reach(
+                        context,
+                        &type_reach::ServiceFacts {
+                            id: prev.service_name.as_deref().unwrap_or(&prev.repo_name),
+                            label: config.service_name.as_deref().unwrap_or("(root)"),
+                            config,
+                            stored: Some(prev),
+                            repo_path,
+                        },
+                        &cloud_data,
+                        &request_files,
+                        files,
+                    );
+                }
                 type_reach::ReachDecision::Whole {
                     reason: "not_a_pull_request_run".to_string(),
                 }

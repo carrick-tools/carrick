@@ -1072,11 +1072,7 @@ pub(crate) fn decide_service(
     request_files: &BTreeMap<String, BTreeSet<String>>,
     files: &FileReach,
 ) -> ReachDecision {
-    let config_json = serde_json::to_string(facts.config).ok();
-    let differing = facts
-        .stored
-        .map(|stored| setup_difference(stored, this_run))
-        .unwrap_or_default();
+    let (decided, differing) = decided_of(context, facts, this_run, request_files, files);
     // Said once per service, here: which input made the reach whole.
     if !differing.is_empty() {
         tracing::info!(
@@ -1085,6 +1081,23 @@ pub(crate) fn decide_service(
             differing.join(", ")
         );
     }
+    report(facts, decided, Some(started.elapsed()))
+}
+
+/// The decision [`decide_service`] acts on, and the setup inputs that
+/// differ from main's stored copy. Pure: it logs, dumps and keeps nothing.
+fn decided_of(
+    context: ReachContext<'_>,
+    facts: &ServiceFacts<'_>,
+    this_run: &CloudRepoData,
+    request_files: &BTreeMap<String, BTreeSet<String>>,
+    files: &FileReach,
+) -> (Decided, Vec<&'static str>) {
+    let config_json = serde_json::to_string(facts.config).ok();
+    let differing = facts
+        .stored
+        .map(|stored| setup_difference(stored, this_run))
+        .unwrap_or_default();
     let inputs = Inputs {
         gate: gate_of(context, facts, config_json.as_deref()),
         setup_differs: !differing.is_empty(),
@@ -1092,8 +1105,32 @@ pub(crate) fn decide_service(
         request_files,
         repo_path: facts.repo_path,
     };
-    let decided = decide_with(&inputs, files);
-    report(facts, decided, Some(started.elapsed()))
+    (decide_with(&inputs, files), differing)
+}
+
+/// What a push run's change would reach of the service's aliases, said in
+/// one info line and acted on never: nothing is kept, dumped or registered,
+/// so the type stage that follows is the whole one it always was. Counts
+/// only. Silent when the decision would be whole.
+pub(crate) fn log_would_reach(
+    context: ReachContext<'_>,
+    facts: &ServiceFacts<'_>,
+    this_run: &CloudRepoData,
+    request_files: &BTreeMap<String, BTreeSet<String>>,
+    files: &FileReach,
+) {
+    let (decided, _) = decided_of(context, facts, this_run, request_files, files);
+    if let ReachDecision::Partial {
+        reached, unreached, ..
+    } = &decided.decision
+    {
+        tracing::info!(
+            "type_reach: {} would reach {} of {} aliases (not acted on)",
+            facts.label,
+            reached.len(),
+            reached.len() + unreached.len()
+        );
+    }
 }
 
 /// Decide, once, which files this service's changes reach, and say it in
