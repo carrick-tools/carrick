@@ -3,7 +3,8 @@
  * T3): the same requests on the fixture project `fixtures/tsrs-parity` (written
  * for this; no benchmark code), once with `CARRICK_TYPE_ENGINE=ts6` and once
  * with `=tsrs`, give equal responses, every field but the timing; and the tsrs
- * run says it answered on tsrs, with no fall-back.
+ * run says it answered on tsrs, with no fall-back. A signal hands back only the
+ * question it was raised in, and the answers stay equal.
  *
  * The fixture covers string-literal unions, generics with defaults, a class
  * hierarchy, a function with properties, promise chains, a barrel re-export,
@@ -156,7 +157,14 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
     assert.strictEqual(reading(ts6.frame, 'pick_mode'), undefined, 'the tainted reading is published');
     assert.match(ts6.stderr, /lib\/unwidened\.ts:15 dropped: marking its literals added a diagnostic/);
     assert.match(tsrs.stderr, /Unwidened reading of responses: \d+ planned, [1-9]\d* taken/);
-    assert.match(tsrs.stderr, /infer engine: tsrs \(\d+ bridge call\(s\), 0 TypeScript 6 program build\(s\) in the unwidened pass\)/);
+    assert.match(
+      tsrs.stderr,
+      new RegExp(
+        `infer engine: tsrs \\(\\d+ bridge call\\(s\\), 0 TypeScript 6 program build\\(s\\) in the unwidened pass\\) ` +
+          `${requests(repo).length} question\\(s\\) on tsrs, 0 handed back to ts6, 0 unwidened reading\\(s\\) handed back; signals: none`
+      )
+    );
+    assert.doesNotMatch(tsrs.stderr, /fall-back response saved/);
     // The fixture must reach the readings it was written for, or the equality above is vacuous.
     assert.ok((ts6.frame.inferred_types ?? []).length >= 10, `answers: ${(ts6.frame.inferred_types ?? []).length}`);
   });
@@ -171,23 +179,83 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
     assert.ok((twice.frames[0].inferred_types ?? []).some((t) => t.unwidened_type_string !== undefined));
   });
 
-  it('answers exactly as TypeScript 6 alone when a signal comes mid-request', async () => {
-    // The fall-back reruns the request on the same project and inferrer: nothing tsrs handed out, and no
-    // file a reading rewrote, may leak into the TypeScript 6 answer.
+  /** The counts the engine line gives after its `(...)`: questions on tsrs, handed back, readings handed back, signals. */
+  const engineCounts = (stderr: string, engine: 'tsrs' | 'ts6'): string[] =>
+    [...stderr.matchAll(new RegExp(`infer engine: ${engine} \\(.*?\\) (\\d+ question.*)`, 'g'))].map((m) => m[1]);
+
+  it('hands back only the question a signal comes in, mid-request', async () => {
+    // The hand-back reads that question again on the same project and inferrer, on TypeScript 6: nothing tsrs
+    // handed out, and no file a reading rewrote, may leak into its answer, and the other questions keep theirs.
     const ts6 = await run('ts6');
-    // The fixture's bridge calls 1 to about 1,020 are the request loop, the rest (to about 1,775) the unwidened
-    // pass: 1200 and 1700 land after the rewrite, with generations built and files rewritten.
-    for (const at of ['40', '400', '1200', '1700']) {
+    const n = requests(repo).length;
+    // The fixture's bridge calls 1 to about 1,900 are the request loop, the rest (to about 2,700) the unwidened
+    // pass: 2100 and 2500 land in its re-reads, after the rewrite, with generations built and files rewritten.
+    const inLoop = `${n - 1} question(s) on tsrs, 1 handed back to ts6, 0 unwidened reading(s) handed back; signals: forced_at_call=1`;
+    const inPass = `${n} question(s) on tsrs, 0 handed back to ts6, 1 unwidened reading(s) handed back; signals: forced_at_call=1`;
+    for (const [at, want] of [['40', inLoop], ['400', inLoop], ['1200', inLoop], ['2100', inPass], ['2500', inPass]]) {
       const fell = await run('tsrs', { CARRICK_TSRS_FALLBACK_AT: at, CARRICK_TSRS_KEEP_FALLBACK: '1' });
-      assert.match(fell.stderr, new RegExp(`infer engine: ts6 \\(forced_at_call at ${at}\\)`), at);
       assert.deepStrictEqual(fell.frame.inferred_types, ts6.frame.inferred_types, at);
       assert.deepStrictEqual(fell.frame.errors, ts6.frame.errors, at);
-      // The response the fall-back gave is kept in the run's temp folder, and the log names the file.
+      assert.doesNotMatch(fell.stderr, /infer engine: ts6/, at);
+      // Exactly one hand-back, and only the signal's name: no file name or detail.
+      const counts = engineCounts(fell.stderr, 'tsrs');
+      assert.deepStrictEqual(counts, [want], at);
+      // The response the hand-back gave is kept in the run's temp folder, and the log names the file.
       const saved = /fall-back response saved to (\S+)/.exec(fell.stderr)?.[1];
       assert.ok(saved?.startsWith(tmp), `no saved response path under ${tmp} in:\n${fell.stderr}`);
       const kept = JSON.parse(fs.readFileSync(saved as string, 'utf8')) as { signal: string; response: unknown };
       assert.match(kept.signal, /forced_at_call/);
       assert.ok(Array.isArray(kept.response) && kept.response.length > 0, 'the saved response holds the answers');
+    }
+  });
+
+  it('reads a question tsrs cannot answer on TypeScript 6 in every phase, and no other', async () => {
+    // A case tsrs does not cover signals every time the question is read: in the request loop and again at its
+    // unwidened re-read. Only that question goes to TypeScript 6, and the next request (without it) in the same
+    // process hands back nothing: no TypeScript 6 object the hand-back made reaches a later tsrs answer.
+    const ts6 = await run('ts6');
+    const all = requests(repo);
+    const n = all.length;
+    for (const alias of ['statuses', 'switch_label', 'yard']) {
+      const rest = all.filter((r) => r.alias !== alias);
+      const client = new SidecarClient();
+      await client.start({ ...process.env, [TYPE_ENGINE_ENV]: 'tsrs', [TSRS_ADDON_ENV]: addon, TMPDIR: tmp, CARRICK_TSRS_FALLBACK_ALIAS: alias });
+      try {
+        await client.send({ action: 'init', request_id: 'init', repo_root: repo }, ENGINE_WAIT_MS);
+        const first = await client.send<Frame>({ action: 'infer', request_id: 'with', requests: all }, ENGINE_WAIT_MS);
+        const second = await client.send<Frame>({ action: 'infer', request_id: 'without', requests: rest }, ENGINE_WAIT_MS);
+        assert.deepStrictEqual(first.inferred_types, ts6.frame.inferred_types, alias);
+        assert.deepStrictEqual(first.errors, ts6.frame.errors, alias);
+        assert.deepStrictEqual(second.inferred_types, ts6.frame.inferred_types?.filter((t) => t.alias !== alias), alias);
+        const counts = engineCounts(client.stderr(), 'tsrs');
+        assert.strictEqual(counts.length, 2, `${alias}: ${client.stderr().split('\n').filter((l) => /infer engine/.test(l)).join('\n')}`);
+        assert.match(
+          counts[0],
+          new RegExp(`^${n - 1} question\\(s\\) on tsrs, 1 handed back to ts6, (\\d+) unwidened reading\\(s\\) handed back; signals: forced_for_question=\\d+$`),
+          alias
+        );
+        assert.strictEqual(counts[1], `${n - 1} question(s) on tsrs, 0 handed back to ts6, 0 unwidened reading(s) handed back; signals: none`, alias);
+        assert.doesNotMatch(client.stderr(), /infer engine: ts6/, alias);
+      } finally {
+        await client.stop();
+      }
+    }
+  });
+
+  it('hands back the whole request at once on a signal that leaves the engine unusable', async () => {
+    const ts6 = await run('ts6');
+    const n = requests(repo).length;
+    for (const at of ['40', '1200']) {
+      const fell = await run('tsrs', { CARRICK_TSRS_FALLBACK_ENGINE_AT: at, CARRICK_TSRS_KEEP_FALLBACK: '1' });
+      assert.deepStrictEqual(fell.frame.inferred_types, ts6.frame.inferred_types, at);
+      assert.deepStrictEqual(fell.frame.errors, ts6.frame.errors, at);
+      assert.doesNotMatch(fell.stderr, /infer engine: tsrs/, at);
+      assert.deepStrictEqual(
+        engineCounts(fell.stderr, 'ts6'),
+        [`0 question(s) on tsrs, ${n} handed back to ts6, 0 unwidened reading(s) handed back; signals: forced_engine_at_call=1`],
+        at
+      );
+      assert.match(fell.stderr, /infer engine: ts6 \(forced_engine_at_call\) /, at);
     }
   });
 

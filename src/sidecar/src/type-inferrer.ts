@@ -108,7 +108,8 @@ import {
 import { StatedParams } from './stated-params.js';
 import { bindingToleratesAbsence, handlerToleratesAbsentBody } from './absent-body.js';
 import { replaceFileText } from './program-files.js';
-import { activeFacade, inUnwidenedPass } from './tsrs/facade.js';
+import { activeFacade, answerQuestion, inUnwidenedPass } from './tsrs/facade.js';
+import { TypeEngineFallback } from './tsrs-bridge.js';
 import { enclosingTypeParameterIn, instantiatedAtCall } from './type-parameters.js';
 import { endsWithPath, loopElementPick, type LoopPick } from './loop-element.js';
 import {
@@ -776,49 +777,24 @@ export class TypeInferrer {
      * read after everything else, with where each answer goes in the answer
      * order.
      */
-    const loopRows: Array<{ request: InferRequestItem; at: number }> = [];
+    const loopRows: Array<{ asked: InferRequestItem; request: InferRequestItem; at: number }> = [];
 
     for (const asked of requests) {
-      let request = asked;
       const slotStarted = performance.now();
       const phasesStarted = phaseClock();
-      const firstInFile = !this.filesAsked.has(request.file_path);
-      this.filesAsked.add(request.file_path);
+      const firstInFile = !this.filesAsked.has(asked.file_path);
+      this.filesAsked.add(asked.file_path);
+      let request = asked;
       let printedLength = 0;
       try {
-        // Plain JavaScript has no type annotations to extract, and `checkJs` is
-        // off, so inferring against a `.js` file yields nothing useful — it only
-        // crashes deep in the compiler API on undefined symbols (`escapedName`,
-        // `flags`) and floods the log with the resulting error strings. Skip it.
-        // `allowJs` stays on so `.ts` files can still resolve `.js` imports.
-        if (/\.(js|jsx|mjs|cjs)$/i.test(request.file_path)) {
-          continue;
-        }
-        const loc = this.formatRequestLocation(request);
-        const itemError = validateInferRequestItem(request);
-        if (itemError) {
-          errors.push(
-            `Invalid infer item at ${request.file_path}:${loc} (${request.infer_kind}): ${itemError}`
-          );
-          continue;
-        }
-        // carrick#1836: what the names the published text prints meant, read
-        // while the program the prints were made in is still the project's.
-        // The unwidened re-read below records nothing: it prints the same
-        // node, and its reading has a budget.
-        // carrick#1029: a route registered once per loop element is read
-        // last. Its reading rewrites its file, and a rewrite forgets every
-        // node of the file that the readings below still hold.
-        // Stale-position T2: every later reader of this request (the
-        // unwidened re-read included) reads the node the handler bound picked.
-        const anchored = this.anchoredRequest(request);
-        if (typeof anchored !== 'string') request = anchored;
-        if (this.loopPickFor(request)) {
-          loopRows.push({ request, at: inferredTypes.length });
-          continue;
-        }
-        const result = this.inferRecordingNames(request, extractionConfig);
-        if (result) {
+        // On the tsrs engine a signal hands back this question alone, read
+        // again on TypeScript 6: what it read is kept only once it is read.
+        const read = answerQuestion(asked, asked.alias, () => this.readQuestion(asked, extractionConfig));
+        request = read.request;
+        if (read.kind === 'error') errors.push(read.error);
+        else if (read.kind === 'loop') loopRows.push({ asked, request, at: inferredTypes.length });
+        else if (read.kind === 'result') {
+          const result = read.result;
           printedLength = result.type_string.length;
           inferredTypes.push(result);
           if (request.infer_kind === 'response_body' || request.infer_kind === 'function_return') {
@@ -826,17 +802,7 @@ export class TypeInferrer {
           } else if (request.infer_kind === 'request_body') {
             bodies.push({ request, result });
           }
-        } else {
-          errors.push(
-            `Could not infer type at ${request.file_path}:${loc} (${request.infer_kind})`
-          );
         }
-      } catch (err) {
-        const error = err instanceof Error ? err.message : String(err);
-        const loc = this.formatRequestLocation(request);
-        errors.push(
-          `Error inferring type at ${request.file_path}:${loc}: ${error}`
-        );
       } finally {
         // Before the caller is told: what it does with the news (a progress
         // frame) is not this request's time.
@@ -883,6 +849,8 @@ export class TypeInferrer {
       try {
         inUnwidenedPass(() => this.addUnwidenedReadings(responses, extractionConfig, work, 'response'));
       } catch (err) {
+        // The tsrs engine is unusable: the whole request reads again on TypeScript 6.
+        if (err instanceof TypeEngineFallback) throw err;
         // The reading only ever adds a field; it never costs an answer.
         this.logError(
           `Unwidened reading failed: ${err instanceof Error ? err.message : String(err)}`
@@ -894,6 +862,8 @@ export class TypeInferrer {
         // an abstention (carrick#2100).
         inUnwidenedPass(() => this.addUnwidenedReadings(bodySpans, extractionConfig, work, 'request_body'));
       } catch (err) {
+        // The tsrs engine is unusable: the whole request reads again on TypeScript 6.
+        if (err instanceof TypeEngineFallback) throw err;
         this.logError(
           `Unwidened reading of request bodies failed: ${err instanceof Error ? err.message : String(err)}`
         );
@@ -907,6 +877,8 @@ export class TypeInferrer {
         }
       }
     } catch (err) {
+      // The tsrs engine is unusable: the whole request reads again on TypeScript 6.
+      if (err instanceof TypeEngineFallback) throw err;
       this.logError(
         `Unwidened reading failed: ${err instanceof Error ? err.message : String(err)}`
       );
@@ -917,22 +889,24 @@ export class TypeInferrer {
     // fixed. Placed back in request order, last first so earlier places hold.
     const loopAnswers: Array<{ at: number; result: InferredType }> = [];
     // Each was counted done, and timed, where it was deferred.
-    for (const { request, at } of loopRows) {
-      const loc = this.formatRequestLocation(request);
-      try {
-        const pick = this.loopPickFor(request);
-        const result = pick
-          ? this.inferForLoopElement(request, pick, extractionConfig)
-          : this.inferRecordingNames(request, extractionConfig);
-        if (result) {
-          loopAnswers.push({ at, result });
-        } else {
-          errors.push(`Could not infer type at ${request.file_path}:${loc} (${request.infer_kind})`);
+    for (const { asked, request, at } of loopRows) {
+      const read = answerQuestion(asked, asked.alias, (): { result: InferredType } | { error: string } => {
+        const loc = this.formatRequestLocation(request);
+        try {
+          const pick = this.loopPickFor(request);
+          const result = pick
+            ? this.inferForLoopElement(request, pick, extractionConfig)
+            : this.inferRecordingNames(request, extractionConfig);
+          return result
+            ? { result }
+            : { error: `Could not infer type at ${request.file_path}:${loc} (${request.infer_kind})` };
+        } catch (err) {
+          const error = err instanceof Error ? err.message : String(err);
+          return { error: `Error inferring type at ${request.file_path}:${loc}: ${error}` };
         }
-      } catch (err) {
-        const error = err instanceof Error ? err.message : String(err);
-        errors.push(`Error inferring type at ${request.file_path}:${loc}: ${error}`);
-      }
+      });
+      if ('result' in read) loopAnswers.push({ at, result: read.result });
+      else errors.push(read.error);
     }
     for (const { at, result } of loopAnswers.reverse()) inferredTypes.splice(at, 0, result);
 
@@ -942,6 +916,64 @@ export class TypeInferrer {
       timing: inferTiming(timings),
       errors: errors.length > 0 ? errors : undefined,
     };
+  }
+
+  /**
+   * One question of the request loop, read without touching the batch: what
+   * `infer` keeps of it, and the request as it was anchored. A second read of
+   * the same question (the tsrs engine handing it back) replaces the first.
+   */
+  private readQuestion(
+    asked: InferRequestItem,
+    extractionConfig: ExtractionConfig | undefined
+  ):
+    | { kind: 'skip'; request: InferRequestItem }
+    | { kind: 'error'; request: InferRequestItem; error: string }
+    | { kind: 'loop'; request: InferRequestItem }
+    | { kind: 'result'; request: InferRequestItem; result: InferredType } {
+    let request = asked;
+    try {
+      // Plain JavaScript has no type annotations to extract, and `checkJs` is
+      // off, so inferring against a `.js` file yields nothing useful — it only
+      // crashes deep in the compiler API on undefined symbols (`escapedName`,
+      // `flags`) and floods the log with the resulting error strings. Skip it.
+      // `allowJs` stays on so `.ts` files can still resolve `.js` imports.
+      if (/\.(js|jsx|mjs|cjs)$/i.test(request.file_path)) {
+        return { kind: 'skip', request };
+      }
+      const loc = this.formatRequestLocation(request);
+      const itemError = validateInferRequestItem(request);
+      if (itemError) {
+        return {
+          kind: 'error',
+          request,
+          error: `Invalid infer item at ${request.file_path}:${loc} (${request.infer_kind}): ${itemError}`,
+        };
+      }
+      // carrick#1836: what the names the published text prints meant, read
+      // while the program the prints were made in is still the project's.
+      // The unwidened re-read below records nothing: it prints the same
+      // node, and its reading has a budget.
+      // carrick#1029: a route registered once per loop element is read
+      // last. Its reading rewrites its file, and a rewrite forgets every
+      // node of the file that the readings below still hold.
+      // Stale-position T2: every later reader of this request (the
+      // unwidened re-read included) reads the node the handler bound picked.
+      const anchored = this.anchoredRequest(request);
+      if (typeof anchored !== 'string') request = anchored;
+      if (this.loopPickFor(request)) return { kind: 'loop', request };
+      const result = this.inferRecordingNames(request, extractionConfig);
+      if (result) return { kind: 'result', request, result };
+      return {
+        kind: 'error',
+        request,
+        error: `Could not infer type at ${request.file_path}:${loc} (${request.infer_kind})`,
+      };
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      const loc = this.formatRequestLocation(request);
+      return { kind: 'error', request, error: `Error inferring type at ${request.file_path}:${loc}: ${error}` };
+    }
   }
 
   /** The types the model named, by the alias of the row each is for (carrick#2111). */
@@ -1364,12 +1396,15 @@ export class TypeInferrer {
           continue;
         }
         const request = this.mappedRequest(plan.request, plan.locatedByText, insertions);
-        let again: InferredType | null = null;
-        try {
-          again = this.inferSingle(request, extractionConfig);
-        } catch {
-          again = null;
-        }
+        // On the tsrs engine a signal hands back this re-read alone, made
+        // again on TypeScript 6 under the same rewrite.
+        const again = answerQuestion('reading', plan.request.alias, () => {
+          try {
+            return this.inferSingle(request, extractionConfig);
+          } catch {
+            return null;
+          }
+        });
         work.step();
         if (!again || again.type_string === plan.result.type_string) continue;
         // An invariant, not a case: `mappedRequest` is what keeps the re-read
