@@ -1,0 +1,3 @@
+{
+  "services": [{ "name": "literal-origin-requests", "directory": ".", "tsconfig": "tsconfig.json" }]
+}

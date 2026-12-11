@@ -13725,7 +13725,8 @@ fn is_absolute_url(text: &str) -> bool {
 /// A URL written the way the scanner's other rows write one: literal text,
 /// with each opaque value as `${expr}`.
 ///
-/// `None` unless the URL states a route: an optional opaque base, then a path
+/// `None` unless the URL states a route: an optional opaque base or literal
+/// origin ([`literal_origin`]), then a path
 /// starting with `/` that holds at least one literal segment, where every
 /// other opaque value stands for a whole segment. A query one of the
 /// service's own functions builds may end it (carrick#1950), and is not
@@ -13752,6 +13753,28 @@ fn render_target(url: &[Piece]) -> Option<String> {
     let (base, path) = match url.first()? {
         Piece::Opaque { text: base, .. } => (Some(base.as_str()), &url[1..]),
         _ => (None, url),
+    };
+    // A literal origin in front (`https://host/api/...`, carrick#5312) is the
+    // request's host, not a segment of its route: the route is read from
+    // what follows it, and the origin is written back in front.
+    let origin = match (base, path.first()) {
+        (None, Some(Piece::Lit(text))) => literal_origin(text),
+        _ => None,
+    };
+    let stripped: Vec<Piece>;
+    let path = match origin {
+        Some(origin) => {
+            let Some((Piece::Lit(first), rest)) = path.split_first() else {
+                return None;
+            };
+            let after = &first[origin.len()..];
+            stripped = std::iter::once(Piece::Lit(after.to_string()))
+                .filter(|_| !after.is_empty())
+                .chain(rest.iter().cloned())
+                .collect();
+            stripped.as_slice()
+        }
+        None => path,
     };
     match path.first()? {
         Piece::Lit(text) if text.starts_with('/') => {}
@@ -13791,10 +13814,71 @@ fn render_target(url: &[Piece]) -> Option<String> {
     if !literal_segment {
         return None;
     }
-    Some(match base {
-        Some(base) => format!("${{{base}}}{rendered}"),
-        None => rendered,
+    Some(match (base, origin) {
+        (Some(base), _) => format!("${{{base}}}{rendered}"),
+        (None, Some(origin)) => format!("{origin}{rendered}"),
+        (None, None) => rendered,
     })
+}
+
+/// The `http(s)://authority` that `text` opens with, where the source writes
+/// it whole and its host names a third party ([`names_a_third_party`]): a
+/// scheme, the host, then `/` or the end of the text. `None` for a
+/// protocol-relative `//host`, for any other scheme, and where a query or a
+/// fragment follows the host (no route follows it).
+///
+/// Only a third party's origin (carrick#5318 review). Every other origin is
+/// read as before, and states no route. A row stated here never replaces a
+/// row the model or another pass wrote at its site
+/// (`file_orchestrator::yields_to_every_row`), so it only fills a site
+/// nothing else states. The host's form decides what such a site states: a
+/// service-name host would be stated as a third party, and a loopback key is
+/// stripped to a bare path, where a row that keeps a callee's parameter
+/// (carrick#5327) would pair with every route beside it.
+fn literal_origin(text: &str) -> Option<&str> {
+    let after_scheme = if text.starts_with("https://") {
+        "https://".len()
+    } else if text.starts_with("http://") {
+        "http://".len()
+    } else {
+        return None;
+    };
+    let authority_end = text[after_scheme..]
+        .find(['/', '?', '#'])
+        .map_or(text.len(), |at| after_scheme + at);
+    if text[authority_end..].starts_with(['?', '#']) {
+        return None;
+    }
+    names_a_third_party(&text[after_scheme..authority_end]).then_some(&text[..authority_end])
+}
+
+/// Whether a URL's authority (`user@host:port`) names a host outside the
+/// system by its form alone: a dotted DNS name that is neither an address,
+/// loopback, nor under a special-use name a private network resolves
+/// (`.local`, `.localhost`, `.internal`, `.home.arpa`). A single-label host
+/// (`users`, `localhost`) is a service name on the network the request runs
+/// in. A dotted name a team runs inside its own network is not told apart
+/// here: `internalDomains` is not read by the request summaries.
+fn names_a_third_party(authority: &str) -> bool {
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.starts_with('[') {
+        return false;
+    }
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let Some((_, last)) = host.rsplit_once('.') else {
+        return false;
+    };
+    if last.is_empty() || last.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    ![".local", ".localhost", ".internal", ".home.arpa"]
+        .iter()
+        .any(|suffix| host.ends_with(suffix))
 }
 
 /// The route part of a URL whose query holds a value the source does not
@@ -13937,6 +14021,77 @@ mod tests {
         assert_eq!(
             render_target(&[lit("/users/"), Piece::Param(0, "id".to_string())]).as_deref(),
             Some("/users/${id}")
+        );
+    }
+
+    /// carrick#5312: a URL written from a literal origin states its route as
+    /// a path does, the origin kept in front: `https://h/api/${id}/x` is a
+    /// request to `/api/${id}/x` on `h`, whether the origin and the path are
+    /// one literal or two.
+    #[test]
+    fn a_literal_origin_before_a_path_with_a_parameter_states_the_route() {
+        let book = || Piece::Param(0, "book".to_string());
+        assert_eq!(
+            render_target(&[
+                lit("https://ledger.example.com/api/v1/"),
+                book(),
+                lit("/journals")
+            ])
+            .as_deref(),
+            Some("https://ledger.example.com/api/v1/${book}/journals")
+        );
+        assert_eq!(
+            render_target(&[
+                lit("https://ledger.example.com"),
+                lit("/api/v1/"),
+                book(),
+                lit("/journals?code="),
+                Piece::Param(1, "code".to_string()),
+            ])
+            .as_deref(),
+            Some("https://ledger.example.com/api/v1/${book}/journals")
+        );
+    }
+
+    /// The origin is no segment of the route, and an origin a value writes
+    /// is no literal origin.
+    #[test]
+    fn a_literal_origin_alone_or_written_by_a_value_states_no_route() {
+        let id = || Piece::Param(0, "id".to_string());
+        assert_eq!(render_target(&[lit("https://h.example.com/"), id()]), None);
+        assert_eq!(render_target(&[lit("https://h.example.com"), id()]), None);
+        assert_eq!(
+            render_target(&[lit("https://"), opaque("host"), lit("/a/"), id()]),
+            None
+        );
+    }
+
+    /// carrick#5318 review: only a third party's origin states a route. A
+    /// service-name, loopback, address or special-use host reads as before
+    /// (no route), so the model's row at the call stays, and so does the
+    /// caller walk. Any scheme but `http(s)` is no origin.
+    #[test]
+    fn only_a_third_party_origin_states_a_route() {
+        let id = || Piece::Param(0, "id".to_string());
+        let url = |origin: &str| render_target(&[lit(&format!("{origin}/users/")), id()]);
+        for origin in [
+            "http://user-service:3001",
+            "http://localhost:4000",
+            "http://127.0.0.1:4000",
+            "http://10.0.0.7",
+            "http://[::1]:4000",
+            "http://users.default.svc.cluster.local",
+            "https://ledger.internal",
+            "http://web.localhost",
+            "http://nas.home.arpa",
+            "ws://feed.example.com",
+            "ftp://files.example.com",
+        ] {
+            assert_eq!(url(origin), None, "{origin}");
+        }
+        assert_eq!(
+            url("https://bot:secret@api.example.com:8443").as_deref(),
+            Some("https://bot:secret@api.example.com:8443/users/${id}")
         );
     }
 
