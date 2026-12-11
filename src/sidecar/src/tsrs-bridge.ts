@@ -23,8 +23,13 @@ type Native = Required<Pick<TsrsAddon, 'flagTable' | 'open' | 'rebuild' | 'call'
 
 /**
  * Programs one engine builds before the sidecar closes it and opens a fresh one, at the next request
- * (`TsrsFacade.restartAtCap`). Set from the growth of a held process measured after the engine freed its
- * tables (carrick#5442): see the PR for the number and why. `CARRICK_TSRS_BUILD_CAP` overrides it (tests).
+ * (`TsrsFacade.restartAtCap`); `CARRICK_TSRS_BUILD_CAP` overrides it (tests). Measured on a golden-a service's
+ * infer, 50 requests in one process (carrick#5442): after the engine freed its recipes and the facade its
+ * objects, the process grows 15 MB per request (4 programs each, about 3.8 MB per program), against 9.4 GB
+ * after 35 requests before. A cap of 40 programs (restarts every 10 requests) gave the same slope, so that
+ * growth is not in the engine and a restart gives no memory back. The cap is therefore a bound on the
+ * engine's own per-program tables (not a memory valve): 500 programs is about 125 such requests, and a scan
+ * sends one infer per process.
  */
 export const DEFAULT_BUILD_CAP = 500;
 
