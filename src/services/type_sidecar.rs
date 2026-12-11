@@ -5247,10 +5247,13 @@ impl TypeSidecar {
     /// and identifier in `files` to `out_path` (carrick#2405). Asked of a
     /// record-only process of its own ([`SidecarRecipe::spawn_position_rows`]):
     /// the walk releases each owner's program as it goes, so it inherits
-    /// nothing from the service's analysis.
+    /// nothing from the service's analysis. With `program_files`, the
+    /// program is built from those files and rows are written for `files`
+    /// alone (a subset walk, carrick#5449).
     pub fn position_rows(
         &self,
         files: &[PathBuf],
+        program_files: Option<&[PathBuf]>,
         scan_root: &Path,
         out_path: &Path,
         service: &str,
@@ -5263,7 +5266,12 @@ impl TypeSidecar {
                 .iter()
                 .map(|file| file.to_string_lossy().into_owned())
                 .collect(),
-            program_files: None,
+            program_files: program_files.map(|files| {
+                files
+                    .iter()
+                    .map(|file| file.to_string_lossy().into_owned())
+                    .collect()
+            }),
             scan_root: scan_root.to_string_lossy().into_owned(),
             out_path: out_path.to_string_lossy().into_owned(),
             service: service.to_string(),

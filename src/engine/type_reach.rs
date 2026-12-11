@@ -18,6 +18,7 @@
 //! in for the rest ([`ReachedOnly`], carrick#3105).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use serde::Serialize;
 
@@ -1130,6 +1131,156 @@ pub(crate) fn decide_files(
         ),
     );
     files
+}
+
+/// What main's stored walk rows can stand in for in one service's walk
+/// (walk P4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RowsReach {
+    /// Every pre-walk check of [`file_reach`] held and every change is an
+    /// added or modified file that adds no global: the service's rows differ
+    /// from main's only in the files `seeds` (absolute paths) move.
+    Partial { seeds: BTreeSet<PathBuf> },
+    /// The whole service is walked, for this reason.
+    Whole(String),
+}
+
+/// Decide, before the service's walk, whether main's stored rows can stand in
+/// for the files its change does not reach (walk P4). It asks [`file_reach`]
+/// with no compiler process: every check that comes before the compiler's
+/// walk (the gate, the scope, the repo inputs, a config file, the stored
+/// graph) is the one answerer, and a change that gets that far reaches
+/// at least its own reverse import closure, which the caller computes. A
+/// deleted or renamed file, a script, or a file that augments the types
+/// program-wide is whole.
+pub(crate) fn rows_reach(context: ReachContext<'_>, facts: &ServiceFacts<'_>) -> RowsReach {
+    let config_json = serde_json::to_string(facts.config).ok();
+    let commit = facts
+        .stored
+        .map(|stored| stored.commit_hash.as_str())
+        .unwrap_or_default();
+    let walker = SidecarWalker {
+        sidecar: None,
+        repo_path: facts.repo_path,
+        commit,
+        changes: &context.run.changes,
+    };
+    let gate = gate_of(context, facts, config_json.as_deref());
+    rows_reach_with(
+        &gate,
+        &context.run.changed(commit),
+        &walker,
+        facts.repo_path,
+    )
+}
+
+/// A [`Walker`] that reads as `inner` does and walks nothing: the answer
+/// `file_reach` gives it, `sidecar`, says every check before the compiler's
+/// walk passed.
+struct NoCompiler<'a>(&'a dyn Walker);
+
+impl Walker for NoCompiler<'_> {
+    fn before(&self, top: &str) -> Option<String> {
+        self.0.before(top)
+    }
+    fn after(&self, path: &str) -> String {
+        self.0.after(path)
+    }
+    fn moves_no_package(&self) -> bool {
+        self.0.moves_no_package()
+    }
+    fn walk(&self, _: &serde_json::Value, _: &[ReachChange]) -> Result<ReachAnswer, String> {
+        Err("no compiler process before the walk".to_string())
+    }
+}
+
+/// [`rows_reach`] over a gate, a change listing and a walker's reads.
+fn rows_reach_with(
+    gate: &Gate<'_>,
+    changes: &Result<Vec<Change>, String>,
+    walker: &dyn Walker,
+    repo_path: &str,
+) -> RowsReach {
+    // The walk of the changed sources is the one thing it leaves undone: with
+    // no process it answers `sidecar`, which is every earlier check passed.
+    if let FileReach::Whole { reason, .. } = file_reach(gate, changes, &NoCompiler(walker))
+        && reason != "sidecar"
+    {
+        return RowsReach::Whole(reason);
+    }
+    let Ok(changes) = changes else {
+        return RowsReach::Whole("changes_unread".to_string());
+    };
+    if let Some(change) = changes
+        .iter()
+        .find(|change| !matches!(change.status, 'A' | 'M'))
+    {
+        return RowsReach::Whole(format!("moved_file: {}", change.path));
+    }
+    // An added file can take the place a specifier of an unchanged file
+    // resolved to, and the scan's resolver and the compiler may then pick
+    // different files: a file added beside a module or a directory of its
+    // name is whole.
+    if let Some(change) = changes
+        .iter()
+        .find(|change| change.status == 'A' && shadows_a_module(repo_path, &change.path))
+    {
+        return RowsReach::Whole(format!("added_file_shadows: {}", change.path));
+    }
+    let mut reader = crate::parser::ModuleReader::quiet();
+    for change in changes.iter().filter(|change| is_source(&change.path)) {
+        let path = std::path::Path::new(repo_path).join(&change.path);
+        // A modified file's earlier text missing from this clone was refused
+        // by the checks above; an unparsable copy is refused here.
+        let before = (change.status == 'M')
+            .then(|| walker.before(&change.top))
+            .flatten();
+        let copies = [
+            ("after", Some(walker.after(&change.path))),
+            ("before", before),
+        ];
+        for (side, text) in copies {
+            let Some(text) = text else { continue };
+            let label = format!("{side}:{}", change.top);
+            match reader.module_shape_of_text(&path, &label, text) {
+                Some(shape) if shape.is_module && !shape.augments_types => {}
+                _ => return RowsReach::Whole(format!("global_declaration: {}", change.path)),
+            }
+        }
+    }
+    RowsReach::Partial {
+        seeds: changes
+            .iter()
+            .map(|change| {
+                crate::workspace_resolver::normalize(&PathBuf::from(repo_path).join(&change.path))
+            })
+            .collect(),
+    }
+}
+
+/// Whether the file at `path` (relative to `repo_path`) sits beside a source
+/// file or a directory of its own name, so that an import of that name could
+/// resolve either way.
+fn shadows_a_module(repo_path: &str, path: &str) -> bool {
+    let file = std::path::Path::new(repo_path).join(path);
+    let (Some(dir), Some(stem)) = (
+        file.parent(),
+        file.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned()),
+    ) else {
+        return false;
+    };
+    let stem = stem.trim_end_matches(".d");
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            let other = entry.path();
+            other != file
+                && other
+                    .file_stem()
+                    .is_some_and(|name| name.to_string_lossy().trim_end_matches(".d") == stem)
+                && (other.is_dir() || crate::file_finder::has_source_extension(&other))
+        })
+    })
 }
 
 /// Where a changed repo input (`top`, relative to the repository's top level)
@@ -2377,6 +2528,178 @@ mod tests {
             whole => panic!("expected reached, got {whole:?}"),
         }
         assert_eq!(case.reason(&Fake::reaching(&[])), "types_degraded");
+    }
+
+    /// The texts a change had and has, for the rows decision's reads.
+    struct Texts {
+        before: &'static str,
+        after: &'static str,
+    }
+
+    impl Walker for Texts {
+        fn moves_no_package(&self) -> bool {
+            false
+        }
+        fn before(&self, _: &str) -> Option<String> {
+            Some(self.before.to_string())
+        }
+        fn after(&self, _: &str) -> String {
+            self.after.to_string()
+        }
+        fn walk(&self, _: &serde_json::Value, _: &[ReachChange]) -> Result<ReachAnswer, String> {
+            panic!("the rows decision walks no compiler")
+        }
+    }
+
+    fn rows_of(case: &Case, texts: &Texts) -> RowsReach {
+        let gate = Gate {
+            off: case.off,
+            stored: case.stored.as_ref(),
+            this_build: case.this_build.clone(),
+            cache_version: CACHE,
+            config_json: case.config_json,
+            record: case.record.as_ref(),
+            scope: case.scope.as_ref(),
+        };
+        rows_reach_with(&gate, &case.changed, texts, "/repo")
+    }
+
+    const MODULE_BEFORE: &str = "export const a = 1;\n";
+    const MODULE_AFTER: &str = "export const a = 2;\n";
+
+    /// Walk P4: an edited module is a partial walk, seeded by the edited path.
+    #[test]
+    fn rows_reach_is_partial_for_an_edited_module() {
+        let case = Case::changing(vec![change('M', "src/a.ts"), change('A', "src/new.ts")]);
+        let texts = Texts {
+            before: MODULE_BEFORE,
+            after: MODULE_AFTER,
+        };
+        assert_eq!(
+            rows_of(&case, &texts),
+            RowsReach::Partial {
+                seeds: ["/repo/src/a.ts", "/repo/src/new.ts"]
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect()
+            }
+        );
+    }
+
+    /// Walk P4: every case the whole service is walked, as today.
+    #[test]
+    fn rows_reach_is_whole_when_the_change_cannot_be_proven_to_stay_in_its_closure() {
+        let module = Texts {
+            before: MODULE_BEFORE,
+            after: MODULE_AFTER,
+        };
+        let whole = |case: Case, texts: &Texts| match rows_of(&case, texts) {
+            RowsReach::Whole(reason) => reason,
+            partial => panic!("expected whole, got {partial:?}"),
+        };
+        // No stored copy, or no record of its graph.
+        assert_eq!(
+            whole(
+                Case {
+                    stored: None,
+                    changed: Ok(vec![change('M', "src/a.ts")]),
+                    ..Case::clean()
+                },
+                &module
+            ),
+            "no_stored"
+        );
+        assert_eq!(
+            whole(
+                Case {
+                    record: None,
+                    changed: Ok(vec![change('M', "src/a.ts")]),
+                    ..Case::clean()
+                },
+                &module
+            ),
+            "no_record"
+        );
+        // A changed carrick.json entry for the service.
+        assert_eq!(
+            whole(
+                Case {
+                    config_json: Some("{\"other\":true}"),
+                    changed: Ok(vec![change('M', "src/a.ts")]),
+                    ..Case::clean()
+                },
+                &module
+            ),
+            "config_changed"
+        );
+        // A manifest, a lockfile, a tsconfig.
+        for path in ["package.json", "pnpm-lock.yaml", "tsconfig.json"] {
+            let reason = whole(Case::changing(vec![change('M', path)]), &module);
+            assert!(
+                reason == "repo_input" || reason == "config_file",
+                "{path}: {reason}"
+            );
+        }
+        // A deleted or renamed file.
+        for status in ['D', 'T'] {
+            let reason = whole(Case::changing(vec![change(status, "src/a.ts")]), &module);
+            assert!(reason.starts_with("moved_file"), "{status}: {reason}");
+        }
+        // A script (its top-level declarations are globals) or an augmentation,
+        // on either side of the edit.
+        for (before, after) in [
+            (MODULE_BEFORE, "const g = 1;\n"),
+            ("const g = 1;\n", MODULE_AFTER),
+            (
+                MODULE_BEFORE,
+                "export const a = 2;\ndeclare global { interface Window { x: number } }\n",
+            ),
+        ] {
+            let reason = whole(
+                Case::changing(vec![change('M', "src/a.ts")]),
+                &Texts { before, after },
+            );
+            assert!(reason.starts_with("global_declaration"), "{reason}");
+        }
+    }
+
+    /// Walk P4: a file added beside a module or a directory of its name is
+    /// whole; one added alone is partial.
+    #[test]
+    fn rows_reach_is_whole_for_an_added_file_that_shadows_a_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src/util")).unwrap();
+        for file in [
+            "src/util/index.ts",
+            "src/util.ts",
+            "src/lonely.ts",
+            "src/a.ts",
+        ] {
+            std::fs::write(root.join(file), MODULE_AFTER).unwrap();
+        }
+        let texts = Texts {
+            before: MODULE_BEFORE,
+            after: MODULE_AFTER,
+        };
+        let repo = root.to_string_lossy().into_owned();
+        let rows = |path: &str| {
+            let case = Case::changing(vec![change('A', path)]);
+            let gate = Gate {
+                off: case.off,
+                stored: case.stored.as_ref(),
+                this_build: case.this_build.clone(),
+                cache_version: CACHE,
+                config_json: case.config_json,
+                record: case.record.as_ref(),
+                scope: None,
+            };
+            rows_reach_with(&gate, &case.changed, &texts, &repo)
+        };
+        assert!(
+            matches!(rows("src/util.ts"), RowsReach::Whole(reason) if reason.starts_with("added_file_shadows"))
+        );
+        assert!(matches!(rows("src/lonely.ts"), RowsReach::Partial { .. }));
     }
 
     #[test]

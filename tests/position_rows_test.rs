@@ -114,6 +114,7 @@ fn walk_fixture(repo: &Path, out: &Path) -> RowsFile {
         tsconfig: Some("tsconfig.json"),
         scan_root: repo,
         files: &files,
+        program_files: None,
         out,
         service: "api",
     };
@@ -404,6 +405,7 @@ fn record_only_walk(behaviour: &str, timeout: Duration) -> (tempfile::TempDir, R
         tsconfig: None,
         scan_root: dir.path(),
         files: &files,
+        program_files: None,
         out: &out,
         service: "api",
     };
@@ -959,6 +961,155 @@ fn imports_resolve_through_the_nearest_config_of_a_service_with_none_at_its_root
             );
         }
     }
+}
+
+/// The decompressed text of a rows file.
+fn rows_text(path: &Path) -> String {
+    use std::io::Read;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(fs::File::open(path).expect("the rows file opens"))
+        .read_to_string(&mut text)
+        .expect("the rows file inflates");
+    text
+}
+
+/// Walk P4, on the real compiler engine: a walk of only the reverse import
+/// closure of an edit, spliced with main's stored rows of every other file,
+/// is the rows file a whole walk of the edited tree writes, line for line.
+/// `b.ts` imports `a.ts` only, and a row of it names a declaration in
+/// `hub.ts`: it is stale after a line is inserted above that declaration
+/// unless the walk reaches it through the indirect import.
+#[test]
+fn a_subset_walk_spliced_with_main_s_rows_is_the_whole_walk() {
+    if !sidecar_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    // The walk refuses to write inside the tree it scans.
+    let outputs = tempfile::tempdir().expect("temp dir");
+    let repo = fs::canonicalize(dir.path()).unwrap().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("tsconfig.json"),
+        r#"{ "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "target": "es2022" }, "include": ["*.ts"] }"#,
+    )
+    .unwrap();
+    let hub = |moved: bool| {
+        format!(
+            "{}export interface Hub {{ id: string }}\nexport function hub(): Hub {{ return {{ id: 'a' }}; }}\n",
+            if moved {
+                "// a line inserted above the declarations\n"
+            } else {
+                ""
+            }
+        )
+    };
+    for (file, text) in [
+        ("hub.ts", hub(false)),
+        (
+            "a.ts",
+            "import { hub } from './hub';\nexport const a = hub();\n".to_string(),
+        ),
+        (
+            "b.ts",
+            "import { a } from './a';\nexport const b = a.id;\n".to_string(),
+        ),
+        ("barrel.ts", "export * from './hub';\n".to_string()),
+        (
+            "c.ts",
+            "import { hub } from './barrel';\nexport const c = hub().id;\n".to_string(),
+        ),
+        (
+            "e.ts",
+            "import type { Hub } from './hub';\nexport const e = (h: Hub) => h.id;\n".to_string(),
+        ),
+        (
+            "d.ts",
+            "export const d = [1].map((n) => n + 1);\n".to_string(),
+        ),
+    ] {
+        fs::write(repo.join(file), text).unwrap();
+    }
+    let sidecar = TypeSidecar::spawn(&sidecar_script()).expect("spawn the sidecar");
+    sidecar.set_scan_root(&repo);
+    let recipe = sidecar.recipe();
+    drop(sidecar);
+    let mut files: Vec<PathBuf> = fs::read_dir(&repo)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "ts"))
+        .collect();
+    files.sort();
+    let walk = |files: &[PathBuf], program_files: Option<&[PathBuf]>, out: &Path| {
+        let walk = ServiceWalk {
+            service_root: &repo,
+            tsconfig: Some("tsconfig.json"),
+            scan_root: &repo,
+            files,
+            program_files,
+            out,
+            service: "api",
+        };
+        record_service_rows(&recipe, &walk).expect("the walk writes its rows");
+    };
+    // Main's walk of the base tree, stored.
+    let stored = outputs.path().join("stored.jsonl.gz");
+    walk(&files, None, &stored);
+    carrick::position_rows::record_walked_at(&stored, Some("base"));
+    // The edit, and a whole walk of the edited tree.
+    fs::write(repo.join("hub.ts"), hub(true)).unwrap();
+    let whole = outputs.path().join("whole.jsonl.gz");
+    walk(&files, None, &whole);
+    // Only the closure of the edit is walked.
+    let service: carrick::config::Config =
+        serde_json::from_value(serde_json::json!({ "name": "api" })).unwrap();
+    let closure = carrick::change_scope::reverse_closure(
+        repo.to_str().unwrap(),
+        &service,
+        &carrick::change_scope::ClosureReads::default(),
+        &[repo.join("hub.ts")].into(),
+    );
+    let in_closure: BTreeSet<PathBuf> = files
+        .iter()
+        .filter(|file| closure.files.contains(*file))
+        .cloned()
+        .collect();
+    let rewalk =
+        carrick::position_rows::files_to_rewalk(&stored, "base", &repo, &files, &in_closure)
+            .expect("main's rows stand in");
+    let names = |files: &[PathBuf]| -> Vec<String> {
+        files
+            .iter()
+            .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    };
+    assert_eq!(
+        names(&rewalk),
+        ["a.ts", "b.ts", "barrel.ts", "c.ts", "e.ts", "hub.ts"]
+    );
+    let fresh = carrick::position_rows::subset_path(&outputs.path().join("spliced.jsonl.gz"));
+    walk(&rewalk, Some(&files), &fresh);
+    let spliced = outputs.path().join("spliced.jsonl.gz");
+    carrick::position_rows::splice_rows(&stored, Some(&fresh), &repo, &files, &rewalk, &spliced)
+        .expect("the rows splice");
+    let (spliced_text, whole_text) = (rows_text(&spliced), rows_text(&whole));
+    assert_eq!(
+        spliced_text.lines().collect::<Vec<_>>(),
+        whole_text.lines().collect::<Vec<_>>(),
+        "the spliced rows are the whole walk's"
+    );
+    // The test can fail: the indirect importer's line moved with the edit.
+    let line_of = |text: &str, file: &str| {
+        text.lines()
+            .find(|line| line.contains(&format!("\"f\":\"{file}\"")))
+            .unwrap()
+            .to_string()
+    };
+    assert_ne!(
+        line_of(&rows_text(&stored), "b.ts"),
+        line_of(&whole_text, "b.ts"),
+        "b.ts holds a row that the edit moves"
+    );
 }
 
 /// The census (`#[ignore]`): for each `<repo>:<rows file>` in
