@@ -1,0 +1,53 @@
+[package]
+name = "tsrs-bridge"
+# Versioned outside release-please, like carrick-match: the root `carrick`
+# package is the only release-please target.
+version = "0.0.0"
+edition = "2024"
+publish = false
+# Mirrors the tsrs crates' own `rust-version`. CI's addon job pins this
+# toolchain; a laptop on an older one refuses with a clear message.
+rust-version = "1.100"
+description = "The compiler engine's bridge to the tsrs crates (the Rust port of the TypeScript 7.1 checker)"
+
+# Its own workspace root, with its own Cargo.lock, on purpose: tsrs_core pins
+# `unicode-id-start = "=1.1.2"` while the scanner's swc crates need `^1.2`, so
+# one lockfile cannot hold both. Build and test it from this folder (or with
+# `--manifest-path crates/tsrs-bridge/Cargo.toml`); `cargo build` at the repo
+# root never touches it. Its release profile is therefore its own.
+[workspace]
+
+[features]
+# The global allocator the spike measured with: mimalloc, no transparent huge
+# pages. The addon build turns it on; plain tests do not need it.
+mimalloc = ["dep:mimalloc-safe"]
+
+[dependencies]
+# Every tsrs crate is pinned with `=` and moved together, in one PR, under the
+# bump procedure (READY-tsrs-infer section 4). The bridge calls `pub`
+# internals (`Checker::*_exported`, `Program::get_type_checker`) that carry no
+# stability promise, so a floating version is not an option. A bump runs the
+# parity test and the golden-a replay first.
+tsrs_ast = "=7.1.0-rc.3"
+tsrs_astnav = "=7.1.0-rc.3"
+tsrs_checker = "=7.1.0-rc.3"
+tsrs_compiler = "=7.1.0-rc.3"
+tsrs_core = "=7.1.0-rc.3"
+tsrs_tsoptions = "=7.1.0-rc.3"
+tsrs_vfs = "=7.1.0-rc.3"
+mimalloc-safe = { version = "0.1.67", features = ["v3", "no_thp"], optional = true }
+
+[dev-dependencies]
+tempfile = "3.0"
+
+[profile.release]
+# Thin LTO as the spike measured. `panic = "unwind"` is the default, stated
+# because the bridge's `catch_unwind` guards depend on it: a tsrs panic must
+# become a named fallback signal, never abort the sidecar.
+lto = "thin"
+panic = "unwind"
+codegen-units = 16
+debug = 0
+
+[profile.dev]
+debug = "line-tables-only"
