@@ -101,7 +101,13 @@ export function typeToStringAsDeclared(
   type: ts.Type,
   enclosing: ts.Node | undefined,
   flags: ts.TypeFormatFlags = DEFAULT_TYPE_FORMAT,
-  noErrorTruncation = false
+  noErrorTruncation = false,
+  /**
+   * Rewrites the print before the length cut, so the cut counts the text
+   * that is kept. Without it the cut counts absolute module paths, and an
+   * import it lands inside keeps its absolute path in the result.
+   */
+  textStep?: (text: string) => string
 ): string {
   const noTruncation = noErrorTruncation || (flags & ts.TypeFormatFlags.NoTruncation) !== 0;
   const node = typeToTypeNodeAsDeclared(
@@ -123,7 +129,7 @@ export function typeToStringAsDeclared(
     enclosing?.getSourceFile(),
     writer
   );
-  const result = writer.getText();
+  const result = textStep ? textStep(writer.getText()) : writer.getText();
   const maximum = (noTruncation ? NO_TRUNCATION_MAXIMUM_LENGTH : DEFAULT_MAXIMUM_LENGTH) * 2;
   return result.length >= maximum ? result.substring(0, maximum - 3) + '...' : result;
 }

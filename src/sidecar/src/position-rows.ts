@@ -572,7 +572,14 @@ export class PositionWalker {
         flags |= (type as { intrinsicName?: string }).intrinsicName === 'error' ? FLAG_ERROR_TYPE : FLAG_ANY;
       }
       if (kind === 'call' && this.runsHanded(node)) flags |= FLAG_RUNS_HANDED;
-      const typeText = this.paths.scrubType(typeToStringAsDeclared(this.checker, type, undefined));
+      const typeText = typeToStringAsDeclared(
+        this.checker,
+        type,
+        undefined,
+        undefined,
+        false,
+        (text) => this.paths.scrubType(text)
+      );
       if (!symbol) return [kind, start, end, null, null, null, null, typeText, flags];
       const declaration =
         attributedDeclaration(() => this.program, symbol.declarations ?? []) ??
