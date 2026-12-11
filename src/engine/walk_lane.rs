@@ -57,6 +57,21 @@ pub(super) type Place = Arc<dyn Fn(&str, Option<&str>) -> Destination + Send + S
 /// the index [`Walked::read`] made; none when no sibling is ever read.
 pub(super) type ReachesOf = Arc<dyn Fn(usize, &PositionIndex) -> BTreeSet<usize> + Send + Sync>;
 
+/// What lets a pull request run walk only the files its change reaches in a
+/// re-read service (walk P4): main's stored rows of the service and the
+/// changed files, which [`subset_walk`] widens by their reverse import
+/// closure. Every other file's rows are main's.
+#[derive(Debug, Clone)]
+pub(super) struct Subset {
+    /// The service's stored rows, fetched this run, with their record beside
+    /// them.
+    pub stored_rows: PathBuf,
+    /// The commit the stored copy is of: what the rows must be a walk of.
+    pub stored_commit: String,
+    /// The changed paths since that commit, absolute.
+    pub seeds: BTreeSet<PathBuf>,
+}
+
 /// One service's walk, as the run keeps it until it ends.
 #[derive(Debug)]
 pub(super) struct Walked {
@@ -295,6 +310,9 @@ pub(super) struct Lane {
     /// run, with the record [`crate::position_rows::kept_rows`] reads beside
     /// them (carrick#3086): tried after the laptop's kept rows.
     fetched: Vec<Option<PathBuf>>,
+    /// Per declared service, what a pull request run's walk of it may take
+    /// from main's stored rows ([`Subset`]).
+    subsets: Vec<Option<Subset>>,
 }
 
 impl Lane {
@@ -314,9 +332,11 @@ impl Lane {
         reaches_of: ReachesOf,
         place: Place,
         fetched: Vec<Option<PathBuf>>,
+        subsets: Vec<Option<Subset>>,
     ) -> Self {
         Lane {
             fetched,
+            subsets,
             recipe,
             repo_path: repo_path.to_string(),
             services: services.to_vec(),
@@ -373,6 +393,7 @@ impl Lane {
             .map(|recipe| recipe.with_heap_cap_mb(memory.heap_cap_mb));
         let (repo_path, config) = (self.repo_path.clone(), self.services[service].clone());
         let (at, place) = (self.at[service].clone(), Arc::clone(&self.place));
+        let subset = self.subsets.get(service).cloned().flatten();
         let reaches_of = Arc::clone(&self.reaches_of);
         Box::pin(service_workers::on_a_thread(
             format!("carrick-walk-{}", service + 1),
@@ -383,7 +404,14 @@ impl Lane {
                 let started = Instant::now();
                 let deaths = MemoryDeathNote::default();
                 let recipe = recipe.map(|recipe| recipe.noting_memory_deaths(&deaths));
-                let mut walked = walk(recipe.as_ref(), &repo_path, &config, at.as_deref(), &place);
+                let mut walked = walk(
+                    recipe.as_ref(),
+                    &repo_path,
+                    &config,
+                    at.as_deref(),
+                    &place,
+                    subset.as_ref(),
+                );
                 let died = deaths.take().is_some();
                 let reaches = if died || walked.rows.is_none() {
                     BTreeSet::new()
@@ -580,6 +608,7 @@ fn walk(
     service: &Config,
     at: Option<&str>,
     place: &Place,
+    subset: Option<&Subset>,
 ) -> Walked {
     let canonical = super::canonical_repo_path(repo_path);
     let scan_root = PathBuf::from(&canonical);
@@ -611,16 +640,31 @@ fn walk(
     );
     let files = service_files(repo_path, service, &scan_root);
     let service_root = super::service_sidecar_root(repo_path, service);
+    let spliced = subset.and_then(|subset| {
+        subset_walk(
+            recipe,
+            &canonical,
+            service,
+            &service_root,
+            &files,
+            subset,
+            out.path(),
+            &label,
+        )
+    });
     let walk = crate::position_rows::ServiceWalk {
         service_root: &service_root,
         tsconfig: service.tsconfig.as_deref(),
         scan_root: &scan_root,
         files: &files,
+        program_files: None,
         out: out.path(),
         service: &label,
     };
-    let peak_mb = match crate::position_rows::record_service_rows(recipe, &walk) {
-        Ok((_, peak_mb)) => peak_mb,
+    let peak_mb = match spliced.map(Ok).unwrap_or_else(|| {
+        crate::position_rows::record_service_rows(recipe, &walk).map(|(_, peak)| peak)
+    }) {
+        Ok(peak_mb) => peak_mb,
         Err(error) => {
             // The message keeps its path for the run log only: the blob
             // carries a fixed sentence (carrick#4247).
@@ -645,6 +689,105 @@ fn walk(
         lost: None,
         fetched: false,
     }
+}
+
+/// Walk only the files of `service` a pull request's change reaches, and
+/// write `out` as a whole walk would: the rows of every other file are main's
+/// stored ones (walk P4). The files walked are the changed ones and every file
+/// that imports one through any number of imports
+/// ([`crate::change_scope::reverse_closure`]), plus every file main's rows do
+/// not hold or whose bytes hash otherwise than they say
+/// ([`crate::position_rows::files_to_rewalk`]). The program is built from
+/// every file of the service, so a global an unsent file declares is read.
+///
+/// `Some(peak)` once `out` holds the rows. `None` when any step cannot be
+/// proven (rows of another build or commit, a deleted file, a failed walk or
+/// splice): the caller walks the whole service, as it always did.
+#[allow(clippy::too_many_arguments)]
+fn subset_walk(
+    recipe: &SidecarRecipe,
+    canonical: &str,
+    service: &Config,
+    service_root: &Path,
+    files: &[PathBuf],
+    subset: &Subset,
+    out: &Path,
+    label: &str,
+) -> Option<Option<u64>> {
+    let scan_root = Path::new(canonical);
+    let reads = crate::change_scope::ClosureReads::default();
+    let closure = crate::change_scope::reverse_closure(canonical, service, &reads, &subset.seeds);
+    // The service's own files the closure holds, as the walk names them.
+    let in_closure: BTreeSet<PathBuf> = files
+        .iter()
+        .filter(|file| {
+            closure
+                .files
+                .contains(&file.canonicalize().unwrap_or_else(|_| (*file).clone()))
+        })
+        .cloned()
+        .collect();
+    let rewalk = match crate::position_rows::files_to_rewalk(
+        &subset.stored_rows,
+        &subset.stored_commit,
+        scan_root,
+        files,
+        &in_closure,
+    ) {
+        Ok(rewalk) => rewalk,
+        Err(miss) => {
+            debug!("Position rows for service {label} not spliced: {miss:?}");
+            return None;
+        }
+    };
+    if rewalk.len() == files.len() {
+        return None;
+    }
+    let fresh = crate::position_rows::subset_path(out);
+    let mut peak_mb = None;
+    if !rewalk.is_empty() {
+        let walk = crate::position_rows::ServiceWalk {
+            service_root,
+            tsconfig: service.tsconfig.as_deref(),
+            scan_root,
+            files: &rewalk,
+            program_files: Some(files),
+            out: &fresh,
+            service: label,
+        };
+        match crate::position_rows::record_service_rows(recipe, &walk) {
+            Ok((_, peak)) => peak_mb = peak,
+            Err(error) => {
+                warn!(
+                    "Position rows for service {label} were not written by a partial walk: {error}"
+                );
+                let _ = std::fs::remove_file(&fresh);
+                return None;
+            }
+        }
+    }
+    let spliced = crate::position_rows::splice_rows(
+        &subset.stored_rows,
+        (!rewalk.is_empty()).then_some(fresh.as_path()),
+        scan_root,
+        files,
+        &rewalk,
+        out,
+    );
+    let _ = std::fs::remove_file(&fresh);
+    if let Err(error) = spliced {
+        warn!("Position rows for service {label} were not spliced: {error}");
+        return None;
+    }
+    info!(
+        "Walk {label} partial: {} of {} files walked ({} in the import closure of the change, \
+         {} with an import the scan cannot place), the rest from main's stored rows",
+        rewalk.len(),
+        files.len(),
+        in_closure.len(),
+        closure.unresolved.len()
+    );
+    Some(peak_mb)
 }
 
 #[cfg(test)]
@@ -678,6 +821,7 @@ mod tests {
             &Config::default(),
             None,
             &into(store.path()),
+            None,
         );
         assert!(walked.rows.is_none());
         assert_eq!(walked.index().file_count(), 0);
@@ -872,6 +1016,305 @@ readline.createInterface({{ input: process.stdin, terminal: false }}).on('line',
         recipe
     }
 
+    /// A stand-in that writes a line of rows for each file it is sent, a hash
+    /// of its bytes and one row naming the request that walked it, and notes
+    /// each request's files and program files as `sent <n> <json>` in `walks`.
+    fn stand_in_with_rows(dir: &Path) -> PathBuf {
+        let script = dir.join("stand-in-rows.cjs");
+        std::fs::write(
+            &script,
+            r#"
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const readline = require('readline');
+const walks = path.join(__dirname, 'walks');
+const counter = path.join(__dirname, 'counter');
+const write = (frame) => process.stdout.write(JSON.stringify(frame) + '\n');
+readline.createInterface({ input: process.stdin, terminal: false }).on('line', (line) => {
+  const request = JSON.parse(line);
+  if (request.action === 'shutdown') process.exit(0);
+  if (request.action === 'init') return write({ request_id: request.request_id, status: 'ready' });
+  if (request.action !== 'position_rows') return;
+  const n = (fs.existsSync(counter) ? Number(fs.readFileSync(counter, 'utf8')) : 0) + 1;
+  fs.writeFileSync(counter, String(n));
+  const rel = (file) => path.relative(request.scan_root, file).split(path.sep).join('/');
+  fs.appendFileSync(walks, `sent ${n} ${JSON.stringify({
+    files: request.files.map(rel),
+    program: request.program_files ? request.program_files.map(rel) : null,
+  })}\n`);
+  const lines = request.files.map((file) => JSON.stringify({
+    f: rel(file),
+    h: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'),
+    r: [['ident', 0, 1, `walk${n}`, null, null, null, null, 0]],
+  }));
+  const header = JSON.stringify({ v: VERSION, typescript: 'stand-in', service: request.service, files: lines.length });
+  fs.mkdirSync(path.dirname(request.out_path), { recursive: true });
+  fs.writeFileSync(request.out_path, require('zlib').gzipSync(header + '\n' + lines.join('\n') + '\n'));
+  write({
+    request_id: request.request_id,
+    status: 'success',
+    result: { files: lines.length, rows: lines.length, resolved: 0, any: 0, error_type: 0, impl: 0, jsx: 0, bytes: 4, load_ms: 0, walk_ms: 0 },
+  });
+});
+"#
+            .replace("VERSION", &crate::position_rows::FORMAT_VERSION.to_string()),
+        )
+        .unwrap();
+        script
+    }
+
+    /// A service of seven files: `hub.ts` exports a type and a function;
+    /// `a.ts` imports it directly, `b.ts` imports `a.ts` only, `barrel.ts`
+    /// re-exports it and `c.ts` imports the barrel, `e.ts` imports only its
+    /// type, and `d.ts` imports nothing of the chain.
+    fn hub_repo(root: &Path) -> String {
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for (file, text) in [
+            (
+                "hub.ts",
+                "export type Hub = { id: string };\nexport function hub(): Hub { return { id: 'a' }; }\n",
+            ),
+            (
+                "a.ts",
+                "import { hub } from './hub';\nexport const a = hub();\n",
+            ),
+            ("b.ts", "import { a } from './a';\nexport const b = a;\n"),
+            ("barrel.ts", "export * from './hub';\n"),
+            (
+                "c.ts",
+                "import { hub } from './barrel';\nexport const c = hub();\n",
+            ),
+            ("d.ts", "export const d = 1;\n"),
+            (
+                "e.ts",
+                "import type { Hub } from './hub';\nexport type E = Hub;\n",
+            ),
+        ] {
+            std::fs::write(repo.join(file), text).unwrap();
+        }
+        repo.to_string_lossy().into_owned()
+    }
+
+    const STORED_AT: &str = "stored-commit";
+
+    /// The rows of a whole walk of `repo` by `recipe`, kept as main's stored
+    /// rows with their record, in `dir`.
+    fn stored_rows_of(recipe: &SidecarRecipe, repo: &str, dir: &Path, store: &Path) -> PathBuf {
+        let whole = walk(
+            Some(recipe),
+            repo,
+            &Config::default(),
+            Some(STORED_AT),
+            &into(store),
+            None,
+        );
+        let stored = dir.join("stored.position-rows.jsonl.gz");
+        std::fs::copy(whole.rows_path().unwrap(), &stored).unwrap();
+        crate::position_rows::record_walked_at(&stored, Some(STORED_AT));
+        stored
+    }
+
+    /// What each request after the first was sent, as `(files, program)`.
+    fn sent_after_the_first(dir: &Path) -> Vec<(Vec<String>, Option<Vec<String>>)> {
+        walks(dir)
+            .iter()
+            .filter(|line| line[0] == "sent" && line[1] != "1")
+            .map(|line| {
+                let sent: serde_json::Value = serde_json::from_str(&line[2..].join(" ")).unwrap();
+                let names = |value: &serde_json::Value| -> Vec<String> {
+                    value
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|name| name.as_str().unwrap().to_string())
+                        .collect()
+                };
+                (
+                    names(&sent["files"]),
+                    sent["program"].is_array().then(|| names(&sent["program"])),
+                )
+            })
+            .collect()
+    }
+
+    fn rows_by_file(walked: &Walked) -> Vec<(String, Option<String>, String)> {
+        crate::position_rows::read_rows_file(walked.rows.as_ref().unwrap().path())
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|file| {
+                let symbol = file.r[0].symbol().unwrap().to_string();
+                (file.f, file.h, symbol)
+            })
+            .collect()
+    }
+
+    const HUB_NAMES: [&str; 7] = [
+        "a.ts",
+        "b.ts",
+        "barrel.ts",
+        "c.ts",
+        "d.ts",
+        "e.ts",
+        "hub.ts",
+    ];
+
+    /// Walk P4: a change to the hub walks the hub and every file that imports
+    /// it through any number of imports, builds the program from every file,
+    /// and lands one rows file that holds every file: the walked files' rows
+    /// are this walk's, the others' main's.
+    #[test]
+    fn a_partial_walk_is_sent_the_reverse_closure_and_lands_every_file() {
+        if node_missing() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = hub_repo(dir.path());
+        let recipe = recipe_of(&stand_in_with_rows(dir.path()));
+        let store = tempfile::tempdir().unwrap();
+        let stored = stored_rows_of(&recipe, &repo, dir.path(), store.path());
+        // A line inserted above the hub's declarations.
+        std::fs::write(
+            Path::new(&repo).join("hub.ts"),
+            "// moved\nexport type Hub = { id: string };\nexport function hub(): Hub { return { id: 'a' }; }\n",
+        )
+        .unwrap();
+        let subset = Subset {
+            stored_rows: stored,
+            stored_commit: STORED_AT.to_string(),
+            seeds: [std::fs::canonicalize(&repo).unwrap().join("hub.ts")].into(),
+        };
+        let walked = walk(
+            Some(&recipe),
+            &repo,
+            &Config::default(),
+            Some("head-commit"),
+            &into(store.path()),
+            Some(&subset),
+        );
+        let sent = sent_after_the_first(dir.path());
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            sent[0].0,
+            ["a.ts", "b.ts", "barrel.ts", "c.ts", "e.ts", "hub.ts"],
+            "the stand-in is sent exactly the closure"
+        );
+        assert_eq!(
+            sent[0].1.as_deref().unwrap(),
+            HUB_NAMES,
+            "the program is every file"
+        );
+        let rows = rows_by_file(&walked);
+        assert_eq!(
+            rows.iter()
+                .map(|(file, _, _)| file.as_str())
+                .collect::<Vec<_>>(),
+            HUB_NAMES
+        );
+        for (file, hash, symbol) in &rows {
+            let walked_now = file != "d.ts";
+            assert_eq!(symbol, if walked_now { "walk2" } else { "walk1" }, "{file}");
+            let bytes = std::fs::read(Path::new(&repo).join(file)).unwrap();
+            assert_eq!(
+                hash.as_deref(),
+                Some(crate::position_rows::content_hash(&bytes).as_str())
+            );
+        }
+        assert!(walked.rows_path().is_some());
+        assert!(walked.asked && walked.lost.is_none());
+    }
+
+    /// Walk P4: whenever main's rows cannot be proven to stand in, the whole
+    /// service is walked: nothing stored, rows of another build or commit, a
+    /// deleted file.
+    #[test]
+    fn a_partial_walk_falls_back_to_the_whole_service() {
+        if node_missing() {
+            return;
+        }
+        for case in [
+            "no_stored_rows",
+            "another_build",
+            "another_commit",
+            "a_deleted_file",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = hub_repo(dir.path());
+            let recipe = recipe_of(&stand_in_with_rows(dir.path()));
+            let store = tempfile::tempdir().unwrap();
+            let stored = stored_rows_of(&recipe, &repo, dir.path(), store.path());
+            let mut subset = Subset {
+                stored_rows: stored.clone(),
+                stored_commit: STORED_AT.to_string(),
+                seeds: [std::fs::canonicalize(&repo).unwrap().join("hub.ts")].into(),
+            };
+            match case {
+                "no_stored_rows" => std::fs::remove_file(&stored).unwrap(),
+                "another_build" => std::fs::write(
+                    crate::position_rows::walked_at_path(&stored),
+                    format!("0.0.0 another-build\n{STORED_AT}\n"),
+                )
+                .unwrap(),
+                "another_commit" => subset.stored_commit = "another-commit".to_string(),
+                _ => std::fs::remove_file(Path::new(&repo).join("d.ts")).unwrap(),
+            }
+            let walked = walk(
+                Some(&recipe),
+                &repo,
+                &Config::default(),
+                Some("head-commit"),
+                &into(store.path()),
+                Some(&subset),
+            );
+            let sent = sent_after_the_first(dir.path());
+            assert_eq!(sent.len(), 1, "{case}: {sent:?}");
+            let whole = if case == "a_deleted_file" { 6 } else { 7 };
+            assert_eq!(sent[0].0.len(), whole, "{case}: {sent:?}");
+            assert_eq!(
+                sent[0].1, None,
+                "{case}: a whole walk sends no program files"
+            );
+            assert!(
+                rows_by_file(&walked)
+                    .iter()
+                    .all(|(_, _, symbol)| symbol == "walk2"),
+                "{case}"
+            );
+        }
+    }
+
+    /// Walk P4: a file whose bytes no longer hash as its stored rows say is
+    /// walked even when no change names it.
+    #[test]
+    fn a_file_edited_off_the_change_list_is_walked_too() {
+        if node_missing() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = hub_repo(dir.path());
+        let recipe = recipe_of(&stand_in_with_rows(dir.path()));
+        let store = tempfile::tempdir().unwrap();
+        let stored = stored_rows_of(&recipe, &repo, dir.path(), store.path());
+        std::fs::write(Path::new(&repo).join("d.ts"), "export const d = 2;\n").unwrap();
+        let subset = Subset {
+            stored_rows: stored,
+            stored_commit: STORED_AT.to_string(),
+            seeds: BTreeSet::new(),
+        };
+        walk(
+            Some(&recipe),
+            &repo,
+            &Config::default(),
+            None,
+            &into(store.path()),
+            Some(&subset),
+        );
+        let sent = sent_after_the_first(dir.path());
+        assert_eq!(sent[0].0, ["d.ts"], "{sent:?}");
+    }
+
     /// A repo with one source file and `names` as its services.
     fn repo_of(root: &Path, names: &[&str]) -> (String, Vec<Config>) {
         let repo = root.join("repo");
@@ -972,6 +1415,7 @@ readline.createInterface({{ input: process.stdin, terminal: false }}).on('line',
             Arc::clone(&slots),
             Arc::new(|_, _| BTreeSet::new()),
             into(store),
+            vec![None; services.len()],
             vec![None; services.len()],
         ));
         let walks: Vec<(usize, u64)> = (0..services.len())

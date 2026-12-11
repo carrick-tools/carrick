@@ -1833,7 +1833,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         &repo_name,
         &services,
         previous_generations,
-        &rows_to_fetch(&scan_index, &scopes),
+        &rows_to_fetch(&scan_index, &scopes, pr_run),
     )
     .await;
     let mut outcomes = {
@@ -1898,6 +1898,45 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 },
             )
         };
+        // A pull request run's re-read service walks only what its change
+        // reaches when main's stored rows of it were fetched (walk P4).
+        let subsets: Vec<Option<walk_lane::Subset>> = services
+            .iter()
+            .enumerate()
+            .map(|(index, service)| {
+                let at = scan_index[index]?;
+                let stored_rows = fetched_rows.paths[index].clone()?;
+                let run = scan.reach.as_ref().filter(|run| run.pr_run)?;
+                let stored = previous_generation(previous_generations, &repo_name, service)?;
+                let label = service.service_name.as_deref().unwrap_or("(root)");
+                let reach = type_reach::rows_reach(
+                    type_reach::ReachContext {
+                        run,
+                        scope: run.scopes.get(at).and_then(Option::as_ref),
+                    },
+                    &type_reach::ServiceFacts {
+                        id: stored.service_name.as_deref().unwrap_or(&stored.repo_name),
+                        label,
+                        config: service,
+                        stored: Some(stored),
+                        repo_path,
+                    },
+                );
+                match reach {
+                    type_reach::RowsReach::Partial { seeds } => Some(walk_lane::Subset {
+                        stored_rows,
+                        stored_commit: stored.commit_hash.clone(),
+                        seeds,
+                    }),
+                    type_reach::RowsReach::Whole(reason) => {
+                        // Said at debug: a scope reason is not for a person
+                        // reading the scan (`log_reach_line`).
+                        debug!("Walk {label}: the whole service is walked ({reason})");
+                        None
+                    }
+                }
+            })
+            .collect();
         let lane = walk_lane::Lane::new(
             recipe,
             repo_path,
@@ -1912,6 +1951,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 crate::position_rows::destination(should_upload, repo, service)
             }),
             fetched_rows.paths.clone(),
+            subsets,
         );
         scan.walk_and_analyze(jobs, &plan, lane).await
     };
@@ -4923,19 +4963,23 @@ const POSITION_ROWS_FETCH_DEADLINE: Duration = Duration::from_secs(20);
 fn rows_to_fetch(
     scan_index: &[Option<usize>],
     scopes: &[crate::change_scope::Scope],
+    pr_run: bool,
 ) -> Vec<usize> {
     scan_index
         .iter()
         .enumerate()
         .filter(|(index, analysed)| {
-            analysed.is_none()
-                && matches!(
-                    scopes.get(*index),
-                    Some(crate::change_scope::Scope::Carried {
-                        main_changed: false,
-                        ..
-                    })
-                )
+            // A pull request run's re-read service walks only what its change
+            // reaches, from main's stored rows of the rest (walk P4).
+            analysed.is_some() && pr_run
+                || analysed.is_none()
+                    && matches!(
+                        scopes.get(*index),
+                        Some(crate::change_scope::Scope::Carried {
+                            main_changed: false,
+                            ..
+                        })
+                    )
         })
         .map(|(index, _)| index)
         .collect()
