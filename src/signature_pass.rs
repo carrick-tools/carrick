@@ -93,6 +93,42 @@ pub fn populate_function_signatures(
     }
 }
 
+/// The unannotated slots of a service, and how many sit in files outside the
+/// reach R: what a push run's "would" line counts (carrick#4385).
+pub struct SlotsOutsideReach {
+    /// Slots the pass would infer.
+    pub slots: usize,
+    /// Of those, the ones whose file is not in R.
+    pub outside: usize,
+    /// Files holding at least one such slot.
+    pub files: usize,
+}
+
+/// Count the slots [`populate_function_signatures`] would infer and the ones
+/// outside `reached` (paths relative to the scan root). Reads the definitions
+/// and sends nothing.
+pub fn slots_outside_reach(
+    function_definitions: &HashMap<String, FunctionDefinition>,
+    repo_path: &str,
+    reached: &std::collections::BTreeSet<String>,
+) -> SlotsOutsideReach {
+    let (requests, _) = build_infer_requests(function_definitions, &absolute_repo_root(repo_path));
+    let mut files = std::collections::BTreeSet::new();
+    let mut outside = 0;
+    for request in &requests {
+        let file = crate::engine::repo_relative(&request.file_path, repo_path);
+        if !reached.contains(&file) {
+            outside += 1;
+        }
+        files.insert(file);
+    }
+    SlotsOutsideReach {
+        slots: requests.len(),
+        outside,
+        files: files.len(),
+    }
+}
+
 /// What the pass over the batches came to.
 #[derive(Debug, Default, PartialEq)]
 struct PassOutcome {
