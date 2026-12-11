@@ -1028,6 +1028,13 @@ impl Engine {
                 let n = self.node(a, 0)?;
                 self.one(m, a, n.symbol().map(S))
             }
+            // ts-morph's `getDefinitionNodes` without TypeScript 6's language service (T6): the declarations
+            // go-to-definition answers for an identifier, as locations; the facade picks ts-morph's node of each.
+            "definitions" => {
+                let n = self.node(a, 0)?;
+                let decls = crate::definitions::definitions(self.checker()?, n).map_err(Signal)?;
+                Value::Array(decls.into_iter().map(|d| self.loc(d)).collect())
+            }
             // Property reads the facade makes once per object.
             "@info" => self.info(a)?,
             "@prop" => self.prop(a)?,
