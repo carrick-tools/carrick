@@ -40,6 +40,7 @@ import { EDITS_FILE, insertIntoShadowCopy, mapNodeSpan, shadowToTreePosition, ty
 import { PROGRAM_ASSEMBLY_CODES, type FileDiagnostic, type Insertion } from '../unwidened.js';
 import { printForm, unshadowPaths, type Unshadow } from './print-form.js';
 import { buildCap, TypeEngineFallback, type FlagTable, type TsrsBridge } from '../tsrs-bridge.js';
+import { installDefinitions } from './definitions.js';
 
 /**
  * Where a declaration is: file, UTF-16 start and end, kind, and in a default library file the nearest named
@@ -725,6 +726,11 @@ export class TsrsFacade {
     return { n: [shadowPath, mapped.start, mapped.end, kind] };
   }
 
+  /** The declarations go-to-definition answers for `node` (T6, `definitions.ts`), as TypeScript 6 nodes. */
+  definitions(node: ts.Node): ts.Declaration[] {
+    return this.call<Array<Loc | null>>('definitions', [this.nodeArg(node)]).map((loc) => this.declaration(loc));
+  }
+
   // ---- declarations back to TypeScript 6 nodes ----
 
   /** True when `loc` is in a default library file TypeScript 6's program does not have. */
@@ -991,6 +997,7 @@ export function withFacade<T>(facade: TsrsFacade, run: () => T): T {
         return active === undefined ? (getter.call(this) as ts.TypeChecker) : active.checker;
       },
     });
+    installDefinitions(() => active, fallback);
     installed = true;
   }
   const outer = active;
