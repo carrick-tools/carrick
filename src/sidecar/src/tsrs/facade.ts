@@ -627,10 +627,10 @@ export class TsrsFacade {
     if (this.bridge.builds() < cap) return false;
     this.bridge.reopen();
     this.objects.clear();
-    this.lastTs6 = undefined;
     this.overlay = {};
     this.edits = this.baseEdits;
-    this.inProgram = undefined;
+    // The fresh engine holds the shadow as written: the rewrites standing now are laid over it again.
+    this.dirty = true;
     return true;
   }
 
