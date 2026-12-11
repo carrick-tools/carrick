@@ -32,6 +32,7 @@ import * as path from 'node:path';
 import { WriteGuard, processIsRunning } from './capture/index.js';
 import { writeShadow } from './held-shadow.js';
 import type { ProjectLoader } from './project-loader.js';
+import { FALLBACK_PREFIX } from './tsrs-diagnostics.js';
 import { openTsrsBridge, TypeEngineFallback, type TsrsBridge } from './tsrs-bridge.js';
 import { TsrsFacade } from './tsrs/facade.js';
 
@@ -44,7 +45,7 @@ export function tsrsEngineSelected(): boolean {
 
 const SHADOW_PREFIX = 'carrick-tsrs-shadow-';
 
-/** Remove the shadows `carrick-tsrs-shadow-<pid>-*` under `tmp` whose process is gone. */
+/** Remove the shadows `carrick-tsrs-shadow-<pid>-*` and saved fall-back responses under `tmp` whose process is gone. */
 export function sweepDeadShadows(tmp: string): void {
   for (const name of fs.readdirSync(tmp)) {
     const pid = Number(new RegExp(`^${SHADOW_PREFIX}(\\d+)-`).exec(name)?.[1]);
@@ -52,6 +53,9 @@ export function sweepDeadShadows(tmp: string): void {
       const left = path.join(tmp, name);
       WriteGuard.of({ dirs: [left] }).remove(left);
     }
+    // A saved fall-back response (holds type text) whose process was killed before its exit handler ran.
+    const saved = Number(new RegExp(`^${FALLBACK_PREFIX}(\\d+)\\.json$`).exec(name)?.[1]);
+    if (Number.isInteger(saved) && saved !== process.pid && !processIsRunning(saved)) fs.rmSync(path.join(tmp, name), { force: true });
   }
 }
 
@@ -64,7 +68,16 @@ let engine: Engine | undefined;
  * bridge. Later calls answer the same. A `signal` means "stay on TypeScript 6".
  */
 export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void): Engine {
-  if (engine) return engine;
+  if (engine) {
+    if ('facade' in engine) {
+      try {
+        if (engine.facade.restartAtCap()) log('tsrs engine restarted at its build cap');
+      } catch (err) {
+        engine = { signal: err instanceof TypeEngineFallback ? err.signal : 'engine_restart_failed' };
+      }
+    }
+    return engine;
+  }
   if (!loader.isDenoProject()) return (engine = { signal: 'not_deno' });
   const tmp = fs.realpathSync(os.tmpdir());
   try {

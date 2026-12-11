@@ -21,6 +21,18 @@ export class TypeEngineFallback extends Error {
 
 type Native = Required<Pick<TsrsAddon, 'flagTable' | 'open' | 'rebuild' | 'call' | 'close'>> & Pick<TsrsAddon, 'stats'>;
 
+/**
+ * Programs one engine builds before the sidecar closes it and opens a fresh one, at the next request
+ * (`TsrsFacade.restartAtCap`). Set from the growth of a held process measured after the engine freed its
+ * tables (carrick#5442): see the PR for the number and why. `CARRICK_TSRS_BUILD_CAP` overrides it (tests).
+ */
+export const DEFAULT_BUILD_CAP = 500;
+
+export function buildCap(env: NodeJS.ProcessEnv = process.env): number {
+  const set = Number(env.CARRICK_TSRS_BUILD_CAP);
+  return Number.isInteger(set) && set > 0 ? set : DEFAULT_BUILD_CAP;
+}
+
 /** Single-bit flag names and values per flag enum, as tsrs numbers them. */
 export type FlagTable = Record<'TypeFlags' | 'ObjectFlags' | 'SymbolFlags' | 'TypeFormatFlags' | 'NodeBuilderFlags', Record<string, number>>;
 
@@ -34,6 +46,7 @@ function answer<T>(json: string): T {
 export class TsrsBridge {
   readonly flags: FlagTable;
   private gen: number;
+  private built = 1;
   /** The sidecar's clock around each native call, by raw method name. */
   private readonly clock = new Map<string, { count: number; ns: bigint }>();
 
@@ -50,9 +63,22 @@ export class TsrsBridge {
     return this.gen;
   }
 
+  /** Programs the engine open now has built (the first one counts). */
+  builds(): number {
+    return this.built;
+  }
+
+  /** Close the engine and open a fresh one over the same shadow: its first generation, no handle kept. */
+  reopen(): number {
+    this.gen = answer<number>(this.native.open(this.shadowDir));
+    this.built = 1;
+    return this.gen;
+  }
+
   /** A new generation: the shadow with `overlay` (shadow path to text) in place of those files. */
   rebuild(overlay: Record<string, string>): number {
     this.gen = answer<number>(this.native.rebuild(JSON.stringify(overlay)));
+    this.built += 1;
     return this.gen;
   }
 

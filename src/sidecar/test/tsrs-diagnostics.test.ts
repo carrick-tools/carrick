@@ -10,7 +10,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { bridgeStatsLines, saveFallbackResponse, type BridgeStats } from '../src/tsrs-diagnostics.js';
+import { spawnSync } from 'node:child_process';
 import { TsrsBridge } from '../src/tsrs-bridge.js';
+import { sweepDeadShadows } from '../src/tsrs-shadow.js';
 
 const stats: BridgeStats = {
   methods: [
@@ -65,6 +67,42 @@ describe('saveFallbackResponse', () => {
 
   it('answers undefined, not an error, when the folder is not writable', () => {
     assert.strictEqual(saveFallbackResponse([], 'x', '/nowhere/at/all'), undefined);
+  });
+});
+
+describe('the saved fall-back response holds repo type text and does not outlive its process', () => {
+  it('is deleted when the process that wrote it exits', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-fallback-'));
+    try {
+      const module = new URL('../src/tsrs-diagnostics.js', import.meta.url).href;
+      const child = spawnSync(
+        process.execPath,
+        ['--input-type=module', '-e', `import { saveFallbackResponse } from ${JSON.stringify(module)}; console.log(saveFallbackResponse([{ alias: 'a' }], 'x', ${JSON.stringify(dir)}));`],
+        { encoding: 'utf8' }
+      );
+      assert.strictEqual(child.status, 0, child.stderr);
+      const file = child.stdout.trim();
+      assert.match(file, /carrick-tsrs-fallback-\d+\.json$/);
+      assert.ok(!fs.existsSync(file), 'the file is gone after the process exited');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('is removed by the next process when its writer was killed, and kept while its writer runs', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-fallback-'));
+    try {
+      const gone = spawnSync(process.execPath, ['-e', '0']).pid;
+      const stale = path.join(dir, `carrick-tsrs-fallback-${gone}.json`);
+      const live = path.join(dir, `carrick-tsrs-fallback-${process.pid}.json`);
+      fs.writeFileSync(stale, '{}');
+      fs.writeFileSync(live, '{}');
+      sweepDeadShadows(dir);
+      assert.ok(!fs.existsSync(stale));
+      assert.ok(fs.existsSync(live));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

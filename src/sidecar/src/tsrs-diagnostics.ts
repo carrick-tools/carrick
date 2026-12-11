@@ -43,17 +43,29 @@ export function bridgeStatsLines(stats: BridgeStats, top = 10): string[] {
   return lines;
 }
 
+/** The saved response's name starts with this and ends with the writing process's id and `.json`. */
+export const FALLBACK_PREFIX = 'carrick-tsrs-fallback-';
+
 /**
  * Write the response a fall-back answered with to `<dir>/carrick-tsrs-fallback-<pid>.json` and return the
- * path, or undefined when it cannot be written (a log aid never fails a request).
+ * path, or undefined when it cannot be written (a log aid never fails a request). The file holds the repo's
+ * type text, so the writing process deletes it when it exits, and the next process removes one a kill left
+ * (`sweepDeadShadows`).
  */
 export function saveFallbackResponse(response: unknown, signal: string, dir: string, pid = process.pid): string | undefined {
   try {
-    const file = path.join(dir, `carrick-tsrs-fallback-${pid}.json`);
+    const file = path.join(dir, `${FALLBACK_PREFIX}${pid}.json`);
     // The one file this log aid writes is the only root the guard allows.
     WriteGuard.of({ files: [file] }).writeFile(file, JSON.stringify({ signal, response }));
+    if (pid === process.pid && !removeOnExit.has(file)) {
+      removeOnExit.add(file);
+      // Sync: `exit` listeners may not do async work, and a missing file is already what we want.
+      process.once('exit', () => fs.rmSync(file, { force: true }));
+    }
     return file;
   } catch {
     return undefined;
   }
 }
+
+const removeOnExit = new Set<string>();

@@ -820,7 +820,7 @@ jobs:
           CARRICK_TSRS_ADDON: ${{ runner.temp }}/carrick-tsrs.node
         run: |
           npm ci && npm run build
-          node --test dist/test/deno-project-tsrs-parity.test.js dist/test/tsrs-infer-shadow.test.js dist/test/tsrs-addon.test.js
+          node --test dist/test/deno-project-tsrs-parity.test.js dist/test/deno-project-tsrs-shadow.test.js dist/test/tsrs-infer-shadow.test.js dist/test/tsrs-addon.test.js
 
   security:
     name: Security Audit
