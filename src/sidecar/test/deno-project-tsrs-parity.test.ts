@@ -48,6 +48,7 @@ interface Frame {
 const requests = (repo: string) => {
   const handlers = path.join(repo, 'lib', 'handlers.ts');
   const view = path.join(repo, 'lib', 'view.tsx');
+  const unwidened = path.join(repo, 'lib', 'unwidened.ts');
   const fn = (file: string, line: number, alias: string, kind = 'function_return') => ({
     file_path: file,
     line_number: line,
@@ -69,35 +70,60 @@ const requests = (repo: string) => {
     fn(view, 5, 'badge_props'),
     fn(path.join(repo, 'lib', 'yard.ts'), 3, 'yard'),
     fn(path.join(repo, 'lib', 'yard.ts'), 7, 'ranked'),
+    // The unwidened reading's cases (T5): a conditional of two literals in a callee with an inferred return, a
+    // callee in a vendored folder (its specifiers pinned by the shadow), and a literal the marking would taint.
+    fn(unwidened, 7, 'switch_label'),
+    fn(unwidened, 11, 'tone_of'),
+    fn(unwidened, 15, 'pick_mode'),
   ];
 };
 
 describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon }, () => {
   let repo: string;
+  let outside: string;
   let tmp: string;
 
   before(() => {
     // With the addon handed in, a missing Deno is a broken run, not a skip.
     assert.ok(hasDeno, 'CARRICK_TSRS_ADDON is set but deno is not installed');
-    repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-tsrs-parity-')));
+    outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-tsrs-parity-')));
+    repo = path.join(outside, 'repo');
     tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-tsrs-parity-tmp-')));
     fs.cpSync(FIXTURE, repo, { recursive: true });
+    // A package outside the project's folder is vendored: the shadow lays it out beside the project's own files
+    // and pins its specifiers (`fixture-units` is an import-map name no own file uses, so only the pin reaches
+    // it), and a reading that marks its literals rewrites it. (A `node_modules` package is
+    // never rewritten: the reading leaves it alone.)
+    const tone = path.join(outside, 'shared', 'tone');
+    fs.mkdirSync(tone, { recursive: true });
+    fs.writeFileSync(path.join(tone, 'units.ts'), "export const degrees = 'celsius';\n");
+    fs.writeFileSync(
+      path.join(tone, 'index.ts'),
+      "import { degrees } from 'fixture-units';\n\nexport function warmth(open: boolean) {\n  return { word: open ? 'warm' : 'cold', unit: degrees };\n}\n"
+    );
     const installed = spawnSync('deno', ['install', '--node-modules-dir=none'], { cwd: repo, encoding: 'utf8' });
     assert.equal(installed.status, 0, installed.stderr);
   });
 
   after(() => {
-    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
-  const run = async (engine: 'ts6' | 'tsrs', extra: NodeJS.ProcessEnv = {}): Promise<{ frame: Frame; stderr: string }> => {
+  const run = async (
+    engine: 'ts6' | 'tsrs',
+    extra: NodeJS.ProcessEnv = {},
+    inferences = 1
+  ): Promise<{ frame: Frame; frames: Frame[]; stderr: string }> => {
     const client = new SidecarClient();
     await client.start({ ...process.env, [TYPE_ENGINE_ENV]: engine, [TSRS_ADDON_ENV]: addon, TMPDIR: tmp, ...extra });
     try {
       await client.send({ action: 'init', request_id: 'init', repo_root: repo }, ENGINE_WAIT_MS);
-      const frame = await client.send<Frame>({ action: 'infer', request_id: 'infer', requests: requests(repo) }, ENGINE_WAIT_MS);
-      return { frame, stderr: client.stderr() };
+      const frames: Frame[] = [];
+      for (let i = 0; i < inferences; i++) {
+        frames.push(await client.send<Frame>({ action: 'infer', request_id: `infer-${i}`, requests: requests(repo) }, ENGINE_WAIT_MS));
+      }
+      return { frame: frames[0], frames, stderr: client.stderr() };
     } finally {
       await client.stop();
     }
@@ -118,15 +144,38 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
     assert.deepStrictEqual([...got.keys()].sort(), [...want.keys()].sort());
     for (const [alias, answer] of want) assert.deepStrictEqual(got.get(alias), answer, alias);
     assert.deepStrictEqual(tsrs.frame.errors, ts6.frame.errors);
+    // The unwidened pass is what the fixture's last three requests are for: it must have made readings, dropped
+    // the tainted one, and run on tsrs without TypeScript 6 building a program for the rewrites (READY-tsrs-infer T5).
+    const reading = (f: Frame, alias: string) => (f.inferred_types ?? []).find((t) => t.alias === alias)?.unwidened_type_string;
+    for (const alias of ['switch_label', 'tone_of']) {
+      assert.ok(reading(ts6.frame, alias), `${alias} has no unwidened reading on TypeScript 6`);
+      assert.strictEqual(reading(tsrs.frame, alias), reading(ts6.frame, alias), alias);
+    }
+    assert.strictEqual(reading(ts6.frame, 'pick_mode'), undefined, 'the tainted reading is published');
+    assert.match(ts6.stderr, /lib\/unwidened\.ts:15 dropped: marking its literals added a diagnostic/);
+    assert.match(tsrs.stderr, /Unwidened reading of responses: \d+ planned, [1-9]\d* taken/);
+    assert.match(tsrs.stderr, /infer engine: tsrs \(\d+ bridge call\(s\), 0 TypeScript 6 program build\(s\) in the unwidened pass\)/);
     // The fixture must reach the readings it was written for, or the equality above is vacuous.
     assert.ok((ts6.frame.inferred_types ?? []).length >= 10, `answers: ${(ts6.frame.inferred_types ?? []).length}`);
+  });
+
+  it('reads the restored text on the request after a rewrite', async () => {
+    // The unwidened pass restores each file it rewrote: the bridge's generation must follow, or the next request
+    // reads the marked text and answers narrower types than it published.
+    const twice = await run('tsrs', {}, 2);
+    assert.strictEqual([...twice.stderr.matchAll(/infer engine: tsrs \(/g)].length, 2, twice.stderr.split('\n').filter((l) => /engine/.test(l)).join('\n'));
+    assert.doesNotMatch(twice.stderr, /infer engine: ts6/);
+    assert.deepStrictEqual(twice.frames[1].inferred_types, twice.frames[0].inferred_types);
+    assert.ok((twice.frames[0].inferred_types ?? []).some((t) => t.unwidened_type_string !== undefined));
   });
 
   it('answers exactly as TypeScript 6 alone when a signal comes mid-request', async () => {
     // The fall-back reruns the request on the same project and inferrer: nothing tsrs handed out, and no
     // file a reading rewrote, may leak into the TypeScript 6 answer.
     const ts6 = await run('ts6');
-    for (const at of ['40', '400']) {
+    // The fixture's bridge calls 1 to about 1,020 are the request loop, the rest (to about 1,775) the unwidened
+    // pass: 1200 and 1700 land after the rewrite, with generations built and files rewritten.
+    for (const at of ['40', '400', '1200', '1700']) {
       const fell = await run('tsrs', { CARRICK_TSRS_FALLBACK_AT: at, CARRICK_TSRS_KEEP_FALLBACK: '1' });
       assert.match(fell.stderr, new RegExp(`infer engine: ts6 \\(forced_at_call at ${at}\\)`), at);
       assert.deepStrictEqual(fell.frame.inferred_types, ts6.frame.inferred_types, at);

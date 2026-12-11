@@ -104,9 +104,9 @@ export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void
   const opened = openTsrsBridge(dir);
   if ('signal' in opened) return (engine = { signal: opened.signal });
   try {
-    // The facade remembers the program the shadow was written from: a later program's changed files are
+    // The facade remembers the program the shadow was written from: a file whose text a reading replaces is
     // laid over the shadow as a new generation.
-    const facade = new TsrsFacade(opened.bridge, loader.getScanRoot(), loader.getProject().getProgram().compilerObject);
+    const facade = new TsrsFacade(opened.bridge, loader.getScanRoot(), loader.getProject().getProgram().compilerObject, loader.getProject());
     engine = { dir, bridge: opened.bridge, facade };
   } catch (err) {
     engine = { signal: err instanceof TypeEngineFallback ? err.signal : 'facade_failed' };

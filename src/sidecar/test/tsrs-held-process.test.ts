@@ -59,14 +59,21 @@ describe('the held tsrs engine does not grow with its requests', () => {
 
   afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
-  const newFacade = () => new TsrsFacade(bridge, root, programWith('export const a = 1;\n'));
+  // A reading rewrites the file's text: that is what builds the bridge's next generation on the facade.
+  type Replaced = Parameters<TsrsFacade['fileTextReplaced']>[0];
+  const lay = (f: TsrsFacade, text: string): void => {
+    f.fileTextReplaced({ compilerNode: { fileName: file } } as unknown as Replaced, text);
+    f.call('laid', []);
+  };
+  const newFacade = () =>
+    new TsrsFacade(bridge, root, programWith('export const a = 1;\n'), { getSourceFiles: () => [] } as never);
 
   it('drops the facade objects of generations older than the one before the current', () => {
     const f = newFacade();
     // One object per generation 1..5, handed out as that generation's handle.
     for (let g = 1; g <= 4; g++) {
       f.type(g * GEN + 7);
-      f.facadeFor(programWith(`export const a = ${g + 1};\n`).getTypeChecker(), programWith(`export const a = ${g + 1};\n`));
+      lay(f, `export const a = ${g + 1};\n`);
     }
     // Generation 5 is current; generation 4 is kept; 1..3 are gone.
     f.type(5 * GEN + 7);
@@ -78,8 +85,7 @@ describe('the held tsrs engine does not grow with its requests', () => {
     const f = newFacade();
     assert.strictEqual(opens, 1);
     for (let g = 1; g <= 3; g++) {
-      const p = programWith(`export const a = ${g + 1};\n`);
-      f.facadeFor(p.getTypeChecker(), p);
+      lay(f, `export const a = ${g + 1};\n`);
     }
     assert.strictEqual(bridge.builds(), 4);
     assert.strictEqual(f.restartAtCap(5), false);
@@ -93,12 +99,11 @@ describe('the held tsrs engine does not grow with its requests', () => {
 
   it('lays the next program over the fresh engine, as the first request of a process does', () => {
     const f = newFacade();
-    const p1 = programWith('export const a = 2;\n');
-    f.facadeFor(p1.getTypeChecker(), p1);
+    lay(f, 'export const a = 2;\n');
     assert.strictEqual(rebuilds, 1);
     f.restartAtCap(1);
-    // The same program again: the fresh engine has no overlay, so it is laid over once, not skipped.
-    f.facadeFor(p1.getTypeChecker(), p1);
+    // The same rewrite again: the fresh engine has no overlay, so it is laid over once, not skipped.
+    f.call('laid', []);
     assert.strictEqual(rebuilds, 2);
   });
 

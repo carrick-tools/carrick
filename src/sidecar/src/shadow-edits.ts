@@ -78,3 +78,44 @@ export function mapNodeSpan(
   const [s, e] = [place(start), place(end)];
   return s === undefined || e === undefined ? 'span_unmapped' : { start: s, end: e };
 }
+
+/**
+ * The tree's position for the shadow position `pos` of a file with `edits`; a position inside an edit's
+ * replacement stands for where that edit starts.
+ */
+export function shadowToTreePosition(edits: readonly ShadowEdit[], pos: number): number {
+  let delta = 0;
+  for (const edit of edits) {
+    const start = edit.orig_start + delta;
+    if (pos < start) break;
+    if (pos < start + edit.new_text.length) return edit.orig_start;
+    delta += edit.new_text.length - (edit.orig_end - edit.orig_start);
+  }
+  return pos - delta;
+}
+
+/**
+ * A vendored file's shadow copy with a reading's `insertions` (in the tree's original text, ascending) made in
+ * it too, and the copy's edit map for the rewritten tree text (READY-tsrs-infer D8): each edit moves by the
+ * length inserted before it. `span_unmapped` when an insertion falls inside an edit's replaced range.
+ */
+export function insertIntoShadowCopy(
+  shadowText: string,
+  edits: readonly ShadowEdit[],
+  insertions: ReadonlyArray<{ pos: number; text: string }>
+): { text: string; edits: ShadowEdit[] } | 'span_unmapped' {
+  let text = '';
+  let cursor = 0;
+  for (const insertion of insertions) {
+    const shadow = mapSpanToShadow(edits, insertion.pos, insertion.pos);
+    if (shadow === 'span_unmapped') return 'span_unmapped';
+    text += shadowText.slice(cursor, shadow.start) + insertion.text;
+    cursor = shadow.start;
+  }
+  text += shadowText.slice(cursor);
+  const moved = (at: number): number => insertions.reduce((n, i) => (i.pos <= at ? n + i.text.length : n), 0);
+  return {
+    text,
+    edits: edits.map((e) => ({ ...e, orig_start: e.orig_start + moved(e.orig_start), orig_end: e.orig_end + moved(e.orig_start) })),
+  };
+}

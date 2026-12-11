@@ -14,11 +14,15 @@
  * argument the facade cannot place) throws `TypeEngineFallback` with its name,
  * and the whole request answers on TypeScript 6 (D5).
  *
- * Program generations: each TypeScript 6 checker ts-morph hands out (the
- * unwidened pass rewrites and restores files, which rebuilds the program) is
- * one tsrs generation, built from the shadow with the program's changed own
- * files laid over it. Objects from an older generation stay usable: the
- * bridge re-anchors them when their file is unchanged.
+ * Program generations: a file whose text a reading rewrites (and then restores)
+ * is laid over the shadow as a new tsrs generation, built from the rewritten
+ * text itself (`replaceFileText` tells the facade): an own file's text is the
+ * shadow's, a vendored file's insertions are carried through its edit map
+ * (READY-tsrs-infer D8). TypeScript 6 builds no program for the rewrite; its
+ * nodes, which ts-morph reparses, are only where positions are read from.
+ * Objects from an older generation stay usable: the bridge re-anchors them
+ * when their file is unchanged. The generation is built when the next
+ * question needs it, so a restore followed by another rewrite builds once.
  *
  * Positions: a TypeScript 6 node is sent as its file's shadow path and its
  * UTF-16 span in the shadow's text (an own file's text is the tree's; a
@@ -29,9 +33,11 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { ts, TypeChecker as MorphTypeChecker } from 'ts-morph';
-import { ambientModuleNames, shadowLayout, vendoredCopy } from '../held-shadow.js';
-import { EDITS_FILE, mapNodeSpan, type ShadowEdits } from '../shadow-edits.js';
+import { ts, Program as MorphProgram, TypeChecker as MorphTypeChecker, type Project, type SourceFile } from 'ts-morph';
+import { shadowLayout } from '../held-shadow.js';
+import { onFileTextReplaced } from '../program-files.js';
+import { EDITS_FILE, insertIntoShadowCopy, mapNodeSpan, shadowToTreePosition, type ShadowEdits } from '../shadow-edits.js';
+import { PROGRAM_ASSEMBLY_CODES, type FileDiagnostic, type Insertion } from '../unwidened.js';
 import { printForm, unshadowPaths, type Unshadow } from './print-form.js';
 import { buildCap, TypeEngineFallback, type FlagTable, type TsrsBridge } from '../tsrs-bridge.js';
 
@@ -437,23 +443,35 @@ export class TsrsFacade {
   /** The shadow's edits for the program the facade answers now: the base's, with a rewritten vendored file's own. */
   private edits: ShadowEdits;
   private readonly baseEdits: ShadowEdits;
-  private inProgram: Set<string> | undefined;
-  /** The ambient module names of the program the shadow was written from (a reading adds none). */
-  private readonly ambientModules: Set<string>;
+  /** The program the shadow was written from: its default library files, and every file's first text. */
+  private readonly program: ts.Program;
+  /** That program, to answer where a file comes from (a rewrite changes no file's origin). */
+  get originProgram(): ts.Program {
+    return this.program;
+  }
   private readonly base: Map<string, ts.SourceFile>;
   private readonly objects = new Map<Handle, FacadeObject>();
-  private lastTs6: ts.TypeChecker | undefined;
-  private program: ts.Program;
+  /** Files whose text a reading replaced (ts-morph reparsed them): their live compiler node is the one to read. */
+  private readonly touched = new Map<string, SourceFile>();
+  /** Files whose text now differs from the program's, with the insertions that made it when a reading's. */
+  private readonly rewrites = new Map<string, { text: string; insertions?: readonly Insertion[] }>();
+  /** The rewrites differ from the generation the bridge holds. */
+  private dirty = false;
+  /** The overlay of the bridge's generation (shadow path to text). */
   private overlay: Record<string, string> = {};
   private nodeIndex = new WeakMap<ts.SourceFile, Map<string, ts.Node>>();
   private libIndex = new WeakMap<ts.SourceFile, Map<string, ts.Node[]>>();
   /** Calls to the bridge, for the engine's log line. */
   calls = 0;
+  /** TypeScript 6 programs ts-morph built while an unwidened pass ran (the pass should need none on tsrs). */
+  programBuildsInPass = 0;
+  private passDepth = 0;
 
   constructor(
     private readonly bridge: TsrsBridge,
     private readonly scanRoot: string,
-    program: ts.Program
+    program: ts.Program,
+    private readonly project: Project
   ) {
     const flags: FlagTable = bridge.flags;
     this.typeFlags = new FlagMap('TypeFlags', ts.TypeFlags, flags.TypeFlags);
@@ -465,13 +483,27 @@ export class TsrsFacade {
     this.unshadow = unshadowPaths(bridge.shadowDir, scanRoot);
     this.baseEdits = JSON.parse(fs.readFileSync(path.join(bridge.shadowDir, EDITS_FILE), 'utf8')) as ShadowEdits;
     this.edits = this.baseEdits;
-    this.ambientModules = ambientModuleNames(program);
     this.program = program;
+    programsSeen.add(program);
     this.base = new Map(program.getSourceFiles().map((sf) => [sf.fileName, sf]));
     this.checker = makeChecker(this);
   }
 
+  /** An unwidened pass starts (+1) or ends (-1). */
+  enterPass(by: 1 | -1): void {
+    this.passDepth += by;
+  }
+
+  /** ts-morph built a TypeScript 6 program. */
+  programBuilt(): void {
+    if (this.passDepth === 0) return;
+    this.programBuildsInPass += 1;
+    // Tests and the box: where the build was asked for, so the next site to move onto `originProgram` is named.
+    if (process.env.CARRICK_TSRS_TRACE_BUILDS) console.error('TS6 program build in the unwidened pass', new Error().stack);
+  }
+
   call<T>(method: string, args: unknown[]): T {
+    this.built();
     this.calls += 1;
     if (this.calls === FALLBACK_AT) fallback('forced_at_call', String(FALLBACK_AT));
     try {
@@ -483,38 +515,65 @@ export class TsrsFacade {
   }
 
   /**
-   * The facade to hand out in place of TypeScript 6's checker `ts6`: a new
-   * TypeScript 6 checker is a new program, so the bridge builds the generation
-   * that matches it first.
+   * A request starts: the files ts-morph holds a new text for since the facade last looked (an edit between
+   * requests, a rewrite a fall-back run left) are laid over the shadow, and the counters start again. A
+   * vendored file whose text changed this way has no insertions to carry through its edit map: it signals.
    */
-  facadeFor(ts6: ts.TypeChecker, program: ts.Program): ts.TypeChecker {
-    if (ts6 !== this.lastTs6) {
-      this.sync(program);
-      this.lastTs6 = ts6;
+  beginRequest(): void {
+    this.calls = 0;
+    this.programBuildsInPass = 0;
+    for (const sf of this.project.getSourceFiles()) {
+      const node = sf.compilerNode;
+      const base = this.base.get(node.fileName);
+      // A file the shadow was not written from (one added since): its types are not in the bridge's program.
+      if (base === undefined) fallback('program_files_changed', node.fileName);
+      if (base === node && !this.touched.has(node.fileName)) continue;
+      this.touched.set(node.fileName, sf);
+      if (node.text === base.text) this.rewrites.delete(node.fileName);
+      else if (this.rewrites.get(node.fileName)?.text !== node.text) this.rewrites.set(node.fileName, { text: node.text });
     }
-    return this.checker;
+    this.dirty = true;
   }
 
-  private sync(program: ts.Program): void {
-    const files = program.getSourceFiles();
-    if (files.length !== this.base.size) fallback('program_files_changed');
+  /**
+   * A file's text was replaced (`replaceFileText`): a reading's rewrite, or its restore. `insertions` are the
+   * rewrite's, in the file's original text, when it is one: how a vendored file's shadow copy is made.
+   */
+  fileTextReplaced(file: SourceFile, text: string, insertions?: readonly Insertion[]): void {
+    const name = file.compilerNode.fileName;
+    const base = this.base.get(name);
+    if (base === undefined) fallback('rewrite_outside_program', name);
+    this.touched.set(name, file);
+    if (text === base.text) this.rewrites.delete(name);
+    else this.rewrites.set(name, { text, insertions });
+    this.dirty = true;
+  }
+
+  /** The compiler node a name stands for now: a rewritten file's live one, else the program's. */
+  private live(name: string): ts.SourceFile | undefined {
+    return this.touched.get(name)?.compilerNode ?? this.base.get(name);
+  }
+
+  /** The bridge's generation matches the rewrites: built now when it does not. */
+  private built(): void {
+    if (!this.dirty) return;
     const overlay: Record<string, string> = {};
     const edits: ShadowEdits = { ...this.baseEdits };
-    for (const sf of files) {
-      const base = this.base.get(sf.fileName);
-      if (base === undefined) fallback('program_files_changed');
-      if (base === sf || base.text === sf.text) continue;
-      const shadowPath = this.layout.shadowPath(sf.fileName);
-      if (this.layout.isOwn(sf.fileName)) overlay[shadowPath] = sf.text;
-      else {
-        // A vendored file a reading rewrote: its copy is made again, specifiers pinned, on this program.
-        this.inProgram ??= new Set(files.map((f) => f.fileName));
-        const copy = vendoredCopy(program, sf, this.layout.shadowPath, this.inProgram, this.ambientModules);
-        overlay[shadowPath] = copy.text;
-        edits[path.relative(this.bridge.shadowDir, shadowPath)] = copy.edits;
+    for (const [name, { text, insertions }] of this.rewrites) {
+      const shadowPath = this.layout.shadowPath(name);
+      if (this.layout.isOwn(name)) {
+        overlay[shadowPath] = text;
+        continue;
       }
+      // A vendored file a reading rewrote: the shadow's copy with the same insertions, through its edit map.
+      const key = path.relative(this.bridge.shadowDir, shadowPath);
+      const baseList = this.baseEdits[key];
+      if (insertions === undefined || baseList === undefined) fallback('vendored_rewrite_unmapped', name);
+      const copy = insertIntoShadowCopy(fs.readFileSync(shadowPath, 'utf8'), baseList, insertions);
+      if (copy === 'span_unmapped') fallback('span_unmapped', name);
+      overlay[shadowPath] = copy.text;
+      edits[key] = copy.edits;
     }
-    this.program = program;
     this.edits = edits;
     const same =
       Object.keys(overlay).length === Object.keys(this.overlay).length &&
@@ -524,6 +583,24 @@ export class TsrsFacade {
       this.overlay = overlay;
       this.dropOldObjects();
     }
+    this.dirty = false;
+  }
+
+  /**
+   * The syntactic and semantic diagnostics tsrs reports in `file`, as `fileDiagnostics` reports them on
+   * TypeScript 6: starts in the file's current text, assembly diagnostics left out.
+   */
+  diagnostics(file: SourceFile): FileDiagnostic[] {
+    const name = file.compilerNode.fileName;
+    if (this.live(name) !== file.compilerNode) fallback('node_outside_program', name);
+    this.built();
+    const shadowPath = this.layout.shadowPath(name);
+    const found = this.call<Array<[number, number]>>('@diagnostics', [shadowPath]);
+    const edits = this.layout.isOwn(name) ? undefined : this.edits[path.relative(this.bridge.shadowDir, shadowPath)];
+    if (!this.layout.isOwn(name) && edits === undefined) fallback('span_unmapped', name);
+    return found
+      .filter(([, code]) => !PROGRAM_ASSEMBLY_CODES.has(code))
+      .map(([start, code]) => ({ start: edits === undefined ? start : shadowToTreePosition(edits, start), code, message: '' }));
   }
 
   /**
@@ -550,10 +627,10 @@ export class TsrsFacade {
     if (this.bridge.builds() < cap) return false;
     this.bridge.reopen();
     this.objects.clear();
-    this.lastTs6 = undefined;
     this.overlay = {};
     this.edits = this.baseEdits;
-    this.inProgram = undefined;
+    // The fresh engine holds the shadow as written: the rewrites standing now are laid over it again.
+    this.dirty = true;
     return true;
   }
 
@@ -629,7 +706,8 @@ export class TsrsFacade {
     if (node.pos < 0 || node.end < 0) fallback('synthetic_node');
     const sf = node.kind === ts.SyntaxKind.SourceFile ? (node as ts.SourceFile) : node.getSourceFile();
     if (sf === undefined) fallback('detached_node');
-    if (this.program.getSourceFile(sf.fileName) !== sf) fallback('node_outside_program');
+    if (this.live(sf.fileName) !== sf) fallback('node_outside_program');
+    this.built();
     if (this.program.isSourceFileDefaultLibrary(sf)) return this.libraryNodeArg(sf, node);
     const kind = KIND_NAMES[node.kind];
     const shadowPath = this.layout.shadowPath(sf.fileName);
@@ -677,6 +755,7 @@ export class TsrsFacade {
   /** The TypeScript 6 node a declaration location names. */
   declaration(loc: Loc | null): ts.Declaration {
     if (loc === null) fallback('declaration_unplaced');
+    this.built();
     const [file, start, end, kind, name, ordinal, anchorKind, sub] = loc;
     const dir = this.bridge.shadowDir;
     const own = path.join(dir, 'w') + path.sep;
@@ -709,7 +788,7 @@ export class TsrsFacade {
 
   private sourceFile(candidates: string[]): ts.SourceFile {
     for (const name of candidates) {
-      const sf = this.program.getSourceFile(name);
+      const sf = this.live(name);
       if (sf !== undefined) return sf;
     }
     return fallback('declaration_outside_program', candidates[0]);
@@ -863,37 +942,68 @@ function makeChecker(f: TsrsFacade): ts.TypeChecker {
 let active: TsrsFacade | undefined;
 let installed = false;
 
+/** The TypeScript 6 programs ts-morph has handed out so far: one not in it is a build. */
+const programsSeen = new WeakSet<ts.Program>();
+
+/** The facade handed out now, if any. */
+export function activeFacade(): TsrsFacade | undefined {
+  return active;
+}
+
+/** `run` as an unwidened pass: a TypeScript 6 program built meanwhile is counted (the engine's log line). */
+export function inUnwidenedPass<T>(run: () => T): T {
+  const facade = active;
+  if (facade === undefined) return run();
+  facade.enterPass(1);
+  try {
+    return run();
+  } finally {
+    facade.enterPass(-1);
+  }
+}
+
 /**
  * Hand out `facade` in place of TypeScript 6's checker while `run` runs. The
  * ts-morph getter is wrapped once; outside `run` it answers TypeScript 6's
  * checker as before.
  */
-export function withFacade<T>(facade: TsrsFacade, programOf: () => ts.Program, run: () => T): T {
+export function withFacade<T>(facade: TsrsFacade, run: () => T): T {
   if (!installed) {
     const getter = Object.getOwnPropertyDescriptor(MorphTypeChecker.prototype, 'compilerObject')?.get;
     if (getter === undefined) fallback('ts_morph_seam_missing');
+    const programGetter = Object.getOwnPropertyDescriptor(MorphProgram.prototype, 'compilerObject')?.get;
+    if (programGetter === undefined) fallback('ts_morph_seam_missing');
+    Object.defineProperty(MorphProgram.prototype, 'compilerObject', {
+      configurable: true,
+      get(this: MorphProgram) {
+        const program = programGetter.call(this) as ts.Program;
+        if (!programsSeen.has(program)) {
+          programsSeen.add(program);
+          active?.programBuilt();
+        }
+        return program;
+      },
+    });
     Object.defineProperty(MorphTypeChecker.prototype, 'compilerObject', {
       configurable: true,
       get(this: MorphTypeChecker) {
-        const ts6 = getter.call(this) as ts.TypeChecker;
-        return active === undefined ? ts6 : active.facadeFor(ts6, currentProgram!());
+        // While the facade is out, TypeScript 6's checker is never asked for: it would build a program.
+        return active === undefined ? (getter.call(this) as ts.TypeChecker) : active.checker;
       },
     });
     installed = true;
   }
   const outer = active;
-  const outerProgram = currentProgram;
   active = facade;
-  currentProgram = programOf;
+  const stopListening = onFileTextReplaced((file, text, insertions) => facade.fileTextReplaced(file, text, insertions));
   try {
+    facade.beginRequest();
     return run();
   } finally {
+    stopListening();
     active = outer;
-    currentProgram = outerProgram;
   }
 }
-
-let currentProgram: (() => ts.Program) | undefined;
 
 /**
  * `run` with the facade handed out: its results, or the first signal any
@@ -901,11 +1011,11 @@ let currentProgram: (() => ts.Program) | undefined;
  * carried on (a per-item `catch` would otherwise turn it into a missing
  * answer), so no answer that touched a fall-back is kept.
  */
-export function answerOnTsrs<T>(facade: TsrsFacade, programOf: () => ts.Program, run: () => T): { results: T } | { signal: string } {
+export function answerOnTsrs<T>(facade: TsrsFacade, run: () => T): { results: T } | { signal: string } {
   const outer = signalled;
   signalled = undefined;
   try {
-    const results = withFacade(facade, programOf, run);
+    const results = withFacade(facade, run);
     return signalled === undefined ? { results } : { signal: signalled };
   } catch (err) {
     if (err instanceof TypeEngineFallback) return { signal: err.signal };

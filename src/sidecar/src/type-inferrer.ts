@@ -108,6 +108,7 @@ import {
 import { StatedParams } from './stated-params.js';
 import { bindingToleratesAbsence, handlerToleratesAbsentBody } from './absent-body.js';
 import { replaceFileText } from './program-files.js';
+import { activeFacade, inUnwidenedPass } from './tsrs/facade.js';
 import { enclosingTypeParameterIn, instantiatedAtCall } from './type-parameters.js';
 import { endsWithPath, loopElementPick, type LoopPick } from './loop-element.js';
 import {
@@ -736,7 +737,7 @@ export class TypeInferrer {
    * classify one declaration two ways.
    */
   private expandOrigin(): ExpandOrigin {
-    return expandOriginOf(this.project, this.repoRoot);
+    return expandOriginOf(this.project, this.repoRoot, this.originProgram());
   }
 
   /**
@@ -880,7 +881,7 @@ export class TypeInferrer {
         };
       });
       try {
-        this.addUnwidenedReadings(responses, extractionConfig, work, 'response');
+        inUnwidenedPass(() => this.addUnwidenedReadings(responses, extractionConfig, work, 'response'));
       } catch (err) {
         // The reading only ever adds a field; it never costs an answer.
         this.logError(
@@ -891,7 +892,7 @@ export class TypeInferrer {
         // Second, and in a rewrite of its own: the bodies never take a
         // response's share of the work, whose cap a spent allowance turns into
         // an abstention (carrick#2100).
-        this.addUnwidenedReadings(bodySpans, extractionConfig, work, 'request_body');
+        inUnwidenedPass(() => this.addUnwidenedReadings(bodySpans, extractionConfig, work, 'request_body'));
       } catch (err) {
         this.logError(
           `Unwidened reading of request bodies failed: ${err instanceof Error ? err.message : String(err)}`
@@ -1283,11 +1284,14 @@ export class TypeInferrer {
     }
     /** Readings that came back narrower than the published type, and so were published. */
     let narrower = 0;
+    /** Time spent in the before and after type-checks, which is most of a pass on the TypeScript 6 path. */
+    let diagnosticsMs = 0;
     const report = () =>
       this.log(
         `Unwidened reading of ${read === 'response' ? 'responses' : 'request bodies'}: ` +
           `${planned.length} planned, ${plans.length} taken over ${checkedFiles.size} file(s), ` +
-          `${narrower} narrower than published, ${Math.round(this.now() - started)} ms`
+          `${narrower} narrower than published, ${Math.round(this.now() - started)} ms ` +
+          `(diagnostics ${Math.round(diagnosticsMs)} ms)`
       );
     if (plans.length === 0) {
       report();
@@ -1302,10 +1306,20 @@ export class TypeInferrer {
     }
     const insertions = new Map<SourceFile, Insertion[]>();
     for (const [file, list] of insertionsByFile) insertions.set(file, normalise(list));
+    // On tsrs the diagnostics come from the bridge's generation of the same text: the rewrite builds no
+    // TypeScript 6 program (READY-tsrs-infer T5).
+    const diagnose = (file: SourceFile) => {
+      const at = this.now();
+      try {
+        return activeFacade()?.diagnostics(file) ?? fileDiagnostics(file);
+      } finally {
+        diagnosticsMs += this.now() - at;
+      }
+    };
     const before = new Map<SourceFile, ReturnType<typeof fileDiagnostics>>();
     for (const file of checkedFiles) {
       if (outOfTime('before the rewrite', plans)) return report();
-      before.set(file, fileDiagnostics(file));
+      before.set(file, diagnose(file));
       work.step();
     }
     const originals = new Map<SourceFile, string>();
@@ -1313,7 +1327,7 @@ export class TypeInferrer {
 
     try {
       for (const [file, list] of insertions) {
-        replaceFileText(file, applyInsertions(originals.get(file)!, list));
+        replaceFileText(file, applyInsertions(originals.get(file)!, list), list);
       }
 
       // A diagnostic the marking added sits in a function on some request's
@@ -1323,7 +1337,7 @@ export class TypeInferrer {
       for (const file of checkedFiles) {
         if (outOfTime('while checking the rewrite', plans)) return report();
         const list = insertions.get(file) ?? [];
-        const after = fileDiagnostics(file);
+        const after = diagnose(file);
         work.step();
         for (const at of addedDiagnostics(before.get(file)!, after, list)) {
           const holders = plans.flatMap((plan) => plan.path).filter(
@@ -4416,12 +4430,22 @@ export class TypeInferrer {
   }
 
   /**
+   * The program to ask where a file comes from (`isExternalOrigin`, a type's home, the package that declares
+   * it). Those answers are facts of which files the project holds and how they resolve, which a reading's
+   * rewrite does not change: under the tsrs engine the program the shadow was written from answers them,
+   * so a rewrite builds no TypeScript 6 program (READY-tsrs-infer T5).
+   */
+  private originProgram(): ts.Program {
+    return activeFacade()?.originProgram ?? this.project.getProgram().compilerObject;
+  }
+
+  /**
    * Whether a declaring file is the runtime's, as `isExternalOrigin` answers
    * it: the default library, an installed package, or Carrick's materialised
    * runtime declarations.
    */
   private readonly runtimeFile: RuntimeFile = (file) =>
-    isExternalOrigin(this.project.getProgram().compilerObject, file, this.repoRoot, externalImportsOf(this.project));
+    isExternalOrigin(this.originProgram(), file, this.repoRoot, externalImportsOf(this.project));
 
   /**
    * `call` is one of the platform's whole-body reads (blueprint row N33).
@@ -7591,7 +7615,7 @@ export class TypeInferrer {
    */
   private readonly declaredOutside = (sourceFile: ts.SourceFile): boolean =>
     isExternalOrigin(
-      this.project.getProgram().compilerObject,
+      this.originProgram(),
       sourceFile,
       this.repoRoot,
       externalImportsOf(this.project)
@@ -9173,7 +9197,7 @@ export class TypeInferrer {
 
   /** `homeOfTypeDeclaration` in this service's program. */
   private homeOfDeclaration(name: string, declaration: Node): TypeHome | undefined {
-    return homeOfTypeDeclaration(name, declaration, this.project.getProgram().compilerObject);
+    return homeOfTypeDeclaration(name, declaration, this.originProgram());
   }
 
   /**
@@ -9348,7 +9372,7 @@ export class TypeInferrer {
   private declaringPackageOf(type: Type): string | undefined {
     const symbol = type.getSymbol() ?? type.getAliasSymbol();
     const declaration = attributedDeclaration(
-      () => this.project.getProgram().compilerObject,
+      () => this.originProgram(),
       (symbol?.getDeclarations() ?? []).map((node) => node.compilerNode)
     );
     if (!declaration) {
@@ -10678,7 +10702,7 @@ export class TypeInferrer {
     }
     const body = callee.getBody();
     if (!body) return { kind: 'none' };
-    const program = this.project.getProgram().compilerObject;
+    const program = this.originProgram();
     if (
       isExternalOrigin(
         program,
@@ -11022,7 +11046,7 @@ export class TypeInferrer {
     if (bare.isAny() || bare.isUnknown() || bare.isTypeParameter()) {
       return { kind: 'abstain', why: `the request object's '${member}' member is not typed` };
     }
-    const program = this.project.getProgram().compilerObject;
+    const program = this.originProgram();
     const declarations = property.getDeclarations();
     if (
       declarations.length > 0 &&
@@ -11359,7 +11383,7 @@ export class TypeInferrer {
         const sourceFile = file.getSourceFile();
         if (sourceFile.isDeclarationFile()) return false;
         return !isExternalOrigin(
-          this.project.getProgram().compilerObject,
+          this.originProgram(),
           sourceFile.compilerNode,
           this.repoRoot,
           externalImportsOf(this.project)
@@ -11518,7 +11542,7 @@ export class TypeInferrer {
   private memberIsFixedByItsLibrary(member: TsSymbol): boolean {
     const declarations = member.getDeclarations();
     if (declarations.length === 0) return false;
-    const program = this.project.getProgram().compilerObject;
+    const program = this.originProgram();
     const imports = externalImportsOf(this.project);
     return declarations.every((declaration) => {
       const declaredByLibrary = isExternalOrigin(

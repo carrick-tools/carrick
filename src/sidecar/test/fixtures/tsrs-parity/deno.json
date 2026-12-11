@@ -1,1 +1,1 @@
-{ "compilerOptions": { "strict": true, "jsx": "react-jsx", "jsxImportSource": "npm:preact@10.25.4" }, "imports": { "preact": "npm:preact@10.25.4" }, "nodeModulesDir": "none" }
+{ "compilerOptions": { "strict": true, "jsx": "react-jsx", "jsxImportSource": "npm:preact@10.25.4" }, "imports": { "preact": "npm:preact@10.25.4", "fixture-tone": "../shared/tone/index.ts", "fixture-units": "../shared/tone/units.ts" }, "nodeModulesDir": "none" }
