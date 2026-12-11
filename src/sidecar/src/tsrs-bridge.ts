@@ -57,10 +57,12 @@ export class TsrsBridge {
 
   constructor(
     private readonly native: Native,
-    readonly shadowDir: string
+    readonly shadowDir: string,
+    /** TypeScript 6's default library as JSON (file name to text): the engine reads it where it differs from tsrs's own. */
+    private readonly libs: string
   ) {
     this.flags = JSON.parse(native.flagTable()) as FlagTable;
-    this.gen = answer<number>(native.open(shadowDir));
+    this.gen = answer<number>(native.open(shadowDir, libs));
   }
 
   /** The current program generation. */
@@ -75,7 +77,7 @@ export class TsrsBridge {
 
   /** Close the engine and open a fresh one over the same shadow: its first generation, no handle kept. */
   reopen(): number {
-    this.gen = answer<number>(this.native.open(this.shadowDir));
+    this.gen = answer<number>(this.native.open(this.shadowDir, this.libs));
     this.built = 1;
     return this.gen;
   }
@@ -120,13 +122,14 @@ export class TsrsBridge {
  */
 export function openTsrsBridge(
   shadowDir: string,
+  libs: ReadonlyMap<string, string>,
   status = tsrsAddonStatus()
 ): { bridge: TsrsBridge } | { signal: string } {
   if (!status.available) return { signal: status.signal };
   const a = status.addon;
   if (!a.flagTable || !a.open || !a.rebuild || !a.call || !a.close) return { signal: 'addon_without_bridge' };
   try {
-    return { bridge: new TsrsBridge(a as Native, shadowDir) };
+    return { bridge: new TsrsBridge(a as Native, shadowDir, JSON.stringify(Object.fromEntries(libs))) };
   } catch (err) {
     return { signal: err instanceof TypeEngineFallback ? err.signal : 'bridge_open_failed' };
   }

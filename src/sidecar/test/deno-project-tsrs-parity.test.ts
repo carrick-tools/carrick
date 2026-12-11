@@ -70,6 +70,8 @@ const requests = (repo: string) => {
     fn(view, 5, 'badge_props'),
     fn(path.join(repo, 'lib', 'yard.ts'), 3, 'yard'),
     fn(path.join(repo, 'lib', 'yard.ts'), 7, 'ranked'),
+    // An interface extending a DOM interface that extends another: the order of the inherited members (#5436).
+    fn(path.join(repo, 'lib', 'gateway.ts'), 7, 'gateway'),
     // The unwidened reading's cases (T5): a conditional of two literals in a callee with an inferred return, a
     // callee in a vendored folder (its specifiers pinned by the shadow), and a literal the marking would taint.
     fn(unwidened, 7, 'switch_label'),

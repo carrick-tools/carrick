@@ -53,7 +53,8 @@ describe('the held tsrs engine does not grow with its requests', () => {
         call: () => '{"ok":null}',
         close: () => undefined,
       } as ConstructorParameters<typeof TsrsBridge>[0],
-      shadow
+      shadow,
+      '{}'
     );
   });
 

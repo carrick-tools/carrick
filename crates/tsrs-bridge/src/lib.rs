@@ -154,12 +154,15 @@ mod addon {
     }
 
     /// Opens the shadow at `shadow_dir` (replacing any open engine): `{"ok": generation}` or `{"signal"}`.
+    /// `libs` (JSON: file name -> text) is TypeScript 6's own default library, which the engine reads in place of
+    /// a bundled file of the same name that differs from it in more than comments (`Engine::open`).
     #[napi]
-    pub fn open(shadow_dir: String) -> String {
+    pub fn open(shadow_dir: String, libs: String) -> String {
         ENGINE.with(|e| {
             *e.borrow_mut() = None;
             answer(guarded(|| {
-                let eng = Engine::open(&shadow_dir)?;
+                let libs = serde_json::from_str(&libs).map_err(|_| Signal("arg:libs".into()))?;
+                let eng = Engine::open(&shadow_dir, libs)?;
                 let g = eng.generation();
                 *e.borrow_mut() = Some(Box::new(eng));
                 Ok(json!(g))

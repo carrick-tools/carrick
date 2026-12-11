@@ -21,6 +21,8 @@ export interface BridgeStats {
   handles_new: number;
   handles_reused: number;
   builds: number;
+  /** The library files the engine reads as TypeScript 6's text, not the bundled one (`lib_overlay`, engine.rs). */
+  lib_overlay: string[];
   /** The sidecar's own clock around each native call (JSON in, the crossing, JSON out), by raw method name. */
   js?: { calls: number; us: number; methods: Array<{ m: string; count: number; us: number }> };
 }
@@ -35,6 +37,7 @@ export function bridgeStatsLines(stats: BridgeStats, top = 10): string[] {
   lines.push(
     `tsrs bridge handles: ${stats.handles_new} new, ${stats.handles_reused} reused (${(stats.calls / Math.max(1, stats.handles_new)).toFixed(1)} call(s) per new handle)`
   );
+  lines.push(`tsrs bridge libs read as TypeScript 6's: ${stats.lib_overlay.join(' ') || 'none'}`);
   if (stats.js) {
     lines.push(`tsrs bridge js: ${stats.js.calls} call(s), ${Math.round(stats.js.us / 1000)}ms from the sidecar's side of the boundary`);
     for (const row of stats.js.methods.slice(0, top)) lines.push(`tsrs bridge js method: ${row.m} count=${row.count} us=${row.us}`);
