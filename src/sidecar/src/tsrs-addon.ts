@@ -69,10 +69,29 @@ export function loadTsrsAddon(
   }
 }
 
+/** What `init` reports: whether the addon file is there. Never loads it. */
+export type TsrsAddonPresence = { available: true } | { available: false; signal: 'addon_missing' };
+
+/**
+ * The init answer: only whether `CARRICK_TSRS_ADDON` names a readable file,
+ * so a scan on the default engine never maps native code. The load happens in
+ * `tsrsAddonStatus`, called by the first infer that selects tsrs.
+ */
+export function tsrsAddonPresence(
+  env: NodeJS.ProcessEnv = process.env,
+  host: TsrsAddonHost = nodeHost
+): TsrsAddonPresence {
+  const addonPath = env[TSRS_ADDON_ENV];
+  return addonPath && host.isReadableFile(addonPath)
+    ? { available: true }
+    : { available: false, signal: 'addon_missing' };
+}
+
 let loaded: TsrsAddonStatus | undefined;
 
 /**
- * The status for this process, loaded once from the environment. A native
+ * The status for this process, loaded (dlopen) on the first call and once
+ * from the environment: only the infer that selects tsrs calls it. A native
  * module cannot be unloaded, so a second `init` reports the same answer.
  */
 export function tsrsAddonStatus(env: NodeJS.ProcessEnv = process.env): TsrsAddonStatus {

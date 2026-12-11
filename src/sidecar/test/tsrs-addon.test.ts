@@ -10,7 +10,7 @@
 
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert';
-import { loadTsrsAddon, TSRS_ADDON_ENV, type TsrsAddonHost } from '../src/tsrs-addon.js';
+import { loadTsrsAddon, tsrsAddonPresence, TSRS_ADDON_ENV, type TsrsAddonHost } from '../src/tsrs-addon.js';
 
 const host = (over: Partial<TsrsAddonHost>): TsrsAddonHost => ({
   isReadableFile: () => true,
@@ -47,5 +47,29 @@ describe('loadTsrsAddon', () => {
     const status = loadTsrsAddon(process.env[TSRS_ADDON_ENV]);
     assert.strictEqual(status.available, true);
     if (status.available) assert.match(status.version, /\+tsrs\.7\.1\.0-rc\.3$/);
+  });
+});
+
+describe('tsrsAddonPresence (the init answer)', () => {
+  const spy = () => {
+    const calls: string[] = [];
+    return { calls, h: host({ dlopen: (p) => { calls.push(p); return { version: () => 'x' }; } }) };
+  };
+
+  it('never calls dlopen: with the engine unset, a scan does not map the addon', () => {
+    const { calls, h } = spy();
+    assert.deepStrictEqual(tsrsAddonPresence({ [TSRS_ADDON_ENV]: '/a/carrick-tsrs.node' }, h), { available: true });
+    assert.deepStrictEqual(calls, []);
+  });
+
+  it('says addon_missing from the file check alone, loading nothing', () => {
+    const { calls, h } = spy();
+    assert.deepStrictEqual(tsrsAddonPresence({}, h), { available: false, signal: 'addon_missing' });
+    const unreadable = host({ isReadableFile: () => false, dlopen: (p) => { calls.push(p); return {}; } });
+    assert.deepStrictEqual(tsrsAddonPresence({ [TSRS_ADDON_ENV]: '/gone' }, unreadable), {
+      available: false,
+      signal: 'addon_missing',
+    });
+    assert.deepStrictEqual(calls, []);
   });
 });

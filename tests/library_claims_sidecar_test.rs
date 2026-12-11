@@ -381,8 +381,10 @@ fn the_init_answer_says_what_became_of_the_named_addon() {
 
     assert_eq!(status_with(None), unavailable("addon_missing"));
     assert_eq!(status_with(Some(&missing)), unavailable("addon_missing"));
+    // Init only checks that the file is there; a file that is not an addon
+    // fails at the first infer that selects tsrs, not at init.
     assert_eq!(
         status_with(Some(&not_an_addon)),
-        unavailable("addon_load_failed")
+        Some(TypeEngineStatus::Present)
     );
 }

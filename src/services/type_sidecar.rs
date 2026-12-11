@@ -2646,9 +2646,6 @@ pub struct SidecarResponse {
     /// Whether the tsrs addon loaded in the sidecar process (for init).
     #[serde(default)]
     pub type_engine_available: Option<bool>,
-    /// The loaded addon's version (for init, when it loaded).
-    #[serde(default)]
-    pub type_engine_version: Option<String>,
     /// Why the addon is not in use, as the sidecar names it (for init).
     #[serde(default)]
     pub type_engine_signal: Option<String>,
@@ -3399,13 +3396,13 @@ fn tsrs_addon_for_this_process() -> Option<PathBuf> {
     )
 }
 
-/// Whether the sidecar process has the tsrs addon, from its init answer.
+/// Whether the sidecar process was given a tsrs addon file, from its init answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeEngineStatus {
-    /// Loaded; the version is `<bridge>+tsrs.<tsrs pin>`.
-    Available { version: String },
-    /// Not in use; `signal` is the sidecar's own name for why
-    /// (`addon_missing`, `addon_load_failed`).
+    /// The addon file is there. Init does not load it: the first infer that
+    /// selects tsrs does, and says so if the load fails.
+    Present,
+    /// Not in use; `signal` is the sidecar's own name for why (`addon_missing`).
     Unavailable { signal: String },
 }
 
@@ -4370,13 +4367,10 @@ impl TypeSidecar {
                             *state = SidecarState::Ready;
                             *self.type_engine.lock().unwrap() = match (
                                 response.type_engine_available,
-                                response.type_engine_version.clone(),
                                 response.type_engine_signal.clone(),
                             ) {
-                                (Some(true), Some(version), _) => {
-                                    Some(TypeEngineStatus::Available { version })
-                                }
-                                (Some(false), _, Some(signal)) => {
+                                (Some(true), _) => Some(TypeEngineStatus::Present),
+                                (Some(false), Some(signal)) => {
                                     Some(TypeEngineStatus::Unavailable { signal })
                                 }
                                 _ => None,
@@ -4630,7 +4624,6 @@ impl TypeSidecar {
                 status: "success".to_string(),
                 init_time_ms: None,
                 type_engine_available: None,
-                type_engine_version: None,
                 type_engine_signal: None,
                 dts_content: Some(String::new()),
                 manifest: Some(vec![]),
@@ -4704,7 +4697,6 @@ impl TypeSidecar {
                 status: "success".to_string(),
                 init_time_ms: None,
                 type_engine_available: None,
-                type_engine_version: None,
                 type_engine_signal: None,
                 dts_content: None,
                 manifest: None,
