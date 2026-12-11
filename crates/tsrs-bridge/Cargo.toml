@@ -44,6 +44,9 @@ tsrs_compiler = "=7.1.0-rc.3"
 tsrs_core = "=7.1.0-rc.3"
 tsrs_tsoptions = "=7.1.0-rc.3"
 tsrs_vfs = "=7.1.0-rc.3"
+# The facade's calls cross as JSON; the flag tables are read through bitflags' own list.
+serde_json = "1"
+bitflags = "2"
 mimalloc-safe = { version = "0.1.67", features = ["v3", "no_thp"], optional = true }
 
 # napi 3, N-API version 4 (Node 10.16+; the sidecar runs on Node 24).
@@ -67,3 +70,10 @@ debug = 0
 
 [profile.dev]
 debug = "line-tables-only"
+
+# On Linux arm64 tsrs takes plain pointers: its compressed pointers need one
+# fixed 32 GiB address range (68-100 GiB there), which Node has already mapped
+# in part, so the addon's first build aborted the process (golden-a, 10 Dec).
+# Elsewhere the range is free and the compressed pointers stay.
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+tsrs_core = { version = "=7.1.0-rc.3", features = ["plain-ptrs"] }

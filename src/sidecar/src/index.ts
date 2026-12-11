@@ -43,6 +43,7 @@ import { addProgramFiles, listProgramFiles } from './program-files.js';
 import { changedFileRefusals, setChangedTexts } from './changed-files.js';
 import { writeShadow } from './held-shadow.js';
 import { tsrsEngine, tsrsEngineSelected } from './tsrs-shadow.js';
+import { answerOnTsrs } from './tsrs/facade.js';
 import { findSite } from './site-find.js';
 import {
   type AnswerKey,
@@ -479,6 +480,32 @@ async function handleCheckV2Async(
 }
 
 /**
+ * An `infer` under the tsrs engine (`CARRICK_TYPE_ENGINE=tsrs`): the whole
+ * request answers on tsrs, or, on any named signal, on TypeScript 6 (READY-tsrs-infer
+ * D5, never per item). The first request of the process writes the shadow and
+ * opens the bridge. One line per request says which engine answered and why.
+ */
+function inferOnTsrs<T>(groups: Map<string, unknown>, inferAll: () => T[]): T[] {
+  const loader = initializedLoader();
+  const used = tsrsEngine(loader, log);
+  let signal: string;
+  if ('signal' in used) signal = used.signal;
+  // The shadow is the loader's default program: another project's program (a monorepo package) is not in it.
+  else if ([...groups.keys()].some((key) => key !== '')) signal = 'not_default_program';
+  else {
+    const program = () => loader.getProject().getProgram().compilerObject;
+    const answered = answerOnTsrs(used.facade, program, inferAll);
+    if (!('signal' in answered)) {
+      log(`infer engine: tsrs (${used.facade.calls} bridge call(s))`);
+      return answered.results;
+    }
+    signal = answered.signal;
+  }
+  log(`infer engine: ts6 (${signal})`);
+  return inferAll();
+}
+
+/**
  * Handle the 'infer' action - infer implicit types
  */
 function handleInfer(request: SidecarRequest & { action: 'infer' }): InferResponse {
@@ -495,13 +522,6 @@ function handleInfer(request: SidecarRequest & { action: 'infer' }): InferRespon
       }
     }
 
-    // Under the tsrs engine the process's shadow is written here, before the first read. The bridge is
-    // not built (T3), so the request still reads on TypeScript 6 whatever this answers.
-    if (tsrsEngineSelected()) {
-      const used = tsrsEngine(initializedLoader(), log);
-      if ('signal' in used) log(`infer engine: ts6 (${used.signal})`);
-    }
-
     // One count for the request, whichever programs its items span.
     let done = 0;
     let readingSteps = 0;
@@ -514,8 +534,10 @@ function handleInfer(request: SidecarRequest & { action: 'infer' }): InferRespon
           : `${done} of ${request.requests.length}, unwidened reading step ${readingSteps}`
       )
     );
-    const results = [...groups].map(
-      ([key, items]) => {
+    const inferAll = () => {
+      done = 0;
+      readingSteps = 0;
+      return [...groups].map(([key, items]) => {
         const built = projectComponents(key);
         return built.typeInferrer.infer(
           items,
@@ -532,8 +554,9 @@ function handleInfer(request: SidecarRequest & { action: 'infer' }): InferRespon
           },
           request.framework_packages
         );
-      }
-    );
+      });
+    };
+    const results = tsrsEngineSelected() ? inferOnTsrs(groups, inferAll) : inferAll();
     const result =
       results.length === 1
         ? results[0]

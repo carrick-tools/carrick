@@ -32,7 +32,8 @@ import * as path from 'node:path';
 import { WriteGuard, processIsRunning } from './capture/index.js';
 import { writeShadow } from './held-shadow.js';
 import type { ProjectLoader } from './project-loader.js';
-import { openTsrsBridge, type TsrsBridge } from './tsrs-bridge.js';
+import { openTsrsBridge, TypeEngineFallback, type TsrsBridge } from './tsrs-bridge.js';
+import { TsrsFacade } from './tsrs/facade.js';
 
 /** The variable that selects the engine. Anything but `tsrs` is the TypeScript 6 path. */
 export const TYPE_ENGINE_ENV = 'CARRICK_TYPE_ENGINE';
@@ -54,7 +55,7 @@ export function sweepDeadShadows(tmp: string): void {
   }
 }
 
-export type Engine = { dir: string; bridge: TsrsBridge } | { signal: string };
+export type Engine = { dir: string; bridge: TsrsBridge; facade: TsrsFacade } | { signal: string };
 
 let engine: Engine | undefined;
 
@@ -84,8 +85,15 @@ export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void
     log(`tsrs shadow failed: ${err instanceof Error ? err.message : String(err)}`);
     return engine;
   }
-  // T3: the bridge. Stubbed in tsrs-bridge.ts; it answers a signal until the addon exists.
   const opened = openTsrsBridge(dir);
-  engine = 'bridge' in opened ? { dir, bridge: opened.bridge } : { signal: opened.signal };
+  if ('signal' in opened) return (engine = { signal: opened.signal });
+  try {
+    // The facade remembers the program the shadow was written from: a later program's changed files are
+    // laid over the shadow as a new generation.
+    const facade = new TsrsFacade(opened.bridge, loader.getScanRoot(), loader.getProject().getProgram().compilerObject);
+    engine = { dir, bridge: opened.bridge, facade };
+  } catch (err) {
+    engine = { signal: err instanceof TypeEngineFallback ? err.signal : 'facade_failed' };
+  }
   return engine;
 }

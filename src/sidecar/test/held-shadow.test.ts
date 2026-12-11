@@ -51,7 +51,12 @@ describe('write_shadow (held compiler program)', () => {
         include: ['src'],
       })
     );
-    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), 'export const a: number = 1;\n');
+    fs.writeFileSync(path.join(repo, 'src', 'a.ts'), "import type { B } from 'withlib';\nexport const a: number = 1;\nexport type C = B;\n");
+    const pkg = path.join(repo, 'node_modules', 'withlib');
+    fs.mkdirSync(pkg, { recursive: true });
+    fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ name: 'withlib', types: 'index.d.ts' }));
+    const declared = '/// <reference lib="es2016" />\nexport type B = string;\n';
+    fs.writeFileSync(path.join(pkg, 'index.d.ts'), declared);
     const out = scratch('held-shadow-d-out-');
     const shadow = writeShadow(repo, out);
     const options = (JSON.parse(fs.readFileSync(shadow.tsconfig, 'utf8')) as { compilerOptions: Record<string, unknown> }).compilerOptions;
@@ -59,12 +64,21 @@ describe('write_shadow (held compiler program)', () => {
     assert.equal('esModuleInterop' in options, false);
     assert.equal(options.moduleResolution, 'bundler');
     assert.notEqual(String(options.target).toLowerCase(), 'es5');
+    // `es2015` is a file of references: its parts are named instead, so a newer compiler's wider `es2015`
+    // (or `esnext`) cannot bring in declarations TypeScript 6 never loaded.
+    const lib = options.lib as string[];
+    assert.equal(lib.includes('es2015'), false, lib.join());
+    assert.ok(lib.includes('es2015.core') && lib.includes('es5'), lib.join());
+    // A vendored `/// <reference lib>` is blanked to the same length: the newer compiler's `es2016` may hold more.
+    const copy = fs.readFileSync(path.join(out, 'v', fs.realpathSync(pkg), 'index.d.ts'), 'utf8');
+    assert.equal(copy.includes('reference lib'), false, copy);
+    assert.equal(copy.length, declared.length);
     assert.deepEqual(nativeErrors(shadow.tsconfig, path.join(out, 'w')), []);
   });
 
   it('(e) keeps a vendored import of an ambient module, and the repo\'s `types` names, checkable', () => {
     // `@types/node` declares `node:events` as an ambient module: TypeScript 6 resolves the name to no
-    // file. A vendored package importing it must still read the declared type, not `any`.
+    // file. A vendored package importing it must still read the declared type, not `any` (#5435).
     const repo = scratch('held-shadow-e-repo-');
     const write = (rel: string, text: string): void => {
       fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });

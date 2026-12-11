@@ -68,7 +68,7 @@ describe('the tsrs engine writes the shadow in process on a Deno project (infer)
     );
   };
 
-  const start = (): Promise<void> => client.start({ ...process.env, [TYPE_ENGINE_ENV]: 'tsrs', TMPDIR: tmp });
+  const start = (): Promise<void> => client.start({ ...process.env, [TYPE_ENGINE_ENV]: 'tsrs', CARRICK_TSRS_ADDON: '', TMPDIR: tmp });
 
   it('writes the shadow and its edit map while the request is answered, and deletes them on exit', async () => {
     await start();
@@ -78,7 +78,7 @@ describe('the tsrs engine writes the shadow in process on a Deno project (infer)
     const dir = /tsrs shadow written: (\S+)/.exec(client.stderr())?.[1];
     assert.ok(dir, `no shadow line in:\n${client.stderr()}`);
     assert.ok(fs.existsSync(path.join(dir, 'w', 'tsconfig.json')), 'the shadow is there during the request');
-    assert.match(client.stderr(), /infer engine: ts6 \(bridge_not_built\)/);
+    assert.match(client.stderr(), /infer engine: ts6 \(addon_missing\)/);
 
     const edits = JSON.parse(fs.readFileSync(path.join(dir, 'edits.json'), 'utf8')) as ShadowEdits;
     const keys = Object.keys(edits);
