@@ -678,6 +678,9 @@ pub struct PositionRowsCounts {
     pub bytes: u64,
     pub load_ms: u64,
     pub walk_ms: u64,
+    /// `program_files` entries the sidecar could not load.
+    #[serde(default)]
+    pub program_files_skipped: usize,
 }
 
 /// One `implementations` question (carrick#2432): a call that goes through a
@@ -2136,6 +2139,10 @@ enum SidecarRequest {
     PositionRows {
         request_id: String,
         files: Vec<String>,
+        /// Every file the program is built from, `files` among them; rows are
+        /// written for `files` only. Not sent yet (walk P4 part 2).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        program_files: Option<Vec<String>>,
         scan_root: String,
         out_path: String,
         service: String,
@@ -5256,6 +5263,7 @@ impl TypeSidecar {
                 .iter()
                 .map(|file| file.to_string_lossy().into_owned())
                 .collect(),
+            program_files: None,
             scan_root: scan_root.to_string_lossy().into_owned(),
             out_path: out_path.to_string_lossy().into_owned(),
             service: service.to_string(),

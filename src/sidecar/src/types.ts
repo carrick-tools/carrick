@@ -517,6 +517,12 @@ export interface PositionRowsRequest extends BaseRequest {
   action: 'position_rows';
   /** Absolute paths of the service's source files, in the order written. */
   files: string[];
+  /**
+   * Absolute paths the programs are built from, a superset of `files`. When
+   * set, rows are written only for `files`; when absent the programs are
+   * built from `files` alone.
+   */
+  program_files?: string[];
   /** The scanned repo's root: every path in the file is relative to it. */
   scan_root: string;
   /** Where the rows file goes. Written beside it under a temporary name, then renamed. */
@@ -1430,6 +1436,8 @@ export interface PositionRowsCounts {
   load_ms: number;
   /** Time spent walking the files and writing the rows. */
   walk_ms: number;
+  /** `program_files` entries that could not be added to a program. */
+  program_files_skipped: number;
 }
 
 /**

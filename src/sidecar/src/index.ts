@@ -1215,6 +1215,13 @@ function handlePositionRows(
 ): PositionRowsResponse {
   try {
     const loader = initializedLoader();
+    if (request.program_files) {
+      const programFiles = new Set(request.program_files);
+      const outside = request.files.find((file) => !programFiles.has(file));
+      if (outside !== undefined) {
+        throw new Error(`program_files does not list the walked file ${outside}`);
+      }
+    }
     // Built over programs the walk releases; nothing may read them after it.
     components = new Map();
     let done = 0;
@@ -1224,6 +1231,8 @@ function handlePositionRows(
     const result = writePositionRows({
       loader,
       files: request.files,
+      programFiles: request.program_files,
+      onProgramFileSkipped: (file, reason) => logWarn(`position_rows program_files: skipped ${file}: ${reason}`),
       scanRoot: request.scan_root,
       outPath: request.out_path,
       service: request.service,
@@ -1234,7 +1243,8 @@ function handlePositionRows(
     });
     log(
       `Position rows: ${result.rows} row(s) over ${result.files} file(s), ` +
-        `${result.bytes} byte(s), load ${result.load_ms}ms, walk ${result.walk_ms}ms`
+        `${result.bytes} byte(s), load ${result.load_ms}ms, walk ${result.walk_ms}ms` +
+        (result.program_files_skipped > 0 ? `, ${result.program_files_skipped} program file(s) skipped` : '')
     );
     return { request_id: request.request_id, status: 'success', result };
   } catch (err) {
@@ -1402,6 +1412,10 @@ function writeErrorResponse(requestId: string, error: string): void {
 
 function log(message: string): void {
   console.error(`[sidecar] ${message}`);
+}
+
+function logWarn(message: string): void {
+  console.error(`[sidecar:warn] ${message}`);
 }
 
 function logError(message: string): void {

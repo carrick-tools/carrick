@@ -470,6 +470,7 @@ export const ApplyChangedFilesRequestSchema = BaseRequestSchema.extend({
 export const PositionRowsRequestSchema = BaseRequestSchema.extend({
   action: z.literal('position_rows'),
   files: z.array(z.string().min(1, 'File path cannot be empty')),
+  program_files: z.array(z.string().min(1, 'File path cannot be empty')).optional(),
   scan_root: z.string().min(1, 'Scan root cannot be empty'),
   out_path: z.string().min(1, 'Out path cannot be empty'),
   service: z.string(),

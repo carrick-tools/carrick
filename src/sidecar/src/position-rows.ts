@@ -132,6 +132,14 @@ export interface PositionRowsOptions {
   loader: ProjectLoader;
   /** Absolute paths, written in this order. */
   files: string[];
+  /**
+   * Absolute paths the programs are built from, a superset of `files`. Rows
+   * are written only for `files`; the rest are program roots, so a global
+   * declared in a file that is not walked still resolves (walk P4).
+   */
+  programFiles?: string[];
+  /** Called with each `programFiles` entry that could not be added, and why. */
+  onProgramFileSkipped?: (file: string, reason: string) => void;
   scanRoot: string;
   outPath: string;
   service: string;
@@ -184,6 +192,7 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
     bytes: 0,
     load_ms: 0,
     walk_ms: 0,
+    program_files_skipped: 0,
   };
 
   // Files in request order within each owner's group; groups in the order
@@ -193,6 +202,15 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
     const key = loader.projectKeyFor(file);
     groups.set(key, [...(groups.get(key) ?? []), index]);
   });
+
+  // Program-only files by owner: roots the walk adds and does not write.
+  const listed = new Set(files);
+  const programOnly = new Map<string, string[]>();
+  for (const file of options.programFiles ?? []) {
+    if (listed.has(file)) continue;
+    const key = loader.projectKeyFor(file);
+    programOnly.set(key, [...(programOnly.get(key) ?? []), file]);
+  }
 
   // Files an owner's program did not take, by owner, with that program's
   // root declaration files.
@@ -206,7 +224,8 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
   const walkGroup = (
     project: Project,
     indexes: number[],
-    hashes: Map<number, string>
+    hashes: Map<number, string>,
+    extra: string[]
   ): { missed: number[]; program: ts.Program } => {
     const loadStarted = performance.now();
     const read = new Map<number, string | undefined>();
@@ -233,6 +252,17 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
         }
       }
       read.set(index, sourceFile?.getFilePath());
+    }
+    for (const file of extra) {
+      if (project.getSourceFile(file)) continue;
+      try {
+        project.addSourceFileAtPath(file);
+      } catch (err) {
+        // The program is built without this root; say so, so a subset's
+        // missing global is traceable to the file that did not load.
+        counts.program_files_skipped += 1;
+        options.onProgramFileSkipped?.(file, err instanceof Error ? err.message : String(err));
+      }
     }
     loadRequiredPackages(project, [...read.values()].filter((f): f is string => f !== undefined));
     // Built once, after every file the group adds. The language service's
@@ -272,7 +302,7 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
   const hashes = new Map<number, string>();
   for (const [key, indexes] of groups) {
     const project = loader.getProjectFor(key);
-    const { missed, program } = walkGroup(project, indexes, hashes);
+    const { missed, program } = walkGroup(project, indexes, hashes, programOnly.get(key) ?? []);
     if (missed.length > 0) {
       const declarations = program.getRootFileNames().filter(isDeclarationFileName);
       untaken.set(key, { indexes: missed, declarations });
@@ -292,7 +322,7 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
       }
     }
     counts.load_ms += performance.now() - loadStarted;
-    for (const index of walkGroup(project, indexes, hashes).missed) {
+    for (const index of walkGroup(project, indexes, hashes, programOnly.get(key) ?? []).missed) {
       lines[index] = fileLine({ f: paths.relative(files[index]), h: hashes.get(index), skip: 'not_in_program', r: [] });
       options.onFile?.();
     }
