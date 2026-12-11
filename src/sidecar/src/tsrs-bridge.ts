@@ -21,6 +21,23 @@ export class TypeEngineFallback extends Error {
 
 type Native = Required<Pick<TsrsAddon, 'flagTable' | 'open' | 'rebuild' | 'call' | 'close'>> & Pick<TsrsAddon, 'stats'>;
 
+/**
+ * Programs one engine builds before the sidecar closes it and opens a fresh one, at the next request
+ * (`TsrsFacade.restartAtCap`); `CARRICK_TSRS_BUILD_CAP` overrides it (tests). Measured on a golden-a service's
+ * infer, 50 requests in one process (carrick#5442): after the engine freed its recipes and the facade its
+ * objects, the process grows 15 MB per request (4 programs each, about 3.8 MB per program), against 9.4 GB
+ * after 35 requests before. A cap of 40 programs (restarts every 10 requests) gave the same slope, so that
+ * growth is not in the engine and a restart gives no memory back. The cap is therefore a bound on the
+ * engine's own per-program tables (not a memory valve): 500 programs is about 125 such requests, and a scan
+ * sends one infer per process.
+ */
+export const DEFAULT_BUILD_CAP = 500;
+
+export function buildCap(env: NodeJS.ProcessEnv = process.env): number {
+  const set = Number(env.CARRICK_TSRS_BUILD_CAP);
+  return Number.isInteger(set) && set > 0 ? set : DEFAULT_BUILD_CAP;
+}
+
 /** Single-bit flag names and values per flag enum, as tsrs numbers them. */
 export type FlagTable = Record<'TypeFlags' | 'ObjectFlags' | 'SymbolFlags' | 'TypeFormatFlags' | 'NodeBuilderFlags', Record<string, number>>;
 
@@ -34,6 +51,7 @@ function answer<T>(json: string): T {
 export class TsrsBridge {
   readonly flags: FlagTable;
   private gen: number;
+  private built = 1;
   /** The sidecar's clock around each native call, by raw method name. */
   private readonly clock = new Map<string, { count: number; ns: bigint }>();
 
@@ -50,9 +68,22 @@ export class TsrsBridge {
     return this.gen;
   }
 
+  /** Programs the engine open now has built (the first one counts). */
+  builds(): number {
+    return this.built;
+  }
+
+  /** Close the engine and open a fresh one over the same shadow: its first generation, no handle kept. */
+  reopen(): number {
+    this.gen = answer<number>(this.native.open(this.shadowDir));
+    this.built = 1;
+    return this.gen;
+  }
+
   /** A new generation: the shadow with `overlay` (shadow path to text) in place of those files. */
   rebuild(overlay: Record<string, string>): number {
     this.gen = answer<number>(this.native.rebuild(JSON.stringify(overlay)));
+    this.built += 1;
     return this.gen;
   }
 

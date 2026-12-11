@@ -99,3 +99,29 @@ fn counting_does_not_change_an_answer() {
     assert_eq!(first, second);
     assert_eq!(first["k"], "T");
 }
+
+#[test]
+fn keeps_recipes_for_the_generation_before_and_drops_older_ones() {
+    let (dir, a) = shadow();
+    let mut e = Engine::open(dir.path().to_str().unwrap()).unwrap();
+    let node = json!({ "n": [a, 12, 14, "Identifier"] });
+    let b = a.replace("a.ts", "b.ts");
+    let first = e.call_json("getTypeAtLocation", &json!([node])).unwrap();
+    let mut last = first.clone();
+    for n in 0..6 {
+        e.build(HashMap::from([(
+            b.clone(),
+            format!("export const y = {n};\n"),
+        )]))
+        .unwrap();
+        last = e.call_json("getTypeAtLocation", &json!([node])).unwrap();
+    }
+    // One handle per generation: only the current and the one before keep a recipe.
+    let s = e.stats_json();
+    assert_eq!(s["recipes"], 2, "{s}");
+    assert!(e.call_json("@info", &json!([{ "h": first }])).is_err());
+    assert_eq!(
+        e.call_json("@info", &json!([{ "h": last }])).unwrap()["k"],
+        "T"
+    );
+}

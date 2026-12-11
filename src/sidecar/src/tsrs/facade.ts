@@ -33,7 +33,7 @@ import { ts, TypeChecker as MorphTypeChecker } from 'ts-morph';
 import { ambientModuleNames, shadowLayout, vendoredCopy } from '../held-shadow.js';
 import { EDITS_FILE, mapNodeSpan, type ShadowEdits } from '../shadow-edits.js';
 import { printForm, unshadowPaths, type Unshadow } from './print-form.js';
-import { TypeEngineFallback, type FlagTable, type TsrsBridge } from '../tsrs-bridge.js';
+import { buildCap, TypeEngineFallback, type FlagTable, type TsrsBridge } from '../tsrs-bridge.js';
 
 /**
  * Where a declaration is: file, UTF-16 start and end, kind, and in a default library file the nearest named
@@ -42,6 +42,9 @@ import { TypeEngineFallback, type FlagTable, type TsrsBridge } from '../tsrs-bri
  */
 type Loc = [string, number, number, string, string | null, number | null, string | null, number | null];
 type Handle = number;
+
+/** A handle carries its generation above its 24-bit index (engine.rs `handle_of`). */
+const GENERATION_STEP = 2 ** 24;
 
 /** TypeScript 6's name for a syntax kind (its first, not a `First*`/`Last*` alias). */
 const KIND_NAMES: Record<number, string> = (() => {
@@ -519,7 +522,39 @@ export class TsrsFacade {
     if (!same) {
       this.bridge.rebuild(overlay);
       this.overlay = overlay;
+      this.dropOldObjects();
     }
+  }
+
+  /**
+   * Forget the facade objects of generations the engine no longer keeps recipes for: the engine keeps the
+   * generation before the current one (see `Engine::build`), and the map held one object per handle of every
+   * generation the process built.
+   */
+  private dropOldObjects(): void {
+    const oldest = this.bridge.generation() - 1;
+    for (const h of this.objects.keys()) if (Math.floor(h / GENERATION_STEP) < oldest) this.objects.delete(h);
+  }
+
+  /** The number of facade objects held (a test reads it). */
+  objectCount(): number {
+    return this.objects.size;
+  }
+
+  /**
+   * At a request boundary (no handle is in flight): when the engine has built `cap` programs, close it and
+   * open a fresh one over the same shadow, and start the facade from that engine's first generation. The
+   * next request's program is laid over it as an overlay again, so the answers are unchanged.
+   */
+  restartAtCap(cap = buildCap()): boolean {
+    if (this.bridge.builds() < cap) return false;
+    this.bridge.reopen();
+    this.objects.clear();
+    this.lastTs6 = undefined;
+    this.overlay = {};
+    this.edits = this.baseEdits;
+    this.inProgram = undefined;
+    return true;
   }
 
   // ---- objects ----

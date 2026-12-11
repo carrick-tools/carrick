@@ -38,10 +38,6 @@ use tsrs_core::context::{CheckerLifetime, Context, with_checker_lifetime};
 use tsrs_tsoptions::{ParseConfigHost, ParsedCommandLine};
 use tsrs_vfs::FS;
 
-/// Programs one engine builds before it refuses (`engine_build_cap`): the
-/// recipe leaves about 0.6 MB of reserve per program (T5 leak result).
-pub const BUILD_CAP: u32 = 2_000;
-
 /// A named reason to leave the request on TypeScript 6.
 #[derive(Debug, Clone)]
 pub struct Signal(pub String);
@@ -430,9 +426,6 @@ impl Engine {
 
     /// A new generation over the shadow with `overlay` (shadow path -> text) in place of those files.
     pub fn build(&mut self, overlay: HashMap<String, String>) -> R<u32> {
-        if self.builds >= BUILD_CAP {
-            return Err(Signal::new("engine_build_cap"));
-        }
         // Drop the checker (it keeps its region entered) and every handle of the old generation first.
         self.checker = None;
         self.objs.clear();
@@ -464,7 +457,15 @@ impl Engine {
             new_program(&self.ctx, opts).map_err(|_| Signal::new("program_failed"))?;
         self.builds += 1;
         self.generation += 1;
+        // A recipe is only read to make an older handle again, and only the generation before this one is
+        // kept for that (an older handle falls back to TypeScript 6, as a file that changed does): without
+        // this the table grew by every handle of every generation the process ever built.
+        let oldest = self.generation.saturating_sub(1);
+        self.recipes.retain(|h, _| (h >> 24) as u32 >= oldest);
         self.hist.truncate(self.generation as usize);
+        for then in self.hist.iter_mut().take(oldest as usize) {
+            *then = HashMap::new();
+        }
         self.hist.push(
             overlay
                 .iter()
@@ -537,11 +538,10 @@ impl Engine {
             self.stats.reanchor_hits += 1;
             return self.obj(n);
         }
-        let r = self
-            .recipes
-            .get(&h)
-            .cloned()
-            .ok_or_else(|| Signal::new("stale_handle:no_recipe"))?;
+        let Some(r) = self.recipes.get(&h).cloned() else {
+            self.stats.reanchor_failed += 1;
+            return Err(Signal::new("stale_handle:no_recipe"));
+        };
         let now = match self.reanchor(&r) {
             Ok(now) => now,
             Err(signal) => {
@@ -767,6 +767,7 @@ impl Engine {
             "handles_new": self.stats.handles_new,
             "handles_reused": self.stats.handles_reused,
             "builds": self.builds,
+            "recipes": self.recipes.len(),
         })
     }
 

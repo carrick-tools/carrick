@@ -127,7 +127,7 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
     // file a reading rewrote, may leak into the TypeScript 6 answer.
     const ts6 = await run('ts6');
     for (const at of ['40', '400']) {
-      const fell = await run('tsrs', { CARRICK_TSRS_FALLBACK_AT: at });
+      const fell = await run('tsrs', { CARRICK_TSRS_FALLBACK_AT: at, CARRICK_TSRS_KEEP_FALLBACK: '1' });
       assert.match(fell.stderr, new RegExp(`infer engine: ts6 \\(forced_at_call at ${at}\\)`), at);
       assert.deepStrictEqual(fell.frame.inferred_types, ts6.frame.inferred_types, at);
       assert.deepStrictEqual(fell.frame.errors, ts6.frame.errors, at);
@@ -137,6 +137,27 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
       const kept = JSON.parse(fs.readFileSync(saved as string, 'utf8')) as { signal: string; response: unknown };
       assert.match(kept.signal, /forced_at_call/);
       assert.ok(Array.isArray(kept.response) && kept.response.length > 0, 'the saved response holds the answers');
+    }
+  });
+
+  it('restarts the held engine at its build cap and answers the same afterwards', async () => {
+    // Cap 1: every request after the first starts on a fresh engine. Three requests in one process must
+    // each answer as TypeScript 6 does, and the log must say the engine restarted.
+    const ts6 = await run('ts6');
+    const client = new SidecarClient();
+    await client.start({ ...process.env, [TYPE_ENGINE_ENV]: 'tsrs', [TSRS_ADDON_ENV]: addon, TMPDIR: tmp, CARRICK_TSRS_BUILD_CAP: '1' });
+    try {
+      await client.send({ action: 'init', request_id: 'init', repo_root: repo }, ENGINE_WAIT_MS);
+      for (const round of [1, 2, 3]) {
+        const frame = await client.send<Frame>({ action: 'infer', request_id: `infer-${round}`, requests: requests(repo) }, ENGINE_WAIT_MS);
+        assert.deepStrictEqual(frame.inferred_types, ts6.frame.inferred_types, `round ${round}`);
+        assert.deepStrictEqual(frame.errors, ts6.frame.errors, `round ${round}`);
+      }
+      const restarts = client.stderr().match(/tsrs engine restarted at its build cap/g) ?? [];
+      assert.ok(restarts.length >= 2, `restarts: ${restarts.length} in:\n${client.stderr().split('\n').filter((l) => /tsrs|engine/.test(l)).join('\n')}`);
+      assert.doesNotMatch(client.stderr(), /infer engine: ts6/);
+    } finally {
+      await client.stop();
     }
   });
 });
