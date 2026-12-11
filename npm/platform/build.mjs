@@ -67,6 +67,10 @@ export function manifest({ platform, arch, version }) {
 /** The addon's file name in the package: what the scanner looks for beside itself. */
 export const ADDON_FILE = "carrick-tsrs.node";
 
+/**
+ * @param {{ platform: string, arch: string, version: string, binary: string, addon?: string, out: string }} options
+ *   `addon` is left out on a platform the tsrs addon is not built for.
+ */
 export function build({ platform, arch, version, binary, addon, out }) {
   if (!fs.existsSync(binary)) throw new Error(`no binary at ${binary}`);
   if (addon !== undefined && !fs.existsSync(addon)) throw new Error(`no addon at ${addon}`);
