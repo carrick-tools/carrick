@@ -7,7 +7,7 @@
  */
 
 import * as path from 'node:path';
-import { WriteGuard } from './capture/guarded-fs.js';
+import { WriteGuard } from './capture/index.js';
 
 /** The engine's counters (crates/tsrs-bridge `Engine::stats_json`). */
 export interface BridgeStats {
