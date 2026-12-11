@@ -4,8 +4,9 @@
  * program over the shadow, one generation alive at a time.
  *
  * Every call answers or names a signal. A signal is thrown as
- * `TypeEngineFallback`, which `handleInfer` catches to answer the whole
- * request on the TypeScript 6 path (READY-tsrs-infer D5): never per item.
+ * `TypeEngineFallback`: the question it was raised in is read again on
+ * TypeScript 6 (`answerQuestion`), or, when it leaves the engine unusable, the
+ * whole request is (`answerOnTsrs`).
  */
 
 import { tsrsAddonStatus, type TsrsAddon } from './tsrs-addon.js';

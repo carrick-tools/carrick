@@ -11,8 +11,11 @@
  * repo's Deno service (T3 step 0) saw 29 checker methods, 21 fields and 14
  * prototype methods read on compiler objects, and no TypeScript 6 function
  * other than the checker taking one. Anything else (a method, a field, an
- * argument the facade cannot place) throws `TypeEngineFallback` with its name,
- * and the whole request answers on TypeScript 6 (D5).
+ * argument the facade cannot place) throws `TypeEngineFallback` with its name.
+ * A signal raised while one question is read (`answerQuestion`) hands back
+ * that question alone: it is read again on TypeScript 6 and the others keep
+ * their tsrs answers. A signal that leaves the engine unusable (`engineSignal`),
+ * or one raised outside any question, hands back the whole request at once.
  *
  * Program generations: a file whose text a reading rewrites (and then restores)
  * is laid over the shadow as a new tsrs generation, built from the rewritten
@@ -67,14 +70,67 @@ const KIND_NAMES: Record<number, string> = (() => {
  * can prove that a request falling back mid-way answers exactly as TypeScript 6 alone does.
  */
 const FALLBACK_AT = Number(process.env.CARRICK_TSRS_FALLBACK_AT ?? 0) || undefined;
+/** Tests only: the bridge call at which the facade raises a signal that leaves the engine unusable. */
+const FALLBACK_ENGINE_AT = Number(process.env.CARRICK_TSRS_FALLBACK_ENGINE_AT ?? 0) || undefined;
+/**
+ * Tests only: the alias of a question every bridge call of which signals, in every phase that reads it (the
+ * request loop, a loop row, the unwidened re-read), as a case tsrs does not cover would.
+ */
+const FALLBACK_ALIAS = process.env.CARRICK_TSRS_FALLBACK_ALIAS || undefined;
 
-/** The first signal of the request running now: kept even when the code it was thrown into catches it. */
+/**
+ * Signals that leave the engine unusable for the rest of the request: the program, the bridge or the shadow
+ * is gone or out of step. They hand back the whole request at once; reading question after question on to
+ * hit the same wall would only cost time.
+ */
+const ENGINE_SIGNALS =
+  /^(program_files_changed|rewrite_outside_program|vendored_rewrite_unmapped|ts_morph_seam_missing|bridge_not_open|no_program|no_options|no_checker|program_failed|shadow_config|panic|forced_engine_at_call)(:| at |$)/;
+
+/** Whether `signal` leaves the engine unusable (see `ENGINE_SIGNALS`). */
+export function engineSignal(signal: string): boolean {
+  return ENGINE_SIGNALS.test(signal);
+}
+
+/**
+ * A signal's name for the engine line: what raised it (` at <file>`), an error's message, a panic's source
+ * line and a library file or declaration name are left out.
+ */
+export function signalName(signal: string): string {
+  const name = signal.split(' at ')[0];
+  const [head, kind] = name.split(':');
+  if (head === 'error' || head === 'panic' || head === 'library_file_not_in_program') return head;
+  if (head === 'library_node_not_found') return kind === undefined ? head : `${head}:${kind}`;
+  return name;
+}
+
+/** The first signal that hands back the request running now: kept even when the code it was thrown into catches it. */
 let signalled: string | undefined;
 
-/** `signal`, with what raised it (a file, a name) for the engine line, when that helps find the gap. */
-function fallback(signal: string, detail?: string): never {
+/** The question read on the facade now (`answerQuestion`): its first signal, and whether a test forces one. */
+let question: { signal?: string; forced: boolean } | undefined;
+
+/** What the request running now handed back, for the engine line (`answerOnTsrs`). */
+export interface HandBacks {
+  /** The questions read again on TypeScript 6, each once whatever the phases it was handed back in. */
+  questions: Set<object>;
+  /** Unwidened re-reads read again on TypeScript 6. */
+  readings: number;
+  /** Every hand-back's signal, as raised (with what raised it), in order. */
+  signals: string[];
+}
+
+let handBacks: HandBacks | undefined;
+
+/** A signal was raised: the question's when one is read and the engine can go on, else the request's. */
+function record(named: string, engine: boolean): void {
+  if (!engine && question !== undefined) question.signal ??= named;
+  else signalled ??= named;
+}
+
+/** `signal`, with what raised it (a file, a name) for the saved response, when that helps find the gap. */
+function fallback(signal: string, detail?: string, engine = engineSignal(signal)): never {
   const named = detail === undefined ? signal : `${signal} at ${detail}`;
-  signalled ??= named;
+  record(named, engine);
   throw new TypeEngineFallback(named);
 }
 
@@ -507,10 +563,12 @@ export class TsrsFacade {
     this.built();
     this.calls += 1;
     if (this.calls === FALLBACK_AT) fallback('forced_at_call', String(FALLBACK_AT));
+    if (this.calls === FALLBACK_ENGINE_AT) fallback('forced_engine_at_call', String(FALLBACK_ENGINE_AT), true);
+    if (question?.forced) fallback('forced_for_question');
     try {
       return this.bridge.call<T>(method, args);
     } catch (err) {
-      if (err instanceof TypeEngineFallback) signalled ??= err.signal;
+      if (err instanceof TypeEngineFallback) record(err.signal, engineSignal(err.signal));
       throw err;
     }
   }
@@ -558,6 +616,16 @@ export class TsrsFacade {
   /** The bridge's generation matches the rewrites: built now when it does not. */
   private built(): void {
     if (!this.dirty) return;
+    try {
+      this.build();
+    } catch (err) {
+      // A generation that cannot be built stays unbuilt (`dirty`), so every later call would raise it again.
+      if (err instanceof TypeEngineFallback) record(err.signal, true);
+      throw err;
+    }
+  }
+
+  private build(): void {
     const overlay: Record<string, string> = {};
     const edits: ShadowEdits = { ...this.baseEdits };
     for (const [name, { text, insertions }] of this.rewrites) {
@@ -946,6 +1014,8 @@ function makeChecker(f: TsrsFacade): ts.TypeChecker {
 // ---- where the facade is handed out ----
 
 let active: TsrsFacade | undefined;
+/** The facade a handed-back question set aside while it reads on TypeScript 6 (`answerQuestion`). */
+let setAside: TsrsFacade | undefined;
 let installed = false;
 
 /** The TypeScript 6 programs ts-morph has handed out so far: one not in it is a build. */
@@ -985,7 +1055,7 @@ export function withFacade<T>(facade: TsrsFacade, run: () => T): T {
         const program = programGetter.call(this) as ts.Program;
         if (!programsSeen.has(program)) {
           programsSeen.add(program);
-          active?.programBuilt();
+          (active ?? setAside)?.programBuilt();
         }
         return program;
       },
@@ -1013,21 +1083,71 @@ export function withFacade<T>(facade: TsrsFacade, run: () => T): T {
 }
 
 /**
- * `run` with the facade handed out: its results, or the first signal any
- * call raised. The signal wins even when the inference caught the throw and
- * carried on (a per-item `catch` would otherwise turn it into a missing
- * answer), so no answer that touched a fall-back is kept.
+ * One question of the request, read by `run` on the facade. When a signal is raised while it reads (even one
+ * the inference caught and carried on from), `run` reads it again with the facade set aside, on TypeScript 6,
+ * so no answer that touched a signal is kept and the other questions keep their tsrs answers. `run` must keep
+ * its outputs to itself until it returns: a second run replaces the first. `question` names it for the count
+ * (the request item: once however many phases hand it back) or is `'reading'` for an unwidened re-read;
+ * `alias` is for the test seam.
+ *
+ * A signal that leaves the engine unusable, raised now or before, throws it out of here: the whole request
+ * answers on TypeScript 6 (`answerOnTsrs`), with no question read again on its own.
+ *
+ * With no facade handed out (TypeScript 6, or a question read again) it is `run`.
  */
-export function answerOnTsrs<T>(facade: TsrsFacade, run: () => T): { results: T } | { signal: string } {
-  const outer = signalled;
+export function answerQuestion<T>(item: object | 'reading', alias: string | undefined, run: () => T): T {
+  const facade = active;
+  if (facade === undefined || question !== undefined || handBacks === undefined) return run();
+  const scope: { signal?: string; forced: boolean } = { forced: alias !== undefined && alias === FALLBACK_ALIAS };
+  question = scope;
+  let value: { ok: T } | { thrown: unknown };
+  try {
+    value = { ok: run() };
+  } catch (err) {
+    value = { thrown: err };
+  } finally {
+    question = undefined;
+  }
+  if (signalled !== undefined) throw new TypeEngineFallback(signalled);
+  if (scope.signal === undefined) {
+    if ('ok' in value) return value.ok;
+    throw value.thrown;
+  }
+  if (item === 'reading') handBacks.readings += 1;
+  else handBacks.questions.add(item);
+  handBacks.signals.push(scope.signal);
+  active = undefined;
+  setAside = facade;
+  try {
+    return run();
+  } finally {
+    active = facade;
+    setAside = undefined;
+  }
+}
+
+/**
+ * `run` with the facade handed out: its results and what it handed back question by question, or the first
+ * signal that hands back the whole request. That signal wins even when the inference caught the throw and
+ * carried on (a per-item `catch` would otherwise turn it into a missing answer), so no answer read on an
+ * unusable engine is kept.
+ */
+export function answerOnTsrs<T>(
+  facade: TsrsFacade,
+  run: () => T
+): { results: T; handedBack: HandBacks } | { signal: string } {
+  const outer = { signalled, handBacks };
   signalled = undefined;
+  const handedBack: HandBacks = { questions: new Set(), readings: 0, signals: [] };
+  handBacks = handedBack;
   try {
     const results = withFacade(facade, run);
-    return signalled === undefined ? { results } : { signal: signalled };
+    return signalled === undefined ? { results, handedBack } : { signal: signalled };
   } catch (err) {
-    if (err instanceof TypeEngineFallback) return { signal: err.signal };
+    if (err instanceof TypeEngineFallback) return { signal: signalled ?? err.signal };
     return { signal: `error:${err instanceof Error ? err.message.slice(0, 80) : String(err)}` };
   } finally {
-    signalled = outer;
+    signalled = outer.signalled;
+    handBacks = outer.handBacks;
   }
 }

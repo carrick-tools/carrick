@@ -44,7 +44,7 @@ import { addProgramFiles, listProgramFiles } from './program-files.js';
 import { changedFileRefusals, setChangedTexts } from './changed-files.js';
 import { writeShadow } from './held-shadow.js';
 import { tsrsEngine, tsrsEngineSelected } from './tsrs-shadow.js';
-import { answerOnTsrs } from './tsrs/facade.js';
+import { answerOnTsrs, signalName } from './tsrs/facade.js';
 import { bridgeStatsLines, saveFallbackResponse, type BridgeStats } from './tsrs-diagnostics.js';
 import { findSite } from './site-find.js';
 import {
@@ -482,12 +482,15 @@ async function handleCheckV2Async(
 }
 
 /**
- * An `infer` under the tsrs engine (`CARRICK_TYPE_ENGINE=tsrs`): the whole
- * request answers on tsrs, or, on any named signal, on TypeScript 6 (READY-tsrs-infer
- * D5, never per item). The first request of the process writes the shadow and
- * opens the bridge. One line per request says which engine answered and why.
+ * An `infer` under the tsrs engine (`CARRICK_TYPE_ENGINE=tsrs`): the request
+ * answers on tsrs, and a question tsrs raises a signal on is read again on
+ * TypeScript 6 alone (`answerQuestion`). A signal that leaves the engine
+ * unusable, or one outside any question, hands back the whole request. The
+ * first request of the process writes the shadow and opens the bridge. One
+ * line per request says which engine answered, how many questions each did,
+ * and the hand-back signals by name.
  */
-function inferOnTsrs<T>(groups: Map<string, unknown>, inferAll: () => T[]): T[] {
+function inferOnTsrs<T>(groups: Map<string, unknown>, questions: number, inferAll: () => T[]): T[] {
   const loader = initializedLoader();
   const used = tsrsEngine(loader, log);
   let signal: string;
@@ -498,23 +501,45 @@ function inferOnTsrs<T>(groups: Map<string, unknown>, inferAll: () => T[]): T[] 
   else {
     const answered = answerOnTsrs(used.facade, inferAll);
     if (!('signal' in answered)) {
+      const { handedBack } = answered;
       log(
         `infer engine: tsrs (${used.facade.calls} bridge call(s), ` +
-          `${used.facade.programBuildsInPass} TypeScript 6 program build(s) in the unwidened pass)`
+          `${used.facade.programBuildsInPass} TypeScript 6 program build(s) in the unwidened pass) ` +
+          handBackCounts(questions - handedBack.questions.size, handedBack.questions.size, handedBack.readings, handedBack.signals)
       );
       logBridgeStats(used.bridge);
+      if (handedBack.signals.length > 0) keepFallbackResponse(answered.results, handedBack.signals.join('; '));
       return answered.results;
     }
     signal = answered.signal;
     engineRan = true;
     logBridgeStats(used.bridge);
   }
-  log(`infer engine: ts6 (${signal})`);
+  log(`infer engine: ts6 (${signalName(signal)}) ${handBackCounts(0, questions, 0, [signal])}`);
   const results = inferAll();
   // Only a request the engine started is worth keeping (a lossy fall-back is compared with a clean run).
-  const saved = engineRan ? saveFallbackResponse(results, signal, fs.realpathSync(os.tmpdir())) : undefined;
-  if (saved) log(`infer engine: fall-back response saved to ${saved}`);
+  if (engineRan) keepFallbackResponse(results, signal);
   return results;
+}
+
+/**
+ * The engine line's counts: questions answered on tsrs and handed back to TypeScript 6, unwidened re-reads
+ * handed back, and each hand-back signal by name with its count (no file name or type text).
+ */
+function handBackCounts(onTsrs: number, handedBack: number, readings: number, signals: readonly string[]): string {
+  const byName = new Map<string, number>();
+  for (const signal of signals) byName.set(signalName(signal), (byName.get(signalName(signal)) ?? 0) + 1);
+  const named = [...byName].map(([name, count]) => `${name}=${count}`).join(', ');
+  return (
+    `${onTsrs} question(s) on tsrs, ${handedBack} handed back to ts6, ${readings} unwidened reading(s) handed back; ` +
+    `signals: ${named || 'none'}`
+  );
+}
+
+/** The response a hand-back gave, kept beside the run (#5440): `signal` names what was handed back and why. */
+function keepFallbackResponse(results: unknown, signal: string): void {
+  const saved = saveFallbackResponse(results, signal, fs.realpathSync(os.tmpdir()));
+  if (saved) log(`infer engine: fall-back response saved to ${saved}`);
 }
 
 /** One log line per counter row; a session's cumulative counters (a scan sends one infer per process). */
@@ -574,7 +599,7 @@ function handleInfer(request: SidecarRequest & { action: 'infer' }): InferRespon
         );
       });
     };
-    const results = tsrsEngineSelected() ? inferOnTsrs(groups, inferAll) : inferAll();
+    const results = tsrsEngineSelected() ? inferOnTsrs(groups, request.requests.length, inferAll) : inferAll();
     const result =
       results.length === 1
         ? results[0]
