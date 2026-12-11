@@ -1284,11 +1284,14 @@ export class TypeInferrer {
     }
     /** Readings that came back narrower than the published type, and so were published. */
     let narrower = 0;
+    /** Time spent in the before and after type-checks, which is most of a pass on the TypeScript 6 path. */
+    let diagnosticsMs = 0;
     const report = () =>
       this.log(
         `Unwidened reading of ${read === 'response' ? 'responses' : 'request bodies'}: ` +
           `${planned.length} planned, ${plans.length} taken over ${checkedFiles.size} file(s), ` +
-          `${narrower} narrower than published, ${Math.round(this.now() - started)} ms`
+          `${narrower} narrower than published, ${Math.round(this.now() - started)} ms ` +
+          `(diagnostics ${Math.round(diagnosticsMs)} ms)`
       );
     if (plans.length === 0) {
       report();
@@ -1305,7 +1308,14 @@ export class TypeInferrer {
     for (const [file, list] of insertionsByFile) insertions.set(file, normalise(list));
     // On tsrs the diagnostics come from the bridge's generation of the same text: the rewrite builds no
     // TypeScript 6 program (READY-tsrs-infer T5).
-    const diagnose = (file: SourceFile) => activeFacade()?.diagnostics(file) ?? fileDiagnostics(file);
+    const diagnose = (file: SourceFile) => {
+      const at = this.now();
+      try {
+        return activeFacade()?.diagnostics(file) ?? fileDiagnostics(file);
+      } finally {
+        diagnosticsMs += this.now() - at;
+      }
+    };
     const before = new Map<SourceFile, ReturnType<typeof fileDiagnostics>>();
     for (const file of checkedFiles) {
       if (outOfTime('before the rewrite', plans)) return report();
