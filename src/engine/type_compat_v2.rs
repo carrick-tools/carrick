@@ -3528,6 +3528,7 @@ pub(crate) fn prescreen_calls(
     sidecar: &TypeSidecar,
     service_id: &str,
     calls: &mut HashMap<String, CallLocator>,
+    carried: usize,
 ) {
     use crate::services::type_sidecar::RetypePrescreenItem;
     if calls.is_empty() {
@@ -3557,16 +3558,25 @@ pub(crate) fn prescreen_calls(
         .collect();
     files.sort();
     files.dedup();
-    let answers = sidecar
-        .add_program_files(&files)
-        .and_then(|_| sidecar.retype_prescreen(&items));
-    let answers = match answers {
+    let asked_files = files.len();
+    let add_started = std::time::Instant::now();
+    let added = match sidecar.add_program_files(&files) {
+        Ok(added) => added,
+        Err(e) => {
+            warn!("Prescreening {service_id}'s consumer calls for the retype failed: {e}");
+            return;
+        }
+    };
+    let add_ms = add_started.elapsed().as_millis();
+    let answer_started = std::time::Instant::now();
+    let answers = match sidecar.retype_prescreen(&items) {
         Ok(answers) => answers,
         Err(e) => {
             warn!("Prescreening {service_id}'s consumer calls for the retype failed: {e}");
             return;
         }
     };
+    let answer_ms = answer_started.elapsed().as_millis();
     let mut decided = 0;
     let mut object_literal = 0;
     let mut undefined_free = 0;
@@ -3581,10 +3591,58 @@ pub(crate) fn prescreen_calls(
         }
     }
     info!(
-        "Prescreened {service_id}'s consumer calls: {decided} of {} abstain before any rewrite, {object_literal} more when the producer's type is an object literal, {undefined_free} more when it has no top-level undefined, took {:.1}s",
-        items.len(),
-        started.elapsed().as_secs_f64()
+        "{}",
+        prescreened_line(
+            service_id,
+            &PrescreenStats {
+                decided,
+                object_literal,
+                undefined_free,
+                calls: items.len(),
+                carried,
+                asked_files,
+                added_files: added,
+                add_ms,
+                answer_ms,
+                took_secs: started.elapsed().as_secs_f64(),
+            },
+        )
     );
+}
+
+/// What one prescreen request pair measured: counts and milliseconds only.
+struct PrescreenStats {
+    decided: usize,
+    object_literal: usize,
+    undefined_free: usize,
+    calls: usize,
+    carried: usize,
+    asked_files: usize,
+    added_files: usize,
+    add_ms: u128,
+    answer_ms: u128,
+    took_secs: f64,
+}
+
+/// The run-log line of one prescreen. Besides the answers it splits the
+/// time: files the compiler engine was asked to add, files it actually
+/// added (any added file rebuilds its program), the add and answer
+/// milliseconds, and how many calls this run reached or carried from main.
+fn prescreened_line(service_id: &str, stats: &PrescreenStats) -> String {
+    format!(
+        "Prescreened {service_id}'s consumer calls: {} of {} abstain before any rewrite, {} more when the producer's type is an object literal, {} more when it has no top-level undefined, took {:.1}s (asked to add {} files, added {}, add {} ms, answer {} ms, reached {}, carried {})",
+        stats.decided,
+        stats.calls,
+        stats.object_literal,
+        stats.undefined_free,
+        stats.took_secs,
+        stats.asked_files,
+        stats.added_files,
+        stats.add_ms,
+        stats.answer_ms,
+        stats.calls.saturating_sub(stats.carried),
+        stats.carried,
+    )
 }
 
 /// The manifest entries a consumer call locator belongs to: consumer
@@ -5509,6 +5567,33 @@ mod tests {
     /// it abstains with the prescreen's reason. A pair that would not have
     /// been sent takes no reason, and a producer text the retype refuses
     /// before it reads the call is still sent, so its own reason stands.
+    #[test]
+    fn prescreen_line_splits_add_and_answer_time_with_counts_only() {
+        let line = prescreened_line(
+            "svc",
+            &PrescreenStats {
+                decided: 3,
+                object_literal: 2,
+                undefined_free: 1,
+                calls: 10,
+                carried: 4,
+                asked_files: 7,
+                added_files: 5,
+                add_ms: 1234,
+                answer_ms: 567,
+                took_secs: 1.8,
+            },
+        );
+        assert!(
+            line.ends_with(
+                "took 1.8s (asked to add 7 files, added 5, add 1234 ms, answer 567 ms, reached 6, carried 4)"
+            ),
+            "{line}"
+        );
+        assert!(line.starts_with("Prescreened svc's consumer calls: 3 of 10 abstain"));
+        assert!(!line.contains('/'), "no paths in the line: {line}");
+    }
+
     #[test]
     fn retype_items_decide_a_prescreened_call_without_sending_it() {
         const WHY: &str = "the consumer never reads the response";

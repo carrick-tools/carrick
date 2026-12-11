@@ -38,7 +38,7 @@ Discovered N file(s) under apps/web in Ns
 Indexed **N endpoints** and **N cross-service calls**.
 Model analysis: N of N files already analysed, N new.
 Model analysis: nothing here needs the model.
-Prescreened web's consumer calls: N of N abstain before any rewrite, N more when the producer's type is an object literal, N more when it has no top-level undefined, took Ns
+Prescreened web's consumer calls: N of N abstain before any rewrite, N more when the producer's type is an object literal, N more when it has no top-level undefined, took Ns (asked to add N files, added N, add N ms, answer N ms, reached N, carried N)
 Resolved N services in widgets
 Using MockStorage
 What this scan could not classify

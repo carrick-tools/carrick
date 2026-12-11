@@ -487,7 +487,7 @@ fn type_service(
     // The calls the retype judges, prescreened in the program that answered
     // the asks, before the capture restarts the process.
     let mut calls = type_compat_v2::consumer_call_locators(&infer);
-    type_compat_v2::prescreen_calls(&sidecar, &service.service_id, &mut calls);
+    type_compat_v2::prescreen_calls(&sidecar, &service.service_id, &mut calls, 0);
     local_consumers.insert(
         service.service_id.clone(),
         LocalConsumer {
