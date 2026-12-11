@@ -14501,17 +14501,19 @@ fn run_capture_for_service(
     let mut calls = type_compat_v2::consumer_call_locators(&infer);
     // A carried consumer call is retyped from main's stored locator, as a
     // carried service's is: its file is unchanged (carrick#3105).
+    let mut carried_added = 0;
     if let Some(only) = reached_only {
         for (alias, locator) in &only.carried_calls {
-            calls
-                .entry(alias.clone())
-                .or_insert_with(|| locator.clone());
+            if let std::collections::hash_map::Entry::Vacant(slot) = calls.entry(alias.clone()) {
+                slot.insert(locator.clone());
+                carried_added += 1;
+            }
         }
     }
     // The calls the retype abstains for before any rewrite are decided here,
     // in the program this analysis built, before the capture restarts the
     // process (carrick#3132).
-    type_compat_v2::prescreen_calls(sidecar, &service_id, &mut calls);
+    type_compat_v2::prescreen_calls(sidecar, &service_id, &mut calls, carried_added);
     // A procedure call's own type is its router's: the retype judges it
     // with no prescreen and no consumer manifest entry (carrick#937).
     calls.extend(type_compat_v2::procedure_call_locators(
