@@ -136,6 +136,18 @@ describe('implementations: go-to-implementation where discovery stops (carrick#2
     assert.strictEqual(Number(lines[0][1]), Number(lines[0][3]) + Number(lines[0][4]), 'build is program plus checker');
   });
 
+  it('logs one counts line for the ask: questions, declarations, searches, saved by memo, over cap', () => {
+    const lines = [
+      ...stderr.matchAll(
+        /implementations walk (?:root|owner \S+): questions (\d+), declarations (\d+), searches (\d+), saved by memo (\d+), over cap (\d+)/g
+      ),
+    ];
+    assert.strictEqual(lines.length, 1, stderr);
+    assert.strictEqual(Number(lines[0][1]), QUERIES.length);
+    assert.ok(Number(lines[0][2]) > 0 && Number(lines[0][3]) >= Number(lines[0][2]), 'a search per declaration at least');
+    assert.ok(Number(lines[0][5]) >= 1, 'the fixture holds an over-cap declaration');
+  });
+
   it('answers once per question, in request order', () => {
     assert.strictEqual(answers.length, QUERIES.length);
   });

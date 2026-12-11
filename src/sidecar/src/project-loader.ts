@@ -608,6 +608,20 @@ export class ProjectLoader {
   }
 
   /**
+   * What the implementations ask did, as counts only (carrick#3374): questions,
+   * distinct declarations searched, reference searches made, searches the memo
+   * saved, and declarations answered over the cap.
+   */
+  logImplementationsCounts(
+    counts: { questions: number; declarations: number; searches: number; saved: number; overCap: number },
+    key: string
+  ): void {
+    this.log(
+      `implementations walk${key === '' ? ' root' : ` owner ${key}`}: questions ${counts.questions}, declarations ${counts.declarations}, searches ${counts.searches}, saved by memo ${counts.saved}, over cap ${counts.overCap}`
+    );
+  }
+
+  /**
    * Whether the project behind a key from `projectKeyFor` has been built,
    * without building it (carrick#2843).
    */
