@@ -3662,11 +3662,7 @@ pub fn capture_stage_line(
 ) -> String {
     let t = |stage: Option<u64>| stage.unwrap_or(0);
     let reached = reach.map_or_else(String::new, |r| {
-        let pct = if r.tree_bytes == 0 {
-            0
-        } else {
-            r.bytes * 100 / r.tree_bytes
-        };
+        let pct = (r.bytes * 100).checked_div(r.tree_bytes).unwrap_or(0);
         format!(
             "; the surface reaches {} of {} files ({pct}% of bytes)",
             r.files, r.tree_files
