@@ -105,6 +105,14 @@ export function signalName(signal: string): string {
 
 /** The first signal that hands back the request running now: kept even when the code it was thrown into catches it. */
 let signalled: string | undefined;
+/** Where `signalled` was raised (`raisedWhere`), for the engine's log line. */
+let signalledWhere: string | undefined;
+
+/** Where a whole-request signal was raised: in a question, in the unwidened pass, or outside both. */
+export function raisedWhere(questionOpen: boolean, inPass: boolean): 'in a question' | 'in the unwidened pass' | 'outside a question' {
+  if (questionOpen) return 'in a question';
+  return inPass ? 'in the unwidened pass' : 'outside a question';
+}
 
 /** The question read on the facade now (`answerQuestion`): its first signal, and whether a test forces one. */
 let question: { signal?: string; forced: boolean } | undefined;
@@ -124,7 +132,10 @@ let handBacks: HandBacks | undefined;
 /** A signal was raised: the question's when one is read and the engine can go on, else the request's. */
 function record(named: string, engine: boolean): void {
   if (!engine && question !== undefined) question.signal ??= named;
-  else signalled ??= named;
+  else if (signalled === undefined) {
+    signalled = named;
+    signalledWhere = raisedWhere(question !== undefined, active?.inPass ?? false);
+  }
 }
 
 /** `signal`, with what raised it (a file, a name) for the saved response, when that helps find the gap. */
@@ -523,6 +534,19 @@ export class TsrsFacade {
   /** TypeScript 6 programs ts-morph built while an unwidened pass ran (the pass should need none on tsrs). */
   programBuildsInPass = 0;
   private passDepth = 0;
+
+  /** An unwidened pass is running on this facade. */
+  get inPass(): boolean {
+    return this.passDepth > 0;
+  }
+
+  /**
+   * How many files the ts-morph project holds that the shadow was not written from: a file the inferrer
+   * loaded after the shadow was written (or one added to the project since). Their types are not in the bridge's program.
+   */
+  lacks(project: Project): number {
+    return project.getSourceFiles().filter((sf) => !this.base.has(sf.compilerNode.fileName)).length;
+  }
 
   constructor(
     private readonly bridge: TsrsBridge,
@@ -1135,19 +1159,21 @@ export function answerQuestion<T>(item: object | 'reading', alias: string | unde
 export function answerOnTsrs<T>(
   facade: TsrsFacade,
   run: () => T
-): { results: T; handedBack: HandBacks } | { signal: string } {
-  const outer = { signalled, handBacks };
+): { results: T; handedBack: HandBacks } | { signal: string; where?: string } {
+  const outer = { signalled, signalledWhere, handBacks };
   signalled = undefined;
+  signalledWhere = undefined;
   const handedBack: HandBacks = { questions: new Set(), readings: 0, signals: [] };
   handBacks = handedBack;
   try {
     const results = withFacade(facade, run);
-    return signalled === undefined ? { results, handedBack } : { signal: signalled };
+    return signalled === undefined ? { results, handedBack } : { signal: signalled, where: signalledWhere };
   } catch (err) {
-    if (err instanceof TypeEngineFallback) return { signal: signalled ?? err.signal };
+    if (err instanceof TypeEngineFallback) return { signal: signalled ?? err.signal, where: signalledWhere };
     return { signal: `error:${err instanceof Error ? err.message.slice(0, 80) : String(err)}` };
   } finally {
     signalled = outer.signalled;
+    signalledWhere = outer.signalledWhere;
     handBacks = outer.handBacks;
   }
 }
