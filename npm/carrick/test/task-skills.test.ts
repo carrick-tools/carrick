@@ -457,6 +457,11 @@ test("the audit skill says who each fix item reaches, and orders the fix list by
     // Copies no user runs are set aside before any call is made for them.
     assert.match(audit, /A DUPLICATE or DIVERGED item whose every member is outside production code stays in the fix list, in its last group, and you make no call for it/);
     assert.match(audit, /An item with one member or more in production code is a production item/);
+    // A word of the path, not a part of one: `latest.ts` is production code.
+    assert.match(audit, /when one whole word of its path says the product does not run it/);
+    assert.match(audit, /`latest\.ts` and `subscriptions\/` are not/);
+    // Sub-agents are sized by calls, not items: one answer can run to thousands of tokens.
+    assert.match(audit, /split the items so that no sub-agent makes more than 24 calls/);
     assert.match(audit, /Where five or more items have exactly the same set of parts, that is one pattern/);
     assert.match(audit, /A DIVERGED item is never in a pattern/);
     // Callers come from the index, bounded, and never read as "unused".
