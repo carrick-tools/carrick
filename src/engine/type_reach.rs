@@ -1176,7 +1176,7 @@ pub(crate) fn decide_files(
 fn input_origin(top: &str, own: &Result<Vec<String>, String>) -> &'static str {
     match own {
         Ok(paths) if paths.iter().any(|path| path == top) => "moved in the pull request's own diff",
-        Ok(_) => "moved only in main's commits since the copy",
+        Ok(_) => "moved only in main's commits between the copy and the PR's base",
         Err(_) => "moved, the pull request's own diff unread",
     }
 }
@@ -2494,7 +2494,7 @@ mod tests {
         );
         assert_eq!(
             input_origin("schema.graphql", &own),
-            "moved only in main's commits since the copy"
+            "moved only in main's commits between the copy and the PR's base"
         );
         assert_eq!(
             input_origin("package.json", &Err("no fork".to_string())),
