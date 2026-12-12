@@ -79,8 +79,8 @@ unit rules of section 2: A is 1 unit, or 0 with no calls that reach no route
 (and with more than 30 of them, 1 more for each 30); B is 1 for every 10 pairs;
 C is 1 for the listing, and 1 more for every 20 groups
 when there are more than 20 (none at all with no groups); D is 1; E is 1; F is 1
-(none with no outside targets). Step 3 starts 1 more for every 15 items it
-reads, which is known only once C has run, so the count leaves it out. Where you cannot start sub-agents
+(none with no outside targets). Step 3 starts 1 more for every 24 calls it
+makes, which is known only once C has run, so the count leaves it out. Where you cannot start sub-agents
 the count is 0.
 
 | Section | Per item | New tokens |
@@ -647,11 +647,12 @@ unit has returned, before you write the report, from the rows the units
 returned. Open no source here.
 
 **Set aside the copies outside production code.** A member is outside
-production code when a folder on its path, or its file name, carries a word
-that says the product does not run it: test, spec, e2e, eval, bench, vendor,
-script, example, fixture, mock, fake, stub, harness, demo or generated (also
-in the plural, and as part of a name: `billing.test.ts`, `store_fake.js`,
-`prompt-harness/`). A DUPLICATE or DIVERGED item whose every member is outside
+production code when one whole word of its path says the product does not run
+it: test, spec, e2e, eval, bench, vendor, script, example, fixture, mock,
+fake, stub, harness, demo or generated, also in the plural. Split the path
+into words at `/`, `.`, `-` and `_`: `billing.test.ts`, `store_fake.js` and
+`prompt-harness/run.ts` are outside; `latest.ts` and `subscriptions/` are
+not. A DUPLICATE or DIVERGED item whose every member is outside
 production code stays in the fix list, in its last group, and you make no call
 for it. An item with one member or more in production code is a production
 item: its row marks the members outside production code, and you make no call
@@ -682,8 +683,9 @@ get_callers({{SCOPE}}, function_name: "<name>", file: "<file>", depth: 2)
 definition line, not the item's title. `<file>` is the member's path inside
 its repo, as the index gives it, without the repo's folder in front. Where an
 answer says no function of that name is in that file, write `name not in the
-index` for the member and try no other name. Where you can start sub-agents, give 15 items to each with
-their members inline, and these words: `Load the carrick-audit skill. Run only
+index` for the member and try no other name. Where you can start sub-agents, split the items so that no
+sub-agent makes more than 24 calls (an answer can run to several thousand
+tokens), give each its items with their members inline, and these words: `Load the carrick-audit skill. Run only
 step 3's callers for these items, and return one Who is hit line for each.
 Open no source and start no sub-agents.`
 
