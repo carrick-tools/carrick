@@ -784,6 +784,16 @@ impl CaptureWarmup {
     }
 }
 
+/// How much of the first stub's declaration tree its surface reaches: the
+/// files and bytes `surface_hash` reads. Counts only; nothing is stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct SurfaceReach {
+    pub files: u64,
+    pub tree_files: u64,
+    pub bytes: u64,
+    pub tree_bytes: u64,
+}
+
 /// Result of a `capture_v2` action (mirrors `CaptureStubResult`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct CaptureV2Result {
@@ -807,6 +817,9 @@ pub struct CaptureV2Result {
     pub ts_version: String,
     #[serde(default)]
     pub errors: Vec<String>,
+    /// What the surface reaches of the first stub's tree.
+    #[serde(default)]
+    pub surface_reach: Option<SurfaceReach>,
     /// carrick#2041: the second stub of a literal backfill, when the capture
     /// demoted an alias it was given a text for.
     #[serde(default)]
@@ -3645,11 +3658,23 @@ pub fn capture_stage_line(
     anchors: usize,
     files: usize,
     aliases: usize,
+    reach: Option<SurfaceReach>,
 ) -> String {
     let t = |stage: Option<u64>| stage.unwrap_or(0);
+    let reached = reach.map_or_else(String::new, |r| {
+        let pct = if r.tree_bytes == 0 {
+            0
+        } else {
+            r.bytes * 100 / r.tree_bytes
+        };
+        format!(
+            "; the surface reaches {} of {} files ({pct}% of bytes)",
+            r.files, r.tree_files
+        )
+    });
     format!(
         "capture: {service} program {}ms, anchors {}ms ({anchors}), emit {}ms ({files} files), \
-         backfill {}ms, self-check {}ms; {aliases} aliases",
+         backfill {}ms, self-check {}ms; {aliases} aliases{reached}",
         t(ms.program),
         t(ms.anchors),
         t(ms.emit),
@@ -10362,9 +10387,25 @@ mod stage_line_tests {
             self_check: Some(4_000),
         };
         assert_eq!(
-            capture_stage_line("api", &ms, 9, 31, 12),
+            capture_stage_line("api", &ms, 9, 31, 12, None),
             "capture: api program 1000ms, anchors 500ms (9), emit 3000ms (31 files), \
              backfill 500ms, self-check 4000ms; 12 aliases"
+        );
+    }
+
+    #[test]
+    fn the_capture_line_ends_with_the_surface_reach() {
+        let ms = CaptureStageMs::default();
+        let reach = SurfaceReach {
+            files: 118,
+            tree_files: 300,
+            bytes: 970,
+            tree_bytes: 1_000,
+        };
+        assert_eq!(
+            capture_stage_line("api", &ms, 9, 300, 12, Some(reach)),
+            "capture: api program 0ms, anchors 0ms (9), emit 0ms (300 files), \
+             backfill 0ms, self-check 0ms; 12 aliases; the surface reaches 118 of 300 files (97% of bytes)"
         );
     }
 

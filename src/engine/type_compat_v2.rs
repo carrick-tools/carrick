@@ -1120,6 +1120,7 @@ fn capture_once(
             anchors.len(),
             result.emitted_files.len(),
             result.fidelity.total_aliases as usize,
+            result.surface_reach,
         )
     );
     debug!(

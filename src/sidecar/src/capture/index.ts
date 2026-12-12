@@ -53,7 +53,7 @@ import { rewriteEmittedSpecifiers } from './paths-rewrite.js';
 import { substituteMachinePathImports } from './machine-paths.js';
 import { forgetStubResolutions, rememberStubResolution } from './stub-resolution.js';
 import { installedPackageSpecifier, typesPackageOf, withInstalledPackages } from './installed-package.js';
-import { selfCheckStub, type SelfCheckArgs } from './self-check.js';
+import { JOINT_SURFACE, selfCheckStub, type SelfCheckArgs, type SurfaceReach } from './self-check.js';
 import { backfillRerun, sharingHost, type BackfillPlan } from './backfill.js';
 import { collectSpecifiers, isRelative, packageNameOf } from './specifiers.js';
 import { DenoProject, findDenoConfig } from './deno-project.js';
@@ -622,7 +622,10 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
             bound
           )
       : undefined;
+  let surfaceReach: SurfaceReach | undefined;
   const checkArgs = (written: WrittenStub, compilerHost: SelfCheckArgs['compilerHost']): SelfCheckArgs => ({
+    // Only the first stub's check reports what the surface reaches.
+    onReach: written === stub ? (reach) => void (surfaceReach = reach) : undefined,
     guard: written.guard,
     stubDir: written.stubDir,
     surfaces: [{ surfaceAbsPath: written.surfaceAbsPath, resolved: written.resolved }],
@@ -651,6 +654,7 @@ export function captureStub(opts: CaptureStubOptions): CaptureStubResult {
     unresolvedDependencies,
     errors: [...errors, ...analysisErrors, ...first.errors],
   });
+  if (surfaceReach) result.surface_reach = surfaceReach;
   if (!second || !secondAliases || !backfill) {
     if (second) guard.remove(second.stubDir);
     return result;
@@ -1008,14 +1012,6 @@ function writeStub(surface: SurfaceEmit, stubDir: string, ctx: StubContext): Wri
     ),
   };
 }
-
-/**
- * The name the backfilled surface is checked under, beside the first, when
- * both stubs hold the same tree. No emitted declaration is named so: an
- * emitted name keeps its source's extension stem, and this one has two dots
- * no source file name would end with.
- */
-const JOINT_SURFACE = 'surface.carrick-backfill.d.ts';
 
 /**
  * Self-check both stubs of a backfill (carrick#2041).

@@ -234,7 +234,10 @@ function assertSameAsTwoRequests(arms: Arms, root: string): void {
   assert.strictEqual(fold.backfill.result.stub_dir, path.join(root, 'fold-second'));
 
   assert.deepStrictEqual(withoutDir(fold), withoutDir(first));
-  assert.deepStrictEqual(withoutDir(fold.backfill.result), withoutDir(second));
+  // The reach is the first stub's alone: a request's own stub carries it, the
+  // folded backfill's does not.
+  const { surface_reach: _reach, ...secondRest } = withoutDir(second);
+  assert.deepStrictEqual(withoutDir(fold.backfill.result), secondRest);
   assertSameStub(fold.stub_dir, first.stub_dir);
   assertSameStub(fold.backfill.result.stub_dir, second.stub_dir);
 }

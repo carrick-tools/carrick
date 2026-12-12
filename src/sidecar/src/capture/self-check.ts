@@ -90,7 +90,32 @@ export interface SelfCheckArgs {
    * source's place in the checkout, as the compiler resolved it at emit.
    */
   outsideSources?: Readonly<Record<string, string>>;
+  /**
+   * Called once with how much of the tree the first surface reaches, from the
+   * pass whose records are returned. Counts only: nothing is stored.
+   */
+  onReach?: (reach: SurfaceReach) => void;
 }
+
+/** How much of a stub tree one surface reaches: the files `surface_hash` reads. */
+export interface SurfaceReach {
+  /** Files the surface reaches, itself and the global-scope files included. */
+  files: number;
+  /** Declaration files of the tree, the joint backfill surface not counted. */
+  tree_files: number;
+  /** UTF-8 bytes of the reached files. */
+  bytes: number;
+  /** UTF-8 bytes of the counted tree. */
+  tree_bytes: number;
+}
+
+/**
+ * The name the backfilled surface is checked under, beside the first, when
+ * both stubs hold the same tree. No emitted declaration is named so: an
+ * emitted name keeps its source's extension stem, and this one has two dots
+ * no source file name would end with. Not part of the stub.
+ */
+export const JOINT_SURFACE = 'surface.carrick-backfill.d.ts';
 
 interface FileFailures {
   externalPinned: Set<string>;
@@ -119,6 +144,7 @@ export function selfCheckStub(args: SelfCheckArgs): CaptureAliasRecord[][] {
 
   try {
     const first = runSelfCheck(args, treeFiles);
+    let final = first;
     // carrick#1397: an emitted declaration that imports a module the checkout
     // does not have makes every alias reaching that file unpublishable, however
     // much of it resolved. Repair the file — drop the import, write `unknown`
@@ -127,8 +153,9 @@ export function selfCheckStub(args: SelfCheckArgs): CaptureAliasRecord[][] {
     // reach comes back as a `Cannot find name` diagnostic that
     // `repairedNameFailures` folds back into the same dangling specifier.
     const repaired = repairDanglingImports(first.internalFailuresByFile, args.guard.narrow(typesDir));
-    if (repaired.size === 0) return first.records;
-    return runSelfCheck(args, treeFiles, repaired).records;
+    if (repaired.size > 0) final = runSelfCheck(args, treeFiles, repaired);
+    args.onReach?.(final.reach);
+    return final.records;
   } finally {
     unlink();
   }
@@ -144,6 +171,8 @@ interface SelfCheckPass {
    * of a literal anchor (carrick#1361), not a declaration to repair.
    */
   internalFailuresByFile: Map<string, Set<string>>;
+  /** What the first surface reaches of this pass's tree. */
+  reach: SurfaceReach;
 }
 
 /**
@@ -342,7 +371,41 @@ function runSelfCheck(
     if (repaired?.has(file)) continue;
     internalFailuresByFile.set(file, failures.internal);
   }
-  return { records, internalFailuresByFile };
+  return { records, internalFailuresByFile, reach: surfaceReach(args, treeFiles, textOf, hashAdjacency, judgeInputs) };
+}
+
+/**
+ * The files and bytes the first surface reaches: the walk `surface_hash` uses
+ * (`hashAdjacency`) from the surface, plus every global-scope file the judge
+ * loads beside it. Reads the hash's own inputs; adds no walk of its own.
+ */
+function surfaceReach(
+  args: SelfCheckArgs,
+  treeFiles: string[],
+  textOf: Map<string, string>,
+  hashAdjacency: Map<string, string[]>,
+  judgeInputs: StubJudgeInputs
+): SurfaceReach {
+  const counted = treeFiles.map((f) => path.resolve(f)).filter((f) => path.basename(f) !== JOINT_SURFACE);
+  const bytesOf = (file: string) => Buffer.byteLength(textOf.get(file) ?? '', 'utf8');
+  const surface = args.surfaces[0] ? path.resolve(args.surfaces[0].surfaceAbsPath) : undefined;
+  const reached = new Set<string>(surface ? [surface] : []);
+  for (const [rel] of judgeInputs.globals) reached.add(path.resolve(args.stubDir, rel));
+  const queue = [...reached];
+  while (queue.length > 0) {
+    for (const next of hashAdjacency.get(queue.pop()!) ?? []) {
+      if (reached.has(next)) continue;
+      reached.add(next);
+      queue.push(next);
+    }
+  }
+  const inTree = counted.filter((f) => reached.has(f));
+  return {
+    files: inTree.length,
+    tree_files: counted.length,
+    bytes: inTree.reduce((sum, f) => sum + bytesOf(f), 0),
+    tree_bytes: counted.reduce((sum, f) => sum + bytesOf(f), 0),
+  };
 }
 
 /**

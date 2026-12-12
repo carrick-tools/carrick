@@ -506,6 +506,11 @@ export interface CaptureStubResult {
   ts_version: string;
   errors: string[];
   /**
+   * How much of the first stub's tree its surface reaches. Counts only: never
+   * written to the manifest, never in a hash. Absent on the backfill's stub.
+   */
+  surface_reach?: { files: number; tree_files: number; bytes: number; tree_bytes: number };
+  /**
    * carrick#2041: the stub captured again with the demoted aliases the
    * scanner holds a literal text for re-anchored on that text, written to
    * `backfillOutDir`. Absent when no alias qualified or the second surface
