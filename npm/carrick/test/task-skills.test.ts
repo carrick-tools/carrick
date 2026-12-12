@@ -158,7 +158,7 @@ test("the whole-project duplicate ask belongs to the audit skill, and reuse says
     const auditFlat = audit.replace(/\s+/g, " ");
     assert.match(auditFlat, /the audit is sections C, D and E: count and estimate those three/);
     assert.match(auditFlat, /It is still the whole of C, D and E\. Every unit of the three runs/);
-    assert.match(auditFlat, /Any other ask runs all five/);
+    assert.match(auditFlat, /Any other ask runs all six/);
     assert.match(auditFlat, /scan_from: <next_scan_from>/);
   }
 });
@@ -311,7 +311,7 @@ test("the audit skill sizes section A by no-route rows, never by services", () =
     assert.match(audit, /Take the count only: do not page `unmatched_calls` now/);
     assert.match(audit, /- Calls that reach no route: <n> - Consumer and producer pairs/);
     // Section A is one unit that lists the rows itself, after the go-ahead.
-    assert.ok(audit.includes(`get_service_graph(${argument}, limit: 200)`), "section A lacks the whole-project listing");
+    assert.ok(audit.includes(`get_service_graph(${argument}, sections: ["unmatched_calls"], unmatched_reasons: ["no_matching_producer", "no_case_answers", "procedure_unserved"], limit: 200)`), "section A lacks the whole-project listing");
     assert.match(audit, /\*\*A\*\*: one unit, for the whole of A\. It lists the no-route rows itself\./);
     assert.match(audit, /With more than 30 it returns the row list at once and you split the rows into units of 30, each given its rows inline/);
     assert.match(audit, /Never start one sub-agent for each service/);
@@ -352,10 +352,10 @@ test("the audit skill's estimate counts sub-agent start-up, and step 1 shows the
     // The calibration sentence names both measurements and no project.
     assert.match(audit, /The rates come from two measurements with Claude Sonnet on 25 Nov 2026/);
     assert.doesNotMatch(audit, /monorepo of 17 packages/);
-    // The leads: three to five lines from the four answers, no extra call, no narrowing, all protocols.
+    // The leads: three to six lines from the five answers, no extra call, no narrowing, all protocols.
     assert.match(audit, /What the index shows so far, before any source has been read\. These are leads, not verdicts:/);
-    assert.match(audit, /three to five lines/);
-    assert.match(audit, /Build the lines only from the answers of the four calls above: make no further tool call and open no source for them/);
+    assert.match(audit, /three to six lines/);
+    assert.match(audit, /Build the lines only from the answers of the five calls above: make no further tool call and open no source for them/);
     assert.match(audit, /Each line gives a count and, where an answer carries one, one example with its file and line/);
     assert.match(audit, /Routes, events or procedures with no recorded caller/);
     assert.match(audit, /do not suggest narrowing the audit: the audit proper has not run/);
@@ -378,7 +378,7 @@ test("the audit skill sizes section A by no-route rows, never by services", () =
     assert.match(audit, /Take the count only: do not page `unmatched_calls` now/);
     assert.match(audit, /- Calls that reach no route: <n> - Consumer and producer pairs/);
     // Section A is one unit that lists the rows itself, after the go-ahead.
-    assert.ok(audit.includes(`get_service_graph(${argument}, limit: 200)`), "section A lacks the whole-project listing");
+    assert.ok(audit.includes(`get_service_graph(${argument}, sections: ["unmatched_calls"], unmatched_reasons: ["no_matching_producer", "no_case_answers", "procedure_unserved"], limit: 200)`), "section A lacks the whole-project listing");
     assert.match(audit, /\*\*A\*\*: one unit, for the whole of A\. It lists the no-route rows itself\./);
     assert.match(audit, /With more than 30 it returns the row list at once and you split the rows into units of 30, each given its rows inline/);
     assert.match(audit, /Never start one sub-agent for each service/);
@@ -397,7 +397,7 @@ test("the audit skill sizes section A by no-route rows, never by services", () =
   }
 });
 
-test("the audit skill runs five sections, each from an index call, and none can be skipped", () => {
+test("the audit skill runs six sections, each from an index call, and none can be skipped", () => {
   for (const scope of [{ slug: "acme-index" }, { slug: null }]) {
     const audit = renderTaskSkill("carrick-audit", scope).replace(/\s+/g, " ");
     const argument = scope.slug === null ? 'repo: "<owner/repo>"' : 'project: "acme-index"';
@@ -407,12 +407,15 @@ test("the audit skill runs five sections, each from an index call, and none can 
       "## C. Functions written twice",
       "## D. Routes written twice",
       "## E. One job, several answers",
+      "## F. What leaves the system",
     ]) {
       assert.ok(audit.includes(heading), `missing ${heading}`);
     }
     // Each section's leads come from a scoped index call, never from reading the tree.
     for (const call of [
-      `get_service_graph(${argument}, limit: 200)`,
+      `get_service_graph(${argument}, sections: ["unmatched_calls"], unmatched_reasons: ["no_matching_producer", "no_case_answers", "procedure_unserved"], limit: 200)`,
+      `list_external_calls(${argument}, view: "targets", limit: 500)`,
+      `list_external_calls(${argument}, target: "<target>", limit: 100)`,
       `check_compatibility(${argument}, consumer_service: "<consumer>", producer_service: "<producer>", limit: 50)`,
       `find_similar(${argument}, audit: true, limit: 50)`,
       `find_similar(${argument}, audit: true, include_callbacks: true, service: "<producer>", limit: 50)`,
@@ -426,14 +429,14 @@ test("the audit skill runs five sections, each from an index call, and none can 
     assert.match(audit, /Load the carrick-audit skill\. Run only section <letter> of it/);
     assert.match(audit, /Where you cannot start sub-agents, run the units yourself in the order above/);
     assert.match(audit, /Run again any unit that came back without one/);
-    for (const letter of ["A", "B", "C", "D", "E"]) {
+    for (const letter of ["A", "B", "C", "D", "E", "F"]) {
       assert.ok(audit.includes(`Count line: \`${letter}`), `section ${letter} has no count line`);
     }
     // A real item is proven, and one that is not proven is not in the fix list.
     assert.match(audit, /quotes the source line that makes it real/);
     assert.match(audit, /A group you have not proven to the end is never DIVERGED/);
     // A "different result" nobody is shown is unused code: every member needs a caller the index names.
-    assert.ok(audit.includes(`get_callers(${argument}, function_name: "<name>", file: "<file>")`), "DIVERGED does not ask who calls each member");
+    assert.ok(audit.includes(`get_callers(${argument}, function_name: "<name>", file: "<file>", depth: 2)`), "DIVERGED does not ask who calls each member");
     assert.match(audit, /is unused code, which nobody sees a result from: the group is then VARIANT/);
     assert.match(audit, /Name a caller, a count or what a file mounts only from a row or a line you hold/);
     assert.match(audit, /constants and helpers it reads/);
@@ -441,6 +444,42 @@ test("the audit skill runs five sections, each from an index call, and none can 
     const notCovered = /Not covered yet: ([^]*?) Say so in the report/.exec(audit);
     assert.ok(notCovered, "the Not covered yet line is missing");
     assert.doesNotMatch(notCovered[1] ?? "", /calls that reach no route/);
+  }
+});
+
+test("the audit skill says who each fix item reaches, and orders the fix list by it", () => {
+  for (const scope of [{ slug: "acme-index" }, { slug: null }]) {
+    const audit = renderTaskSkill("carrick-audit", scope).replace(/\s+/g, " ");
+    // The step is not a section: it has no letter, so a record keeps sections A to F.
+    assert.ok(audit.includes("## 3. Who is hit"));
+    assert.ok(audit.includes("## 4. Report") && audit.includes("## 5. Act"));
+    assert.doesNotMatch(audit, /## G\. /);
+    // Copies no user runs are set aside before any call is made for them.
+    assert.match(audit, /A DUPLICATE or DIVERGED item whose every member is outside production code stays in the fix list, in its last group, and you make no call for it/);
+    assert.match(audit, /An item with one member or more in production code is a production item/);
+    assert.match(audit, /Where five or more items have exactly the same set of parts, that is one pattern/);
+    assert.match(audit, /A DIVERGED item is never in a pattern/);
+    // Callers come from the index, bounded, and never read as "unused".
+    assert.match(audit, /30 items at most\. For each, ask once for each production member, the first four as its row lists them/);
+    assert.ok(audit.includes(`get_callers(${scope.slug === null ? 'repo: "<owner/repo>"' : 'project: "acme-index"'}, function_name: "<name>", file: "<file>", depth: 2)`));
+    assert.match(audit, /`<name>` is the name the item's row gives that member, which is the one on its definition line, not the item's title/);
+    assert.match(audit, /A DUPLICATE or DIVERGED row names each member by the function name on its own definition line/);
+    assert.match(audit, /An answer with no rows is written `no recorded caller`\. That is what the index holds\. It is not proof that nothing uses the function/);
+    assert.match(audit, /`service` lists every service that bundles it, which is not who calls it/);
+    assert.match(audit, /Call one a route handler, a tool or a job only where its name and file show it plainly/);
+    assert.match(audit, /Where `total_callers` is larger than the rows you were given, the answer was cut: write `at least <n>`/);
+    // The fix list has four groups, opened by their counts.
+    for (const group of ["**Start here.**", "**Patterns.**", "**Other copies in production code.**", "**Copies outside production code.**"]) {
+      assert.ok(audit.includes(group), `the fix list has no ${group}`);
+    }
+    assert.match(audit, /Open the fix list with one line of counts for the four groups/);
+    // E reads its lists to the end, and a quote is the line as it stands.
+    assert.match(audit, /while an answer names `next_offset`, make the same call again with `offset` set to it/);
+    assert.match(audit, /A quote is one line copied as it stands in the file, whole, never shortened or tidied/);
+    // F is a map: nothing in it is a fault, and it never says what data is sent.
+    assert.match(audit, /none of its rows goes in the fix list/);
+    assert.match(audit, /Do not say what data is sent to it: the index holds the target, the operation and the place, not the body/);
+    assert.match(audit, /`unread_sites_by_target`/);
   }
 });
 
