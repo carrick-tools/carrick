@@ -1,6 +1,6 @@
 ---
 name: carrick-audit
-description: Use when the ask is what is wrong in this codebase, what to clean up, a health check of the project, or where the whole project has built the same thing twice. A full audit from the Carrick index on main (calls that reach no route, type mismatches between endpoints and their callers, functions written twice, routes written twice, one job done several ways), with each item proven in source and a fix list at the end. It states its estimated tokens and minutes, and the leads the index already holds, before it reads any source, then waits for a go-ahead.
+description: Use when the ask is what is wrong in this codebase, what to clean up, a health check of the project, or where the whole project has built the same thing twice. A full audit from the Carrick index on main (calls that reach no route, type mismatches between endpoints and their callers, functions written twice, routes written twice, one job done several ways, and the outside services and stores the system talks to), with each item proven in source, who each item reaches, and a fix list at the end. It states its estimated tokens and minutes, and the leads the index already holds, before it reads any source, then waits for a go-ahead.
 ---
 
 # A full audit from the index, proven in source
@@ -16,6 +16,9 @@ Three rules hold from the first call to the last.
 - **Nothing is classed from the index's words alone.** Every item you call real
   quotes the source line that makes it real. Say what code does only where you
   can quote the line that does it; a comment or a log line is not behaviour.
+  A quote is one line copied as it stands in the file, whole, never shortened
+  or tidied (the spaces before its first character may go), and the place you
+  cite for it is the line it is on, not the range of the function around it.
   Name a caller, a count or what a file mounts only from a row or a line you
   hold; where you hold none, leave the statement out.
 - **Nothing is skipped or cut short.** Every section runs. Each list is paged to
@@ -28,13 +31,14 @@ non-interactive run refuses compound commands.
 
 ## 1. Count, estimate, ask
 
-Four calls. Open no source yet.
+Five calls. Open no source yet.
 
 ```
 get_project_map({{SCOPE}})
 get_service_graph({{SCOPE}}, limit: 1)
 find_similar({{SCOPE}}, audit: true, limit: 1)
 get_findings({{SCOPE}}, limit: 1)
+list_external_calls({{SCOPE}}, view: "targets", limit: 1)
 ```
 
 Read these counts out of the answers:
@@ -53,6 +57,9 @@ Read these counts out of the answers:
   pages). Write it as `at least <n> (first of several windows)` and state the
   estimate as `at least`. With no `window.next_scan_from` the number is exact.
 - **Operations served**: the endpoint count per service in the map's SERVICES.
+- **Outside targets**: `total` from `list_external_calls`: every package,
+  host and address the index recorded an outbound call to. Section F keeps
+  the ones that leave the system.
 - The first line of the `get_findings` answer (`FINDINGS · project <slug> ·
   index at <commits> · built <day>`): copy it to the top of the report, word
   for word. Where the answer says no findings list has been built yet, say so
@@ -64,14 +71,16 @@ estimate those three, and say in the report that A and B were not asked for.
 It is still the whole of C, D and E. Every unit of the three runs, in
 sub-agents where you can start them, and the answer waits for every count
 line: the duplicates most worth fixing sit low on the list, so its first page
-does not answer the question. Any other ask runs all five.
+does not answer the question. Any other ask runs all six.
 
 Work out the estimate from the counts. New tokens are input read for the first
 time plus output. First count the sub-agents the audit will start, with the
 unit rules of section 2: A is 1 unit, or 0 with no calls that reach no route
 (and with more than 30 of them, 1 more for each 30); B is 1 for every 10 pairs;
 C is 1 for the listing, and 1 more for every 20 groups
-when there are more than 20 (none at all with no groups); D is 1; E is 1. Where you cannot start sub-agents
+when there are more than 20 (none at all with no groups); D is 1; E is 1; F is 1
+(none with no outside targets). Step 3 starts 1 more for every 15 items it
+reads, which is known only once C has run, so the count leaves it out. Where you cannot start sub-agents
 the count is 0.
 
 | Section | Per item | New tokens |
@@ -84,11 +93,14 @@ the count is 0.
 | C. Functions written twice | each group | 5,000 |
 | D. Routes written twice | listing, each service that serves operations | 11,000 |
 | | proof, each candidate: not known before the listing, so the estimate leaves it out | 15,000 |
-| E. One job, several answers | once | 73,500 |
+| E. One job, several answers | once | 110,000 |
+| F. What leaves the system | listing, once | 15,000 |
+| | each outside target listed | 4,000 |
+| Who is hit (step 3) | each item it reads, at most 30 and the DIVERGED ones: not known before C has run, so the estimate leaves it out | 8,000 |
 
 The listing of D is all the estimate charges for D: how many candidates it
 finds is known only once it has run, and the report states what the proof
-cost. The rates for A to E leave start-up out: it has its own line. Start-up is what
+cost. Step 3 is left out the same way. The rates for A to F leave start-up out: it has its own line. Start-up is what
 a sub-agent loads before it does anything, and it depends on how much the
 user's own setup puts into every sub-agent (long instruction files, many
 tools, many skills): about 27,500 new tokens on a bare setup and about 57,000
@@ -102,7 +114,11 @@ sub-agents on a project of 21 services (13 calls that reach no route, 6 pairs,
 114 groups, 115 operations served) on a heavy setup, which took 8 minutes and
 3.4 million new tokens; and one run of section A on a
 bare test monorepo (6 calls that reach no route). D and E rest on one
-measurement each, and the listing term of A on one.
+measurement each, and the listing term of A on one; E's was taken reading 30
+rows a job and is raised by half here for reading each list to its end,
+which is not measured. F and step 3 rest on one
+reading each of a project of 21 services on 12 Dec 2026 (35 outside targets;
+9 items read for who they reach, from 300 to 18,000 tokens an item).
 
 The first thing the user reads from you is this block, filled in. Write it as
 text in your reply, not only in your reasoning, before any source is opened:
@@ -115,8 +131,9 @@ Carrick audit: estimate, before any source is read
 - Consumer and producer pairs: <n>
 - Groups of similar functions: <n>
 - Operations served: <n>
+- Outside targets listed: <n>
 Sub-agents to start: <k>, about 40,000 new tokens each to start up: <n>
-Estimate: about <total> new tokens (A <n>, B <n>, C <n>, D <n> (the listing only; proof is 15,000 for each candidate the listing finds), E <n>, counting and report <n>, start-up <n>)
+Estimate: about <total> new tokens (A <n>, B <n>, C <n>, D <n> (the listing only; proof is 15,000 for each candidate the listing finds), E <n>, F <n>, counting and report <n>, start-up <n>)
 ```
 
 Where the answer carries `window.next_scan_from`, the groups line reads
@@ -130,10 +147,10 @@ Time: about <n> minutes with sub-agents, about <n> one section after another
 ```
 
 Directly after the block, in the same text and whichever case below applies,
-write what the index already shows, as three to five lines under this heading,
+write what the index already shows, as three to six lines under this heading,
 word for word: `What the index shows so far, before any source has been read.
 These are leads, not verdicts:`. Build the lines only from the answers of the
-four calls above: make no further tool call and open no source for them. Each
+five calls above: make no further tool call and open no source for them. Each
 line gives a count and, where an answer carries one, one example with its
 file and line. Take, in this order, the lines the answers can fill, and leave
 out one whose answer holds nothing:
@@ -147,6 +164,8 @@ out one whose answer holds nothing:
   member's name, file and line.
 - Routes, events or procedures with no recorded caller: the count where an
   answer gives one, and the first row with its file and line.
+- Outside services and stores: the count of outside targets, and the first
+  host or address among them with the services that call it.
 - Call sites the index could not resolve: the count.
 
 Say each in plain words, as what the index holds. Do not class, rank or
@@ -172,7 +191,7 @@ After the leads, take the first case that fits:
 
 ## 2. Run every section
 
-Sections A to E do not depend on each other. Split them into units:
+Sections A to F do not depend on each other. Split them into units:
 
 - **A**: one unit, for the whole of A. It lists the no-route rows itself. With
   30 rows or fewer it proves them. With more than 30 it returns the row list at
@@ -194,6 +213,8 @@ Sections A to E do not depend on each other. Split them into units:
   `get_operation` on the path) and returns its table. With
   no candidate it returns `D: no candidate` and has opened no source.
 - **E**: one unit.
+- **F**: one unit. With no outside targets from step 1, section F has no unit
+  and its count line says so.
 
 Where you can start sub-agents, give each unit to its own sub-agent and start
 them together, six at a time at most. The reply that starts them opens with
@@ -202,8 +223,8 @@ yet. The brief for each is these words with the unit filled in, and nothing
 else:
 
 > Load the carrick-audit skill. Run only section <letter> of it, for <the
-> unit: the whole project for a unit that lists for itself (A, C's listing, D
-> and E), or its no-route rows, its pairs or its groups, each named as the
+> unit: the whole project for a unit that lists for itself (A, C's listing, D,
+> E and F), or its no-route rows, its pairs or its groups, each named as the
 > index spells it and given inline>. Where the unit is given rows, pairs or
 > groups, take those and list nothing: call no listing tool for them. A unit
 > that lists keeps the listing to itself and returns only its table and count
@@ -243,18 +264,18 @@ If the unit was given rows, take those and read no others. Otherwise list them
 from the index:
 
 ```
-get_service_graph({{SCOPE}}, limit: 200)
+get_service_graph({{SCOPE}}, sections: ["unmatched_calls"], unmatched_reasons: ["no_matching_producer", "no_case_answers", "procedure_unserved"], limit: 200)
 ```
 
 Pass no `service`: the whole-project listing holds every row once, and a listing
-per service reads the same rows again. Read `unmatched_calls` and nothing else:
-the other arrays are for other questions, so never page for them. Follow the
-`next_offset` each answer names
-until there is none, and never work out an offset yourself: the server cuts a
-page below `limit`. Keep only the rows whose `reason` is `no_matching_producer`,
+per service reads the same rows again. The call asks for `unmatched_calls` and
+nothing else, and only for the rows whose `reason` is `no_matching_producer`,
 `no_case_answers` or `procedure_unserved`: each names an operation no indexed
 service serves. The other reasons go to third parties or to a base Carrick has
-not placed, and are not evidence of a broken call. A row is one call site: where
+not placed, and are not evidence of a broken call. Follow the
+`next_offset` each answer names
+until there is none, and never work out an offset yourself: the server cuts a
+page below `limit`. A row is one call site: where
 its `services` names several, the call sits in a shared file and counts once.
 Do not ask the index again for each service for rows you already hold, unless a
 row lacks a field you need. Where you hold more than 30 rows, return them at
@@ -402,12 +423,16 @@ group that lists its members as locators only, and diff the bodies. Class each g
   index names, or, for a function local to one file, from that file:
 
   ```
-  get_callers({{SCOPE}}, function_name: "<name>", file: "<file>")
+  get_callers({{SCOPE}}, function_name: "<name>", file: "<file>", depth: 2)
   ```
 
-  A member with no recorded caller and no other use of its name in the
+  Take `<name>` from the member's own definition line, not from the group's
+  label: members of one group can carry different names. A member with no
+  recorded caller and no other use of its name in the
   workspace (grep it) is unused code, which nobody sees a result from: the
-  group is then VARIANT, and the row says which member is unused.
+  group is then VARIANT, and the row says which member is unused. Keep each
+  answer: a DIVERGED row carries its `Who is hit` line, written as step 3 says,
+  from the callers you already hold.
 - **VARIANT**: the same job with a difference that is there on purpose or that
   changes no result: an extra parameter, another unit, a format an outside
   service asks for, names that state the difference (`fetchJson` beside
@@ -421,6 +446,10 @@ group that lists its members as locators only, and diff the bodies. Class each g
 
 Class what the function does: its body and the constants and helpers it reads.
 Other code in the same file that it does not read does not count.
+
+A DUPLICATE or DIVERGED row names each member by the function name on its
+own definition line, with its file and line span: step 3 asks the index for
+callers by that name.
 
 For a DUPLICATE or DIVERGED group whose members sit in separate apps, check
 their package.json files for a package they already share. Where one exists,
@@ -506,17 +535,206 @@ search_by_intent({{SCOPE}}, query: "<job>", also_phrased_as: ["<the same job in 
 | report an error to a tracking service | send a client error to the server |
 | build the headers or base address for a call to this project's own API | wrap fetch with authentication and error handling |
 
-In each answer, flag a set of rows when one name appears in two or more files,
+Read each job's list to its end: while an answer names `next_offset`, make the
+same call again with `offset` set to it, and stop only when an answer names
+none or you hold 150 rows for that job. Note for each job the rows you read
+and the candidates the answer counted.
+
+Across a job's rows, flag a set of rows when one name appears in two or more files,
 or when three or more rows in one service do the job asked for. Rows that only
 share a word with the query are not flagged. Read every flagged function at its
 file and lines. Class each set with section C's classes: DIVERGED, DUPLICATE,
 VARIANT or FALSE POSITIVE. A DIVERGED set needs the same proof: the lines that
 differ, and one input with each result beside it.
 
-Count line: `E: 8 jobs searched, <sets flagged> sets flagged, <sets classed>
-classed`.
+Count line: `E: 8 jobs searched, <rows read> of <candidates> rows read, <sets
+flagged> sets flagged, <sets classed> classed`. Where a job stopped at 150
+rows, name the job after the line.
 
-## 3. Report
+## F. What leaves the system
+
+Every outside service and store this system talks to, and from where. This
+section is a map, not a list of faults: none of its rows goes in the fix list.
+
+List the targets, and follow `next_offset` to the end:
+
+```
+list_external_calls({{SCOPE}}, view: "targets", limit: 500)
+```
+
+Each row is one target: how the index recorded it (`mechanism`), how many call
+sites, which services call it and a sample of what is called. Keep a row when
+its calls leave this codebase:
+
+- every row whose mechanism is `external_http` (a named host) or `env_var_url`
+  (a base address read from the environment);
+- an `sdk` row only when the package is a client for something that runs
+  outside this code: a cloud provider's client for a store, a queue, a bucket,
+  a function or a model; a database, cache or search driver; a payment, email,
+  sign-in, analytics, messaging or model provider's own client. A package that
+  runs inside the process is dropped: validation, UI, dates, parsing, a web
+  framework, a test tool, a helper that only builds, signs or converts what a
+  client sends, and a driver for something on the same machine (a local
+  browser, a local process). Judge from the package name and the sampled
+  operations. Where you cannot tell, keep it: the proof below settles it.
+
+For an `env_var_url` row the target is the variable's name. Name the host it
+stands for where the code gives the variable a default.
+
+For each target you keep, fetch its call sites:
+
+```
+list_external_calls({{SCOPE}}, target: "<target>", limit: 50)
+```
+
+One page is enough: the targets row already holds the count of call sites.
+Where the target has more sites than the page, say that the services and files
+you name come from its first 50. The filter matches any target that contains
+those words, so an answer can hold rows of another target (`github.com` also
+brings `api.github.com`): use only the rows whose target is the one you asked
+for. From each row read its service, file, line and operation, and nothing
+else.
+
+Open one call site for the target. Where its sites sit in the own files of
+more than one service, open one in a second service's file as well. A file
+several services bundle is one place, not one for each service. Class the
+target:
+
+- **OUTSIDE SERVICE**: another company's API or hosted product.
+- **STORE**: a data store, queue, bucket, function or model that a cloud
+  provider runs for the team, whichever provider it is.
+- **NOT OUTSIDE**: the site you opened shows the call stays inside the process,
+  or that the code serves requests there and makes none. Name it with the
+  reason.
+- **CAN'T TELL**: you could not read a site. Say which.
+
+Quote the call line the row names. Where that line does not show the target
+(a call on a client object, a local wrapper, a variable holding the address),
+give a second line that does, with its own file and line: the host, the
+client's construction, or the default of the environment variable. One step
+back is enough: do not follow it further. Count the sites outside production
+code (step 3 gives the rule) apart from the rest, and say so when all of them
+are: the product itself does not make that call.
+
+Return one row per kept target: the target, its class, the services whose own
+files call it, the number of call sites, what is called (the verbs or methods
+the rows name), and one call site with its file, its line and the quoted line.
+For a file several services bundle, name the file once and say it is shared: a
+row's `services` lists every service that bundles it.
+
+The targets answer also carries `unread_sites_by_target`: call sites Carrick
+saw and could not read. Under `Also reached, call sites not read`, return
+every target in it that leaves the system, judged from its name as the keep
+rule above judges an `sdk` row, with its count. Put the count beside the row of a target your table already holds; a
+target with no row in your table is listed on its own, and is still something
+the system talks to.
+
+Say what a target is and where it is called from. Do not say what data is sent
+to it: the index holds the target, the operation and the place, not the body.
+Where the one line you quote shows the payload plainly, you may say so for
+that site and no other.
+
+Count line: `F: <targets listed> targets listed, <targets kept> kept, <targets
+classed> classed, <n> more with unread sites only`. Kept and classed are
+equal, and `<n>` counts the targets listed on their own above. After it, name
+the targets you dropped in one line (`Dropped as in-process: ...`), so every
+row the index returned is accounted for.
+
+## 3. Who is hit
+
+A fix list a team can act on says who each item reaches. Do this once every
+unit has returned, before you write the report, from the rows the units
+returned. Open no source here.
+
+**Set aside the copies outside production code.** A member is outside
+production code when a folder on its path, or its file name, carries a word
+that says the product does not run it: test, spec, e2e, eval, bench, vendor,
+script, example, fixture, mock, fake, stub, harness, demo or generated (also
+in the plural, and as part of a name: `billing.test.ts`, `store_fake.js`,
+`prompt-harness/`). A DUPLICATE or DIVERGED item whose every member is outside
+production code stays in the fix list, in its last group, and you make no call
+for it. An item with one member or more in production code is a production
+item: its row marks the members outside production code, and you make no call
+for those.
+
+**Find the patterns.** For each DUPLICATE item left, name the part of the
+system each of its production members sits in: its path cut after the folder
+beneath `apps`, `packages`, `services`, `libs`, `lambdas`, `functions`,
+`modules` or `crates`, and otherwise its repo with its first folder
+(`apps/web`, `packages/ui`, `shop-api/lambdas/billing`, `shop-api/app`). Where
+five or more items have exactly the same set of parts, that is one pattern:
+those parts of the system each keep their own copy of the same module. The
+report names it once, with its count, its items by name and one change for all
+of them. You make no call for an item in a pattern. A DIVERGED item is never
+in a pattern.
+
+**Ask who calls the rest.** A DIVERGED item carries its line already, from
+section C or E; where one does not, ask for it here. Then take the DUPLICATE
+items left, the one with most members first and otherwise in the order section
+C numbered them, 30 items at most. For each, ask once for each production
+member, the first four as its row lists them:
+
+```
+get_callers({{SCOPE}}, function_name: "<name>", file: "<file>", depth: 2)
+```
+
+`<name>` is the name the item's row gives that member, which is the one on its
+definition line, not the item's title. `<file>` is the member's path inside
+its repo, as the index gives it, without the repo's folder in front. Where an
+answer says no function of that name is in that file, write `name not in the
+index` for the member and try no other name. Where you can start sub-agents, give 15 items to each with
+their members inline, and these words: `Load the carrick-audit skill. Run only
+step 3's callers for these items, and return one Who is hit line for each.
+Open no source and start no sub-agents.`
+
+Read from each answer its `total_callers`, its `possible_callers`, and from
+each row the `name`, the `file_path`, the `depth`, the `basis` and the first
+name of the `chain`. Leave the rest of the answer unread.
+
+Write one line for each item:
+
+`Who is hit: <member file:line>: <n> functions call it directly (<p> more
+possibly), from <the parts of the system their files sit in>; reached from
+<the outermost callers, each as name (file), five at most>. <next member>:
+... Not asked, past the first four: <members>. Outside production code, not
+asked: <members>.`
+
+Leave out a closing sentence that has no member to name.
+
+- `<n>` counts the rows at `depth: 1` that are proven and whose file is in
+  production code, by the rule above. A row is proven unless its `basis` says
+  `possible`; most rows carry no `basis`. `total_callers` counts both depths,
+  so it is not `<n>`. Say how many rows you left out as outside production
+  code.
+- `<p>` counts the rows at `depth: 1` whose `basis` is `possible`: the index
+  could not prove the call is to this function. Leave the bracket out when
+  there is none.
+- The parts of the system are those of the `<n>` rows. Place a caller by its
+  own `file_path`. For a function in a file several
+  services bundle, `service` lists every service that bundles it, which is not
+  who calls it.
+- The outermost callers are the rows at `depth: 2`, and a row at `depth: 1`
+  that no deeper row passes through, in production code only. Name the rows at
+  `depth: 2` first, in the order the answer gives them. The index names them
+  as functions. Call
+  one a route handler, a tool or a job only where its name and file show it
+  plainly (a function named for an HTTP method in a routes or pages folder, a
+  `handler` in a service's entry file); otherwise give the name and the file
+  and no more.
+- Where `total_callers` is larger than the rows you were given, the answer was
+  cut: write `at least <n>`.
+- An answer with no rows is written `no recorded caller`. That is what the
+  index holds. It is not proof that nothing uses the function: a callback, a
+  value passed by name or a caller in another language is not recorded.
+
+Order each group of the fix list by these lines: the item whose callers sit in
+more parts of the system first (all its asked members together), then the one
+with more functions calling it (its members' `<n>` added up), then the order
+section C gave. An item whose every asked member reads `name not in the index`
+or `no recorded caller` goes last in its group. Items past the 30 keep section C's order and
+carry `Who is hit: not asked`.
+
+## 4. Report
 
 Before you write, check that you hold a count line for every unit of every
 section and that its numbers are equal. Run now any unit that is missing, except C's proof units after a no to the second fair warning.
@@ -527,10 +745,20 @@ The report, in this order:
    start, again. Then one line per section: rows the index returned, rows classed,
    and how many are in the fix list.
 2. **The fix list.** Every REAL, DIVERGED, WRITTEN TWICE and DUPLICATE item,
-   most harmful first: what a user can hit comes first (a REAL call that reaches
-   no route, a REAL type break), then DIVERGED, then WRITTEN TWICE, DIFFERS,
-   then WRITTEN TWICE, SAME, then the copies, largest group first. Each item
-   has its class, every file and line, what the user sees or what it costs, and
+   in four groups, each ordered as step 3 says:
+   - **Start here.** What a user can hit: a REAL call that reaches no route, a
+     REAL type break, every DIVERGED item in production code, and WRITTEN
+     TWICE, DIFFERS.
+   - **Patterns.** Each pattern from step 3 once: the folders, how many items,
+     their names, and the one change that removes them all.
+   - **Other copies in production code.** WRITTEN TWICE, SAME, then the
+     DUPLICATE items, by who they reach.
+   - **Copies outside production code.** The items step 3 set aside, by name,
+     largest group first.
+
+   Open the fix list with one line of counts for the four groups. Each item
+   has its class, every file and line, its `Who is hit` line where step 3
+   wrote one, what the user sees or what it costs, and
    the change in one line ("send createdAt from formatTaskResponse"; "move
    validateName into a shared package and delete the two copies"). An item two
    sections found is one item. An item a unit could not prove to the end is not
@@ -539,20 +767,28 @@ The report, in this order:
 4. **Everything else the index returned**, section by section, so every row is
    accounted for: each FALSE, FALSE POSITIVE, OUTSIDE, NOT A COPY and CAN'T
    TELL row by name, with its class and the reason in a few words.
-5. **What the index could not tell you**: calls compared against calls not
+5. **What leaves the system**, from section F: one table of the outside
+   services and one of the stores, each row with its services, call sites and
+   one quoted call site; then the targets reached only through call sites not
+   read, with their counts.
+6. **What the index could not tell you**: calls compared against calls not
    compared, from section B; the call sites Carrick could not resolve, with the
    three largest reasons from `unread_sites_by_reason`; and the rows only a
    model states, from the map.
-6. Every refused or failed call, including any you then worked around. An item
+7. Every refused or failed call, including any you then worked around. An item
    you could not settle without it is CAN'T TELL with the reason `refused: <the
    command>`.
-7. The protocols the items came from (HTTP, GraphQL, sockets, pub/sub, queues,
+8. The protocols the items came from (HTTP, GraphQL, sockets, pub/sub, queues,
    RPC routers) and the ones that held none.
 
-Not covered yet: routes nobody calls that have no second copy, and routes that
-change data without an auth check. Say so in the report.
+Not covered yet: routes nobody calls, functions nothing calls, routes that
+change data without an access check, and what data each outside call carries.
+The index does not yet record the facts these need (a caller in a page's form
+or a template's script, a function passed as a value, an access check applied
+as middleware or through an injected dependency, the body of an outbound
+call), so a list of them would be mostly wrong. Say so in the report.
 
-## 4. Act
+## 5. Act
 
 Change nothing yet. Ask the user which items on the fix list to apply, and apply
 only those.
