@@ -344,7 +344,7 @@ test("the audit skill's estimate counts sub-agent start-up, and step 1 shows the
     assert.match(audit, /\| each pair \| 5,500 \|/);
     assert.match(audit, /\| each group \| 5,000 \|/);
     assert.match(audit, /\| listing, each service that serves operations \| 11,000 \|/);
-    assert.match(audit, /\| E\. One job, several answers \| once \| 73,500 \|/);
+    assert.match(audit, /\| E\. One job, several answers \| once \| 110,000 \|/);
     // The cache line: a range, still at a tenth of the price; the old single figure is gone.
     assert.match(audit, /Cached re-reads add about 6 to 10 times that again, at a tenth of the price\./);
     assert.doesNotMatch(audit, /about 6 times that again/);
@@ -415,7 +415,7 @@ test("the audit skill runs six sections, each from an index call, and none can b
     for (const call of [
       `get_service_graph(${argument}, sections: ["unmatched_calls"], unmatched_reasons: ["no_matching_producer", "no_case_answers", "procedure_unserved"], limit: 200)`,
       `list_external_calls(${argument}, view: "targets", limit: 500)`,
-      `list_external_calls(${argument}, target: "<target>", limit: 100)`,
+      `list_external_calls(${argument}, target: "<target>", limit: 50)`,
       `check_compatibility(${argument}, consumer_service: "<consumer>", producer_service: "<producer>", limit: 50)`,
       `find_similar(${argument}, audit: true, limit: 50)`,
       `find_similar(${argument}, audit: true, include_callbacks: true, service: "<producer>", limit: 50)`,
@@ -467,6 +467,8 @@ test("the audit skill says who each fix item reaches, and orders the fix list by
     assert.match(audit, /An answer with no rows is written `no recorded caller`\. That is what the index holds\. It is not proof that nothing uses the function/);
     assert.match(audit, /`service` lists every service that bundles it, which is not who calls it/);
     assert.match(audit, /Call one a route handler, a tool or a job only where its name and file show it plainly/);
+    assert.match(audit, /`<file>` is the member's path inside its repo, as the index gives it, without the repo's folder in front/);
+    assert.match(audit, /A row is proven unless its `basis` says `possible`; most rows carry no `basis`/);
     assert.match(audit, /Where `total_callers` is larger than the rows you were given, the answer was cut: write `at least <n>`/);
     // The fix list has four groups, opened by their counts.
     for (const group of ["**Start here.**", "**Patterns.**", "**Other copies in production code.**", "**Copies outside production code.**"]) {

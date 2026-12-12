@@ -93,10 +93,10 @@ the count is 0.
 | C. Functions written twice | each group | 5,000 |
 | D. Routes written twice | listing, each service that serves operations | 11,000 |
 | | proof, each candidate: not known before the listing, so the estimate leaves it out | 15,000 |
-| E. One job, several answers | once | 73,500 |
+| E. One job, several answers | once | 110,000 |
 | F. What leaves the system | listing, once | 15,000 |
 | | each outside target listed | 4,000 |
-| Who is hit (step 3) | each item it reads, at most 30 and the DIVERGED ones: not known before C has run, so the estimate leaves it out | 6,000 |
+| Who is hit (step 3) | each item it reads, at most 30 and the DIVERGED ones: not known before C has run, so the estimate leaves it out | 8,000 |
 
 The listing of D is all the estimate charges for D: how many candidates it
 finds is known only once it has run, and the report states what the proof
@@ -114,9 +114,11 @@ sub-agents on a project of 21 services (13 calls that reach no route, 6 pairs,
 114 groups, 115 operations served) on a heavy setup, which took 8 minutes and
 3.4 million new tokens; and one run of section A on a
 bare test monorepo (6 calls that reach no route). D and E rest on one
-measurement each, and the listing term of A on one. F and step 3 rest on one
+measurement each, and the listing term of A on one; E's was taken reading 30
+rows a job and is raised by half here for reading each list to its end,
+which is not measured. F and step 3 rest on one
 reading each of a project of 21 services on 12 Dec 2026 (35 outside targets;
-38 items read for who they reach).
+9 items read for who they reach, from 300 to 18,000 tokens an item).
 
 The first thing the user reads from you is this block, filled in. Write it as
 text in your reply, not only in your reasoning, before any source is opened:
@@ -579,16 +581,19 @@ its calls leave this codebase:
 For an `env_var_url` row the target is the variable's name. Name the host it
 stands for where the code gives the variable a default.
 
-For each target you keep, fetch its call sites, to the end:
+For each target you keep, fetch its call sites:
 
 ```
-list_external_calls({{SCOPE}}, target: "<target>", limit: 100)
+list_external_calls({{SCOPE}}, target: "<target>", limit: 50)
 ```
 
-The filter matches any target that contains those words, so an answer can hold
-rows of another target (`github.com` also brings `api.github.com`): count only
-the rows whose target is the one you asked for. From each row read its
-service, file, line and operation, and nothing else.
+One page is enough: the targets row already holds the count of call sites.
+Where the target has more sites than the page, say that the services and files
+you name come from its first 50. The filter matches any target that contains
+those words, so an answer can hold rows of another target (`github.com` also
+brings `api.github.com`): use only the rows whose target is the one you asked
+for. From each row read its service, file, line and operation, and nothing
+else.
 
 Open one call site for the target. Where its sites sit in the own files of
 more than one service, open one in a second service's file as well. A file
@@ -598,16 +603,18 @@ target:
 - **OUTSIDE SERVICE**: another company's API or hosted product.
 - **STORE**: a data store, queue, bucket, function or model that a cloud
   provider runs for the team, whichever provider it is.
-- **NOT OUTSIDE**: the site you opened shows the call stays inside the process.
-  Name it with the reason.
+- **NOT OUTSIDE**: the site you opened shows the call stays inside the process,
+  or that the code serves requests there and makes none. Name it with the
+  reason.
 - **CAN'T TELL**: you could not read a site. Say which.
 
 Quote the call line the row names. Where that line does not show the target
 (a call on a client object, a local wrapper, a variable holding the address),
 give a second line that does, with its own file and line: the host, the
-client's construction, or the default of the environment variable. Count the
-sites that sit in a test, a script or an example apart from the rest, and say
-so when all of them do: the product itself does not make that call.
+client's construction, or the default of the environment variable. One step
+back is enough: do not follow it further. Count the sites outside production
+code (step 3 gives the rule) apart from the rest, and say so when all of them
+are: the product itself does not make that call.
 
 Return one row per kept target: the target, its class, the services whose own
 files call it, the number of call sites, what is called (the verbs or methods
@@ -617,8 +624,8 @@ row's `services` lists every service that bundles it.
 
 The targets answer also carries `unread_sites_by_target`: call sites Carrick
 saw and could not read. Under `Also reached, call sites not read`, return
-every target in it that leaves the system by the keep rule above, with its
-count. Put the count beside the row of a target your table already holds; a
+every target in it that leaves the system, judged from its name as the keep
+rule above judges an `sdk` row, with its count. Put the count beside the row of a target your table already holds; a
 target with no row in your table is listed on its own, and is still something
 the system talks to.
 
@@ -672,9 +679,10 @@ get_callers({{SCOPE}}, function_name: "<name>", file: "<file>", depth: 2)
 ```
 
 `<name>` is the name the item's row gives that member, which is the one on its
-definition line, not the item's title. Where an answer says no function of
-that name is in that file, write `name not in the index` for the member and
-try no other name. Where you can start sub-agents, give 15 items to each with
+definition line, not the item's title. `<file>` is the member's path inside
+its repo, as the index gives it, without the repo's folder in front. Where an
+answer says no function of that name is in that file, write `name not in the
+index` for the member and try no other name. Where you can start sub-agents, give 15 items to each with
 their members inline, and these words: `Load the carrick-audit skill. Run only
 step 3's callers for these items, and return one Who is hit line for each.
 Open no source and start no sub-agents.`
@@ -688,18 +696,27 @@ Write one line for each item:
 `Who is hit: <member file:line>: <n> functions call it directly (<p> more
 possibly), from <the parts of the system their files sit in>; reached from
 <the outermost callers, each as name (file), five at most>. <next member>:
-...`
+... Not asked, past the first four: <members>. Outside production code, not
+asked: <members>.`
 
-- `<n>` counts the rows at `depth: 1` whose `basis` is `proven` and whose file
-  is in production code, by the rule above. Say how many rows you left out as
-  outside production code.
-- `<p>` counts the rows whose `basis` is `possible`: the index could not prove
-  the call is to this function. Leave the bracket out when there is none.
-- Place a caller by its own `file_path`. For a function in a file several
+Leave out a closing sentence that has no member to name.
+
+- `<n>` counts the rows at `depth: 1` that are proven and whose file is in
+  production code, by the rule above. A row is proven unless its `basis` says
+  `possible`; most rows carry no `basis`. `total_callers` counts both depths,
+  so it is not `<n>`. Say how many rows you left out as outside production
+  code.
+- `<p>` counts the rows at `depth: 1` whose `basis` is `possible`: the index
+  could not prove the call is to this function. Leave the bracket out when
+  there is none.
+- The parts of the system are those of the `<n>` rows. Place a caller by its
+  own `file_path`. For a function in a file several
   services bundle, `service` lists every service that bundles it, which is not
   who calls it.
 - The outermost callers are the rows at `depth: 2`, and a row at `depth: 1`
-  that no deeper row passes through. The index names them as functions. Call
+  that no deeper row passes through, in production code only. Name the rows at
+  `depth: 2` first, in the order the answer gives them. The index names them
+  as functions. Call
   one a route handler, a tool or a job only where its name and file show it
   plainly (a function named for an HTTP method in a routes or pages folder, a
   `handler` in a service's entry file); otherwise give the name and the file
@@ -711,8 +728,10 @@ possibly), from <the parts of the system their files sit in>; reached from
   value passed by name or a caller in another language is not recorded.
 
 Order each group of the fix list by these lines: the item whose callers sit in
-more parts of the system first, then the one with more functions calling it,
-then the order section C gave. Items past the 30 keep section C's order and
+more parts of the system first (all its asked members together), then the one
+with more functions calling it (its members' `<n>` added up), then the order
+section C gave. An item whose every asked member reads `name not in the index`
+or `no recorded caller` goes last in its group. Items past the 30 keep section C's order and
 carry `Who is hit: not asked`.
 
 ## 4. Report
