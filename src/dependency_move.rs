@@ -149,21 +149,68 @@ struct InstallRoot {
     graph: HashMap<String, BTreeSet<String>>,
 }
 
+/// The rule that refused to read a change as a dependency move, named in the
+/// run log so a whole reach on a manifest change can be diagnosed without
+/// reading the repository's files (carrick#5469). Every protocol alike: the
+/// rule has no protocol filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unread {
+    /// A changed repo input was added, deleted or renamed, not modified.
+    StatusNotModified,
+    /// A changed repo input is no manifest or lockfile this module reads.
+    InputNotRead,
+    /// A manifest or lockfile could not be read at either commit, or is no
+    /// JSON object with a name.
+    FileUnreadable,
+    /// A manifest differs in a field outside its dependency maps, `version`
+    /// and the inert fields.
+    ManifestField,
+    /// A lockfile is of a version this module does not parse, or its two
+    /// copies differ in more than entries and importers.
+    LockUnparsed,
+    /// Two changed lockfiles share one directory, or one install root holds
+    /// two lockfiles.
+    TwoLockfiles,
+    /// An added manifest is not a workspace package the lockfile gained.
+    AddedManifest,
+    /// A changed manifest has no changed lockfile that installs it.
+    NoInstallRoot,
+    /// The change moved a workspace package by name.
+    WorkspacePackage,
+}
+
+impl Unread {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StatusNotModified => "status_not_modified",
+            Self::InputNotRead => "input_not_read",
+            Self::FileUnreadable => "file_unreadable",
+            Self::ManifestField => "manifest_field",
+            Self::LockUnparsed => "lock_unparsed",
+            Self::TwoLockfiles => "two_lockfiles",
+            Self::AddedManifest => "added_manifest",
+            Self::NoInstallRoot => "no_install_root",
+            Self::WorkspacePackage => "workspace_package",
+        }
+    }
+}
+
 /// What changed in the manifests and lockfiles between commit `from` and
-/// `to` (another commit, or the tree at `top` when `None`), or `None` when
-/// the change is not dependency-only. `changed` lists every path that
-/// differs, top-relative.
+/// `to` (another commit, or the tree at `top` when `None`), or the rule that
+/// refused when the change is not dependency-only. `changed` lists every path
+/// that differs, top-relative.
 pub fn dependency_move(
     repo_path: &str,
     top: &Path,
     from: &str,
     to: Option<&str>,
     changed: &[ChangedPath],
-) -> Option<DependencyMove> {
+) -> Result<DependencyMove, Unread> {
     let read_to = |path: &str| match to {
         Some(commit) => crate::git_state::file_at_commit(repo_path, commit, path),
         None => std::fs::read_to_string(top.join(path)).ok(),
     };
+    let unreadable = Unread::FileUnreadable;
     let mut manifests: Vec<(&str, BTreeMap<String, Declarations>)> = Vec::new();
     // Each added manifest's path and package name (carrick#3622).
     let mut added_manifests: Vec<(&str, String)> = Vec::new();
@@ -180,29 +227,43 @@ pub fn dependency_move(
     for change in repo_inputs {
         let name = change.path.rsplit('/').next().unwrap_or(&change.path);
         if change.status == 'A' && name == "package.json" {
-            let after = serde_json::from_str::<Value>(&read_to(&change.path)?).ok()?;
-            let package = after.get("name")?.as_str()?.to_string();
+            let after = read_to(&change.path)
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .ok_or(unreadable)?;
+            let package = after
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or(unreadable)?
+                .to_string();
             added_manifests.push((&change.path, package));
             continue;
         }
         if change.status != 'M' {
-            return None;
+            return Err(Unread::StatusNotModified);
         }
-        let format = match name {
+        let format: Option<fn(&str) -> Option<Lockfile>> = match name {
             "package.json" => None,
-            "package-lock.json" | "npm-shrinkwrap.json" => Some(Lockfile::npm as fn(&str) -> _),
-            "pnpm-lock.yaml" => Some(Lockfile::pnpm as fn(&str) -> _),
-            _ => return None,
+            "package-lock.json" | "npm-shrinkwrap.json" => Some(Lockfile::npm),
+            "pnpm-lock.yaml" => Some(Lockfile::pnpm),
+            _ => return Err(Unread::InputNotRead),
         };
-        let before = crate::git_state::file_at_commit(repo_path, from, &change.path)?;
-        let after = read_to(&change.path)?;
+        let before =
+            crate::git_state::file_at_commit(repo_path, from, &change.path).ok_or(unreadable)?;
+        let after = read_to(&change.path).ok_or(unreadable)?;
         match format {
-            None => manifests.push((&change.path, manifest_moves(&before, &after)?)),
+            None => manifests.push((
+                &change.path,
+                manifest_moves(&before, &after).ok_or(Unread::ManifestField)?,
+            )),
             Some(parse) => {
                 let dir = parent_of(&change.path);
-                let lock = (change.path.as_str(), parse(&before)?, parse(&after)?);
+                let lock = (
+                    change.path.as_str(),
+                    parse(&before).ok_or(Unread::LockUnparsed)?,
+                    parse(&after).ok_or(Unread::LockUnparsed)?,
+                );
                 if locks.insert(dir, lock).is_some() {
-                    return None;
+                    return Err(Unread::TwoLockfiles);
                 }
             }
         }
@@ -237,20 +298,24 @@ pub fn dependency_move(
     for (path, package) in &added_manifests {
         let dir = parent_of(path);
         if importer_names.get(dir) != Some(&package.as_str()) {
-            return None;
+            return Err(Unread::AddedManifest);
         }
-        let lock_dir = install_root(repo_path, top, to, path, &locks)?;
+        let lock_dir =
+            install_root(repo_path, top, to, path, &locks).ok_or(Unread::NoInstallRoot)?;
         let importer = match lock_dir {
             "" => dir,
-            lock_dir => dir.strip_prefix(lock_dir)?.strip_prefix('/')?,
+            lock_dir => dir
+                .strip_prefix(lock_dir)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .ok_or(Unread::NoInstallRoot)?,
         };
         // Every manifest with a name is in the workspace index; a member is
         // one the install root's workspace globs hold.
         let globs = crate::service_derivation::workspace_patterns(&top.join(lock_dir))
             .and_then(|sources| crate::service_derivation::WorkspaceGlobs::compile(&sources))
-            .ok()?;
+            .map_err(|_| Unread::AddedManifest)?;
         if importer.is_empty() || !globs.holds(Path::new(importer)) {
-            return None;
+            return Err(Unread::AddedManifest);
         }
         added_importers
             .entry(lock_dir)
@@ -268,7 +333,10 @@ pub fn dependency_move(
         };
         let no_importers = BTreeSet::new();
         let added_here = added_importers.get(dir).unwrap_or(&no_importers);
-        for package in before.moved_in(after, added_here)? {
+        for package in before
+            .moved_in(after, added_here)
+            .ok_or(Unread::LockUnparsed)?
+        {
             root.moved.insert(package, file.to_string());
         }
         for lock in [before, after] {
@@ -295,14 +363,17 @@ pub fn dependency_move(
         if moved.is_empty() {
             continue;
         }
-        let dir = install_root(repo_path, top, to, path, &locks)?;
-        let (_, before_lock, after_lock) = locks.get(dir)?;
+        let dir = install_root(repo_path, top, to, path, &locks).ok_or(Unread::NoInstallRoot)?;
+        let (_, before_lock, after_lock) = locks.get(dir).ok_or(Unread::NoInstallRoot)?;
         let manifest_dir = parent_of(path);
         let importer = match dir {
             "" => manifest_dir,
-            dir => manifest_dir.strip_prefix(dir)?.strip_prefix('/')?,
+            dir => manifest_dir
+                .strip_prefix(dir)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .ok_or(Unread::NoInstallRoot)?,
         };
-        let root = roots.get_mut(dir)?;
+        let root = roots.get_mut(dir).ok_or(Unread::NoInstallRoot)?;
         for (package, declarations) in moved {
             // A name the lockfile entry diff moved stays moved; a
             // workspace package's name is refused below.
@@ -328,9 +399,9 @@ pub fn dependency_move(
             .keys()
             .any(|package| workspace.contains_key(package) && !added.contains(package))
     }) {
-        return None;
+        return Err(Unread::WorkspacePackage);
     }
-    Some(DependencyMove {
+    Ok(DependencyMove {
         roots: roots.into_values().collect(),
         workspace,
         added,
@@ -1054,5 +1125,203 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(before.moved_in(&changed_setting, &none_added), None);
+    }
+
+    /// A git repository holding `files` at one commit, then `edits` applied
+    /// to the working tree (`None` deletes the file); returns it with the
+    /// commit.
+    fn repo_with_edits(
+        files: &[(&str, &str)],
+        edits: &[(&str, Option<&str>)],
+    ) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        for (path, text) in files {
+            let file = dir.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ]);
+        let commit = git(&["rev-parse", "HEAD"]).trim().to_string();
+        for (path, text) in edits {
+            let file = dir.path().join(path);
+            match text {
+                Some(text) => {
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, text).unwrap();
+                }
+                None => std::fs::remove_file(file).unwrap(),
+            }
+        }
+        (dir, commit)
+    }
+
+    /// The exit `dependency_move` names for `changed` over the working tree.
+    fn exit_of(
+        files: &[(&str, &str)],
+        edits: &[(&str, Option<&str>)],
+        changed: &[(char, &str)],
+    ) -> Unread {
+        let (dir, commit) = repo_with_edits(files, edits);
+        let changed: Vec<ChangedPath> = changed
+            .iter()
+            .map(|(status, path)| ChangedPath {
+                status: *status,
+                path: path.to_string(),
+            })
+            .collect();
+        let repo = dir.path().to_str().unwrap();
+        dependency_move(repo, dir.path(), &commit, None, &changed)
+            .map(|_| ())
+            .unwrap_err()
+    }
+
+    const LOCK: &str = r#"{"lockfileVersion":3,"packages":{}}"#;
+
+    #[test]
+    fn each_refusal_names_its_exit() {
+        let manifest = r#"{"name":"a","dependencies":{"x":"1"}}"#;
+        let bumped = r#"{"name":"a","dependencies":{"x":"2"}}"#;
+        // A deleted manifest is not a modified one.
+        assert_eq!(
+            exit_of(
+                &[("package.json", manifest)],
+                &[("package.json", None)],
+                &[('D', "package.json")]
+            ),
+            Unread::StatusNotModified
+        );
+        // A schema file alone is a repo input no package rule reads.
+        assert_eq!(
+            exit_of(
+                &[("s.graphql", "type A")],
+                &[("s.graphql", Some("type B"))],
+                &[('M', "s.graphql")]
+            ),
+            Unread::InputNotRead
+        );
+        // The manifest is gone from the tree.
+        assert_eq!(
+            exit_of(
+                &[("package.json", manifest)],
+                &[("package.json", None)],
+                &[('M', "package.json")]
+            ),
+            Unread::FileUnreadable
+        );
+        // A changed `main` field is outside the dependency maps.
+        assert_eq!(
+            exit_of(
+                &[("package.json", r#"{"name":"a","main":"a.js"}"#)],
+                &[("package.json", Some(r#"{"name":"a","main":"b.js"}"#))],
+                &[('M', "package.json")]
+            ),
+            Unread::ManifestField
+        );
+        // A lockfile version this module does not parse.
+        let old = r#"{"lockfileVersion":1,"dependencies":{}}"#;
+        assert_eq!(
+            exit_of(
+                &[("package-lock.json", old)],
+                &[("package-lock.json", Some(old))],
+                &[('M', "package-lock.json")]
+            ),
+            Unread::LockUnparsed
+        );
+        // Two changed lockfiles in one directory.
+        assert_eq!(
+            exit_of(
+                &[("package-lock.json", LOCK), ("npm-shrinkwrap.json", LOCK)],
+                &[],
+                &[('M', "package-lock.json"), ('M', "npm-shrinkwrap.json")]
+            ),
+            Unread::TwoLockfiles
+        );
+        // An added manifest outside the install root's workspace globs.
+        assert_eq!(
+            exit_of(
+                &[
+                    (
+                        "package.json",
+                        r#"{"name":"root","workspaces":["packages/*"]}"#
+                    ),
+                    ("package-lock.json", LOCK),
+                ],
+                &[("p/package.json", Some(manifest))],
+                &[('M', "package-lock.json"), ('A', "p/package.json")]
+            ),
+            Unread::AddedManifest
+        );
+        // A manifest move with no changed lockfile to install it.
+        assert_eq!(
+            exit_of(
+                &[("package.json", manifest)],
+                &[("package.json", Some(bumped))],
+                &[('M', "package.json")]
+            ),
+            Unread::NoInstallRoot
+        );
+    }
+
+    #[test]
+    fn a_workspace_package_moved_by_name_names_its_exit() {
+        let root = r#"{"name":"root","workspaces":["packages/*"]}"#;
+        let a = r#"{"name":"a","version":"1.0.0"}"#;
+        let b = r#"{"name":"b","dependencies":{"a":"1.0.0"}}"#;
+        let bumped = r#"{"name":"b","dependencies":{"a":"1.0.1"}}"#;
+        assert_eq!(
+            exit_of(
+                &[
+                    ("package.json", root),
+                    ("package-lock.json", LOCK),
+                    ("packages/a/package.json", a),
+                    ("packages/b/package.json", b),
+                ],
+                &[("packages/b/package.json", Some(bumped))],
+                &[('M', "package-lock.json"), ('M', "packages/b/package.json")]
+            ),
+            Unread::WorkspacePackage
+        );
+    }
+
+    #[test]
+    fn every_exit_has_its_own_name() {
+        let names: BTreeSet<&str> = [
+            Unread::StatusNotModified,
+            Unread::InputNotRead,
+            Unread::FileUnreadable,
+            Unread::ManifestField,
+            Unread::LockUnparsed,
+            Unread::TwoLockfiles,
+            Unread::AddedManifest,
+            Unread::NoInstallRoot,
+            Unread::WorkspacePackage,
+        ]
+        .into_iter()
+        .map(Unread::as_str)
+        .collect();
+        assert_eq!(names.len(), 9);
     }
 }

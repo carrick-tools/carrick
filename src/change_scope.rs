@@ -1264,9 +1264,8 @@ impl ChangedSince {
             return held.clone();
         }
         let paths = self.since(commit).ok()?;
-        let read =
-            dependency_move(&self.repo_path, top, commit, None, &paths).map(std::sync::Arc::new);
-        if read.is_none() {
+        let read = dependency_move(&self.repo_path, top, commit, None, &paths);
+        if let Err(exit) = &read {
             // Names the changed repo inputs, so a run log says which kind of
             // change the rule could not read (a lockfile it does not parse, a
             // manifest edit outside the dependency maps, a manifest without
@@ -1277,11 +1276,13 @@ impl ChangedSince {
                 .map(|change| format!("{} {}", change.path, change.status))
                 .collect();
             info!(
-                "dependency move unread since {}: {}",
+                "dependency move unread since {} ({}): {}",
                 short(commit),
+                exit.as_str(),
                 inputs.join(", ")
             );
         }
+        let read = read.ok().map(std::sync::Arc::new);
         moved.insert(commit.to_string(), read.clone());
         read
     }
@@ -1599,6 +1600,7 @@ impl<'r> Walks<'r> {
                         .entry(key(commit))
                         .or_insert_with(|| {
                             dependency_move(repo_path, top, commit, Some(to), paths)
+                                .ok()
                                 .map(std::sync::Arc::new)
                         })
                         .clone();
@@ -1617,6 +1619,7 @@ impl<'r> Walks<'r> {
                     .entry(commit.to_string())
                     .or_insert_with(|| {
                         dependency_move(repo_path, top, commit, None, paths)
+                            .ok()
                             .map(std::sync::Arc::new)
                     })
                     .clone(),
