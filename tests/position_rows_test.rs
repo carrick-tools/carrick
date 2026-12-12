@@ -1124,7 +1124,12 @@ struct Splice {
     global: Option<String>,
 }
 
-fn splice_after_edit(base: &[(&str, &str)], edits: &[(&str, &str)], seed: &str) -> Splice {
+fn splice_after_edit(
+    base: &[(&str, &str)],
+    edits: &[(&str, &str)],
+    seed: &str,
+    tsconfig: &str,
+) -> Splice {
     let dir = tempfile::tempdir().expect("temp dir");
     let outputs = tempfile::tempdir().expect("temp dir");
     let repo = fs::canonicalize(dir.path()).unwrap().join("repo");
@@ -1141,7 +1146,7 @@ fn splice_after_edit(base: &[(&str, &str)], edits: &[(&str, &str)], seed: &str) 
     let recipe = sidecar.recipe();
     drop(sidecar);
     let service: carrick::config::Config =
-        serde_json::from_value(serde_json::json!({ "name": "api" })).unwrap();
+        serde_json::from_value(serde_json::json!({ "name": "api", "tsconfig": tsconfig })).unwrap();
     let files = || {
         let mut files =
             carrick::file_finder::walk_service(repo.to_str().unwrap(), &service, &[]).files;
@@ -1152,7 +1157,7 @@ fn splice_after_edit(base: &[(&str, &str)], edits: &[(&str, &str)], seed: &str) 
     let walk = |files: &[PathBuf], program_files: Option<&[PathBuf]>, out: &Path| {
         let walk = ServiceWalk {
             service_root: &repo,
-            tsconfig: Some("tsconfig.json"),
+            tsconfig: Some(tsconfig),
             scan_root: &repo,
             files,
             program_files,
@@ -1259,15 +1264,20 @@ fn a_global_declared_in_the_closure_gives_the_whole_walk_s_rows() {
             ("types/global.d.ts", global),
             ("handler.ts", handler),
         ];
-        let result = splice_after_edit(&base, &[("models.ts", after.as_str())], "models.ts");
-        assert_eq!(
-            result.global.as_deref(),
-            Some("types/global.d.ts"),
-            "{case}: the closure holds the declaring file"
+        let result = splice_after_edit(
+            &base,
+            &[("models.ts", after.as_str())],
+            "models.ts",
+            "tsconfig.json",
         );
         assert_eq!(
             result.spliced, result.whole,
             "{case}: the whole walk's rows"
+        );
+        assert_eq!(
+            result.global.as_deref(),
+            Some("types/global.d.ts"),
+            "{case}: the closure holds the declaring file"
         );
         // The test can fail: the third file's row moved with the edit.
         if moves {
@@ -1303,7 +1313,12 @@ fn an_import_through_a_paths_alias_splices_to_the_whole_walk() {
         ("a.ts", a),
         ("other.ts", "export const other = 1;\n"),
     ];
-    let result = splice_after_edit(&base, &[("lib/b.ts", after.as_str())], "lib/b.ts");
+    let result = splice_after_edit(
+        &base,
+        &[("lib/b.ts", after.as_str())],
+        "lib/b.ts",
+        "tsconfig.json",
+    );
     assert_ne!(
         line_of_file(&result.stored, "a.ts"),
         line_of_file(&result.whole, "a.ts"),
@@ -1315,10 +1330,11 @@ fn an_import_through_a_paths_alias_splices_to_the_whole_walk() {
     );
 }
 
-/// The same through a Deno import map (`deno.json` `imports`).
+/// The same through a Deno import map (`deno.json` `imports`), the service's
+/// config in place of a tsconfig, as the walk loads a Deno service.
 #[test]
 fn an_import_through_a_deno_import_map_splices_to_the_whole_walk() {
-    if !sidecar_available() {
+    if !sidecar_available() || Command::new("deno").arg("--version").output().is_err() {
         return;
     }
     let b = |moved: bool| {
@@ -1327,24 +1343,29 @@ fn an_import_through_a_deno_import_map_splices_to_the_whole_walk() {
             if moved { "// moved\n" } else { "" }
         )
     };
-    let a = "import { b } from 'lib/b.ts';\nexport const a = b.id;\n";
     let (before, after) = (b(false), b(true));
     let base = [
-        ("tsconfig.json", GLOBALS_TSCONFIG),
-        ("deno.json", r#"{ "imports": { "lib/": "./src/" } }"#),
+        (
+            "deno.json",
+            r#"{ "imports": { "lib/": "./src/" }, "compilerOptions": { "strict": true } }"#,
+        ),
         ("src/b.ts", before.as_str()),
-        ("a.ts", a),
+        (
+            "a.ts",
+            "import { b } from 'lib/b.ts';\nexport const a = b.id;\n",
+        ),
         ("other.ts", "export const other = 1;\n"),
     ];
-    let result = splice_after_edit(&base, &[("src/b.ts", after.as_str())], "src/b.ts");
-    // The compiler's walk does not read an import map: `a.ts` stays an
-    // unresolved import in a whole walk and its rows do not move with `b.ts`,
-    // so no kept row of it can go stale. If the walk starts to follow the map,
-    // this fails and the scanner's closure must be proven to follow it too.
-    assert_eq!(
+    let result = splice_after_edit(
+        &base,
+        &[("src/b.ts", after.as_str())],
+        "src/b.ts",
+        "deno.json",
+    );
+    assert_ne!(
         line_of_file(&result.stored, "a.ts"),
         line_of_file(&result.whole, "a.ts"),
-        "a whole walk does not move the importer's rows through an import map"
+        "the edit moves a row of the importer"
     );
     assert_eq!(
         result.spliced, result.whole,
