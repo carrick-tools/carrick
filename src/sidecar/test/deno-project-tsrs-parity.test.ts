@@ -81,23 +81,42 @@ const requests = (repo: string) => {
   ];
 };
 
+/** Two functions in files the fixture's Deno config excludes: the inferrer loads them only when a question names them. */
+const outside = (repo: string) => [
+  { file_path: path.join(repo, 'scripts', 'report.ts'), line_number: 3, infer_kind: 'function_return', alias: 'outside_report' },
+  { file_path: path.join(repo, 'scripts', 'tally.ts'), line_number: 3, infer_kind: 'function_return', alias: 'outside_tally' },
+];
+
 describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon }, () => {
   let repo: string;
-  let outside: string;
+  let sandbox: string;
   let tmp: string;
 
   before(() => {
     // With the addon handed in, a missing Deno is a broken run, not a skip.
     assert.ok(hasDeno, 'CARRICK_TSRS_ADDON is set but deno is not installed');
-    outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-tsrs-parity-')));
-    repo = path.join(outside, 'repo');
+    sandbox = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-tsrs-parity-')));
+    repo = path.join(sandbox, 'repo');
     tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-tsrs-parity-tmp-')));
     fs.cpSync(FIXTURE, repo, { recursive: true });
+    // Files the Deno config excludes (a script folder): the program the shadow is written from lacks them, and a
+    // question that names one makes the inferrer load it mid-request (#5431).
+    const config = path.join(repo, 'deno.json');
+    fs.writeFileSync(config, JSON.stringify({ ...JSON.parse(fs.readFileSync(config, 'utf8')), exclude: ['scripts/'] }, null, 2) + '\n');
+    fs.mkdirSync(path.join(repo, 'scripts'));
+    fs.writeFileSync(
+      path.join(repo, 'scripts', 'report.ts'),
+      "import { listStatuses } from '../lib/handlers.ts';\n\nexport function report(open: boolean) {\n  return { mode: open ? 'open' : 'shut', state: listStatuses(open) };\n}\n"
+    );
+    fs.writeFileSync(
+      path.join(repo, 'scripts', 'tally.ts'),
+      "export const count = 3;\n\nexport function tally(open: boolean) {\n  return { mode: open ? 'open' : 'shut', count };\n}\n"
+    );
     // A package outside the project's folder is vendored: the shadow lays it out beside the project's own files
     // and pins its specifiers (`fixture-units` is an import-map name no own file uses, so only the pin reaches
     // it), and a reading that marks its literals rewrites it. (A `node_modules` package is
     // never rewritten: the reading leaves it alone.)
-    const tone = path.join(outside, 'shared', 'tone');
+    const tone = path.join(sandbox, 'shared', 'tone');
     fs.mkdirSync(tone, { recursive: true });
     fs.writeFileSync(path.join(tone, 'units.ts'), "export const degrees = 'celsius';\n");
     fs.writeFileSync(
@@ -109,14 +128,15 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
   });
 
   after(() => {
-    fs.rmSync(outside, { recursive: true, force: true });
+    fs.rmSync(sandbox, { recursive: true, force: true });
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
   const run = async (
     engine: 'ts6' | 'tsrs',
     extra: NodeJS.ProcessEnv = {},
-    inferences = 1
+    inferences = 1,
+    batches: readonly object[][] = []
   ): Promise<{ frame: Frame; frames: Frame[]; stderr: string }> => {
     const client = new SidecarClient();
     await client.start({ ...process.env, [TYPE_ENGINE_ENV]: engine, [TSRS_ADDON_ENV]: addon, TMPDIR: tmp, ...extra });
@@ -124,7 +144,7 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
       await client.send({ action: 'init', request_id: 'init', repo_root: repo }, ENGINE_WAIT_MS);
       const frames: Frame[] = [];
       for (let i = 0; i < inferences; i++) {
-        frames.push(await client.send<Frame>({ action: 'infer', request_id: `infer-${i}`, requests: requests(repo) }, ENGINE_WAIT_MS));
+        frames.push(await client.send<Frame>({ action: 'infer', request_id: `infer-${i}`, requests: batches[i] ?? requests(repo) }, ENGINE_WAIT_MS));
       }
       return { frame: frames[0], frames, stderr: client.stderr() };
     } finally {
@@ -256,7 +276,52 @@ describe('the tsrs engine answers infer as TypeScript 6 does', { skip: !addon },
         at
       );
       assert.match(fell.stderr, /infer engine: ts6 \(forced_engine_at_call\) /, at);
+      assert.match(fell.stderr, /infer engine: the hand-back signal was raised in a question/, at);
     }
+  });
+
+  it('keeps a request on tsrs when a question names a file the Deno config does not list', async () => {
+    const all = [...requests(repo), ...outside(repo)];
+    const ts6 = await run('ts6', {}, 1, [all]);
+    const tsrs = await run('tsrs', {}, 1, [all]);
+    assert.strictEqual(ts6.frame.status, 'success', JSON.stringify(ts6.frame.errors));
+    const answers = (f: Frame) => new Map((f.inferred_types ?? []).map((t) => [t.alias, t]));
+    const want = answers(ts6.frame);
+    const got = answers(tsrs.frame);
+    assert.deepStrictEqual([...got.keys()].sort(), [...want.keys()].sort());
+    for (const [alias, answer] of want) assert.deepStrictEqual(got.get(alias), answer, alias);
+    for (const alias of ['outside_report', 'outside_tally']) {
+      assert.ok(want.get(alias)?.unwidened_type_string, `${alias} has no unwidened reading on TypeScript 6`);
+      assert.strictEqual(got.get(alias)?.unwidened_type_string, want.get(alias)?.unwidened_type_string, alias);
+    }
+    assert.match(
+      tsrs.stderr,
+      new RegExp(
+        `infer engine: tsrs \\(\\d+ bridge call\\(s\\), 0 TypeScript 6 program build\\(s\\) in the unwidened pass\\) ` +
+          `${all.length} question\\(s\\) on tsrs, 0 handed back to ts6, 0 unwidened reading\\(s\\) handed back; signals: none`
+      ),
+      tsrs.stderr.split('\n').filter((l) => /infer engine/.test(l)).join('\n')
+    );
+  });
+
+  it('keeps the next request on tsrs after one that named such a file', async () => {
+    const ts6 = await run('ts6');
+    const twice = await run('tsrs', {}, 2, [[...requests(repo), ...outside(repo)], requests(repo)]);
+    const lines = twice.stderr.split('\n').filter((l) => /infer engine/.test(l)).join('\n');
+    assert.strictEqual([...twice.stderr.matchAll(/infer engine: tsrs \(/g)].length, 2, lines);
+    assert.doesNotMatch(twice.stderr, /infer engine: ts6/, lines);
+    assert.deepStrictEqual(twice.frames[1].inferred_types, ts6.frame.inferred_types);
+  });
+
+  it('writes the shadow again for a later request that names a new such file', async () => {
+    const all = [...requests(repo), ...outside(repo)];
+    const ts6 = await run('ts6', {}, 1, [all]);
+    const late = await run('tsrs', {}, 2, [requests(repo), all]);
+    const lines = late.stderr.split('\n').filter((l) => /infer engine|shadow/.test(l)).join('\n');
+    assert.strictEqual([...late.stderr.matchAll(/infer engine: tsrs \(/g)].length, 2, lines);
+    assert.doesNotMatch(late.stderr, /infer engine: ts6/, lines);
+    assert.strictEqual([...late.stderr.matchAll(/tsrs shadow written again: [1-9]\d* file\(s\)/g)].length, 1, lines);
+    assert.deepStrictEqual(late.frames[1].inferred_types, ts6.frame.inferred_types);
   });
 
   it('restarts the held engine at its build cap and answers the same afterwards', async () => {

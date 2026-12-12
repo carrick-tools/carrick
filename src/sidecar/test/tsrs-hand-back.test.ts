@@ -5,7 +5,7 @@
 
 import { describe, it } from 'node:test';
 import * as assert from 'node:assert';
-import { answerQuestion, engineSignal, signalName } from '../src/tsrs/facade.js';
+import { answerQuestion, engineSignal, raisedWhere, signalName } from '../src/tsrs/facade.js';
 
 describe('tsrs hand-back signals', () => {
   it('names a signal without what raised it', () => {
@@ -17,6 +17,13 @@ describe('tsrs hand-back signals', () => {
     assert.strictEqual(signalName('library_file_not_in_program:/x/lib.es5.d.ts'), 'library_file_not_in_program');
     assert.strictEqual(signalName('error:Cannot read properties of undefined (reading a)'), 'error');
     assert.strictEqual(signalName('panic:checker.rs:120'), 'panic');
+  });
+
+  it('says where a whole-request signal was raised', () => {
+    assert.strictEqual(raisedWhere(true, true), 'in a question');
+    assert.strictEqual(raisedWhere(true, false), 'in a question');
+    assert.strictEqual(raisedWhere(false, true), 'in the unwidened pass');
+    assert.strictEqual(raisedWhere(false, false), 'outside a question');
   });
 
   it('hands back the whole request only when the engine cannot go on', () => {

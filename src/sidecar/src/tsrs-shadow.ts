@@ -34,6 +34,7 @@ import { writeShadow } from './held-shadow.js';
 import type { ProjectLoader } from './project-loader.js';
 import { FALLBACK_PREFIX, keepFallbackResponses } from './tsrs-diagnostics.js';
 import { defaultLibraryTexts } from './default-library.js';
+import { addProgramFiles } from './program-files.js';
 import { openTsrsBridge, TypeEngineFallback, type TsrsBridge } from './tsrs-bridge.js';
 import { TsrsFacade } from './tsrs/facade.js';
 
@@ -63,19 +64,34 @@ export function sweepDeadShadows(tmp: string): void {
   }
 }
 
-export type Engine = { dir: string; bridge: TsrsBridge; facade: TsrsFacade } | { signal: string };
+export type Engine = { dir: string; guard: WriteGuard; bridge: TsrsBridge; facade: TsrsFacade } | { signal: string };
 
 let engine: Engine | undefined;
 
 /**
  * The engine for this process, started on the first call: the shadow, then the
  * bridge. Later calls answer the same. A `signal` means "stay on TypeScript 6".
+ *
+ * `files` are the files the request's items can make the inferrer load (an
+ * item's file, its through-call's file). They join the project before the
+ * shadow is written, so the shadow holds a file the Deno config or tsconfig
+ * does not list: a file the shadow lacks raises `node_outside_program` on its
+ * first read (#5431). A later request that adds a file the shadow lacks has
+ * the shadow written again, on a new engine, before the request starts.
  */
-export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void): Engine {
+export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void, files: readonly string[] = []): Engine {
   if (engine) {
     if ('facade' in engine) {
       try {
         if (engine.facade.restartAtCap()) log('tsrs engine restarted at its build cap');
+        addProgramFiles(loader.getProject(), files, () => {});
+        const lacking = engine.facade.lacks(loader.getProject());
+        if (lacking > 0) {
+          engine.bridge.close();
+          engine.guard.remove(engine.dir);
+          log(`tsrs shadow written again: ${lacking} file(s) the shadow lacked`);
+          return (engine = startEngine(loader, log));
+        }
       } catch (err) {
         engine = { signal: err instanceof TypeEngineFallback ? err.signal : 'engine_restart_failed' };
       }
@@ -83,6 +99,12 @@ export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void
     return engine;
   }
   if (!loader.isDenoProject()) return (engine = { signal: 'not_deno' });
+  addProgramFiles(loader.getProject(), files, () => {});
+  return (engine = startEngine(loader, log));
+}
+
+/** The shadow of the loader's program, written under the temp folder, and the bridge opened on it. */
+function startEngine(loader: ProjectLoader, log: (message: string) => void): Engine {
   const tmp = fs.realpathSync(os.tmpdir());
   try {
     sweepDeadShadows(tmp);
@@ -98,19 +120,17 @@ export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void
     log(`tsrs shadow written: ${dir} (${shadow.own_files.length} own file(s), ${Math.round(performance.now() - started)}ms)`);
   } catch (err) {
     guard.remove(dir);
-    engine = { signal: 'shadow_failed' };
     log(`tsrs shadow failed: ${err instanceof Error ? err.message : String(err)}`);
-    return engine;
+    return { signal: 'shadow_failed' };
   }
   const opened = openTsrsBridge(dir, defaultLibraryTexts());
-  if ('signal' in opened) return (engine = { signal: opened.signal });
+  if ('signal' in opened) return { signal: opened.signal };
   try {
     // The facade remembers the program the shadow was written from: a file whose text a reading replaces is
     // laid over the shadow as a new generation.
     const facade = new TsrsFacade(opened.bridge, loader.getScanRoot(), loader.getProject().getProgram().compilerObject, loader.getProject());
-    engine = { dir, bridge: opened.bridge, facade };
+    return { dir, guard, bridge: opened.bridge, facade };
   } catch (err) {
-    engine = { signal: err instanceof TypeEngineFallback ? err.signal : 'facade_failed' };
+    return { signal: err instanceof TypeEngineFallback ? err.signal : 'facade_failed' };
   }
-  return engine;
 }

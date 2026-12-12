@@ -490,11 +490,14 @@ async function handleCheckV2Async(
  * line per request says which engine answered, how many questions each did,
  * and the hand-back signals by name.
  */
-function inferOnTsrs<T>(groups: Map<string, unknown>, questions: number, inferAll: () => T[]): T[] {
+function inferOnTsrs<T>(groups: Map<string, readonly InferRequestItem[]>, questions: number, inferAll: () => T[]): T[] {
   const loader = initializedLoader();
-  const used = tsrsEngine(loader, log);
+  // The files an item makes the inferrer load join the shadow's program (only the default program has one).
+  const defaultProgram = [...groups.keys()].every((key) => key === '');
+  const used = tsrsEngine(loader, log, defaultProgram ? filesItemsLoad(loader.getRepoRoot(), [...groups.values()].flat()) : []);
   let signal: string;
   let engineRan = false;
+  let whereRaised: string | undefined;
   if ('signal' in used) signal = used.signal;
   // The shadow is the loader's default program: another project's program (a monorepo package) is not in it.
   else if ([...groups.keys()].some((key) => key !== '')) signal = 'not_default_program';
@@ -514,12 +517,26 @@ function inferOnTsrs<T>(groups: Map<string, unknown>, questions: number, inferAl
     signal = answered.signal;
     engineRan = true;
     logBridgeStats(used.bridge);
+    whereRaised = answered.where;
   }
   log(`infer engine: ts6 (${signalName(signal)}) ${handBackCounts(0, questions, 0, [signal])}`);
+  if (whereRaised !== undefined) log(`infer engine: the hand-back signal was raised ${whereRaised}`);
   const results = inferAll();
   // Only a request the engine started is worth keeping (a lossy fall-back is compared with a clean run).
   if (engineRan) keepFallbackResponse(results, signal);
   return results;
+}
+
+/**
+ * The files the inferrer can load for these items, in item order: each item's file, then its through-call's file
+ * (the two it reads by path, type-inferrer.ts `getSourceFile`). `.js`-family files are left out: the inferrer
+ * never reads them.
+ */
+function filesItemsLoad(repoRoot: string, items: readonly InferRequestItem[]): string[] {
+  const files = items.flatMap((item) => [item.file_path, item.through_call?.file_path]);
+  return files
+    .filter((file): file is string => file !== undefined && !/\.(js|jsx|mjs|cjs)$/.test(file))
+    .map((file) => path.resolve(repoRoot, file));
 }
 
 /**
