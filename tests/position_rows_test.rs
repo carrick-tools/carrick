@@ -1112,6 +1112,246 @@ fn a_subset_walk_spliced_with_main_s_rows_is_the_whole_walk() {
     );
 }
 
+/// What a PR run writes for an edited tree, as `walk_lane::subset_walk` does
+/// it: the walk of the reverse closure spliced with main's stored rows, or a
+/// whole walk when the closure holds a file that declares globals. Returns the
+/// rows of that run, of a whole walk, and of the base tree, as lines, and the
+/// file that forced the whole walk.
+struct Splice {
+    spliced: Vec<String>,
+    whole: Vec<String>,
+    stored: Vec<String>,
+    global: Option<String>,
+}
+
+fn splice_after_edit(base: &[(&str, &str)], edits: &[(&str, &str)], seed: &str) -> Splice {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let outputs = tempfile::tempdir().expect("temp dir");
+    let repo = fs::canonicalize(dir.path()).unwrap().join("repo");
+    let write = |files: &[(&str, &str)]| {
+        for (file, text) in files {
+            let path = repo.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    };
+    write(base);
+    let sidecar = TypeSidecar::spawn(&sidecar_script()).expect("spawn the sidecar");
+    sidecar.set_scan_root(&repo);
+    let recipe = sidecar.recipe();
+    drop(sidecar);
+    let service: carrick::config::Config =
+        serde_json::from_value(serde_json::json!({ "name": "api" })).unwrap();
+    let files = || {
+        let mut files =
+            carrick::file_finder::walk_service(repo.to_str().unwrap(), &service, &[]).files;
+        files.retain(|file| carrick::file_finder::has_source_extension(file));
+        files.sort();
+        files
+    };
+    let walk = |files: &[PathBuf], program_files: Option<&[PathBuf]>, out: &Path| {
+        let walk = ServiceWalk {
+            service_root: &repo,
+            tsconfig: Some("tsconfig.json"),
+            scan_root: &repo,
+            files,
+            program_files,
+            out,
+            service: "api",
+        };
+        record_service_rows(&recipe, &walk).expect("the walk writes its rows");
+    };
+    let lines =
+        |path: &Path| -> Vec<String> { rows_text(path).lines().map(String::from).collect() };
+    let stored = outputs.path().join("stored.jsonl.gz");
+    walk(&files(), None, &stored);
+    carrick::position_rows::record_walked_at(&stored, Some("base"));
+    write(edits);
+    let files = files();
+    let whole = outputs.path().join("whole.jsonl.gz");
+    walk(&files, None, &whole);
+    let closure = carrick::change_scope::reverse_closure(
+        repo.to_str().unwrap(),
+        &service,
+        &carrick::change_scope::ClosureReads::default(),
+        &[repo.join(seed)].into(),
+    );
+    let global = closure.global_declaration().map(|file| {
+        file.strip_prefix(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    });
+    let out = outputs.path().join("spliced.jsonl.gz");
+    if global.is_some() {
+        walk(&files, None, &out);
+    } else {
+        let in_closure: BTreeSet<PathBuf> = files
+            .iter()
+            .filter(|file| closure.files.contains(*file))
+            .cloned()
+            .collect();
+        let rewalk =
+            carrick::position_rows::files_to_rewalk(&stored, "base", &repo, &files, &in_closure)
+                .expect("main's rows stand in");
+        let fresh = carrick::position_rows::subset_path(&out);
+        walk(&rewalk, Some(&files), &fresh);
+        carrick::position_rows::splice_rows(&stored, Some(&fresh), &repo, &files, &rewalk, &out)
+            .expect("the rows splice");
+    }
+    Splice {
+        spliced: lines(&out),
+        whole: lines(&whole),
+        stored: lines(&stored),
+        global,
+    }
+}
+
+/// The rows line of `file` in `lines`.
+fn line_of_file<'a>(lines: &'a [String], file: &str) -> &'a str {
+    lines
+        .iter()
+        .find(|line| line.contains(&format!("\"f\":\"{file}\"")))
+        .unwrap_or_else(|| panic!("no rows for {file}"))
+}
+
+const GLOBALS_TSCONFIG: &str = r#"{ "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "target": "es2022" }, "include": ["**/*.ts"] }"#;
+
+/// Walk P4: an unchanged file that imports the changed one and declares
+/// globals moves the types of a file that imports neither. That file sits
+/// outside the closure and hashes unchanged, so its stored rows would be kept
+/// stale: the closure holding such a file walks the whole service.
+#[test]
+fn a_global_declared_in_the_closure_gives_the_whole_walk_s_rows() {
+    if !sidecar_available() {
+        return;
+    }
+    let models = |moved: bool| {
+        format!(
+            "{}export interface User {{ id: string }}\n",
+            if moved { "// moved\n" } else { "" }
+        )
+    };
+    let handler = "export const h = (c: Ctx) => c.user.id;\n";
+    // Whether the edit moves a row of `handler.ts`: `declare module` adds no
+    // global `Ctx`, so only the decision is read there.
+    for (case, global, moves) in [
+        (
+            "declare global",
+            "import type { User } from '../models';\ndeclare global { interface Ctx { user: User } }\n",
+            true,
+        ),
+        (
+            "declare module",
+            "import type { User } from '../models';\ndeclare module 'x' { interface Ctx { user: User } }\n",
+            false,
+        ),
+        (
+            "script",
+            "interface Ctx { user: import('../models').User }\n",
+            true,
+        ),
+    ] {
+        let (before, after) = (models(false), models(true));
+        let base = [
+            ("tsconfig.json", GLOBALS_TSCONFIG),
+            ("models.ts", before.as_str()),
+            ("types/global.d.ts", global),
+            ("handler.ts", handler),
+        ];
+        let result = splice_after_edit(&base, &[("models.ts", after.as_str())], "models.ts");
+        assert_eq!(
+            result.global.as_deref(),
+            Some("types/global.d.ts"),
+            "{case}: the closure holds the declaring file"
+        );
+        assert_eq!(
+            result.spliced, result.whole,
+            "{case}: the whole walk's rows"
+        );
+        // The test can fail: the third file's row moved with the edit.
+        if moves {
+            assert_ne!(
+                line_of_file(&result.stored, "handler.ts"),
+                line_of_file(&result.whole, "handler.ts"),
+                "{case}: the edit moves a row of the file outside the closure"
+            );
+        }
+    }
+}
+
+/// Walk P4: the closure is the scanner's resolver's and the walk is the
+/// compiler's. An import through a tsconfig `paths` alias reaches the changed
+/// file in both, so the spliced rows are the whole walk's.
+#[test]
+fn an_import_through_a_paths_alias_splices_to_the_whole_walk() {
+    if !sidecar_available() {
+        return;
+    }
+    let tsconfig = r#"{ "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "target": "es2022", "baseUrl": ".", "paths": { "@lib/*": ["lib/*"] } }, "include": ["**/*.ts"] }"#;
+    let b = |moved: bool| {
+        format!(
+            "{}export interface B {{ id: string }}\nexport const b: B = {{ id: 'b' }};\n",
+            if moved { "// moved\n" } else { "" }
+        )
+    };
+    let a = "import { b } from '@lib/b';\nexport const a = b.id;\n";
+    let (before, after) = (b(false), b(true));
+    let base = [
+        ("tsconfig.json", tsconfig),
+        ("lib/b.ts", before.as_str()),
+        ("a.ts", a),
+        ("other.ts", "export const other = 1;\n"),
+    ];
+    let result = splice_after_edit(&base, &[("lib/b.ts", after.as_str())], "lib/b.ts");
+    assert_ne!(
+        line_of_file(&result.stored, "a.ts"),
+        line_of_file(&result.whole, "a.ts"),
+        "the edit moves a row of the importer"
+    );
+    assert_eq!(
+        result.spliced, result.whole,
+        "the spliced rows are the whole walk's"
+    );
+}
+
+/// The same through a Deno import map (`deno.json` `imports`).
+#[test]
+fn an_import_through_a_deno_import_map_splices_to_the_whole_walk() {
+    if !sidecar_available() {
+        return;
+    }
+    let b = |moved: bool| {
+        format!(
+            "{}export interface B {{ id: string }}\nexport const b: B = {{ id: 'b' }};\n",
+            if moved { "// moved\n" } else { "" }
+        )
+    };
+    let a = "import { b } from 'lib/b.ts';\nexport const a = b.id;\n";
+    let (before, after) = (b(false), b(true));
+    let base = [
+        ("tsconfig.json", GLOBALS_TSCONFIG),
+        ("deno.json", r#"{ "imports": { "lib/": "./src/" } }"#),
+        ("src/b.ts", before.as_str()),
+        ("a.ts", a),
+        ("other.ts", "export const other = 1;\n"),
+    ];
+    let result = splice_after_edit(&base, &[("src/b.ts", after.as_str())], "src/b.ts");
+    // The compiler's walk does not read an import map: `a.ts` stays an
+    // unresolved import in a whole walk and its rows do not move with `b.ts`,
+    // so no kept row of it can go stale. If the walk starts to follow the map,
+    // this fails and the scanner's closure must be proven to follow it too.
+    assert_eq!(
+        line_of_file(&result.stored, "a.ts"),
+        line_of_file(&result.whole, "a.ts"),
+        "a whole walk does not move the importer's rows through an import map"
+    );
+    assert_eq!(
+        result.spliced, result.whole,
+        "the spliced rows are the whole walk's"
+    );
+}
+
 /// The census (`#[ignore]`): for each `<repo>:<rows file>` in
 /// `CARRICK_POSITION_ROWS_CENSUS` (`;`-separated), parse every file the rows
 /// name with SWC and print, per kind, the share of SWC positions that found a

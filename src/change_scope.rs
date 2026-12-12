@@ -2389,6 +2389,29 @@ pub struct ReverseClosure {
     pub unresolved: BTreeSet<PathBuf>,
 }
 
+impl ReverseClosure {
+    /// The first source file of the closure, read from the working tree, that
+    /// is not a module, adds types program-wide (`declare global`, `declare
+    /// module`) or does not parse. Such a file moves the types of files that
+    /// do not import it, which sit outside the closure with unchanged bytes:
+    /// the closure then says nothing about what a change moves. The test is
+    /// the one the rows reach applies to a changed file
+    /// (`engine::type_reach::rows_reach_with`), here for every file the change
+    /// reaches.
+    pub fn global_declaration(&self) -> Option<&PathBuf> {
+        let mut reader = crate::parser::ModuleReader::quiet();
+        self.files
+            .iter()
+            .filter(|file| crate::file_finder::has_source_extension(file))
+            .find(|file| {
+                let shape = std::fs::read_to_string(file).ok().and_then(|text| {
+                    reader.module_shape_of_text(file, &file.to_string_lossy(), text)
+                });
+                !matches!(shape, Some(shape) if shape.is_module && !shape.augments_types)
+            })
+    }
+}
+
 /// [`ReverseClosure`] of `seeds` (absolute paths) over the import closure of
 /// `service` at `repo_path`, which includes files outside the service that it
 /// imports (a workspace package).

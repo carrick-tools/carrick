@@ -717,6 +717,16 @@ fn subset_walk(
     let scan_root = Path::new(canonical);
     let reads = crate::change_scope::ClosureReads::default();
     let closure = crate::change_scope::reverse_closure(canonical, service, &reads, &subset.seeds);
+    // A file that adds globals (a script, `declare global`, `declare module`)
+    // moves the types of files that do not import it, and those sit outside
+    // the closure with unchanged bytes: whole walk.
+    if let Some(file) = closure.global_declaration() {
+        debug!(
+            "Position rows for service {label} not spliced: global_declaration_in_closure ({})",
+            file.display()
+        );
+        return None;
+    }
     // The service's own files the closure holds, as the walk names them.
     let in_closure: BTreeSet<PathBuf> = files
         .iter()
@@ -1282,6 +1292,68 @@ readline.createInterface({ input: process.stdin, terminal: false }).on('line', (
                     .all(|(_, _, symbol)| symbol == "walk2"),
                 "{case}"
             );
+        }
+    }
+
+    /// Walk P4: an unchanged file in the closure that adds globals (or is a
+    /// script) can move the types of a file outside the closure, whose bytes
+    /// hash unchanged: the whole service is walked.
+    #[test]
+    fn a_global_declared_in_the_closure_walks_the_whole_service() {
+        if node_missing() {
+            return;
+        }
+        let models = "export interface User { id: string }\n";
+        for (case, global) in [
+            (
+                "declare_global",
+                "import type { User } from '../models';\ndeclare global { interface Ctx { user: User } }\n",
+            ),
+            (
+                "declare_module",
+                "import type { User } from '../models';\ndeclare module 'x' { interface Ctx { user: User } }\n",
+            ),
+            (
+                "script",
+                "interface Ctx { user: import('../models').User }\n",
+            ),
+            (
+                "reference_script",
+                "/// <reference path=\"../models.ts\" />\ninterface Ctx { id: string }\n",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("repo");
+            std::fs::create_dir_all(repo.join("types")).unwrap();
+            std::fs::write(repo.join("models.ts"), models).unwrap();
+            std::fs::write(repo.join("types/global.d.ts"), global).unwrap();
+            std::fs::write(repo.join("handler.ts"), "export const h = (c: Ctx) => c;\n").unwrap();
+            let repo = repo.to_string_lossy().into_owned();
+            let recipe = recipe_of(&stand_in_with_rows(dir.path()));
+            let store = tempfile::tempdir().unwrap();
+            let stored = stored_rows_of(&recipe, &repo, dir.path(), store.path());
+            std::fs::write(
+                Path::new(&repo).join("models.ts"),
+                format!("// moved\n{models}"),
+            )
+            .unwrap();
+            let subset = Subset {
+                stored_rows: stored,
+                stored_commit: STORED_AT.to_string(),
+                seeds: [std::fs::canonicalize(&repo).unwrap().join("models.ts")].into(),
+            };
+            walk(
+                Some(&recipe),
+                &repo,
+                &Config::default(),
+                Some("head-commit"),
+                &into(store.path()),
+                Some(&subset),
+            );
+            let sent = sent_after_the_first(dir.path());
+            assert_eq!(sent.len(), 1, "{case}: {sent:?}");
+            assert_eq!(sent[0].0.len(), 3, "{case}: the whole service: {sent:?}");
+            assert_eq!(sent[0].1, None, "{case}: a whole walk sends no program");
         }
     }
 
