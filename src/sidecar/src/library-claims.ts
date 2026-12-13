@@ -6754,6 +6754,7 @@ function isNamedPackage(specifier: string, packageName: string | undefined): boo
 }
 
 /** The name a service imports a package by: `@types/scope__name` is `@scope/name`, `@types/name` is `name`. */
+// Twin of publicNameOf in capture/; kept as a copy because capture-v2-seam.test.ts (carrick#3744) bars value imports from capture/, and capture-v2-units.test.ts holds both to one case table.
 export function importedNameOf(installed: string): string {
   if (!installed.startsWith('@types/')) return installed;
   const bare = installed.slice('@types/'.length);
@@ -6762,11 +6763,13 @@ export function importedNameOf(installed: string): string {
 }
 
 /** The `@types` package of a package name (`@types/scope__name` for a scoped one). */
+// Twin of typesPackageOf in capture/; kept as a copy because capture-v2-seam.test.ts (carrick#3744) bars value imports from capture/, and capture-v2-units.test.ts holds both to one case table.
 function typesPackageOf(named: string): string {
   return `@types/${named.startsWith('@') ? named.slice(1).replace('/', '__') : named}`;
 }
 
 /** The package a specifier names: `@scope/name` or `name`, without a subpath. */
+// Twin of packageNameOf in capture/; kept as a copy because capture-v2-seam.test.ts (carrick#3744) bars value imports from capture/, and capture-v2-units.test.ts holds both to one case table.
 export function packageNameOf(specifier: string): string {
   const segments = specifier.split('/');
   return specifier.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0];
