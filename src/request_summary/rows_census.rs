@@ -600,6 +600,7 @@ fn the_reader_answers_each_lookup_or_says_why_not() {
             tsconfig: Some("tsconfig.json"),
             scan_root: &repo,
             files: &files,
+            program_files: None,
             out: &out,
             service: "api",
         },

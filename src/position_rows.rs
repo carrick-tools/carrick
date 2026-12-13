@@ -632,6 +632,14 @@ pub fn kept_rows(
     scan_root: &Path,
     files: &[PathBuf],
 ) -> Result<(), Miss> {
+    check_record(rows, commit)?;
+    let kept = read_rows_file(rows).map_err(Miss::Unreadable)?;
+    kept_rows_match(&kept, scan_root, files)
+}
+
+/// Whether the record beside `rows` says this build walked them from the
+/// inputs of `commit`.
+fn check_record(rows: &Path, commit: &str) -> Result<(), Miss> {
     let record = std::fs::read_to_string(walked_at_path(rows)).map_err(|_| Miss::NotKept)?;
     let mut lines = record.lines();
     if lines.next() != Some(walk_stamp().as_str()) {
@@ -640,8 +648,172 @@ pub fn kept_rows(
     if lines.next() != Some(commit) {
         return Err(Miss::OtherCommit);
     }
-    let kept = read_rows_file(rows).map_err(Miss::Unreadable)?;
-    kept_rows_match(&kept, scan_root, files)
+    Ok(())
+}
+
+/// A rows file's lines, each file's line kept as written.
+struct RawRows {
+    header: Header,
+    files: Vec<(FileRows, String)>,
+}
+
+fn read_raw_rows(path: &Path) -> Result<RawRows, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(file)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut lines = text.lines();
+    let header: Header = serde_json::from_str(lines.next().ok_or("an empty rows file")?)
+        .map_err(|e| format!("header: {e}"))?;
+    if header.v != FORMAT_VERSION {
+        return Err(format!(
+            "format version {} is not {FORMAT_VERSION}",
+            header.v
+        ));
+    }
+    let mut files = Vec::with_capacity(header.files);
+    for line in lines.filter(|line| !line.is_empty()) {
+        let rows: FileRows = serde_json::from_str(line).map_err(|e| format!("a file line: {e}"))?;
+        files.push((rows, line.to_string()));
+    }
+    if files.len() != header.files {
+        return Err(format!(
+            "the header says {} file(s) and {} follow",
+            header.files,
+            files.len()
+        ));
+    }
+    Ok(RawRows { header, files })
+}
+
+/// `file` under `scan_root` as the rows name it: `/`-separated.
+fn rows_name(scan_root: &Path, file: &Path) -> Option<String> {
+    let relative = file.strip_prefix(scan_root).ok()?;
+    Some(
+        relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+/// The files of `files` (the service's source files now, under `scan_root`)
+/// a walk must read when main's stored rows at `rows`, walked by this build
+/// from the inputs of `commit`, stand in for the rest: every file in
+/// `closure`, every file the stored rows do not hold, and every file whose
+/// bytes hash otherwise than its stored rows say. A stored file that is no
+/// file of the service now (a deletion) is a miss: the whole service is
+/// walked. A file proven unchanged by its hash and outside `closure` keeps
+/// its stored rows (walk P4).
+pub fn files_to_rewalk(
+    rows: &Path,
+    commit: &str,
+    scan_root: &Path,
+    files: &[PathBuf],
+    closure: &BTreeSet<PathBuf>,
+) -> Result<Vec<PathBuf>, Miss> {
+    check_record(rows, commit)?;
+    let stored = read_raw_rows(rows).map_err(Miss::Unreadable)?;
+    let held: HashMap<&str, &FileRows> = stored
+        .files
+        .iter()
+        .map(|(file, _)| (file.f.as_str(), file))
+        .collect();
+    let now: BTreeSet<String> = files
+        .iter()
+        .filter_map(|file| rows_name(scan_root, file))
+        .collect();
+    if now.len() != files.len() {
+        return Err(Miss::FilesDiffer);
+    }
+    if held.len() != stored.files.len() || held.keys().any(|name| !now.contains(*name)) {
+        return Err(Miss::FilesDiffer);
+    }
+    Ok(files
+        .iter()
+        .filter(|file| {
+            let Some(name) = rows_name(scan_root, file) else {
+                return true;
+            };
+            let Some(kept) = held.get(name.as_str()) else {
+                return true;
+            };
+            closure.contains(*file)
+                || kept.skip == Some(Skip::Unreadable)
+                || kept.h.is_none()
+                || kept.h != std::fs::read(file).map(|bytes| content_hash(&bytes)).ok()
+        })
+        .cloned()
+        .collect())
+}
+
+/// Write `out` as a walk of every file of `files` would: for each file in
+/// order, the line of `fresh` (a walk of `rewalked` alone; `None` when none
+/// was walked) when it was rewalked, main's stored line from `stored` otherwise, each line as it was
+/// written. The two files must be of one compiler version and service, else
+/// an error and nothing is written (walk P4).
+pub fn splice_rows(
+    stored: &Path,
+    fresh: Option<&Path>,
+    scan_root: &Path,
+    files: &[PathBuf],
+    rewalked: &[PathBuf],
+    out: &Path,
+) -> Result<(), String> {
+    use std::io::Write;
+    let stored = read_raw_rows(stored)?;
+    let fresh = match fresh {
+        Some(fresh) => read_raw_rows(fresh)?,
+        None => RawRows {
+            header: stored.header.clone(),
+            files: Vec::new(),
+        },
+    };
+    if stored.header.typescript != fresh.header.typescript
+        || stored.header.service != fresh.header.service
+    {
+        return Err("the stored rows were read by another compiler or service".to_string());
+    }
+    let line_of = |rows: &RawRows| -> HashMap<String, String> {
+        rows.files
+            .iter()
+            .map(|(file, line)| (file.f.clone(), line.clone()))
+            .collect()
+    };
+    let (stored_lines, fresh_lines) = (line_of(&stored), line_of(&fresh));
+    let rewalked: BTreeSet<&PathBuf> = rewalked.iter().collect();
+    let header = Header {
+        files: files.len(),
+        ..fresh.header.clone()
+    };
+    let mut text = serde_json::to_string(&header).map_err(|e| e.to_string())?;
+    text.push('\n');
+    for file in files {
+        let name = rows_name(scan_root, file).ok_or("a file outside the scan root")?;
+        let lines = if rewalked.contains(file) {
+            &fresh_lines
+        } else {
+            &stored_lines
+        };
+        let line = lines
+            .get(&name)
+            .ok_or_else(|| format!("no rows for {name}"))?;
+        text.push_str(line);
+        text.push('\n');
+    }
+    let partial = partial_path(out);
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    let bytes = gz.finish().map_err(|e| e.to_string())?;
+    std::fs::write(&partial, bytes)
+        .and_then(|()| std::fs::rename(&partial, out))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&partial);
+            e.to_string()
+        })
 }
 
 /// [`kept_rows`]' check of the rows against the files on disk.
@@ -1080,6 +1252,14 @@ pub fn load_index(
     Ok(index)
 }
 
+/// Where a subset walk of the rows file `out` writes its own rows, before
+/// they are spliced into `out` ([`splice_rows`]).
+pub fn subset_path(out: &Path) -> PathBuf {
+    let mut name = out.as_os_str().to_owned();
+    name.push(".subset");
+    PathBuf::from(name)
+}
+
 /// The temporary name the sidecar writes a rows file under before it renames
 /// it into place.
 pub fn partial_path(out: &Path) -> PathBuf {
@@ -1098,6 +1278,10 @@ pub struct ServiceWalk<'a> {
     pub scan_root: &'a Path,
     /// The service's source files, as discovery walks them.
     pub files: &'a [PathBuf],
+    /// With a subset in `files`, every file of the service: the program is
+    /// built from these, so a global an unsent file declares is still read.
+    /// `None` builds the program from `files`, as a whole walk does.
+    pub program_files: Option<&'a [PathBuf]>,
     pub out: &'a Path,
     pub service: &'a str,
 }
@@ -1128,7 +1312,13 @@ pub fn record_service_rows(
     let answer = recipe
         .spawn_position_rows(walk.service_root, walk.tsconfig)
         .and_then(|sidecar| {
-            let counts = sidecar.position_rows(walk.files, walk.scan_root, walk.out, walk.service);
+            let counts = sidecar.position_rows(
+                walk.files,
+                walk.program_files,
+                walk.scan_root,
+                walk.out,
+                walk.service,
+            );
             let peak = sidecar.peak_resident_bytes();
             drop(sidecar);
             counts.map(|counts| (counts, peak))
