@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.207](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.206...carrick-v0.3.207) (2026-12-13)
+
+
+### Performance
+
+* **compiler engine:** a PR run walks only the reverse import closure of its change (walk P4 part 2) ([#5459](https://github.com/carrick-tools/carrick/issues/5459)) ([92fc0ff](https://github.com/carrick-tools/carrick/commit/92fc0ff86c95f9fc3af58a5eaf2f6ba67d3ccd26))
+
 ## [0.3.206](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.205...carrick-v0.3.206) (2026-12-12)
 
 
