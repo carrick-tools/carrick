@@ -32,7 +32,7 @@ import type { AssembledWorkspace } from './check-workspace.js';
 import {
   collectSpecifiers,
   declarationCandidates,
-  isDeclarationFileName,
+  declarationFilesUnder,
   isRelative,
 } from './specifiers.js';
 
@@ -73,15 +73,7 @@ function buildOne(
   const surfaceFile = `${keyPrefix}/surface.d.ts`;
 
   // Collect the whole declaration tree, keyed as `packages/<dir>/types/<rel>`.
-  const treeAbs: string[] = [];
-  const walk = (dir: string): void => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(p);
-      else if (isDeclarationFileName(entry.name)) treeAbs.push(p);
-    }
-  };
-  walk(typesDirAbs);
+  const treeAbs = declarationFilesUnder(typesDirAbs);
   const treeAbsSet = new Set(treeAbs.map((f) => path.resolve(f)));
   const keyOf = (abs: string): string =>
     `${keyPrefix}/${path.relative(typesDirAbs, abs).split(path.sep).join('/')}`;
