@@ -43,7 +43,7 @@ import type { ResolvedAnchor } from './anchors.js';
 import {
   collectSpecifiers,
   declarationCandidates,
-  isDeclarationFileName,
+  declarationFilesUnder,
   isRelative,
   packageNameOf,
 } from './specifiers.js';
@@ -129,15 +129,7 @@ interface FileFailures {
 /** The records of each surface, in `args.surfaces` order. */
 export function selfCheckStub(args: SelfCheckArgs): CaptureAliasRecord[][] {
   const typesDir = path.join(args.stubDir, 'types');
-  const treeFiles: string[] = [];
-  const walk = (dir: string) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(p);
-      else if (isDeclarationFileName(entry.name)) treeFiles.push(p);
-    }
-  };
-  walk(typesDir);
+  const treeFiles = declarationFilesUnder(typesDir);
 
   // Point resolution at the producer repo's installed deps when present.
   const unlink = linkInstalledPackages(args);

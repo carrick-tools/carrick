@@ -10,9 +10,12 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { publicNameOf, typesPackageOf } from '../src/capture/installed-package.js';
+import { importedNameOf, packageNameOf as libraryPackageNameOf } from '../src/library-claims.js';
 import { lockfileVersions } from '../src/capture/lockfile.js';
 import {
   collectSpecifiers,
+  declarationFilesUnder,
   matchPathsPattern,
   packageNameOf,
   rewriteSpecifiers,
@@ -538,5 +541,45 @@ describe('specifier helpers', () => {
     assert.strictEqual(rewrites, 1);
     assert.ok(out.includes('from "./rewritten"'));
     assert.ok(out.includes('from "zod"'));
+  });
+});
+
+describe('package-name helpers: one copy each', () => {
+  const packageNames: Array<[string, string]> = [
+    ['zod', 'zod'],
+    ['@scope/pkg/sub', '@scope/pkg'],
+    ['pkg/sub', 'pkg'],
+  ];
+  for (const [input, expected] of packageNames) {
+    it(`packageNameOf(${input}) is ${expected}`, () => {
+      assert.strictEqual(packageNameOf(input), expected);
+      assert.strictEqual(libraryPackageNameOf(input), expected);
+    });
+  }
+
+  const typesPackages: Array<[string, string]> = [
+    ['node', '@types/node'],
+    ['@scope/name', '@types/scope__name'],
+  ];
+  for (const [name, types] of typesPackages) {
+    it(`typesPackageOf(${name}) is ${types}, and ${types} is imported as ${name}`, () => {
+      assert.strictEqual(typesPackageOf(name), types);
+      assert.strictEqual(publicNameOf(types), name);
+      assert.strictEqual(importedNameOf(types), name);
+    });
+  }
+
+  it('declarationFilesUnder lists declaration files of any depth and nothing else', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'decl-walk-'));
+    try {
+      fs.mkdirSync(path.join(root, 'a', 'b'), { recursive: true });
+      for (const f of ['x.d.ts', 'y.d.mts', 'z.js', 'a/c.d.cts', 'a/b/d.d.ts', 'a/b/e.ts']) {
+        fs.writeFileSync(path.join(root, f), '');
+      }
+      const found = declarationFilesUnder(root).map((f) => path.relative(root, f).split(path.sep).join('/'));
+      assert.deepStrictEqual(found.sort(), ['a/b/d.d.ts', 'a/c.d.cts', 'x.d.ts', 'y.d.mts']);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });
