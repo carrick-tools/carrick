@@ -77,8 +77,6 @@ import type {
 } from './types.js';
 import { memberDeclaration } from './declaration-attribution.js';
 import type { InternalTypeChecker } from './capture/index.js';
-import { packageNameOf } from './capture/index.js';
-import { publicNameOf as importedNameOf, typesPackageOf } from './capture/installed-package.js';
 
 /** The methods a `verb` claim may name, and a method key may accept. */
 const HTTP_METHODS: ReadonlySet<string> = new Set([
@@ -6756,10 +6754,23 @@ function isNamedPackage(specifier: string, packageName: string | undefined): boo
 }
 
 /** The name a service imports a package by: `@types/scope__name` is `@scope/name`, `@types/name` is `name`. */
-export { importedNameOf };
+export function importedNameOf(installed: string): string {
+  if (!installed.startsWith('@types/')) return installed;
+  const bare = installed.slice('@types/'.length);
+  const scoped = /^([^_]+)__(.+)$/.exec(bare);
+  return scoped ? `@${scoped[1]}/${scoped[2]}` : bare;
+}
+
+/** The `@types` package of a package name (`@types/scope__name` for a scoped one). */
+function typesPackageOf(named: string): string {
+  return `@types/${named.startsWith('@') ? named.slice(1).replace('/', '__') : named}`;
+}
 
 /** The package a specifier names: `@scope/name` or `name`, without a subpath. */
-export { packageNameOf };
+export function packageNameOf(specifier: string): string {
+  const segments = specifier.split('/');
+  return specifier.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0];
+}
 
 /** A package directory under `node_modules`: the name it is installed as, and the name and version its package.json gives. */
 interface InstalledPackage {

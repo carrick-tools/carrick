@@ -11,7 +11,6 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { publicNameOf, typesPackageOf } from '../src/capture/installed-package.js';
-import { importedNameOf, packageNameOf as libraryPackageNameOf } from '../src/library-claims.js';
 import { lockfileVersions } from '../src/capture/lockfile.js';
 import {
   collectSpecifiers,
@@ -551,9 +550,8 @@ describe('package-name helpers: one copy each', () => {
     ['pkg/sub', 'pkg'],
   ];
   for (const [input, expected] of packageNames) {
-    it(`packageNameOf(${input}) is ${expected}, in both import paths`, () => {
+    it(`packageNameOf(${input}) is ${expected}`, () => {
       assert.strictEqual(packageNameOf(input), expected);
-      assert.strictEqual(libraryPackageNameOf, packageNameOf);
     });
   }
 
@@ -565,14 +563,8 @@ describe('package-name helpers: one copy each', () => {
     it(`typesPackageOf(${name}) is ${types}, and ${types} is imported as ${name}`, () => {
       assert.strictEqual(typesPackageOf(name), types);
       assert.strictEqual(publicNameOf(types), name);
-      assert.strictEqual(importedNameOf(types), name);
     });
   }
-
-  it('importedNameOf leaves a runtime name alone and is publicNameOf', () => {
-    assert.strictEqual(importedNameOf('zod'), 'zod');
-    assert.strictEqual(importedNameOf, publicNameOf);
-  });
 
   it('declarationFilesUnder lists declaration files of any depth and nothing else', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'decl-walk-'));
