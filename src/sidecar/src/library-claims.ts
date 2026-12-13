@@ -6763,7 +6763,7 @@ export function importedNameOf(installed: string): string {
 }
 
 /** The `@types` package of a package name (`@types/scope__name` for a scoped one). */
-// Twin of typesPackageOf in capture/; kept as a copy because capture-v2-seam.test.ts (carrick#3744) bars value imports from capture/, and capture-v2-units.test.ts holds both to one case table.
+// Twin of typesPackageOf in capture/; kept as a copy because capture-v2-seam.test.ts (carrick#3744) bars value imports from capture/. This copy is private, so capture-v2-units.test.ts tests only the capture one.
 function typesPackageOf(named: string): string {
   return `@types/${named.startsWith('@') ? named.slice(1).replace('/', '__') : named}`;
 }
