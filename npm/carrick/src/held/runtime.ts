@@ -24,7 +24,7 @@ import { contractKey } from "../facts/lines.ts";
 import { commitsOf, indexedCommit, localCheckouts } from "../facts/peers.ts";
 import { localNames, localRepos } from "../facts/repo-match.ts";
 import { factsPath, heldRequestRow, openFacts, type ContractGroup, type ContractRow, type GraphqlTypeTable, type FactStore } from "../facts/store.ts";
-import { realPath } from "../fs-util.ts";
+import { readTextOrNull, realPath } from "../fs-util.ts";
 import { createLogger } from "../log.ts";
 import type { HeldLine, HeldRequest, ServiceEngine, ServiceInit, ServiceRuntime, StartOptions, StartResult } from "./daemon.ts";
 import { CAUSE_BUDGET_MS, causesOf, probePlan, type Cause, type Plan, type Spot } from "./cause.ts";
@@ -182,14 +182,6 @@ function offsetDiags(text: string, diags: LspDiag[] | undefined): Diag[] {
 
 /** A `sigs` value `sigOf` never returns: the file's disk text is newer than the engine's copy, so the next sweep applies it. */
 const SNAPSHOT_SIG = "snapshot";
-
-function readText(file: string): string | null {
-  try {
-    return fs.readFileSync(file, "utf8");
-  } catch {
-    return null;
-  }
-}
 
 /** What `options_differ` leaves for the doctor: both sides' values and the tsconfig the service's came from. */
 type OptionsNote = { options: { service: FitOptions; judge: FitOptions }; tsconfig?: string };
@@ -444,7 +436,7 @@ class HeldService implements ServiceEngine {
     };
     // A check can only sit in a file of the program the compiler engine loaded.
     if (!this.program.has(rel)) return noneFor("value_outside_service");
-    const disk = readText(this.real(rel));
+    const disk = readTextOrNull(this.real(rel));
     // N2: the first gate of a file judges the text the start began with. The next ask applies the disk text as an edit.
     const taken = this.known.has(rel) ? undefined : this.snapshot.get(rel);
     this.snapshot.delete(rel);
@@ -797,7 +789,7 @@ class HeldService implements ServiceEngine {
     if (row.line === null) return null;
     const cached = this.indexText.get(row.file);
     if (cached === undefined || cached.stamp !== this.stampSeen || cached.commit !== indexedCommit(this.commits, this.init.repo)) return null;
-    const text = readText(this.real(row.file));
+    const text = readTextOrNull(this.real(row.file));
     return text === null ? null : lineAfter(cached.text, text, row.line);
   }
 
@@ -844,7 +836,7 @@ class HeldService implements ServiceEngine {
   /** Make the shadow and the engine agree with the disk for `rel`. */
   private async apply(rel: string): Promise<void> {
     const real = this.real(rel);
-    const text = readText(real);
+    const text = readTextOrNull(real);
     if (text === null) {
       this.ownFiles.delete(rel);
       this.sigs.delete(rel);
@@ -857,7 +849,7 @@ class HeldService implements ServiceEngine {
     const old = this.known.get(rel);
     if (old === text) return;
     // A file the engine has not been told about yet, still as the shadow copied it, moves no text.
-    const unmoved = old === undefined && readText(this.shadow(rel)) === text;
+    const unmoved = old === undefined && readTextOrNull(this.shadow(rel)) === text;
     fs.mkdirSync(path.dirname(this.shadow(rel)), { recursive: true });
     fs.writeFileSync(this.shadow(rel), text);
     this.known.set(rel, text);
@@ -1408,7 +1400,7 @@ export function createRuntime(options: RuntimeDeps): ServiceRuntime {
       const mine = (await deps.rows()).filter((row) => row.repo === init.repo && row.service === init.service && isHeld(row));
       // N2: the value files as they are now, before the shadow is written and the engine starts; an edit made during the start is not in them.
       const snapshot = new Map<string, string | null>();
-      for (const row of mine) for (const v of row.values ?? []) if (!snapshot.has(v.file)) snapshot.set(v.file, readText(path.join(init.scan_root, v.file)));
+      for (const row of mine) for (const v of row.values ?? []) if (!snapshot.has(v.file)) snapshot.set(v.file, readTextOrNull(path.join(init.scan_root, v.file)));
       // An engine started by an edit: its first gate judges each edited file as it was before the session's edits, so the edit
       // that started it is then judged as an edit and a break in it is stated (T2 F1; carrick#5052). A linked worktree's text
       // is its HEAD's; the main checkout's is the index commit's, the text the values were stored against (HEAD may be ahead
