@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.206](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.205...carrick-v0.3.206) (2026-12-12)
+
+
+### Features
+
+* **sidecar:** the capture stage line says how much of the stub the surface reaches ([#5480](https://github.com/carrick-tools/carrick/issues/5480)) ([e85862b](https://github.com/carrick-tools/carrick/commit/e85862b7b2467eab333b6db9920332d76ec0e683))
+* **skills:** the audit says who each fix item reaches, maps what leaves the system, and groups its fix list ([#5478](https://github.com/carrick-tools/carrick/issues/5478)) ([ccd21cf](https://github.com/carrick-tools/carrick/commit/ccd21cf06d15e094fe3a800b86ac9d2be6d52baf))
+
+
+### Bug Fixes
+
+* **skills:** the audit sets copies aside by whole words of the path, and sizes who-is-hit sub-agents by calls ([#5484](https://github.com/carrick-tools/carrick/issues/5484)) ([b796e4d](https://github.com/carrick-tools/carrick/commit/b796e4d2e4d4ed2d025d110d6f206dca61013775))
+
 ## [0.3.205](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.204...carrick-v0.3.205) (2026-12-12)
 
 
