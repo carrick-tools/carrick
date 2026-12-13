@@ -32,7 +32,7 @@
 //
 // Reference: `docs/reference/task-skills.md`, "Where they are written".
 
-import { realPath } from "../fs-util.ts";
+import { readTextOrNull, realPath } from "../fs-util.ts";
 import { checkoutOf } from "../hook/worktree.ts";
 import fs from "node:fs";
 import path from "node:path";
@@ -213,14 +213,6 @@ export function partOfLargerRepository(folders: string[], workspace: string): st
   return tops.length > 0 && tops.every((top) => top !== null) ? tops[0]! : null;
 }
 
-function readOrNull(target: string): string | null {
-  try {
-    return fs.readFileSync(target, "utf8");
-  } catch {
-    return null;
-  }
-}
-
 /** What `git show HEAD:<file>` prints, or null where HEAD holds no such file (or no commit). */
 function committedText(repo: string, relative: string): string | null {
   return git(repo, ["show", `HEAD:${relative.split(path.sep).join("/")}`]);
@@ -320,7 +312,7 @@ function copyInto(repo: string, scope: SkillScope, own: boolean, agents: CopyAge
 
   if (own) {
     const sharedFile = path.join(repo, SHARED_SETTINGS);
-    const sharedBody = readOrNull(sharedFile);
+    const sharedBody = readTextOrNull(sharedFile);
     teamHooksLeft = committedHooksAreOurs(repo, SHARED_SETTINGS);
     if (teamHooksLeft && sharedBody !== null && agents.claudeCode) {
       // The team committed our entries: they are brought up to date in that file
@@ -343,7 +335,7 @@ function copyInto(repo: string, scope: SkillScope, own: boolean, agents: CopyAge
     }
   }
 
-  const localExisting = readOrNull(path.join(repo, LOCAL_SETTINGS));
+  const localExisting = readTextOrNull(path.join(repo, LOCAL_SETTINGS));
   if (!tracked.has(LOCAL_SETTINGS)) {
     if (teamHooksLeft) {
       // The committed entries run already; a second set here would run twice.
@@ -359,7 +351,7 @@ function copyInto(repo: string, scope: SkillScope, own: boolean, agents: CopyAge
     } else if (!(own && tracked.has(CLAUDE_LAUNCHER))) writes.push({ relative: CLAUDE_LAUNCHER, body: launcherSource(), record: true });
     else writes.push({ relative: CLAUDE_LAUNCHER, body: launcherSource(), record: false });
   }
-  const codexExisting = readOrNull(path.join(repo, CODEX_HOOKS_FILE));
+  const codexExisting = readTextOrNull(path.join(repo, CODEX_HOOKS_FILE));
   if (!agents.codex) {
     if (kept(CODEX_HOOKS_FILE, holdsOurs(codexExisting))) {
       hooksFile(CODEX_HOOKS_FILE, () => mergeHookSet(codexExisting, codexHooks()).body, true);
@@ -383,7 +375,7 @@ function copyInto(repo: string, scope: SkillScope, own: boolean, agents: CopyAge
       if (link !== null) continue;
       for (const name of TASK_SKILLS) {
         const relative = skillFile(root, name);
-        if (kept(relative, skillState(readOrNull(path.join(repo, relative))) === "ours")) {
+        if (kept(relative, skillState(readTextOrNull(path.join(repo, relative))) === "ours")) {
           writes.push({ relative, body: renderTaskSkill(name, scope), record: true });
         }
       }
@@ -399,11 +391,11 @@ function copyInto(repo: string, scope: SkillScope, own: boolean, agents: CopyAge
       own &&
       TASK_SKILLS.some((name) => {
         const relative = skillFile(root, name);
-        return tracked.has(relative) && skillState(readOrNull(path.join(repo, relative))) === "ours";
+        return tracked.has(relative) && skillState(readTextOrNull(path.join(repo, relative))) === "ours";
       });
     for (const name of TASK_SKILLS) {
       const relative = skillFile(root, name);
-      const existing = readOrNull(path.join(repo, relative));
+      const existing = readTextOrNull(path.join(repo, relative));
       const state = skillState(existing);
       if (tracked.has(relative)) {
         if (own && state === "ours") writes.push({ relative, body: renderTaskSkill(name, scope), record: false });
@@ -417,7 +409,7 @@ function copyInto(repo: string, scope: SkillScope, own: boolean, agents: CopyAge
   }
   // The record first: a write that fails after this leaves a file the record
   // names, which `carrick remove` can take back, never one it cannot see.
-  writeIfChanged(exclude, withExcludeBlock(readOrNull(exclude), writes.filter((write) => write.record).map((write) => write.relative)));
+  writeIfChanged(exclude, withExcludeBlock(readTextOrNull(exclude), writes.filter((write) => write.record).map((write) => write.relative)));
   const changed = new Set<string>();
   for (const write of writes) {
     if (writeIfChanged(path.join(repo, write.relative), write.body) === "written") changed.add(write.relative);
@@ -427,7 +419,7 @@ function copyInto(repo: string, scope: SkillScope, own: boolean, agents: CopyAge
   if (shared !== null) {
     const target = path.join(repo, SHARED_SETTINGS);
     if ("remove" in shared) fs.rmSync(target);
-    else if (!sameText(readOrNull(target), shared.body)) fs.writeFileSync(target, shared.body);
+    else if (!sameText(readTextOrNull(target), shared.body)) fs.writeFileSync(target, shared.body);
   }
   return {
     paths: writes.filter((write) => write.record).map((write) => write.relative),
@@ -466,7 +458,7 @@ export function writeFolderCopy(folder: string, scope: SkillScope, agents: CopyA
  * also wrote into keeps theirs.
  */
 function stripHooks(target: string): void {
-  const existing = readOrNull(target);
+  const existing = readTextOrNull(target);
   if (existing === null) return;
   const cleaned = removeCarrickHooks(existing);
   const left = cleaned.changed ? cleaned.body : existing;
@@ -485,7 +477,7 @@ function stripHooks(target: string): void {
 export function recordedRepoCopy(repo: string): { exclude: string; block: ReturnType<typeof withoutExcludeBlock>; recorded: string[] } | null {
   if (!ownRepository(repo)) return null;
   const exclude = excludeFile(repo);
-  const existing = exclude === null ? null : readOrNull(exclude);
+  const existing = exclude === null ? null : readTextOrNull(exclude);
   if (exclude === null || existing === null) return null;
   const block = withoutExcludeBlock(existing);
   if (!block.found) return null;
@@ -501,7 +493,7 @@ export function addToExcludeBlock(repo: string, relatives: string[]): boolean {
   const copy = recordedRepoCopy(repo);
   if (copy === null) return false;
   const all = [...new Set([...copy.recorded, ...relatives])];
-  writeIfChanged(copy.exclude, withExcludeBlock(readOrNull(copy.exclude), all));
+  writeIfChanged(copy.exclude, withExcludeBlock(readTextOrNull(copy.exclude), all));
   return true;
 }
 

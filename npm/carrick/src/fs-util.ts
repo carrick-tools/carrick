@@ -14,6 +14,15 @@ export function defaultExists(target: string): boolean {
   }
 }
 
+/** The file's UTF-8 text, or null on any error (missing, a directory, unreadable): the CLI never throws on a read. */
+export function readTextOrNull(file: string): string | null {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+}
+
 /** A path with its symlinks resolved, or as given (made absolute) where it cannot be. */
 export function realPath(target: string): string {
   try {
