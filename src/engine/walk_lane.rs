@@ -72,6 +72,145 @@ pub(super) struct Subset {
     pub seeds: BTreeSet<PathBuf>,
 }
 
+/// Why a pull request run walked a re-read service whole (walk P4). Said in
+/// one info line ([`whole_line`]), so a customer run that falls back is not
+/// silent. Each is a fixed word: never a path, a file name or a type name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WholeKind {
+    /// Main's stored rows of the service were not fetched.
+    NoStoredRows,
+    /// No stored generation of the service to read the rows' commit from.
+    NoStoredGeneration,
+    /// The reach gate refused before reading the change (the stored copy is
+    /// off, absent, of another build, dirty, of another config, or has no
+    /// usable record).
+    ReachGate,
+    /// A scope reason analysed the service again.
+    ReachScope,
+    /// A changed repo input decided it.
+    ReachRepoInput,
+    /// A changed config or other non-source file decided it.
+    ReachConfigFile,
+    /// The change list could not be read.
+    ReachChangesUnread,
+    /// A changed file's earlier text was missing.
+    ReachBeforeTextMissing,
+    /// A deleted or renamed file.
+    ReachMovedFile,
+    /// An added file beside a module of its name.
+    ReachAddedFileShadows,
+    /// A changed file adds globals or is a script.
+    ReachGlobalDeclaration,
+    /// Any other reason of the reach check.
+    ReachOther,
+    /// A file in the import closure of the change adds globals.
+    GlobalDeclarationInClosure,
+    /// The stored rows have no record of what they were walked from.
+    RowsNotKept,
+    /// The stored rows were walked by another build.
+    RowsOtherBuild,
+    /// The stored rows were walked from another commit.
+    RowsOtherCommit,
+    /// The stored rows could not be read.
+    RowsUnreadable,
+    /// The stored rows name other files than the service has now.
+    RowsFilesDiffer,
+    /// A file's bytes hash otherwise than its stored rows.
+    RowsFileChanged,
+    /// The closure and the files without rows are every file of the service.
+    EveryFileInClosure,
+    /// The walk of the closure failed.
+    PartialWalkFailed,
+    /// The rows could not be joined with main's.
+    SpliceFailed,
+}
+
+impl WholeKind {
+    /// The kind of a [`super::type_reach::RowsReach::Whole`] reason. A reason
+    /// may carry a path after its first word; only the word is read, and one
+    /// this does not know is `ReachOther`.
+    pub(super) fn of_reach_reason(reason: &str) -> Self {
+        let word = reason.split(':').next().unwrap_or(reason);
+        match word {
+            "off" | "no_stored" | "other_build" | "stored_dirty" | "config_changed"
+            | "types_degraded" | "no_types" | "no_record" => Self::ReachGate,
+            "repo_input" => Self::ReachRepoInput,
+            "config_file" => Self::ReachConfigFile,
+            "changes_unread" => Self::ReachChangesUnread,
+            "before_text_missing" => Self::ReachBeforeTextMissing,
+            "moved_file" => Self::ReachMovedFile,
+            "added_file_shadows" => Self::ReachAddedFileShadows,
+            "global_declaration" => Self::ReachGlobalDeclaration,
+            word if word.starts_with("scope_") => Self::ReachScope,
+            _ => Self::ReachOther,
+        }
+    }
+
+    fn of_miss(miss: &crate::position_rows::Miss) -> Self {
+        use crate::position_rows::Miss;
+        match miss {
+            Miss::NotKept => Self::RowsNotKept,
+            Miss::OtherBuild => Self::RowsOtherBuild,
+            Miss::OtherCommit => Self::RowsOtherCommit,
+            Miss::Unreadable(_) => Self::RowsUnreadable,
+            Miss::FilesDiffer => Self::RowsFilesDiffer,
+            Miss::FileChanged(_) => Self::RowsFileChanged,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::NoStoredRows => "no_stored_rows",
+            Self::NoStoredGeneration => "no_stored_generation",
+            Self::ReachGate => "reach_gate",
+            Self::ReachScope => "reach_scope",
+            Self::ReachRepoInput => "reach_repo_input",
+            Self::ReachConfigFile => "reach_config_file",
+            Self::ReachChangesUnread => "reach_changes_unread",
+            Self::ReachBeforeTextMissing => "reach_before_text_missing",
+            Self::ReachMovedFile => "reach_moved_file",
+            Self::ReachAddedFileShadows => "reach_added_file_shadows",
+            Self::ReachGlobalDeclaration => "reach_global_declaration",
+            Self::ReachOther => "reach_other",
+            Self::GlobalDeclarationInClosure => "global_declaration_in_closure",
+            Self::RowsNotKept => "rows_not_kept",
+            Self::RowsOtherBuild => "rows_other_build",
+            Self::RowsOtherCommit => "rows_other_commit",
+            Self::RowsUnreadable => "rows_unreadable",
+            Self::RowsFilesDiffer => "rows_files_differ",
+            Self::RowsFileChanged => "rows_file_changed",
+            Self::EveryFileInClosure => "every_file_in_closure",
+            Self::PartialWalkFailed => "partial_walk_failed",
+            Self::SpliceFailed => "splice_failed",
+        }
+    }
+}
+
+/// The one info line a service walked whole on a pull request run gets.
+pub(super) fn whole_line(label: &str, kind: WholeKind) -> String {
+    format!("Walk {label} whole on a pull request run: {}", kind.word())
+}
+
+/// Why a service has no [`Subset`] before its reach is asked, when that is
+/// worth a line: `None` for a carried service and a push run (nothing new is
+/// said), the missing input otherwise.
+pub(super) fn why_no_subset(
+    analysed: bool,
+    pr_run: bool,
+    has_rows: bool,
+    has_generation: bool,
+) -> Option<WholeKind> {
+    if !analysed || !pr_run {
+        None
+    } else if !has_rows {
+        Some(WholeKind::NoStoredRows)
+    } else if !has_generation {
+        Some(WholeKind::NoStoredGeneration)
+    } else {
+        None
+    }
+}
+
 /// One service's walk, as the run keeps it until it ends.
 #[derive(Debug)]
 pub(super) struct Walked {
@@ -651,6 +790,8 @@ fn walk(
             out.path(),
             &label,
         )
+        .map_err(|kind| info!("{}", whole_line(&label, kind)))
+        .ok()
     });
     let walk = crate::position_rows::ServiceWalk {
         service_root: &service_root,
@@ -700,9 +841,10 @@ fn walk(
 /// ([`crate::position_rows::files_to_rewalk`]). The program is built from
 /// every file of the service, so a global an unsent file declares is read.
 ///
-/// `Some(peak)` once `out` holds the rows. `None` when any step cannot be
+/// `Ok(peak)` once `out` holds the rows. `Err(kind)` when any step cannot be
 /// proven (rows of another build or commit, a deleted file, a failed walk or
-/// splice): the caller walks the whole service, as it always did.
+/// splice): the caller walks the whole service, as it always did, and says
+/// `kind` ([`whole_line`]).
 #[allow(clippy::too_many_arguments)]
 fn subset_walk(
     recipe: &SidecarRecipe,
@@ -713,7 +855,7 @@ fn subset_walk(
     subset: &Subset,
     out: &Path,
     label: &str,
-) -> Option<Option<u64>> {
+) -> Result<Option<u64>, WholeKind> {
     let scan_root = Path::new(canonical);
     let reads = crate::change_scope::ClosureReads::default();
     let closure = crate::change_scope::reverse_closure(canonical, service, &reads, &subset.seeds);
@@ -725,7 +867,7 @@ fn subset_walk(
             "Position rows for service {label} not spliced: global_declaration_in_closure ({})",
             file.display()
         );
-        return None;
+        return Err(WholeKind::GlobalDeclarationInClosure);
     }
     // The service's own files the closure holds, as the walk names them.
     let in_closure: BTreeSet<PathBuf> = files
@@ -747,11 +889,11 @@ fn subset_walk(
         Ok(rewalk) => rewalk,
         Err(miss) => {
             debug!("Position rows for service {label} not spliced: {miss:?}");
-            return None;
+            return Err(WholeKind::of_miss(&miss));
         }
     };
     if rewalk.len() == files.len() {
-        return None;
+        return Err(WholeKind::EveryFileInClosure);
     }
     let fresh = crate::position_rows::subset_path(out);
     let mut peak_mb = None;
@@ -772,7 +914,7 @@ fn subset_walk(
                     "Position rows for service {label} were not written by a partial walk: {error}"
                 );
                 let _ = std::fs::remove_file(&fresh);
-                return None;
+                return Err(WholeKind::PartialWalkFailed);
             }
         }
     }
@@ -787,7 +929,7 @@ fn subset_walk(
     let _ = std::fs::remove_file(&fresh);
     if let Err(error) = spliced {
         warn!("Position rows for service {label} were not spliced: {error}");
-        return None;
+        return Err(WholeKind::SpliceFailed);
     }
     info!(
         "Walk {label} partial: {} of {} files walked ({} in the import closure of the change, \
@@ -797,7 +939,7 @@ fn subset_walk(
         in_closure.len(),
         closure.unresolved.len()
     );
-    Some(peak_mb)
+    Ok(peak_mb)
 }
 
 #[cfg(test)]
@@ -1674,5 +1816,153 @@ readline.createInterface({ input: process.stdin, terminal: false }).on('line', (
         slots.land(|_| false);
         assert!(stored("payments").exists(), "payments' rows landed");
         assert!(!refunds.exists(), "refunds' earlier rows were cleared");
+    }
+
+    /// What [`subset_walk`] says of `repo` and `subset`, as the walk calls it.
+    fn subset_outcome(
+        recipe: &SidecarRecipe,
+        repo: &str,
+        subset: &Subset,
+        out_dir: &Path,
+    ) -> Result<Option<u64>, WholeKind> {
+        let canonical = super::super::canonical_repo_path(repo);
+        let scan_root = PathBuf::from(&canonical);
+        let config = Config::default();
+        let files = service_files(repo, &config, &scan_root);
+        let service_root = super::super::service_sidecar_root(repo, &config);
+        subset_walk(
+            recipe,
+            &canonical,
+            &config,
+            &service_root,
+            &files,
+            subset,
+            &out_dir.join("out.position-rows.jsonl.gz"),
+            "svc",
+        )
+    }
+
+    /// The line a whole walk gets on a pull request run is one fixed word.
+    #[test]
+    fn a_whole_walk_line_names_a_fixed_kind() {
+        assert_eq!(
+            whole_line("api", WholeKind::NoStoredRows),
+            "Walk api whole on a pull request run: no_stored_rows"
+        );
+        assert_eq!(
+            whole_line("(root)", WholeKind::GlobalDeclarationInClosure),
+            "Walk (root) whole on a pull request run: global_declaration_in_closure"
+        );
+    }
+
+    /// A reach reason that names a path says its word only.
+    #[test]
+    fn a_reach_reason_never_leaks_its_path() {
+        for (reason, kind) in [
+            ("moved_file: src/secret/a.ts", WholeKind::ReachMovedFile),
+            (
+                "added_file_shadows: src/secret/a.ts",
+                WholeKind::ReachAddedFileShadows,
+            ),
+            (
+                "global_declaration: src/secret/a.ts",
+                WholeKind::ReachGlobalDeclaration,
+            ),
+            ("scope_unresolved_import", WholeKind::ReachScope),
+            ("other_build", WholeKind::ReachGate),
+            ("some new reason src/secret/a.ts", WholeKind::ReachOther),
+        ] {
+            assert_eq!(WholeKind::of_reach_reason(reason), kind, "{reason}");
+            let line = whole_line("svc", kind);
+            assert!(!line.contains("secret"), "{line}");
+        }
+    }
+
+    /// Only an analysed service on a pull request run is told of a missing
+    /// input; a carried service and a push run say nothing.
+    #[test]
+    fn a_missing_input_is_said_only_on_a_pull_request_run_for_an_analysed_service() {
+        assert_eq!(why_no_subset(false, true, false, false), None);
+        assert_eq!(why_no_subset(true, false, false, false), None);
+        assert_eq!(
+            why_no_subset(true, true, false, true),
+            Some(WholeKind::NoStoredRows)
+        );
+        assert_eq!(
+            why_no_subset(true, true, true, false),
+            Some(WholeKind::NoStoredGeneration)
+        );
+        assert_eq!(why_no_subset(true, true, true, true), None);
+    }
+
+    /// Walk P4: each cause a partial walk gives up on is named.
+    #[test]
+    fn a_partial_walk_that_gives_up_names_its_cause() {
+        if node_missing() {
+            return;
+        }
+        for case in [
+            "another_commit",
+            "another_build",
+            "every_file_in_closure",
+            "global_declaration",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = if case == "global_declaration" {
+                let repo = dir.path().join("repo");
+                std::fs::create_dir_all(repo.join("types")).unwrap();
+                std::fs::write(
+                    repo.join("models.ts"),
+                    "export interface User { id: string }\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    repo.join("types/global.d.ts"),
+                    "import type { User } from '../models';\ndeclare global { interface Ctx { user: User } }\n",
+                )
+                .unwrap();
+                std::fs::write(repo.join("handler.ts"), "export const h = (c: Ctx) => c;\n")
+                    .unwrap();
+                repo.to_string_lossy().into_owned()
+            } else {
+                hub_repo(dir.path())
+            };
+            let recipe = recipe_of(&stand_in_with_rows(dir.path()));
+            let store = tempfile::tempdir().unwrap();
+            let stored = stored_rows_of(&recipe, &repo, dir.path(), store.path());
+            let root = std::fs::canonicalize(&repo).unwrap();
+            let mut subset = Subset {
+                stored_rows: stored.clone(),
+                stored_commit: STORED_AT.to_string(),
+                seeds: [root.join("hub.ts")].into(),
+            };
+            let expected = match case {
+                "another_commit" => {
+                    subset.stored_commit = "another-commit".to_string();
+                    WholeKind::RowsOtherCommit
+                }
+                "another_build" => {
+                    std::fs::write(
+                        crate::position_rows::walked_at_path(&stored),
+                        format!("0.0.0 another-build\n{STORED_AT}\n"),
+                    )
+                    .unwrap();
+                    WholeKind::RowsOtherBuild
+                }
+                "every_file_in_closure" => {
+                    subset.seeds.insert(root.join("d.ts"));
+                    WholeKind::EveryFileInClosure
+                }
+                _ => {
+                    subset.seeds = [root.join("models.ts")].into();
+                    WholeKind::GlobalDeclarationInClosure
+                }
+            };
+            assert_eq!(
+                subset_outcome(&recipe, &repo, &subset, dir.path()),
+                Err(expected),
+                "{case}"
+            );
+        }
     }
 }

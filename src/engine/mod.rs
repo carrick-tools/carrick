@@ -1904,11 +1904,27 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             .iter()
             .enumerate()
             .map(|(index, service)| {
-                let at = scan_index[index]?;
-                let stored_rows = fetched_rows.paths[index].clone()?;
-                let run = scan.reach.as_ref().filter(|run| run.pr_run)?;
-                let stored = previous_generation(previous_generations, &repo_name, service)?;
+                let at = scan_index[index];
+                let stored_rows = fetched_rows.paths[index].clone();
+                let run = scan.reach.as_ref().filter(|run| run.pr_run);
+                let stored = previous_generation(previous_generations, &repo_name, service);
                 let label = service.service_name.as_deref().unwrap_or("(root)");
+                // A carried service and a push run say nothing; a pull
+                // request run's missing input is said in one info line.
+                let said = walk_lane::why_no_subset(
+                    at.is_some(),
+                    run.is_some(),
+                    stored_rows.is_some(),
+                    stored.is_some(),
+                );
+                let (Some(at), Some(stored_rows), Some(run), Some(stored)) =
+                    (at, stored_rows, run, stored)
+                else {
+                    if let Some(kind) = said {
+                        info!("{}", walk_lane::whole_line(label, kind));
+                    }
+                    return None;
+                };
                 let reach = type_reach::rows_reach(
                     type_reach::ReachContext {
                         run,
@@ -1932,6 +1948,13 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                         // Said at debug: a scope reason is not for a person
                         // reading the scan (`log_reach_line`).
                         debug!("Walk {label}: the whole service is walked ({reason})");
+                        info!(
+                            "{}",
+                            walk_lane::whole_line(
+                                label,
+                                walk_lane::WholeKind::of_reach_reason(&reason)
+                            )
+                        );
                         None
                     }
                 }
