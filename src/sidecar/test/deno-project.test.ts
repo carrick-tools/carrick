@@ -55,6 +55,28 @@ describe('Deno project resolution', { skip: !hasDeno }, () => {
     }
   });
 
+  it('prunes the runtime declarations to what the files the surface reaches use (closure emit)', () => {
+    const stubOf = (deadUse: string): Map<string, string> => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-deno-closure-'));
+      try {
+        fs.writeFileSync(path.join(root, 'deno.json'), JSON.stringify({ compilerOptions: { lib: ['deno.ns'] } }));
+        fs.writeFileSync(path.join(root, 'main.ts'), 'import { boot } from "./dead.ts";\nexport interface Live { id: string }\nexport const started = boot();\n');
+        fs.writeFileSync(path.join(root, 'dead.ts'), `${deadUse}export function boot(): number { return 1; }\n`);
+        const captured = captureStub({ repoRoot: root, serviceName: 'closure', outDir: path.join(root, '.carrick/stub'),
+          anchors: [{ kind: 'symbol', alias: 'Live', source_file: 'main.ts', symbol_name: 'Live', anchor_origin: 'llm-symbol' }] });
+        assert.equal(captured.success, true, captured.errors.join('\n'));
+        assert.ok(captured.aliases.every(a => a.self_check === 'ok'), JSON.stringify(captured.aliases));
+        return new Map(captured.emitted_files.map(file => [file, fs.readFileSync(path.join(captured.stub_dir, file), 'utf8')]));
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    };
+    const withDead = stubOf('export type DeadPerm = Deno.PermissionState;\n');
+    const without = stubOf('');
+    const runtime = [...withDead.keys()].find(file => file.endsWith('runtime.d.ts'))!;
+    assert.ok(runtime, JSON.stringify([...withDead.keys()]));
+    assert.doesNotMatch(withDead.get(runtime)!, /PermissionState/);
+    assert.deepEqual([...withDead.entries()], [...without.entries()]);
+  });
+
   it('resolves JSX type packages from the selected graph scope when npm has multiple type versions', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-deno-jsx-'));
     try {

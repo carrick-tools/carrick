@@ -3,8 +3,8 @@
  * reaches (files and bytes), read from the walk `surface_hash` uses. Counts
  * only: the manifest and every hash are unchanged.
  *
- *  1. a file only a value import brings into the program is in the tree and
- *     not reached;
+ *  1. a file only a value import brings into the program is not in the tree
+ *     (closure emit), so the tree is all reached;
  *  2. a file that declares a global augmentation is reached whoever imports it.
  */
 
@@ -65,20 +65,22 @@ function capture(prefix: string, extra: Record<string, string>, include: string[
 }
 
 describe('surface reach', () => {
-  it('counts a tree file the surface does not reach', () => {
+  it('leaves a file the surface does not reach out of the tree', () => {
     const result = capture('carrick-reach-plain-', {}, ['src']);
     const reach = result.surface_reach;
     assert.ok(reach, `no surface_reach on the result: ${JSON.stringify(result.emitted_files)}`);
-    assert.strictEqual(reach.tree_files, 3, JSON.stringify(result.emitted_files));
-    assert.strictEqual(reach.files, reach.tree_files - 1, JSON.stringify(reach));
-    assert.ok(reach.bytes > 0 && reach.bytes < reach.tree_bytes, JSON.stringify(reach));
+    // The closure emit leaves the dead `util.d.ts` out of the tree (the
+    // capture-scales T1), so the tree is what the surface reaches.
+    assert.strictEqual(reach.tree_files, 2, JSON.stringify(result.emitted_files));
+    assert.strictEqual(reach.files, 2, JSON.stringify(reach));
+    assert.ok(reach.bytes > 0 && reach.bytes === reach.tree_bytes, JSON.stringify(reach));
   });
 
   it('counts a global-scope file as reached', () => {
     const result = capture('carrick-reach-global-', { 'src/augment.ts': AUGMENT_TS }, ['src']);
     const reach = result.surface_reach;
     assert.ok(reach, 'no surface_reach on the result');
-    assert.strictEqual(reach.tree_files, 4, JSON.stringify(result.emitted_files));
+    assert.strictEqual(reach.tree_files, 3, JSON.stringify(result.emitted_files));
     assert.strictEqual(reach.files, 3, JSON.stringify(reach));
   });
 });
