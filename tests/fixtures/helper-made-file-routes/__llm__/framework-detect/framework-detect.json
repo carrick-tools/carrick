@@ -1,0 +1,6 @@
+{
+  "frameworks": ["remix"],
+  "data_fetchers": [],
+  "messaging_clients": [],
+  "notes": "File-based routes under api/app/routes; the web service calls them with the platform fetch."
+}

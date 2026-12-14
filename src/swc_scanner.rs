@@ -343,6 +343,36 @@ pub struct ExportedHandler {
     /// Empty when the binding is not built by a call, or the call states no
     /// literal method.
     pub declared_methods: Vec<String>,
+    /// The call that built this binding and the function it hands in last,
+    /// when the binding is a helper call's result (carrick#5494):
+    /// `export const loader = makeLoader(opts, async () => …)`, or `const {
+    /// action } = makeRoute(opts, async () => …); export { action }`. The
+    /// handler a request reaches is that function, not the export line.
+    pub built_by: Option<BuilderCallback>,
+}
+
+/// A route helper call and the function written inline as its last argument
+/// (carrick#5494), as byte offsets in the module's own parse.
+///
+/// A route module that builds its handler with a helper hands the helper its
+/// options and a callback, and exports what the helper returns. The export
+/// line names no function; the callback is the code that reads the request
+/// and returns the response. Read structurally: the call's last argument is a
+/// function written at the call, the way a registration hands its handler in
+/// last ([`crate::handler_span`]). An argument that is a name, a spread, or
+/// anything else is not read, and neither is a call result that a pattern
+/// splits into more than one binding: which of them the callback serves
+/// cannot be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuilderCallback {
+    /// Start byte offset of the helper call.
+    pub call_start: u32,
+    /// End byte offset of the helper call.
+    pub call_end: u32,
+    /// Start byte offset of the callback function.
+    pub callback_start: u32,
+    /// End byte offset of the callback function.
+    pub callback_end: u32,
 }
 
 /// Everything one module's top-level export list says, read in a single parse.
@@ -870,27 +900,16 @@ impl SwcScanner {
     /// vector cannot carry: whether the module re-exports another wholesale.
     /// See [`ModuleExports`].
     pub fn module_exports(&self, file_path: &Path, content: &str) -> ModuleExports {
-        use swc_common::{FileName, Spanned};
-        use swc_ecma_parser::{Parser, StringInput, lexer::Lexer};
+        match parse_standalone_module(file_path, content) {
+            Some((sm, module)) => Self::exports_of(&sm, &module),
+            None => ModuleExports::default(),
+        }
+    }
 
-        let (syntax, _) = crate::parser::syntax_for_path(file_path);
-
-        let sm: Lrc<SourceMap> = Default::default();
-        let source_file = sm.new_source_file(
-            Lrc::new(FileName::Real(file_path.to_path_buf())),
-            content.to_string(),
-        );
-        let lexer = Lexer::new(
-            syntax,
-            Default::default(),
-            StringInput::from(&*source_file),
-            None,
-        );
-        let mut parser = Parser::new_from(lexer);
-        let module = match parser.parse_module() {
-            Ok(m) => m,
-            Err(_) => return ModuleExports::default(),
-        };
+    /// [`Self::module_exports`] over a module already parsed on its own
+    /// source map ([`module_exports_of`]).
+    fn exports_of(sm: &SourceMap, module: &Module) -> ModuleExports {
+        use swc_common::Spanned;
 
         // The verbs the call that built a binding was given as an option
         // (carrick#665), read per top-level binding, exported or not: the
@@ -902,6 +921,11 @@ impl SwcScanner {
         // parks the builder's result and exports one handler out of it states
         // its verb one hop further away than the destructuring form does.
         let mut handlers_off_a_binding: Vec<(String, String)> = Vec::new();
+        // The helper call each binding is the result of, with the callback it
+        // hands in last (carrick#5494). Like the verb, read per top-level
+        // binding: `const { action } = helper(…)` and `export { action }` are
+        // two statements.
+        let mut built_by_binding: HashMap<String, BuilderCallback> = HashMap::new();
         for item in &module.body {
             let decl = match item {
                 ModuleItem::Stmt(Stmt::Decl(d)) => d,
@@ -917,6 +941,9 @@ impl SwcScanner {
                 };
                 for (binding, methods) in declared_route_methods(&d.name, init) {
                     declared_by_binding.insert(binding, methods);
+                }
+                if let Some((binding, built_by)) = builder_callback(&d.name, init) {
+                    built_by_binding.insert(binding, built_by);
                 }
                 if let (Pat::Ident(ident), Some(root)) = (&d.name, member_root_binding(init)) {
                     handlers_off_a_binding.push((ident.id.sym.to_string(), root));
@@ -950,6 +977,7 @@ impl SwcScanner {
                         binding: String,
                         span: swc_common::Span,
                         declared_methods: Vec<String>| {
+            let built_by = built_by_binding.get(&binding).copied();
             out.push(ExportedHandler {
                 name,
                 binding,
@@ -957,6 +985,7 @@ impl SwcScanner {
                 span_start: span.lo.0,
                 span_end: span.hi.0,
                 declared_methods,
+                built_by,
             });
         };
         let declared_of = |binding: &str| -> Vec<String> {
@@ -1478,6 +1507,45 @@ fn declared_route_methods(pat: &Pat, init: &Expr) -> Vec<(String, Vec<String>)> 
         .into_iter()
         .map(|binding| (binding, methods.clone()))
         .collect()
+}
+
+/// The binding a top-level declarator binds to a helper call's result, and
+/// that call with the function it is handed last (carrick#5494, see
+/// [`BuilderCallback`]). `None` unless the initialiser is a call whose last
+/// argument is a function written at the call, and the pattern binds exactly
+/// one name: `const { action, loader } = helper(opts, cb)` cannot say which
+/// handler `cb` is.
+fn builder_callback(pat: &Pat, init: &Expr) -> Option<(String, BuilderCallback)> {
+    let mut init = init;
+    while let Expr::Paren(inner) = init {
+        init = &inner.expr;
+    }
+    let Expr::Call(call) = init else {
+        return None;
+    };
+    if !matches!(call.callee, Callee::Expr(_)) {
+        return None;
+    }
+    let last = call.args.last().filter(|arg| arg.spread.is_none())?;
+    let callback = inline_function_span(&last.expr)?;
+    let [binding] = <[String; 1]>::try_from(destructured_binding_names(pat)).ok()?;
+    Some((
+        binding,
+        BuilderCallback {
+            call_start: call.span.lo.0,
+            call_end: call.span.hi.0,
+            callback_start: callback.lo.0,
+            callback_end: callback.hi.0,
+        },
+    ))
+}
+
+/// [`SwcScanner::module_exports`] over a module the caller already parsed on
+/// its own source map, so a pass reading the same file for another reason
+/// (the handler placement, [`crate::handler_span`]) reads the export list by
+/// this one reader rather than its own.
+pub(crate) fn module_exports_of(sm: &SourceMap, module: &Module) -> ModuleExports {
+    SwcScanner::exports_of(sm, module)
 }
 
 /// Parse `content` as a module with its OWN source map, so a caller that only
@@ -4824,6 +4892,67 @@ async function run() { return await axios.get('https://x.com/y'); }
 "#;
         let result = scan_test_content(content);
         assert_eq!(result.candidates.len(), 1);
+    }
+
+    /// carrick#5494: an export that is a helper call's result names the call
+    /// and the function it hands in last; any other form names none.
+    #[test]
+    fn a_helper_made_export_names_the_callback_it_hands_in_last() {
+        let content = "const { action } = make({ body: B, check: async () => true }, async ({ body }) => body);\n\
+                       export { action };\n\
+                       export const loader = load({}, async () => 1);\n\
+                       const { a, b } = both({}, async () => 2);\n\
+                       export { a, b };\n\
+                       const route = make({}, async () => 3);\n\
+                       const member = route.action;\n\
+                       export { member };\n\
+                       const named = make({}, handler);\n\
+                       export { named };\n\
+                       export async function plain() {}\n";
+        let scanner = SwcScanner::new();
+        let handlers = scanner.exported_handlers(&PathBuf::from("route.ts"), content);
+        let text = |start: u32, end: u32| {
+            content[(start - SWC_SPAN_BASE) as usize..(end - SWC_SPAN_BASE) as usize].to_string()
+        };
+        let built: Vec<(String, Option<(String, String)>)> = handlers
+            .iter()
+            .map(|h| {
+                (
+                    h.name.clone(),
+                    h.built_by.map(|built| {
+                        (
+                            text(built.call_start, built.call_end),
+                            text(built.callback_start, built.callback_end),
+                        )
+                    }),
+                )
+            })
+            .collect();
+        assert_eq!(
+            built,
+            vec![
+                (
+                    "action".to_string(),
+                    Some((
+                        "make({ body: B, check: async () => true }, async ({ body }) => body)"
+                            .to_string(),
+                        "async ({ body }) => body".to_string()
+                    ))
+                ),
+                (
+                    "loader".to_string(),
+                    Some((
+                        "load({}, async () => 1)".to_string(),
+                        "async () => 1".to_string()
+                    ))
+                ),
+                ("a".to_string(), None),
+                ("b".to_string(), None),
+                ("member".to_string(), None),
+                ("named".to_string(), None),
+                ("plain".to_string(), None),
+            ]
+        );
     }
 
     #[test]

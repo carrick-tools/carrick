@@ -5926,6 +5926,11 @@ impl FileOrchestrator {
             // follow, by span start, read once and only when the file holds
             // a descriptor row (carrick#2094).
             let mut followable_descriptors: Option<HashSet<u32>> = None;
+            // The file's exported handlers that are a helper call's result, by
+            // the export's span start, read once and only when the file holds
+            // a file-route row (carrick#5494).
+            let mut built_handlers: Option<HashMap<u32, crate::swc_scanner::BuilderCallback>> =
+                None;
 
             // Process endpoints
             for endpoint in &result.endpoints {
@@ -6058,6 +6063,36 @@ impl FileOrchestrator {
                     if endpoint.handler_name == FILE_ROUTE_HANDLER_NOT_LOCATED {
                         continue;
                     }
+                    // An export that is a helper call's result names no
+                    // function at its line (`export { action }`, which the
+                    // type layer abstains on, carrick#1785). The handler is
+                    // the callback the call hands in last (carrick#5494): the
+                    // response is what that function returns, asked at the
+                    // function itself, and the request is asked at the call,
+                    // a registration whose handler the type layer reads the
+                    // body off.
+                    let built_by = endpoint.call_expression_span_start.and_then(|start| {
+                        built_handlers
+                            .get_or_insert_with(|| {
+                                std::fs::read_to_string(&file_path_absolute)
+                                    .map(|content| {
+                                        self.swc_scanner
+                                            .module_exports(
+                                                Path::new(&file_path_absolute),
+                                                &content,
+                                            )
+                                            .handlers
+                                            .into_iter()
+                                            .filter_map(|handler| {
+                                                Some((handler.span_start, handler.built_by?))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            })
+                            .get(&start)
+                            .copied()
+                    });
                     // A no-payload claim is about what the handler SENDS, so
                     // the response entry stays honestly unknown while the
                     // request side, which the claim says nothing about, is
@@ -6074,7 +6109,21 @@ impl FileOrchestrator {
                                     expression_line: endpoint.response_expression_line,
                                 },
                             );
-                        if !located {
+                        let at_callback = !located
+                            && built_by.is_some_and(|built_by| {
+                                push_infer(
+                                    &file_path_absolute,
+                                    line_number,
+                                    InferKind::FunctionReturn,
+                                    response_alias.clone(),
+                                    InferLocator::Span {
+                                        span_start: Some(built_by.callback_start),
+                                        span_end: Some(built_by.callback_end),
+                                        at_registration: false,
+                                    },
+                                )
+                            });
+                        if !located && !at_callback {
                             // The Line locator is infallible, so no
                             // inline-alias fallback is needed here.
                             push_infer(
@@ -6096,7 +6145,19 @@ impl FileOrchestrator {
                                 expression_text: endpoint.payload_expression_text.as_deref(),
                                 expression_line: endpoint.payload_expression_line,
                             },
-                        ) || push_infer(
+                        ) || built_by.is_some_and(|built_by| {
+                            push_infer(
+                                &file_path_absolute,
+                                line_number,
+                                InferKind::RequestBody,
+                                request_alias.clone(),
+                                InferLocator::Span {
+                                    span_start: Some(built_by.call_start),
+                                    span_end: Some(built_by.call_end),
+                                    at_registration: true,
+                                },
+                            )
+                        }) || push_infer(
                             &file_path_absolute,
                             line_number,
                             InferKind::RequestBody,

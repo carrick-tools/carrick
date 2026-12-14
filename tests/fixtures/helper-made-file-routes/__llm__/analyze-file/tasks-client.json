@@ -1,0 +1,19 @@
+{
+  "mounts": [],
+  "endpoints": [],
+  "data_calls": [
+    {
+      "candidate_id": "@line:13",
+      "line_number": 13,
+      "target": "/api/v1/tasks",
+      "method": "POST",
+      "pattern_matched": "fetch(",
+      "call_expression_text": null,
+      "call_expression_line": 13,
+      "payload_expression_text": "task",
+      "payload_expression_line": 16,
+      "primary_type_symbol": "CreatedTask",
+      "type_import_source": null
+    }
+  ]
+}
