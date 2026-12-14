@@ -60,6 +60,7 @@ pub(super) fn requested() -> bool {
         && !crate::analysis_channel::dispatching()
         && crate::analysis_channel::answers().is_none()
         && !crate::local_mode::no_model()
+        && !crate::local_mode::reader_off()
 }
 
 /// The library store's answers for one service, asked by the lane and handed

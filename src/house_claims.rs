@@ -217,23 +217,119 @@ pub struct ClaimMark {
     pub base: BaseRead,
 }
 
-/// Every service's kept answers from the file `CARRICK_HOUSE_CLAIMS` names,
-/// read once. Absent, unreadable or of another version: none, and the scan
-/// is the scan it was without them (the reason is logged once).
-pub fn loaded() -> &'static [HouseClaim] {
-    static LOADED: OnceLock<Vec<HouseClaim>> = OnceLock::new();
-    LOADED.get_or_init(|| {
-        let Ok(path) = std::env::var(HOUSE_CLAIMS_ENV) else {
-            return Vec::new();
-        };
-        match read(std::path::Path::new(&path)) {
-            Ok(claims) => claims,
-            Err(error) => {
-                tracing::warn!(%error, "house claims: the claims file was not read");
-                Vec::new()
+/// Every service's answers from the file `CARRICK_HOUSE_CLAIMS` names, read
+/// once. `None` when no file is named, or it cannot be read or is of another
+/// version (the reason is logged once): each service then reads what its
+/// stored index kept ([`input`]).
+pub fn loaded() -> Option<&'static [HouseClaim]> {
+    static LOADED: OnceLock<Option<Vec<HouseClaim>>> = OnceLock::new();
+    LOADED
+        .get_or_init(|| {
+            let path = std::env::var(HOUSE_CLAIMS_ENV).ok()?;
+            match read(std::path::Path::new(&path)) {
+                Ok(claims) => Some(claims),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "house claims: the claims file was not read; using the stored answers"
+                    );
+                    None
+                }
             }
+        })
+        .as_deref()
+}
+
+/// The claims one service reads: the answers file's, those for `service_id`
+/// or naming no service, when one is given; else every claim `stored` (the
+/// service's previous generation: main's copy on a pull request, the hosted
+/// copy in local mode, the last index on a push) kept, whatever package the
+/// wrapper is in. A kept claim is the blob's own service's.
+pub fn input(
+    service_id: &str,
+    stored: Option<&crate::cloud_storage::CloudRepoData>,
+) -> Vec<HouseClaim> {
+    match loaded() {
+        Some(file) => of_service(file, Some(service_id))
+            .into_values()
+            .cloned()
+            .collect(),
+        None => stored
+            .and_then(|stored| stored.house_claims.as_ref())
+            .map(|kept| kept.claims.clone())
+            .unwrap_or_default(),
+    }
+}
+
+/// True when an answers file is given and the claims it holds for
+/// `stored`'s service are not the ones `stored` kept (R23): the service must
+/// be analysed, not carried, or the new answers are dropped. False with no
+/// file, so every other run carries as before.
+pub fn file_answers_differ(stored: &crate::cloud_storage::CloudRepoData) -> bool {
+    loaded().is_some_and(|file| answers_differ(file, stored))
+}
+
+/// Whether the claims `file` holds for `stored`'s service differ from the
+/// ones `stored` kept, compared as [`digest`] reads them.
+pub fn answers_differ(file: &[HouseClaim], stored: &crate::cloud_storage::CloudRepoData) -> bool {
+    let id = crate::claim_queue::service_id(stored);
+    let from_file = ClaimsFile {
+        version: VERSION.to_string(),
+        claims: of_service(file, Some(&id))
+            .into_values()
+            .map(|claim| HouseClaim {
+                service: None,
+                ..claim.clone()
+            })
+            .collect(),
+    };
+    digest(Some(&from_file)) != digest(stored.house_claims.as_ref())
+}
+
+/// Main's copy of each service, held back from a pull request's delta where
+/// a wrapper changed: the rows a claim stated in main's copy, whose claim
+/// main kept and this run (`head`, the same service at the pull request's
+/// head) did not keep at the same identity, leave main's copy, so the delta
+/// reads no removed call and no lost pairing from a wrapper the pull request
+/// edited. Those rows are read again on merge. Returns how many rows it held
+/// back.
+pub fn hold_back_changed(
+    main: &mut [crate::cloud_storage::CloudRepoData],
+    head: &[crate::cloud_storage::CloudRepoData],
+) -> usize {
+    let kept =
+        |data: &crate::cloud_storage::CloudRepoData| -> std::collections::BTreeSet<Definition> {
+            data.house_claims
+                .iter()
+                .flat_map(|file| file.claims.iter().map(|claim| claim.definition.clone()))
+                .collect()
+        };
+    let mut held = 0;
+    for base in main.iter_mut() {
+        let id = crate::claim_queue::service_id(base);
+        let at_head = head
+            .iter()
+            .find(|data| crate::claim_queue::service_id(data) == id)
+            .map(kept)
+            .unwrap_or_default();
+        let changed: std::collections::BTreeSet<Definition> =
+            kept(base).difference(&at_head).cloned().collect();
+        if changed.is_empty() {
+            continue;
         }
-    })
+        let gone = |mark: &Option<ClaimMark>| {
+            mark.as_ref()
+                .is_some_and(|mark| changed.contains(&mark.definition))
+        };
+        let before = base.calls.len() + base.endpoints.len();
+        base.calls.retain(|row| !gone(&row.claim));
+        base.endpoints.retain(|row| !gone(&row.claim));
+        held += before - base.calls.len() - base.endpoints.len();
+        if let Some(graph) = base.mount_graph.as_mut() {
+            graph.data_calls.retain(|call| !gone(&call.claim));
+        }
+    }
+    held
 }
 
 /// The claims of `path`, a `carrick.house-claims/1` file.
@@ -656,6 +752,84 @@ mod tests {
         }
     }
 
+    fn blob() -> crate::cloud_storage::CloudRepoData {
+        serde_json::from_value(serde_json::json!({
+            "repo_name": "r",
+            "endpoints": [], "calls": [], "mounts": [], "apps": {},
+            "imported_handlers": [], "function_definitions": {},
+            "config_json": null, "package_json": null, "packages": null,
+            "last_updated": "2026-11-13T00:00:00Z", "commit_hash": "abc"
+        }))
+        .unwrap()
+    }
+
+    fn claim_of(definition: Definition) -> HouseClaim {
+        HouseClaim {
+            service: None,
+            definition,
+            status: Status::None,
+            reason: None,
+            answer: None,
+        }
+    }
+
+    fn kept_file(claims: Vec<HouseClaim>) -> Option<ClaimsFile> {
+        Some(ClaimsFile {
+            version: VERSION.to_string(),
+            claims,
+        })
+    }
+
+    /// Plan test 10, the delta's side: main's rows of a wrapper whose claim
+    /// main kept and the pull request's head did not (it edited the wrapper)
+    /// leave main's copy, so the delta reads no removed call or lost pairing
+    /// from them. A wrapper both keep, and every row no claim stated, stay.
+    #[test]
+    fn main_rows_of_a_wrapper_the_pr_changed_are_held_back() {
+        let row = |occurrence| crate::analyzer::ApiEndpointDetails {
+            claim: Some(ClaimMark {
+                definition: definition(occurrence),
+                base: BaseRead::Literal,
+            }),
+            ..Default::default()
+        };
+        let mut main = blob();
+        main.house_claims = kept_file(vec![claim_of(definition(1)), claim_of(definition(2))]);
+        main.calls = vec![
+            row(1),
+            row(2),
+            crate::analyzer::ApiEndpointDetails::default(),
+        ];
+        let mut head = blob();
+        head.house_claims = kept_file(vec![claim_of(definition(2))]);
+        let mut mains = vec![main];
+        assert_eq!(hold_back_changed(&mut mains, &[head]), 1);
+        let left: Vec<Option<u32>> = mains[0]
+            .calls
+            .iter()
+            .map(|row| row.claim.as_ref().map(|mark| mark.definition.occurrence))
+            .collect();
+        assert_eq!(left, vec![Some(2), None]);
+    }
+
+    /// R23: an answers file whose claims for the service are the ones the
+    /// stored index kept changes nothing; any other answer does.
+    #[test]
+    fn answers_differ_from_the_kept_ones_only_when_they_do() {
+        let mut stored = blob();
+        stored.house_claims = kept_file(vec![claim_of(definition(1))]);
+        let mut same = claim_of(definition(1));
+        same.service = Some("r".to_string());
+        assert!(!answers_differ(&[same.clone()], &stored));
+        let mut other = same.clone();
+        other.status = Status::CannotTell;
+        assert!(answers_differ(&[other], &stored));
+        // Another service's answers are not this one's.
+        let mut elsewhere = same;
+        elsewhere.service = Some("elsewhere".to_string());
+        assert!(answers_differ(&[elsewhere], &stored));
+    }
+
     /// Two definitions of one name in one file are two claims.
     #[test]
     fn claims_are_keyed_by_occurrence_too() {
@@ -675,15 +849,7 @@ mod tests {
     /// and a run without the claims file all keep claim rows from it.
     #[test]
     fn claim_rows_are_set_aside_on_any_blob() {
-        let mut data: crate::cloud_storage::CloudRepoData =
-            serde_json::from_value(serde_json::json!({
-                "repo_name": "r",
-                "endpoints": [], "calls": [], "mounts": [], "apps": {},
-                "imported_handlers": [], "function_definitions": {},
-                "config_json": null, "package_json": null, "packages": null,
-                "last_updated": "2026-11-13T00:00:00Z", "commit_hash": "abc"
-            }))
-            .unwrap();
+        let mut data = blob();
         assert!(data.house_claims.is_none());
         data.calls.push(crate::analyzer::ApiEndpointDetails {
             claim: Some(ClaimMark {
