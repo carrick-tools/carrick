@@ -11,6 +11,7 @@
 import * as path from 'node:path';
 import { Node, ts, type Project, type SourceFile } from 'ts-morph';
 import { ProjectLoader } from './project-loader.js';
+import { typeToStringAsDeclared } from './print-type.js';
 
 export type TsqOp = 'def' | 'refs' | 'type';
 
@@ -245,8 +246,9 @@ export class TsqSession {
     let n = covering(sf, start, end);
     if (Node.isExpressionStatement(n)) n = n.getExpression();
     const t = n.getType();
-    let txt = project.getTypeChecker().compilerObject.typeToString(
-      t.compilerType, n.compilerNode, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.InTypeAlias,
+    let txt = typeToStringAsDeclared(
+      project.getTypeChecker().compilerObject, t.compilerType, n.compilerNode,
+      ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.InTypeAlias,
     );
     if (txt.length > MAX_TYPE_CHARS) txt = `${txt.slice(0, MAX_TYPE_CHARS)} ...(cut)`;
     const members = t.getApparentProperties().slice(0, 40).map((p) => p.getName());
