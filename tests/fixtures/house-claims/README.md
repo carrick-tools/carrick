@@ -13,6 +13,7 @@ Kept answers about the service's own wrappers, applied where the walk stopped (`
 - `src/net/send.ts`: `sendTo` is read at `src/reports/daily.ts` (a literal path) and waits at `src/reports/custom.ts` (a URL from a parsed file): only the second gains a row.
 - `src/net/request.ts`: `request(url, init?)` over `fetch(url, init)`, called four ways in `src/reports/many.ts`: no `init` (GET, the platform default), `{ method: "POST" }` (POST), a variable and a spread (no method).
 - `src/health/beat.ts`: `Beat.beat`'s claim states the operation a row at its line already states, so it is shadowed and counted. `Pulse.pulse`'s claim is stale (its hash is not the definition's), so its site still waits.
-- `src/net/transport.ts`: `DirectTransport.send`'s claim is stale too.
+- `src/net/transport.ts`: `DirectTransport.send`'s claim is stale too, so its site's stop word is `question_stale`.
+- `src/events/publisher.ts`: `Events.announce` publishes `orders.<name>` on the `@fixture/queue` bus and `Presence.say` emits `presence:<name>` on a `@fixture/live-wire` socket, each through an interface with an in-memory body. Their claims give a topic row and a socket row at the callers in `src/events/use.ts`. `BusPublisher.publish`'s question is `pending`, so its site's stop word is `question_pending`.
 
 The tests are in `tests/receiver_trace_test.rs`.

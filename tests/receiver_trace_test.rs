@@ -4163,6 +4163,60 @@ fn unread_at(blob: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// The stop word of the unread site at `at` (`file:line`), if one is there.
+fn unread_reason(blob: &serde_json::Value, at: &str) -> Option<String> {
+    blob["unread_sites"]
+        .as_array()?
+        .iter()
+        .find(|site| format!("{}:{}", site["file"].as_str().unwrap(), site["line"]) == at)
+        .and_then(|site| site["reason"].as_str())
+        .map(str::to_string)
+}
+
+/// A claim on a pub/sub wrapper and one on a socket wrapper state their
+/// rows at the callers, as an HTTP claim does.
+#[test]
+fn message_and_socket_claims_state_rows_at_their_callers() {
+    let (with, without) = house_claims_scans();
+    assert_eq!(
+        claim_rows_at(with, "src/events"),
+        vec![
+            "src/events/use.ts:4 - orders.created model literal",
+            "src/events/use.ts:8 - presence:online model literal",
+        ],
+        "{:#?}",
+        house_call_rows(with)
+    );
+    assert!(claim_rows_at(without, "src/events").is_empty());
+    assert!(!unread_at(with).contains(&"src/events/use.ts:4".to_string()));
+    assert!(!unread_at(with).contains(&"src/events/use.ts:8".to_string()));
+}
+
+/// A waiting site whose wrapper's question has a status and no applied
+/// answer says so in its stop word: `pending` for an unasked question,
+/// `stale` for an answer about the wrapper's old text. Without claims each
+/// keeps the walk's word.
+#[test]
+fn a_question_status_is_the_stop_word_at_its_waiting_sites() {
+    let (with, without) = house_claims_scans();
+    assert_eq!(
+        unread_reason(with, "src/events/publisher.ts:10").as_deref(),
+        Some("question_pending")
+    );
+    assert_eq!(
+        unread_reason(with, "src/net/transport.ts:7").as_deref(),
+        Some("question_stale")
+    );
+    assert_eq!(
+        unread_reason(without, "src/events/publisher.ts:10").as_deref(),
+        Some("name_never_bound")
+    );
+    assert_eq!(
+        unread_reason(without, "src/net/transport.ts:7").as_deref(),
+        Some("name_never_bound")
+    );
+}
+
 /// Every call row of `blob` as `file:line METHOD path source claim-base`,
 /// sorted; `claim-base` is `-` on a row no claim stated.
 fn house_call_rows(blob: &serde_json::Value) -> Vec<String> {
@@ -4179,6 +4233,8 @@ fn house_call_rows(blob: &serde_json::Value) -> Vec<String> {
                 row["key"]["path"]
                     .as_str()
                     .or(row["key"]["name"].as_str())
+                    .or(row["key"]["topic"].as_str())
+                    .or(row["key"]["event"].as_str())
                     .unwrap_or_default(),
                 row["resolution_source"].as_str().unwrap_or("-"),
                 row["claim"]["base"].as_str().unwrap_or("-"),
@@ -4348,6 +4404,9 @@ fn a_quote_outside_its_named_function_states_nothing() {
     let edited = scan_with_edited_claims(|claims| {
         for claim in claims.as_array_mut().unwrap() {
             let name = claim["definition"]["name"].as_str().unwrap().to_string();
+            if claim["answer"].is_null() {
+                continue;
+            }
             let op = &mut claim["answer"]["ops"][0];
             if name == "StatusProbe.pingStatus" {
                 op["name"]["in_function"] = serde_json::json!("probeElsewhere");
@@ -4421,7 +4480,9 @@ fn the_blob_keeps_the_claims_it_read_for_its_own_service() {
         .iter()
         .map(|claim| claim["definition"]["name"].as_str().unwrap())
         .collect();
-    assert_eq!(kept.len(), 10, "{names:?}");
+    // Thirteen valid claims: the pending one is kept with the answered.
+    assert_eq!(kept.len(), 13, "{names:?}");
+    assert!(names.contains(&"BusPublisher.publish"));
     assert!(!names.contains(&"Pulse.pulse") && !names.contains(&"DirectTransport.send"));
     assert!(kept.iter().all(|claim| claim.get("service").is_none()));
     // An answer of none is kept, with no answer to apply.
@@ -4549,6 +4610,10 @@ fn an_edited_wrapper_states_no_row_from_its_kept_claim() {
     );
     assert_eq!(claim_rows_at(&before, "src/orders/place.ts").len(), 1);
     assert!(claim_rows_at(&after, "src/orders/place.ts").is_empty());
+    assert_eq!(
+        unread_reason(&after, "src/orders/place.ts:4").as_deref(),
+        Some("question_stale")
+    );
     assert!(
         after["house_claims"]["claims"]
             .as_array()

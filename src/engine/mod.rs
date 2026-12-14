@@ -12053,6 +12053,7 @@ fn append_deterministic_protocol_operations(
                 &extractions.site.house,
                 &house,
                 Path::new(repo_path),
+                pr_context().is_some(),
                 |key, file, line, side| match side {
                     crate::site_rows::RowSide::Call => to_call(key, file, line),
                     crate::site_rows::RowSide::Endpoint => to_producer(key, file, line),
@@ -12068,6 +12069,28 @@ fn append_deterministic_protocol_operations(
                     .sites
                     .contains(&(lead.file_path.clone(), lead.span_start, lead.span_end))
             });
+            // A site whose wrapper's question has a status says it first; the
+            // walk's own word stays beside it.
+            for stop in unread.iter_mut() {
+                if let Some(word) =
+                    applied
+                        .words
+                        .get(&(stop.file.clone(), stop.span_start, stop.span_end))
+                {
+                    stop.also.retain(|also| also != word);
+                    stop.also.insert(0, stop.reason);
+                    stop.reason = *word;
+                }
+            }
+            for lead in leads.iter_mut() {
+                if let Some(word) =
+                    applied
+                        .words
+                        .get(&(lead.file_path.clone(), lead.span_start, lead.span_end))
+                {
+                    lead.unread.reason = *word;
+                }
+            }
             let kept = crate::house_claims::kept(
                 &house,
                 crate::claim_queue::current(&cloud_data.function_definitions, Path::new(repo_path)),

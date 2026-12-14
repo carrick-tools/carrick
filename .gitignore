@@ -213,6 +213,14 @@ tests/fixtures/**/.carrick/
 !tests/fixtures/spread-absent-key/repo/node_modules/fixture-table/
 !tests/fixtures/spread-absent-key/repo/node_modules/fixture-table/package.json
 !tests/fixtures/spread-absent-key/repo/node_modules/fixture-table/index.d.ts
+!tests/fixtures/house-claims/repo/node_modules/
+!tests/fixtures/house-claims/repo/node_modules/@fixture/
+!tests/fixtures/house-claims/repo/node_modules/@fixture/queue/
+!tests/fixtures/house-claims/repo/node_modules/@fixture/queue/package.json
+!tests/fixtures/house-claims/repo/node_modules/@fixture/queue/index.d.ts
+!tests/fixtures/house-claims/repo/node_modules/@fixture/live-wire/
+!tests/fixtures/house-claims/repo/node_modules/@fixture/live-wire/package.json
+!tests/fixtures/house-claims/repo/node_modules/@fixture/live-wire/index.d.ts
 !tests/fixtures/inline-registration-scope/node_modules/
 !tests/fixtures/inline-registration-scope/node_modules/fixture-plugin-server/
 !tests/fixtures/inline-registration-scope/node_modules/fixture-plugin-server/package.json

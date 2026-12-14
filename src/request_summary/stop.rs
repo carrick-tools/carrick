@@ -154,6 +154,27 @@ pub enum Stop {
     /// A GraphQL root field the schema declares and no reader placed a
     /// handler or resolver for: no claim, or claims that disagree.
     HandlerNotLocated,
+    /// The call waits on a wrapper whose question was not asked: the
+    /// index's spend ceiling was reached first ([`crate::house_claims`]).
+    QuestionOverBudget,
+    /// The call waits on a wrapper whose question is not asked yet.
+    QuestionPending,
+    /// The answer about the wrapper could not tell what it sends.
+    QuestionCannotTell,
+    /// The wrapper changed since its answer was kept: read again when it is
+    /// asked about again (on a pull request: on merge).
+    QuestionStale,
+    /// The answer about the wrapper failed a check against the source.
+    QuestionFailedCheck,
+    /// The answer says the wrapper sends and serves nothing over a wire.
+    QuestionNone,
+    /// The answer says the call sends no request of its own: the wrapper
+    /// passes none of its parameters into the name, so the request's name is
+    /// written inside a function it calls (R26).
+    QuestionNameFixedInside,
+    /// On a pull request: the request edits the wrapper, so its kept answer
+    /// is not read in this run; it is read again on merge.
+    QuestionChangedInPr,
     /// A word a later release added: read from a blob, never written by
     /// this build's own passes, and in no [`Stop::ALL`]. A reader says the
     /// raw word, with no phrase.
@@ -193,7 +214,7 @@ impl UnknownWord {
 
 impl Stop {
     /// Every word, in the order of the enum.
-    pub const ALL: [Stop; 60] = [
+    pub const ALL: [Stop; 68] = [
         Stop::ValueCallee,
         Stop::OutsideService,
         Stop::PackageUnmatched,
@@ -254,6 +275,14 @@ impl Stop {
         Stop::ProcedureSubscriptionNotHttp,
         Stop::GraphqlMountPathUnread,
         Stop::HandlerNotLocated,
+        Stop::QuestionOverBudget,
+        Stop::QuestionPending,
+        Stop::QuestionCannotTell,
+        Stop::QuestionStale,
+        Stop::QuestionFailedCheck,
+        Stop::QuestionNone,
+        Stop::QuestionNameFixedInside,
+        Stop::QuestionChangedInPr,
     ];
 
     /// Whether the stop is one only a procedure (RPC) call or route says:
@@ -335,6 +364,14 @@ impl Stop {
             Stop::ProcedureSubscriptionNotHttp => "procedure_subscription_not_http",
             Stop::GraphqlMountPathUnread => "graphql_mount_path_unread",
             Stop::HandlerNotLocated => "handler_not_located",
+            Stop::QuestionOverBudget => "question_over_budget",
+            Stop::QuestionPending => "question_pending",
+            Stop::QuestionCannotTell => "question_cannot_tell",
+            Stop::QuestionStale => "question_stale",
+            Stop::QuestionFailedCheck => "question_failed_check",
+            Stop::QuestionNone => "question_none",
+            Stop::QuestionNameFixedInside => "question_name_fixed_inside",
+            Stop::QuestionChangedInPr => "question_changed_in_pr",
             Stop::Unknown(UnknownWord(word)) => word,
         }
     }

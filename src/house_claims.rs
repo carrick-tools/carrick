@@ -42,6 +42,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::claim_queue::Definition;
+use crate::request_summary::Stop;
 
 /// The file a scan reads every service's kept answers from.
 pub const HOUSE_CLAIMS_ENV: &str = "CARRICK_HOUSE_CLAIMS";
@@ -417,6 +418,32 @@ pub struct Applied {
     /// Per claimed definition (file, name): rows stated, and ops withheld
     /// by cause, for the per-claim log line.
     pub by_claim: ClaimOutcomes,
+    /// The waiting sites whose wrapper's question has a status and no
+    /// applied answer, with the stop word that says so.
+    pub words: BTreeMap<crate::claim_queue::At, Stop>,
+}
+
+/// The reason a `none` answer gives when the wrapper passes none of its
+/// parameters into the request's name (R26): every caller sends one fixed
+/// request, whose name is written inside a function the call reaches.
+pub const NAME_FIXED_INSIDE: &str = "name_fixed_inside";
+
+/// The stop word a question's status puts on the sites that wait on it;
+/// none for an answer, which states rows. A `none` reason this build does
+/// not know reads as the plain `none` word.
+pub fn status_word(claim: &HouseClaim) -> Option<Stop> {
+    match claim.status {
+        Status::Answered => None,
+        Status::None if claim.reason.as_deref() == Some(NAME_FIXED_INSIDE) => {
+            Some(Stop::QuestionNameFixedInside)
+        }
+        Status::None => Some(Stop::QuestionNone),
+        Status::CannotTell => Some(Stop::QuestionCannotTell),
+        Status::FailedCheck => Some(Stop::QuestionFailedCheck),
+        Status::OverBudget => Some(Stop::QuestionOverBudget),
+        Status::Pending => Some(Stop::QuestionPending),
+        Status::Stale => Some(Stop::QuestionStale),
+    }
 }
 
 /// Per claimed definition (file, name): rows stated, and ops withheld by
@@ -434,6 +461,7 @@ pub fn apply(
     house: &crate::request_summary::house_apply::SiteClaims,
     claims: &ClaimsBy<'_>,
     root: &std::path::Path,
+    in_pr: bool,
     make: impl Fn(
         crate::operation::OperationKey,
         &std::path::Path,
@@ -452,12 +480,6 @@ pub fn apply(
         &crate::request_summary::house_apply::SiteClaim,
     )> = Vec::new();
     for (at, definition) in waiting {
-        let Some(site) = house.get(at) else {
-            continue;
-        };
-        if site.definition != (definition.file.clone(), definition.name.clone()) {
-            continue;
-        }
         let Some(claim) = claims.get(&(
             definition.file.clone(),
             definition.name.clone(),
@@ -465,8 +487,28 @@ pub fn apply(
         )) else {
             continue;
         };
+        // A site whose wrapper's question has a status and no applied
+        // answer says so: the walk's own word stays as the second one.
         if claim.definition.sha256 != definition.sha256 {
             out.stale += 1;
+            out.words.insert(
+                at.clone(),
+                if in_pr {
+                    Stop::QuestionChangedInPr
+                } else {
+                    Stop::QuestionStale
+                },
+            );
+            continue;
+        }
+        if let Some(word) = status_word(claim) {
+            out.words.insert(at.clone(), word);
+            continue;
+        }
+        let Some(site) = house.get(at) else {
+            continue;
+        };
+        if site.definition != (definition.file.clone(), definition.name.clone()) {
             continue;
         }
         valid.push((at, site));
@@ -849,6 +891,78 @@ mod tests {
         let mut elsewhere = same;
         elsewhere.service = Some("elsewhere".to_string());
         assert!(answers_differ(&[elsewhere], &stored));
+    }
+
+    /// A waiting site's wrapper question with a status puts that status's
+    /// word on the site; a stale claim says the wrapper changed, on a pull
+    /// request as "changed in this PR".
+    #[test]
+    fn a_question_status_is_the_word_on_its_waiting_sites() {
+        let at = |start: u32| ("src/a.ts".to_string(), start, start + 5);
+        let mut stale = claim_of(definition(1));
+        stale.definition.sha256 = "old".to_string();
+        let mut pending = claim_of(Definition {
+            name: "B.send".to_string(),
+            ..definition(1)
+        });
+        pending.status = Status::Pending;
+        let claims = vec![stale, pending];
+        let by = of_service(&claims, None);
+        let waiting = BTreeMap::from([
+            (at(10), definition(1)),
+            (
+                at(20),
+                Definition {
+                    name: "B.send".to_string(),
+                    ..definition(1)
+                },
+            ),
+        ]);
+        let words = |in_pr| {
+            let mut data = blob();
+            apply(
+                &mut data,
+                &waiting,
+                &Default::default(),
+                &by,
+                std::path::Path::new("/repo"),
+                in_pr,
+                |_, _, _, _| crate::analyzer::ApiEndpointDetails::default(),
+            )
+            .words
+        };
+        assert_eq!(
+            words(false),
+            BTreeMap::from([
+                (at(10), Stop::QuestionStale),
+                (at(20), Stop::QuestionPending)
+            ])
+        );
+        assert_eq!(words(true)[&at(10)], Stop::QuestionChangedInPr);
+    }
+
+    /// A `none` answer whose reason is `name_fixed_inside` (R26) has its own
+    /// word; any other reason, one this build does not know included, is the
+    /// plain `none` word.
+    #[test]
+    fn a_none_answer_reads_its_reason_and_falls_back_to_none() {
+        let none = |reason: Option<&str>| HouseClaim {
+            reason: reason.map(str::to_string),
+            ..claim_of(definition(1))
+        };
+        assert_eq!(
+            status_word(&none(Some(NAME_FIXED_INSIDE))),
+            Some(Stop::QuestionNameFixedInside)
+        );
+        assert_eq!(
+            status_word(&none(Some("in_process"))),
+            Some(Stop::QuestionNone)
+        );
+        assert_eq!(
+            status_word(&none(Some("a_later_reason"))),
+            Some(Stop::QuestionNone)
+        );
+        assert_eq!(status_word(&none(None)), Some(Stop::QuestionNone));
     }
 
     /// Two definitions of one name in one file are two claims.
