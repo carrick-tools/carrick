@@ -366,6 +366,9 @@ fn entry(definition: Definition, sites: Vec<(At, Waiting)>) -> ClaimQueueEntry {
     }
 }
 
+/// A file's definitions by key, each with its first and last line.
+type FileLines = HashMap<String, (u32, u32)>;
+
 /// The service's definitions by repo-relative file and key, each with its
 /// first and last line and its occurrence.
 struct Known<'a> {
@@ -375,7 +378,7 @@ struct Known<'a> {
     /// The definitions of files this service holds none of, read where
     /// they stand ([`Self::elsewhere`]): each key's first and last line;
     /// none when the file is not read.
-    elsewhere: std::cell::RefCell<HashMap<String, Option<HashMap<String, (u32, u32)>>>>,
+    elsewhere: std::cell::RefCell<HashMap<String, Option<FileLines>>>,
 }
 
 impl<'a> Known<'a> {
@@ -470,7 +473,7 @@ impl<'a> Known<'a> {
     /// Every definition of `file` by key, with its first and last line:
     /// none unless the file is inside the repository root, reads and
     /// parses.
-    fn read_elsewhere(&self, file: &str) -> Option<HashMap<String, (u32, u32)>> {
+    fn read_elsewhere(&self, file: &str) -> Option<FileLines> {
         let text = read_inside_root(self.root, file)?;
         let path = file
             .split('/')
