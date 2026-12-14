@@ -68,9 +68,48 @@ function propertyNamed(
 }
 
 /**
+ * Whether a type is the lib `Error` or extends it: a class or interface whose
+ * base chain reaches a declaration-file `Error`. A union counts only when every
+ * member that is not null or undefined does.
+ */
+function isErrorType(checker: ts.TypeChecker, type: ts.Type, depth = 0): boolean {
+  if (depth > 16) return false;
+  if (type.flags & ts.TypeFlags.Union) {
+    const members = (type as ts.UnionType).types.filter(
+      (member) => !(member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined))
+    );
+    return members.length > 0 && members.every((member) => isErrorType(checker, member, depth + 1));
+  }
+  if (type.flags & ts.TypeFlags.Intersection) {
+    return (type as ts.IntersectionType).types.some((member) => isErrorType(checker, member, depth + 1));
+  }
+  const symbol = type.getSymbol();
+  if (
+    symbol?.getName() === 'Error' &&
+    symbol.declarations?.some((declaration) => declaration.getSourceFile().isDeclarationFile)
+  ) {
+    return true;
+  }
+  if (!type.isClassOrInterface()) return false;
+  return checker
+    .getBaseTypes(type)
+    .some((base) => isErrorType(checker, base, depth + 1));
+}
+
+/** `err.status` / `err.statusCode`, where `err` is an Error (see `isErrorType`). */
+function isErrorStatusRead(checker: ts.TypeChecker, node: ts.Node): boolean {
+  const read = peel(node);
+  if (!ts.isPropertyAccessExpression(read)) return false;
+  if (!(STATUS_MEMBER_NAMES as readonly string[]).includes(read.name.text)) return false;
+  return isErrorType(checker, checker.getTypeAtLocation(read.expression));
+}
+
+/**
  * The HTTP status codes an argument states, `'variable'` when it is a
- * status-shaped value the source does not fix, or `undefined` when it says
- * nothing about a status.
+ * status-shaped value the source does not fix, `'error'` when it is the
+ * status of an Error object (alone, or left of `??` / `||` with a 4xx or 5xx
+ * fallback: an error reply), or `undefined` when it says nothing about a
+ * status.
  *
  * Read from the AST first: `{ status: 400 }` in an argument position widens
  * to `{ status: number }`, so the literal only survives syntactically. The
@@ -82,7 +121,18 @@ function propertyNamed(
 export function statedStatusCodes(
   checker: ts.TypeChecker,
   node: ts.Node
-): number[] | 'variable' | undefined {
+): number[] | 'variable' | 'error' | undefined {
+  if (isErrorStatusRead(checker, node)) return 'error';
+  if (
+    ts.isBinaryExpression(node) &&
+    (node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+      node.operatorToken.kind === ts.SyntaxKind.BarBarToken) &&
+    isErrorStatusRead(checker, node.left)
+  ) {
+    const fallback = statedStatusCodes(checker, peel(node.right));
+    if (Array.isArray(fallback) && classifyStatusCodes(fallback) === 'error') return 'error';
+  }
+
   if (ts.isNumericLiteral(node)) {
     const code = httpStatus(parseFloat(node.text));
     return code === undefined ? undefined : [code];
@@ -120,7 +170,7 @@ export function statedStatusCodes(
 export function valueStatus(checker: ts.TypeChecker, value: ts.Node | undefined): ReplyStatus {
   if (!value) return 'undecided';
   const read = statedStatusCodes(checker, peel(value));
-  if (read === 'variable') return 'variable';
+  if (read === 'variable' || read === 'error') return read;
   if (!read) return 'undecided';
   const kind = classifyStatusCodes(read);
   return kind === 'mixed' ? 'variable' : kind;
@@ -246,6 +296,7 @@ export function replyStatus(
   let variable = false;
   for (const arg of args.slice(1)) {
     const read = statedStatusCodes(checker, arg);
+    if (read === 'error') return 'error';
     if (read === 'variable') {
       variable = true;
     } else if (read) {
