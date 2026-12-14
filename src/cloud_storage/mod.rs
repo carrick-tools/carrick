@@ -1097,6 +1097,18 @@ pub struct CloudRepoData {
     /// Absent when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_queue_unresolved: Option<u32>,
+    /// The same sites by why, one word each ([`crate::claim_queue::cause`]):
+    /// the counts sum to `claim_queue_unresolved`. Absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_queue_unresolved_by_cause: Option<std::collections::BTreeMap<String, u32>>,
+    /// The kept answers about the service's own wrappers this scan read,
+    /// with every queue entry's status, at most
+    /// [`crate::house_claims::MAX_PER_SERVICE`] ([`crate::house_claims`]):
+    /// what its rows with an `inference.claim` mark were stated from. Never
+    /// an input to matching. Additive and optional: absent when the scan
+    /// read none, and on blobs written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub house_claims: Option<crate::house_claims::ClaimsFile>,
     /// What the call-through pass reads of this service from another one
     /// (carrick#2378): its model rows at calls through its own code, its
     /// definitions that hand back a request's parsed body, and its calls
@@ -1425,6 +1437,8 @@ impl CloudRepoData {
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -2905,6 +2919,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
 
         let (endpoints, calls) = mount_graph_to_api_details(&graph);
@@ -2976,6 +2991,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
 
         let (endpoints, calls) = mount_graph_to_api_details(&graph);
@@ -3104,6 +3120,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
 
         let (endpoints, calls) = mount_graph_to_api_details(&graph);
@@ -3185,6 +3202,8 @@ mod tests {
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,

@@ -93,6 +93,11 @@ pub struct ServiceBoundary {
     /// Files whose hosted model answers were withheld because their working-tree bytes changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidates_withheld_changed_files: Option<usize>,
+    /// Rows a kept house claim stated where a row of the same operation
+    /// already stood, and that were dropped ([`crate::house_claims`]).
+    /// Absent when none was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_rows_shadowed: Option<usize>,
     /// Rows of edited files that a no-model scan carried onto the lines the
     /// edit left alone (carrick#2894). Set only when such a file had rows to
     /// carry; absent otherwise.
@@ -386,6 +391,7 @@ impl ServiceBoundary {
         let library_counts = crate::scan_health::library_packages_for(data.service_name.as_deref());
         Self {
             candidates_withheld_changed_files: None,
+            claim_rows_shadowed: None,
             model_rows_carried: None,
             model_rows_not_carried: None,
             model_rows_not_carried_by_reason: None,
@@ -1607,6 +1613,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: true,
             static_asset: None,
+            claim: None,
         });
         let data = CloudRepoData {
             calls: vec![

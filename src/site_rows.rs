@@ -240,6 +240,10 @@ pub struct SiteRows {
     pub unread: Vec<crate::unread_sites::UnreadSite>,
     /// What each call discovery recorded reaches ([`crate::claim_queue`]).
     pub callees: crate::claim_queue::Callees,
+    /// What the service's kept house claims state at each site that waits
+    /// on a claimed definition ([`crate::house_claims`]); applied once the
+    /// fold says which sites still wait.
+    pub house: crate::request_summary::house_apply::SiteClaims,
     /// Calls above a decided site on its chain (carrick#2614), whose reader
     /// rows fold onto the row the site holds.
     pub through: Vec<Through>,
@@ -808,7 +812,7 @@ fn socket_side(label: Option<&SiteLabel>, site: &DecidedSite) -> Option<String> 
 /// writer asks (carrick#3498): `claimed` is the scope the label's claim
 /// states, `in_process` whether the labelled end is an in-process bus.
 #[allow(clippy::too_many_arguments)]
-fn key_of(
+pub(crate) fn key_of(
     kind: &str,
     name: String,
     method: Option<&str>,
@@ -1276,6 +1280,7 @@ pub fn of(
         routes: Vec::new(),
         unread: Vec::new(),
         callees: Default::default(),
+        house: Default::default(),
         through: decided.through.clone(),
         traced: TracedRoutes::default(),
         boundaries: Default::default(),
@@ -1508,6 +1513,9 @@ pub struct SiteFold {
     /// The site rows the index now holds, which the type manifest anchors
     /// at their records' anchors.
     pub stated: Vec<SiteRow>,
+    /// Rows a kept house claim stated where a row of the same operation
+    /// already stood, and that were dropped ([`crate::house_claims::apply`]).
+    pub claim_rows_shadowed: usize,
     /// The reader rows the fold replaced, as `(file, line, key, side)`:
     /// their manifest entries would anchor an operation no row holds.
     pub withdrawn: Vec<(String, u32, OperationKey, RowSide)>,
@@ -1615,7 +1623,7 @@ fn unstate_relative_where_path_unread(
 }
 
 /// A row's `file:line`, relative to `root`.
-fn place(root: &Path, row: &ApiEndpointDetails) -> Option<(String, u32)> {
+pub(crate) fn place(root: &Path, row: &ApiEndpointDetails) -> Option<(String, u32)> {
     let text = row.file_path.to_string_lossy();
     let (file, line) = text.rsplit_once(':')?;
     Some((relative(root, file), line.parse().ok()?))
@@ -1805,6 +1813,7 @@ pub fn fold(
                 own_route,
                 static_asset: None,
                 procedure: row.procedure.as_ref().map(|procedure| procedure.key(&repo)),
+                claim: None,
             });
         }
     }
@@ -2239,7 +2248,9 @@ fn code_decided(row: &ApiEndpointDetails) -> bool {
 
 /// A row the file reader stated, which no site answer has touched.
 fn is_reader(row: &ApiEndpointDetails) -> bool {
-    row.resolution_source == Some(ResolutionSource::Model) && row.inference.is_none()
+    row.resolution_source == Some(ResolutionSource::Model)
+        && row.inference.is_none()
+        && row.claim.is_none()
 }
 
 /// The row at a held request line ([`SiteRows::held_open`]) that reads the

@@ -3616,7 +3616,9 @@ impl<'a> Walker<'a> {
                 }
             }
             Reach::NoFunction => crate::claim_queue::Reached::NoFunction,
-            Reach::Unknown(_) => crate::claim_queue::Reached::Unknown,
+            Reach::Unknown(reason) => {
+                crate::claim_queue::Reached::Unknown(Stop::from(reason).as_str())
+            }
         };
         discovery.callees.insert(
             at,

@@ -3891,6 +3891,7 @@ mod tests {
                 library_semantics: Vec::new(),
                 own_route: false,
                 static_asset: None,
+                claim: None,
             }
         }
 

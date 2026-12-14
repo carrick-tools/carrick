@@ -3075,6 +3075,7 @@ fn leaf_row(
         library_semantics: Vec::new(),
         own_route,
         static_asset: None,
+        claim: None,
     }
 }
 
@@ -4639,6 +4640,8 @@ mod tests {
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -4706,6 +4709,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         }
     }
 

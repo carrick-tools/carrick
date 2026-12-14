@@ -1,0 +1,305 @@
+{
+  "version": "carrick.house-claims/1",
+  "claims": [
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/tunnel/client.ts",
+        "name": "TunnelClient.send",
+        "occurrence": 1,
+        "line": 26,
+        "sha256": "9bd908f2361eb07af12164e160258a5b087cd07e5099c630197fa22924e45db9"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "this.wire.request(\"/tunnel/send\"", "in_function": "send" },
+            "name": { "quote": "\"/tunnel/send\"" },
+            "method": { "param": "verb" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/net/chain.ts",
+        "name": "auditOrders",
+        "occurrence": 1,
+        "line": 3,
+        "sha256": "960f21dee428357d224a0d321d7cb2d081dbfa3cf462a97e64ff9f89d0ebb614"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "file": "src/net/transport.ts", "quote": "fetch(url, {", "in_function": "send" },
+            "name": {
+              "pieces": [
+                { "file": "src/net/audit.ts", "quote": "API_BASE", "occurrence": 2 },
+                { "file": "src/net/audit.ts", "quote": "/v1/audit/" },
+                { "file": "src/net/chain.ts", "quote": "\"orders\"" }
+              ]
+            },
+            "method": { "file": "src/net/transport.ts", "quote": "\"POST\"" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/net/hosted.ts",
+        "name": "hosted",
+        "occurrence": 1,
+        "line": 1,
+        "sha256": "d59193f4416958f82ea30e7217c79b431622346be6eb4162d9b03cef0f9e9292"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(`${base}${path}`)", "in_function": "hosted" },
+            "name": { "param": "path" },
+            "base": { "param": "base" },
+            "method": { "default": "default, not written" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/health/beat.ts",
+        "name": "Beat.beat",
+        "occurrence": 1,
+        "line": 5,
+        "sha256": "67c6eecd1034252bfba24d36e2a74fae88f45ad6508ab0e84cf4c34bbe3f1b72"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(this.url)", "occurrence": 1, "in_function": "beat" },
+            "name": { "quote": "\"https://api.example.com\"" },
+            "method": { "default": "default, not written" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/health/beat.ts",
+        "name": "Pulse.pulse",
+        "occurrence": 1,
+        "line": 12,
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(this.url)", "occurrence": 1, "in_function": "pulse" },
+            "name": { "quote": "this.url", "occurrence": 2 },
+            "method": { "default": "default, not written" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/net/request.ts",
+        "name": "request",
+        "occurrence": 1,
+        "line": 1,
+        "sha256": "8a56aa551a63c941c786c78e9d9c4ee18aacecc23105ad8901371b1cbb426bff"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(url, init)", "in_function": "request" },
+            "name": { "param": "url" },
+            "method": { "param": "init", "key": "method", "default": "default, not written" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/net/send.ts",
+        "name": "sendTo",
+        "occurrence": 1,
+        "line": 1,
+        "sha256": "940ad6ed08965275ab565bef35c82823f11e767f41513e2fad4b753101d2694a"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(url)", "in_function": "sendTo" },
+            "name": { "param": "url" },
+            "method": { "default": "default, not written" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/net/audit.ts",
+        "name": "AuditClient.post",
+        "occurrence": 1,
+        "line": 7,
+        "sha256": "3cb76baeb418b70df54f29a11807f2479b27dc51a2a31f323654ce749451a84a"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "file": "src/net/transport.ts", "quote": "fetch(url, {", "occurrence": 1, "in_function": "send" },
+            "name": {
+              "pieces": [
+                { "file": "src/net/audit.ts", "quote": "API_BASE", "occurrence": 2 },
+                { "file": "src/net/audit.ts", "quote": "/v1/audit/" },
+                { "param": "path" }
+              ]
+            },
+            "method": { "file": "src/net/transport.ts", "quote": "\"POST\"" },
+            "base": null,
+            "payload": { "param": "body" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/health/ping.ts",
+        "name": "StatusProbe.pingStatus",
+        "occurrence": 1,
+        "line": 4,
+        "sha256": "be7d83c9b0570a91dfdb82d0d74be09e292d0dcc40b9c9223993355e0ab4ded4"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(this.statusUrl)", "in_function": "pingStatus" },
+            "name": { "quote": "this.statusUrl" },
+            "method": { "default": "default, not written" },
+            "base": { "file": "src/config/status.ts", "quote": "settings.url" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/tunnel/client.ts",
+        "name": "TunnelClient.forward",
+        "occurrence": 1,
+        "line": 22,
+        "sha256": "d6b7ab920deadc8909cf875fb91b29fef3887f1b8eab9009cac32c95599ab5b2"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "this.wire.request(\"/tunnel\", body)", "in_function": "forward" },
+            "name": { "quote": "\"/tunnel\"" },
+            "method": { "default": "default, not written" },
+            "payload": { "param": "body" }
+          },
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "this.wire.request(\"/tunnel\", body)", "in_function": "forward" },
+            "name": { "quote": "this.wire.request" },
+            "method": { "default": "default, not written" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/tunnel/client.ts",
+        "name": "FetchWire.request",
+        "occurrence": 1,
+        "line": 6,
+        "sha256": "c7615fb7bb75b349183fe9ef19dfa3404bf96af1204ab26d8483f87dfc971e8b"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(path, {", "in_function": "request" },
+            "name": { "pieces": ["/wire/", { "literal": "inbox" }] },
+            "method": { "quote": "\"POST\"" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/net/transport.ts",
+        "name": "DirectTransport.send",
+        "occurrence": 1,
+        "line": 6,
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(url, {", "in_function": "send" },
+            "name": { "pieces": [{ "quote": "https://audit.example.test" }, { "param": "url" }] },
+            "method": { "quote": "\"POST\"" }
+          }
+        ]
+      }
+    }
+  ]
+}

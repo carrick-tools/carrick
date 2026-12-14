@@ -5308,6 +5308,8 @@ mod tests {
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -11695,6 +11697,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             name_scope: None,
             library_semantics: Vec::new(),
             inference: None,
+            claim: None,
         }
     }
 
@@ -11931,6 +11934,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             }),
             library_semantics: Vec::new(),
             inference: None,
+            claim: None,
         }
     }
 
