@@ -1,0 +1,58 @@
+query ParcelView($id: ID!) {
+  parcel(id: $id) {
+    id
+    grams: weightGrams
+    ratio
+    fragile
+    state
+    lastState
+    tags
+    labels
+    sentAt
+    depot {
+      code
+      openedAt
+    }
+    history {
+      code
+    }
+    ...ParcelPlace
+  }
+}
+
+fragment ParcelPlace on Parcel {
+  city
+  depot {
+    city
+  }
+}
+
+query ParcelList {
+  parcels {
+    __typename
+    id
+    city
+  }
+}
+
+query ParcelCount {
+  count
+}
+
+query ServerTime {
+  serverTime
+}
+
+query DepotMaybe($code: String!, $full: Boolean!) {
+  depot(code: $code) {
+    code
+    city @include(if: $full)
+  }
+}
+
+mutation Deliver($id: ID!) {
+  markDelivered(id: $id) {
+    id
+    state
+  }
+}

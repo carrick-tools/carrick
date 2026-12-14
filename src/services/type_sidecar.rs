@@ -350,6 +350,11 @@ pub enum AnchorOrigin {
     /// (cloud#1184).
     #[serde(rename = "manifest-placeholder")]
     ManifestPlaceholder,
+    /// A literal the scanner printed from a GraphQL schema and the
+    /// operation's document, for a call whose generated module is not on the
+    /// scanned tree (carrick#5500).
+    #[serde(rename = "graphql-schema")]
+    GraphqlSchema,
 }
 
 /// One anchor for the `capture_v2` action. Mirrors the sidecar's

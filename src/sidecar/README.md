@@ -294,7 +294,9 @@ An anchor is one of four kinds, discriminated on `kind`:
 ```
 
 `anchor_origin` is one of `llm-symbol`, `deterministic-infer`, `anchor-backfill`,
-`manifest-placeholder`. The last one is an alias the driver's type manifest
+`manifest-placeholder`, `graphql-schema`. `graphql-schema` is a literal the
+scanner printed from a GraphQL schema and the operation's document, for a call
+whose generated module is not on the scanned tree. `manifest-placeholder` is an alias the driver's type manifest
 declares but no type request reached: it is sent as a literal `unknown` so the
 surface carries every alias the check will import, and the check's IsUnknown
 gate reports the type as unknown rather than the export as missing.

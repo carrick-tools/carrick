@@ -1,0 +1,83 @@
+{
+  "mounts": [],
+  "endpoints": [
+    {
+      "candidate_id": "@line:51",
+      "line_number": 51,
+      "owner_node": "app",
+      "method": "GET",
+      "path": "/health",
+      "handler_name": "anonymous",
+      "pattern_matched": ".get(",
+      "payload_expression_text": null,
+      "payload_expression_line": null,
+      "response_expression_text": "{ ok: true }",
+      "response_expression_line": 51,
+      "primary_type_symbol": null,
+      "type_import_source": null
+    }
+  ],
+  "data_calls": [],
+  "graphql_operations": [
+    {
+      "kind": "query",
+      "field": "parcel",
+      "resolver_function": "parcel",
+      "resolver_line": 31,
+      "primary_type_symbol": "ParcelRow",
+      "type_import_source": null,
+      "backing_type_symbol": null,
+      "backing_type_source": null
+    },
+    {
+      "kind": "query",
+      "field": "parcels",
+      "resolver_function": "parcels",
+      "resolver_line": 32,
+      "primary_type_symbol": "ParcelRow",
+      "type_import_source": null,
+      "backing_type_symbol": null,
+      "backing_type_source": null
+    },
+    {
+      "kind": "query",
+      "field": "count",
+      "resolver_function": "count",
+      "resolver_line": 33,
+      "primary_type_symbol": null,
+      "type_import_source": null,
+      "backing_type_symbol": null,
+      "backing_type_source": null
+    },
+    {
+      "kind": "query",
+      "field": "serverTime",
+      "resolver_function": "serverTime",
+      "resolver_line": 34,
+      "primary_type_symbol": null,
+      "type_import_source": null,
+      "backing_type_symbol": null,
+      "backing_type_source": null
+    },
+    {
+      "kind": "query",
+      "field": "depot",
+      "resolver_function": "depot",
+      "resolver_line": 35,
+      "primary_type_symbol": "DepotRow",
+      "type_import_source": null,
+      "backing_type_symbol": null,
+      "backing_type_source": null
+    },
+    {
+      "kind": "mutation",
+      "field": "markDelivered",
+      "resolver_function": "markDelivered",
+      "resolver_line": 38,
+      "primary_type_symbol": "ParcelRow",
+      "type_import_source": null,
+      "backing_type_symbol": null,
+      "backing_type_source": null
+    }
+  ]
+}

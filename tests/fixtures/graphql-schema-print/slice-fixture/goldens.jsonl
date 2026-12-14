@@ -1,0 +1,6 @@
+{"op":"ParcelView","field":"parcel","key":"parcel","text":"{ __typename?: \"Parcel\"; id: string; ratio: number; fragile?: boolean | null; state: \"WAITING\" | \"IN_TRANSIT\" | \"DELIVERED\"; lastState?: \"WAITING\" | \"IN_TRANSIT\" | \"DELIVERED\" | null; tags?: Array<string | null> | null; labels: Array<string>; sentAt: unknown; city?: string | null; grams?: number | null; depot?: { __typename?: \"Depot\"; code: string; openedAt?: unknown; city?: string | null } | null; history?: Array<{ __typename?: \"Depot\"; code: string }> | null } | null"}
+{"op":"ParcelList","field":"parcels","key":"parcels","text":"Array<{ __typename: \"Parcel\"; id: string; city?: string | null }>"}
+{"op":"ParcelCount","field":"count","key":"count","text":"number"}
+{"op":"ServerTime","field":"serverTime","key":"serverTime","abstain":"root custom scalar"}
+{"op":"DepotMaybe","field":"depot","key":"depot","abstain":"directive in selection"}
+{"op":"Deliver","field":"markDelivered","key":"markDelivered","text":"{ __typename?: \"Parcel\"; id: string; state: \"WAITING\" | \"IN_TRANSIT\" | \"DELIVERED\" }"}

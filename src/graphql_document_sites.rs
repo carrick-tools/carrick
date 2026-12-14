@@ -189,7 +189,7 @@ struct ExecutedDocument {
     /// The document's generated module is not on the scanned tree: the
     /// document was read from the service's own document file by the name the
     /// import spells (carrick#4642). Scan-local; its rows say so
-    /// ([`GraphqlOp::document_module_absent`]).
+    /// ([`GraphqlOp::absent_module_document`]).
     module_absent: bool,
 }
 
@@ -512,7 +512,7 @@ impl DocumentSiteConsumers {
                         executed.line,
                         operation,
                         document.field_types.get(field).cloned(),
-                        executed.module_absent,
+                        executed.module_absent.then(|| document.file.clone()),
                     ));
                 }
             }
@@ -582,7 +582,7 @@ fn site_consumer(
     line: u32,
     operation: &DocumentOperation,
     declared: Option<DeclaredFieldType>,
-    module_absent: bool,
+    absent_module_document: Option<PathBuf>,
 ) -> GraphqlOp {
     GraphqlOp {
         key,
@@ -609,7 +609,8 @@ fn site_consumer(
         undeclared_selection: None,
         arguments: None,
         sdl_root_type: None,
-        document_module_absent: module_absent,
+        absent_module_document,
+        schema_result_type: None,
     }
 }
 
@@ -1175,7 +1176,9 @@ fn object_operations(document: &ObjectLit) -> Vec<DocumentOperation> {
                     }
                     fields.push(name.to_string());
                     response_keys.push(name_value(selection, "alias").unwrap_or(name).to_string());
-                    selections.push(object_selection_set(selection, &fragments, &mut Vec::new()));
+                    let mut set = object_selection_set(selection, &fragments, &mut Vec::new());
+                    set.directives |= has_directives(selection);
+                    selections.push(set);
                 }
             }
             Some(DocumentOperation {
@@ -1214,27 +1217,37 @@ fn object_selection_set<'o>(
                 let Some(name) = name_value(selection, "name") else {
                     continue;
                 };
+                out.directives |= has_directives(selection);
                 out.fields.push(SelectedField {
                     name: name.to_string(),
+                    alias: name_value(selection, "alias").map(str::to_string),
                     selection: object_selection_set(selection, fragments, expanding),
                 });
             }
-            Some("InlineFragment") => out.on_types.push((
-                condition(selection),
-                object_selection_set(selection, fragments, expanding),
-            )),
+            Some("InlineFragment") => {
+                out.directives |= has_directives(selection);
+                out.on_types.push((
+                    condition(selection),
+                    object_selection_set(selection, fragments, expanding),
+                ))
+            }
             Some("FragmentSpread") => {
                 let Some(name) = name_value(selection, "name") else {
                     continue;
                 };
+                out.directives |= has_directives(selection);
                 let Some(fragment) = fragments.get(name) else {
+                    out.unread_spreads.push(name.to_string());
                     continue;
                 };
                 if expanding.contains(&name) {
+                    out.unread_spreads.push(name.to_string());
                     continue;
                 }
                 expanding.push(name);
-                let nested = object_selection_set(fragment, fragments, expanding);
+                let mut nested = object_selection_set(fragment, fragments, expanding);
+                nested.spread = Some(name.to_string());
+                nested.directives |= has_directives(fragment);
                 expanding.pop();
                 out.on_types.push((condition(fragment), nested));
             }
@@ -1242,6 +1255,11 @@ fn object_selection_set<'o>(
         }
     }
     out
+}
+
+/// Whether the graphql-js node `node` carries a directive.
+fn has_directives(node: &ObjectLit) -> bool {
+    !object_elements(node, "directives").is_empty()
 }
 
 fn text_operations(text: &str) -> Vec<DocumentOperation> {
@@ -1328,7 +1346,10 @@ pub(crate) fn parsed_operation<'a, 'd>(
         selections: roots
             .iter()
             .map(|field| {
-                crate::graphql_selection::read_selection_set(&field.selection_set, fragments)
+                let mut set =
+                    crate::graphql_selection::read_selection_set(&field.selection_set, fragments);
+                set.directives |= !field.directives.is_empty();
+                set
             })
             .collect(),
     };
@@ -2074,7 +2095,7 @@ export function MissingPage() {
             extraction
                 .consumers
                 .iter()
-                .all(|op| op.document_module_absent),
+                .all(|op| op.absent_module_document.is_some()),
             "each row placed by the not-on-disk arm says its module is absent"
         );
     }
@@ -2111,7 +2132,7 @@ export function MissingPage() {
                 .consumers
                 .iter()
                 .filter(|op| !is_graphql_document_path(&op.file_path))
-                .all(|op| op.document_module_absent),
+                .all(|op| op.absent_module_document.is_some()),
             "every row placed at a call whose module is absent says so"
         );
         Some(rows(&extraction, &root))
@@ -2540,9 +2561,9 @@ export type PairQuery = { first?: { id: string } | null, second?: { id: string }
     /// ([`crate::graphql_selection`]).
     #[test]
     fn a_compiled_document_states_its_selection_as_its_text_does() {
-        let text = "query Depot { depot { code ... on Depot { city } ...Place } } \
-                    fragment Place on Depot { city zone }";
-        let compiled = r#"export const DepotDocument = {"kind":"Document","definitions":[{"kind":"OperationDefinition","operation":"query","name":{"kind":"Name","value":"Depot"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"depot"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"code"}},{"kind":"InlineFragment","typeCondition":{"kind":"NamedType","name":{"kind":"Name","value":"Depot"}},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"city"}}]}},{"kind":"FragmentSpread","name":{"kind":"Name","value":"Place"}}]}}]}},{"kind":"FragmentDefinition","name":{"kind":"Name","value":"Place"},"typeCondition":{"kind":"NamedType","name":{"kind":"Name","value":"Depot"}},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"city"}},{"kind":"Field","name":{"kind":"Name","value":"zone"}}]}}]} as unknown as DocumentNode;"#;
+        let text = "query Depot { depot { code ... on Depot { city } ...Place grams: weightGrams \
+                    city @include(if: true) ...Gone } } fragment Place on Depot { city zone }";
+        let compiled = r#"export const DepotDocument = {"kind":"Document","definitions":[{"kind":"OperationDefinition","operation":"query","name":{"kind":"Name","value":"Depot"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"depot"},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"code"}},{"kind":"InlineFragment","typeCondition":{"kind":"NamedType","name":{"kind":"Name","value":"Depot"}},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"city"}}]}},{"kind":"FragmentSpread","name":{"kind":"Name","value":"Place"}},{"kind":"Field","alias":{"kind":"Name","value":"grams"},"name":{"kind":"Name","value":"weightGrams"}},{"kind":"Field","name":{"kind":"Name","value":"city"},"directives":[{"kind":"Directive","name":{"kind":"Name","value":"include"}}]},{"kind":"FragmentSpread","name":{"kind":"Name","value":"Gone"}}]}}]}},{"kind":"FragmentDefinition","name":{"kind":"Name","value":"Place"},"typeCondition":{"kind":"NamedType","name":{"kind":"Name","value":"Depot"}},"selectionSet":{"kind":"SelectionSet","selections":[{"kind":"Field","name":{"kind":"Name","value":"city"}},{"kind":"Field","name":{"kind":"Name","value":"zone"}}]}}]} as unknown as DocumentNode;"#;
         let (_, module) =
             crate::swc_scanner::parse_standalone_module(Path::new("graphql.ts"), compiled)
                 .expect("parses");
@@ -2565,7 +2586,11 @@ export type PairQuery = { first?: { id: string } | null, second?: { id: string }
         let [depot] = operations[0].selections.as_slice() else {
             panic!("one root field: {operations:?}");
         };
-        assert_eq!(depot.fields.len(), 1, "{depot:?}");
+        assert_eq!(depot.fields.len(), 3, "{depot:?}");
+        assert_eq!(depot.fields[1].alias.as_deref(), Some("grams"));
+        assert!(depot.directives, "a directive on a field is marked");
+        assert_eq!(depot.unread_spreads, ["Gone"]);
+        assert_eq!(depot.on_types[1].1.spread.as_deref(), Some("Place"));
         assert_eq!(
             depot
                 .on_types
@@ -2683,7 +2708,7 @@ export type PairQuery = { first?: { id: string } | null, second?: { id: string }
                 3,
                 &operation(document.unwrap_or("query { unused }")),
                 None,
-                false,
+                None,
             );
             op.operation = document.map(operation);
             op.consumer_located_type_symbol = Some(symbol.to_string());

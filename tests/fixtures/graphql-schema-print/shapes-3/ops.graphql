@@ -1,0 +1,18 @@
+query H($id: ID!) {
+  parcel(id: $id) {
+    where: depot { code }
+    w: weightGrams
+    ...More
+    id
+    history { code }
+    ... on Parcel { city ratio }
+    state
+  }
+}
+fragment More on Parcel { depot { city } fragile tags }
+query I($id: ID!) {
+  parcel(id: $id) { __typename id }
+}
+query J {
+  places { __typename ... on Parcel { id depot { code } } city }
+}

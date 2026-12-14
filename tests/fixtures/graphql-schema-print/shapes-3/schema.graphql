@@ -1,0 +1,45 @@
+scalar DateTime
+
+enum ParcelState { WAITING IN_TRANSIT DELIVERED }
+
+interface Located { city: String }
+
+type Depot implements Located {
+  code: String!
+  city: String
+  openedAt: DateTime
+}
+
+type Parcel implements Located {
+  id: ID!
+  weightGrams: Int
+  ratio: Float!
+  fragile: Boolean
+  state: ParcelState!
+  lastState: ParcelState
+  city: String
+  depot: Depot
+  tags: [String]
+  labels: [String!]!
+  history: [Depot!]
+  sentAt: DateTime!
+}
+
+union Stop = Parcel | Depot
+
+type Query {
+  parcel(id: ID!): Parcel
+  parcels: [Parcel!]!
+  stop(id: ID!): Stop
+  place(id: ID!): Located
+  count: Int!
+}
+
+type Mutation {
+  markDelivered(id: ID!): Parcel!
+}
+union Stop2 = Depot | Parcel
+extend type Query {
+  stop2(id: ID!): Stop2
+  places: [Located!]!
+}

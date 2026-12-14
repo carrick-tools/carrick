@@ -26,7 +26,11 @@ export type AnchorOrigin =
   /** No type request reached capture for a manifest alias, so the driver sent
    * an `unknown` placeholder: the surface carries every alias the check will
    * probe, and the check's IsUnknown gate answers for it (cloud#1184). */
-  | 'manifest-placeholder';
+  | 'manifest-placeholder'
+  /** A literal the scanner printed from a GraphQL schema and the operation's
+   * document, for a call whose generated module is not on the scanned tree
+   * (carrick#5500). */
+  | 'graphql-schema';
 
 /**
  * Serialization tier of a captured alias (design doc, Capture step 5):

@@ -33,7 +33,7 @@ use crate::visitor::{FunctionDefinition, FunctionDefinitionExtractor, ImportSymb
 pub use durability::ModelSetup;
 use durability::ServiceAnalysis;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -6253,7 +6253,8 @@ fn reach_request_files(
     protocol_requests: &[crate::services::type_sidecar::SymbolRequest],
     protocol_infer: &[crate::services::type_sidecar::InferRequestItem],
     payload_infer: &[crate::services::type_sidecar::InferRequestItem],
-) -> std::collections::BTreeMap<String, BTreeSet<String>> {
+    absent_documents: &BTreeMap<String, AbsentModuleType>,
+) -> BTreeMap<String, BTreeSet<String>> {
     let (mut explicit, mut infer, _, body_asks, _) = file_orchestrator
         .collect_type_requests_and_body_asks(
             merged_results,
@@ -6268,7 +6269,9 @@ fn reach_request_files(
     explicit.extend_from_slice(protocol_requests);
     infer.extend_from_slice(protocol_infer);
     crate::site_payloads::take_over(&mut infer, payload_infer);
-    crate::services::type_sidecar::request_files(&explicit, &infer)
+    let mut files = crate::services::type_sidecar::request_files(&explicit, &infer);
+    add_absent_module_files(&mut files, absent_documents);
+    files
 }
 
 /// How many of a whole ask's answers a run that reuses saved ones would have
@@ -7729,7 +7732,7 @@ async fn analyze_current_repo_incremental(
             // bundle through the same path (#corpus-2 resolution dim). A row
             // withdrawn as in-process has no operation to type (carrick#1513).
             let unresolved_module_aliases =
-                unresolved_document_module_aliases(&protocol_extractions.graphql);
+                absent_document_aliases(&protocol_extractions.graphql, repo_path);
             let pubsub_results = in_process_pubsub.pubsub_rows_kept(&merged_results);
             // Where the fact layer places a payload, the type capture reads it
             // there (empty with no compiler rows), so a
@@ -7816,6 +7819,7 @@ async fn analyze_current_repo_incremental(
                     &protocol_requests,
                     &protocol_infer,
                     &payload_infer,
+                    &unresolved_module_aliases,
                 );
                 type_reach::decide_service(
                     reach_started,
@@ -7849,6 +7853,7 @@ async fn analyze_current_repo_incremental(
                         &protocol_requests,
                         &protocol_infer,
                         &payload_infer,
+                        &unresolved_module_aliases,
                     );
                     type_reach::log_would_reach(
                         context,
@@ -11465,6 +11470,15 @@ fn settle_graphql_documents(
              schema does not declare"
         );
     }
+    // The result type of a call whose generated module is not on the tree,
+    // printed from the served schema and the document's selection.
+    let schema_read = catalogue.read_schema_result_types(graphql);
+    if schema_read > 0 {
+        debug!(
+            "GraphQL operations in {label}: {schema_read} row(s) typed from the served schema \
+             and their document"
+        );
+    }
     if pr_context().is_some() {
         catalogue.read_selected_types(graphql);
     }
@@ -14171,7 +14185,7 @@ fn resolve_types_if_available(
     extra_infer: &[crate::services::type_sidecar::InferRequestItem],
     payload_infer: &[crate::services::type_sidecar::InferRequestItem],
     server_claims: Option<&crate::services::type_sidecar::ServerClaims>,
-    unresolved_module_aliases: &HashSet<String>,
+    unresolved_module_aliases: &BTreeMap<String, AbsentModuleType>,
     cloud_data: &mut CloudRepoData,
     reached_only: Option<&type_reach::ReachedOnly>,
 ) -> TypesOutcome {
@@ -14232,7 +14246,7 @@ fn resolve_types_stage(
     extra_infer: &[crate::services::type_sidecar::InferRequestItem],
     payload_infer: &[crate::services::type_sidecar::InferRequestItem],
     server_claims: Option<&crate::services::type_sidecar::ServerClaims>,
-    unresolved_module_aliases: &HashSet<String>,
+    unresolved_module_aliases: &BTreeMap<String, AbsentModuleType>,
     cloud_data: &mut CloudRepoData,
     reached_only: Option<&type_reach::ReachedOnly>,
 ) -> (TypesOutcome, BTreeSet<String>) {
@@ -14280,7 +14294,14 @@ fn resolve_types_stage(
                 &mut warm_capture_of,
             );
             match resolved {
-                Ok(type_resolution) => {
+                Ok(mut type_resolution) => {
+                    // The files a schema-read alias is typed from reach it
+                    // like any request's file (carrick#5500): the record the
+                    // next pull request run reads must name them.
+                    add_absent_module_files(
+                        &mut type_resolution.request_files,
+                        unresolved_module_aliases,
+                    );
                     // Before any pass reads the manifest: a caller row whose
                     // own call named no body member has no entry for the
                     // anchors, the enrichment or the capture to keep
@@ -14517,24 +14538,87 @@ fn type_reach_object(
     Some(object)
 }
 
+/// What a consumer response alias with a row at a call whose generated
+/// document module is not on the scanned tree has instead
+/// ([`absent_document_aliases`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct AbsentModuleType {
+    /// The result type printed from the served schema and the document's
+    /// selection (carrick#5500). `None` when no row of the alias has one.
+    pub schema_text: Option<String>,
+    /// The repo-relative files the alias's type is read from: every row's
+    /// document file and every schema file that serves its root field. A
+    /// change to any of them reaches the alias.
+    pub files: BTreeSet<String>,
+}
+
 /// The consumer response aliases of a service's GraphQL rows with a row at a
 /// call whose generated document module is not on the scanned tree
-/// ([`crate::graphql::GraphqlOp::document_module_absent`]).
-fn unresolved_document_module_aliases(
+/// ([`crate::graphql::GraphqlOp::absent_module_document`]), each with what
+/// stands in for the module.
+///
+/// An alias is one per (service, root field), so its rows share one text:
+/// the first row by (file, line) that has one, as
+/// `consumer_field_type_anchors` picks a located type. `repo_path` is
+/// canonicalised so a document path read canonical is made relative the way
+/// the record keys request files.
+fn absent_document_aliases(
     graphql: &crate::graphql::GraphqlExtraction,
-) -> HashSet<String> {
-    graphql
+    repo_path: &str,
+) -> BTreeMap<String, AbsentModuleType> {
+    let root = Path::new(repo_path)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(repo_path))
+        .to_string_lossy()
+        .into_owned();
+    let mut rows: Vec<&crate::graphql::GraphqlOp> = graphql
         .consumers
         .iter()
-        .filter(|op| op.document_module_absent)
-        .map(|op| {
-            crate::type_manifest::build_manifest_type_alias(
-                &op.key,
-                ManifestRole::Consumer,
-                ManifestTypeKind::Response,
-            )
-        })
-        .collect()
+        .filter(|op| op.absent_module_document.is_some())
+        .collect();
+    rows.sort_by(|a, b| (&a.file_path, a.line).cmp(&(&b.file_path, b.line)));
+    let mut aliases: BTreeMap<String, AbsentModuleType> = BTreeMap::new();
+    for op in rows {
+        let alias = crate::type_manifest::build_manifest_type_alias(
+            &op.key,
+            ManifestRole::Consumer,
+            ManifestTypeKind::Response,
+        );
+        let entry = aliases.entry(alias).or_default();
+        if let Some(document) = &op.absent_module_document {
+            entry
+                .files
+                .insert(repo_relative(&document.to_string_lossy(), &root));
+        }
+        if let Some(read) = &op.schema_result_type {
+            if entry.schema_text.is_none() {
+                entry.schema_text = Some(read.text.clone());
+            }
+            entry.files.extend(
+                read.schemas
+                    .iter()
+                    .map(|s| s.to_string_lossy().into_owned()),
+            );
+        }
+    }
+    aliases
+}
+
+/// Add the files each schema-read alias is typed from to the request files
+/// of the alias, so a change to the document or the schema reaches it
+/// (carrick#5500).
+fn add_absent_module_files(
+    request_files: &mut BTreeMap<String, BTreeSet<String>>,
+    absent: &BTreeMap<String, AbsentModuleType>,
+) {
+    for (alias, read) in absent {
+        if read.schema_text.is_some() {
+            request_files
+                .entry(alias.clone())
+                .or_default()
+                .extend(read.files.iter().cloned());
+        }
+    }
 }
 
 /// The service's repository root, and the root its capture reads from.
@@ -14620,7 +14704,7 @@ fn run_capture_for_service(
     extra_infer: &[crate::services::type_sidecar::InferRequestItem],
     payload_infer: &[crate::services::type_sidecar::InferRequestItem],
     type_resolution: &TypeResolutionResult,
-    unresolved_module_aliases: &HashSet<String>,
+    unresolved_module_aliases: &BTreeMap<String, AbsentModuleType>,
     cloud_data: &mut CloudRepoData,
     reached_only: Option<&type_reach::ReachedOnly>,
     warmup: Option<crate::services::type_sidecar::CaptureWarmup>,
@@ -14769,7 +14853,7 @@ fn run_capture_for_service(
         &manifest_aliases,
         &capture_root,
     );
-    type_compat_v2::state_unresolved_imports(&mut anchors, unresolved_module_aliases);
+    type_compat_v2::state_absent_document_modules(&mut anchors, unresolved_module_aliases);
     if anchors.is_empty() {
         return None;
     }
@@ -18137,7 +18221,7 @@ async fn analyze_current_repo(
     // through the same path (#corpus-2 resolution dim). A row withdrawn as
     // in-process has no operation to type (carrick#1513).
     let unresolved_module_aliases =
-        unresolved_document_module_aliases(&protocol_extractions.graphql);
+        absent_document_aliases(&protocol_extractions.graphql, repo_path);
     let pubsub_results = in_process_pubsub.pubsub_rows_kept(&analysis_result.file_results);
     // A payload the fact layer places is read there, so the pub/sub symbol and
     // locator the reader stated for that alias are not the ones asked
@@ -19845,7 +19929,7 @@ mod tests {
             &[],
             &[],
             &resolution,
-            &HashSet::new(),
+            &BTreeMap::new(),
             &mut data,
             None,
             None,
@@ -19863,7 +19947,7 @@ mod tests {
             &[],
             &[],
             &resolution,
-            &HashSet::new(),
+            &BTreeMap::new(),
             &mut data,
             None,
             None,
@@ -20053,7 +20137,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                     request_files: Default::default(),
                     hand_back_bodies: Default::default(),
                 },
-                &HashSet::new(),
+                &BTreeMap::new(),
                 &mut data,
                 None,
                 None,
@@ -20216,7 +20300,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             &[],
             &[],
             &resolution,
-            &HashSet::new(),
+            &BTreeMap::new(),
             &mut data,
             None,
             None,
@@ -32219,7 +32303,8 @@ unfollowed_member_calls_total: 0,
             undeclared_selection: None,
             arguments: None,
             sdl_root_type: None,
-            document_module_absent: false,
+            absent_module_document: None,
+            schema_result_type: None,
         }
     }
 
@@ -32228,21 +32313,79 @@ unfollowed_member_calls_total: 0,
     #[test]
     fn only_a_row_at_a_call_with_an_absent_document_module_names_its_alias() {
         let mut absent = graphql_consumer_op("orders", None, None);
-        absent.document_module_absent = true;
+        absent.absent_module_document = Some(PathBuf::from("/repo/web/orders.graphql"));
         let present = graphql_consumer_op("pay", None, None);
         let extraction = crate::graphql::GraphqlExtraction {
             consumers: vec![absent.clone(), present],
             ..Default::default()
         };
-        let aliases = unresolved_document_module_aliases(&extraction);
+        let aliases = absent_document_aliases(&extraction, "/repo");
         assert_eq!(
             aliases,
-            HashSet::from([crate::type_manifest::build_manifest_type_alias(
-                &absent.key,
-                ManifestRole::Consumer,
-                ManifestTypeKind::Response
+            BTreeMap::from([(
+                crate::type_manifest::build_manifest_type_alias(
+                    &absent.key,
+                    ManifestRole::Consumer,
+                    ManifestTypeKind::Response
+                ),
+                AbsentModuleType {
+                    schema_text: None,
+                    files: BTreeSet::from(["web/orders.graphql".to_string()]),
+                }
             )])
         );
+    }
+
+    /// Two rows of one alias state one text: the first row by (file, line)
+    /// that has one. The alias holds every row's document and schema files.
+    #[test]
+    fn an_alias_takes_the_first_rows_schema_text_and_every_rows_files() {
+        let read = |text: &str, schema: &str| crate::graphql::SchemaReadType {
+            text: text.to_string(),
+            schemas: vec![PathBuf::from(schema)],
+        };
+        let mut late = graphql_consumer_op("orders", None, None);
+        late.file_path = PathBuf::from("web/b.ts");
+        late.absent_module_document = Some(PathBuf::from("/repo/web/b.graphql"));
+        late.schema_result_type = Some(read("number", "api/b.graphql"));
+        let mut early = graphql_consumer_op("orders", None, None);
+        early.file_path = PathBuf::from("web/a.ts");
+        early.absent_module_document = Some(PathBuf::from("/repo/web/a.graphql"));
+        early.schema_result_type = Some(read("string", "api/a.graphql"));
+        let mut untyped = graphql_consumer_op("orders", None, None);
+        untyped.file_path = PathBuf::from("web/0.ts");
+        untyped.absent_module_document = Some(PathBuf::from("/repo/web/0.graphql"));
+        let extraction = crate::graphql::GraphqlExtraction {
+            consumers: vec![late, early.clone(), untyped],
+            ..Default::default()
+        };
+        let aliases = absent_document_aliases(&extraction, "/repo");
+        let alias = crate::type_manifest::build_manifest_type_alias(
+            &early.key,
+            ManifestRole::Consumer,
+            ManifestTypeKind::Response,
+        );
+        let entry = &aliases[&alias];
+        assert_eq!(entry.schema_text.as_deref(), Some("string"));
+        assert_eq!(
+            entry.files.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "api/a.graphql",
+                "api/b.graphql",
+                "web/0.graphql",
+                "web/a.graphql",
+                "web/b.graphql"
+            ]
+        );
+        let mut request_files = BTreeMap::new();
+        add_absent_module_files(&mut request_files, &aliases);
+        assert_eq!(request_files[&alias], entry.files);
+        let mut none = BTreeMap::new();
+        add_absent_module_files(
+            &mut none,
+            &BTreeMap::from([(alias, AbsentModuleType::default())]),
+        );
+        assert!(none.is_empty(), "an alias with no text adds no files");
     }
 
     fn graphql_consumer_op(
@@ -32273,7 +32416,8 @@ unfollowed_member_calls_total: 0,
             undeclared_selection: None,
             arguments: None,
             sdl_root_type: None,
-            document_module_absent: false,
+            absent_module_document: None,
+            schema_result_type: None,
         }
     }
 
@@ -32701,7 +32845,8 @@ unfollowed_member_calls_total: 0,
             undeclared_selection: None,
             arguments: None,
             sdl_root_type: None,
-            document_module_absent: false,
+            absent_module_document: None,
+            schema_result_type: None,
         }
     }
 
@@ -37591,7 +37736,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 &[],
                 &[],
                 None,
-                &HashSet::new(),
+                &BTreeMap::new(),
                 &mut data,
                 None,
             )

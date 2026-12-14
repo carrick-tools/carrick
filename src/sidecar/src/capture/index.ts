@@ -279,6 +279,7 @@ function emptyFidelity(): CaptureFidelity {
       'deterministic-infer': 0,
       'anchor-backfill': 0,
       'manifest-placeholder': 0,
+      'graphql-schema': 0,
     },
     usable_rate: 0,
   };
