@@ -4779,7 +4779,9 @@ export class TypeInferrer {
 
     const atCaller = this.typeAtThroughCall(node, request);
     if (atCaller.kind === 'open') return atCaller.abstain;
-    const type = atCaller.type;
+    // carrick#5519: an entry of a map of argument lists is the one argument
+    // its tuple holds, never the list.
+    const type = this.argumentListEntryItem(node) ?? atCaller.type;
     let typeString = typeText(type, node);
 
     // Apply extraction config
@@ -4822,6 +4824,100 @@ export class TypeInferrer {
       this.unwrapPromiseType(anchorSource),
       anchor.element
     ));
+  }
+
+  /**
+   * The one item of a one-item tuple at an entry of a map of argument lists
+   * (carrick#5519), or `undefined` for any other node.
+   *
+   * A typed emitter takes its event map as the argument list of each event:
+   * `{ jobFailed: [ { id: string } ] }` is one argument, the object. `node` is
+   * the entry (a property signature) or its tuple type node. The map is a map
+   * of argument lists only by what the compiler says about it, never by a
+   * name: every member of it is a tuple, and it is handed as a type argument
+   * to a type parameter that states a constraint, which is how a library
+   * declares it takes such a map. A tuple a body declares, in a map no
+   * constrained parameter takes or beside a member that is no tuple, is left
+   * as it is, and so is an entry of more than one argument.
+   */
+  private argumentListEntryItem(node: Node): Type | undefined {
+    const entry = Node.isPropertySignature(node)
+      ? node
+      : Node.isTupleTypeNode(node)
+        ? node.getParentIfKind(SyntaxKind.PropertySignature)
+        : undefined;
+    const tuple = entry?.getTypeNode();
+    if (!entry || !tuple || !Node.isTupleTypeNode(tuple)) return undefined;
+    const elements = tuple.getElements();
+    if (elements.length !== 1) return undefined;
+    const only = elements[0];
+    if (
+      Node.isRestTypeNode(only) ||
+      Node.isOptionalTypeNode(only) ||
+      (Node.isNamedTupleMember(only) && (only.hasQuestionToken() || only.getDotDotDotToken()))
+    ) {
+      return undefined;
+    }
+
+    const holder = entry.getParent();
+    const named = Node.isInterfaceDeclaration(holder)
+      ? holder
+      : Node.isTypeLiteral(holder)
+        ? holder.getParentIfKind(SyntaxKind.TypeAliasDeclaration)
+        : undefined;
+    if (!named || !Node.isTypeElementMembered(holder)) return undefined;
+    const members = holder.getMembers();
+    if (
+      members.length === 0 ||
+      !members.every((member) => Node.isPropertySignature(member) && member.getType().isTuple())
+    ) {
+      return undefined;
+    }
+
+    let references: Node[];
+    try {
+      references = named.getNameNode().findReferencesAsNodes();
+    } catch {
+      return undefined;
+    }
+    const takenAsArgumentList = references.some((reference) => {
+      const written = reference.getParentIfKind(SyntaxKind.TypeReference);
+      const generic = written?.getParent();
+      if (!written || !generic) return false;
+      const typeArguments =
+        Node.isTypeReference(generic) ||
+        Node.isExpressionWithTypeArguments(generic) ||
+        Node.isNewExpression(generic) ||
+        Node.isCallExpression(generic)
+          ? generic.getTypeArguments()
+          : [];
+      const index = typeArguments.indexOf(written);
+      if (index < 0) return false;
+      const target = Node.isTypeReference(generic)
+        ? generic.getTypeName()
+        : Node.isExpressionWithTypeArguments(generic) ||
+            Node.isNewExpression(generic) ||
+            Node.isCallExpression(generic)
+          ? generic.getExpression()
+          : undefined;
+      const symbol = target?.getSymbol();
+      const resolved = symbol?.isAlias() ? symbol.getAliasedSymbol() : symbol;
+      return (resolved?.getDeclarations() ?? []).some((declaration) => {
+        const parameters = Node.isTypeParametered(declaration)
+          ? declaration.getTypeParameters()
+          : [];
+        return parameters[index]?.getConstraint() !== undefined;
+      });
+    });
+    if (!takenAsArgumentList) return undefined;
+    const item = entry.getType().getTupleElements()[0];
+    if (item) {
+      this.log(
+        `Entry '${entry.getName()}' of '${named.getName()}' is a one-argument list; ` +
+          'reading the argument'
+      );
+    }
+    return item;
   }
 
   /**
