@@ -79,6 +79,19 @@ pub const JOIN_OUT_ENV: &str = "CARRICK_LOCAL_JOIN_OUT";
 /// ignores it, with one warning, so main never stores `unknown` signatures.
 pub const SKIP_SIGNATURES_ENV: &str = "CARRICK_SKIP_SIGNATURES";
 
+/// Set to `1` to run with no per-file reader answer at all: no file is sent
+/// to the reader, and no previous generation's reader answer is replayed or
+/// carried onto edited lines. The state after the reader is deleted, read
+/// only by the compare of the model-built index plan (section 8): without
+/// it, a no-model scan replays the stored reader answers and the compare
+/// passes by construction.
+pub const READER_OFF_ENV: &str = "CARRICK_READER_OFF";
+
+/// Whether this process reads no per-file reader answer ([`READER_OFF_ENV`]).
+pub fn reader_off() -> bool {
+    std::env::var(READER_OFF_ENV).as_deref() == Ok("1")
+}
+
 /// Whether this process runs without its model stage. Read from the
 /// environment rather than threaded through the pipeline because the local
 /// indexer drives the scan as a subprocess, exactly as the offline eval

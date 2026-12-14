@@ -4457,58 +4457,151 @@ fn the_blob_keeps_the_claims_it_read_for_its_own_service() {
     assert!(other.get("house_claims").is_none());
 }
 
-/// W2: the runner applies claims on a second scan over the first one's store
-/// and cache. Claims read on that warm scan state their rows; a warm scan
-/// after them that reads none keeps no claim row and no `house_claims`.
-#[test]
-fn claims_apply_and_leave_on_a_warm_scan() {
-    let claims = fixture_dir("house-claims").join("house-claims.json");
-    let scans = |first: Option<&Path>, second: Option<&Path>| {
-        let tmp = tempfile::tempdir().expect("temp dir");
-        let repo = tmp.path().join("workspace");
-        copy_dir(&fixture_dir("house-claims").join("repo"), &repo);
-        run_git(&repo, &["init", "-q"]);
-        run_git(&repo, &["add", "-A"]);
-        run_git(&repo, &["commit", "-q", "-m", "init"]);
-        let storage = tmp.path().join("storage");
-        std::fs::create_dir_all(&storage).unwrap();
-        let mut cmd = scan_cmd(
-            "house-claims",
-            tmp.path(),
-            &repo,
-            &storage,
-            &tmp.path().join("home"),
-        );
-        cmd.env("CARRICK_LOCAL_STORAGE_ISOLATE", "1")
-            .env_remove("CARRICK_PROGRESS");
-        let set = |cmd: &mut Command, claims: Option<&Path>| match claims {
-            Some(path) => {
-                cmd.env("CARRICK_HOUSE_CLAIMS", path);
-            }
-            None => {
-                cmd.env_remove("CARRICK_HOUSE_CLAIMS");
-            }
-        };
-        set(&mut cmd, first);
-        let one = one_blob(run_scan(&mut cmd, &storage).0);
-        cmd.env_remove("CARRICK_LOCAL_STORAGE_ISOLATE");
-        set(&mut cmd, second);
-        let two = one_blob(run_scan(&mut cmd, &storage).0);
-        (one, two)
+/// Two scans of the fixture `house-claims` on one store and cache, as the
+/// runner's scan 1 and scan 2 run (or a push after an index): the first reads
+/// `first` (`CARRICK_HOUSE_CLAIMS`), then `edit` changes the tree and commits,
+/// then the second reads `second`.
+fn scan_twice_with_claims(
+    first: Option<&Path>,
+    edit: impl FnOnce(&Path),
+    second: Option<&Path>,
+) -> (serde_json::Value, serde_json::Value) {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let repo = tmp.path().join("workspace");
+    copy_dir(&fixture_dir("house-claims").join("repo"), &repo);
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+    let storage = tmp.path().join("storage");
+    std::fs::create_dir_all(&storage).unwrap();
+    let mut cmd = scan_cmd(
+        "house-claims",
+        tmp.path(),
+        &repo,
+        &storage,
+        &tmp.path().join("home"),
+    );
+    cmd.env("CARRICK_LOCAL_STORAGE_ISOLATE", "1")
+        .env_remove("CARRICK_PROGRESS");
+    let set = |cmd: &mut Command, claims: Option<&Path>| match claims {
+        Some(path) => {
+            cmd.env("CARRICK_HOUSE_CLAIMS", path);
+        }
+        None => {
+            cmd.env_remove("CARRICK_HOUSE_CLAIMS");
+        }
     };
-    let claim_rows = |blob: &serde_json::Value| {
-        house_call_rows(blob)
-            .into_iter()
-            .filter(|row| !row.ends_with(" -"))
+    set(&mut cmd, first);
+    let one = one_blob(run_scan(&mut cmd, &storage).0);
+    edit(&repo);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "edit"]);
+    cmd.env_remove("CARRICK_LOCAL_STORAGE_ISOLATE");
+    set(&mut cmd, second);
+    let two = one_blob(run_scan(&mut cmd, &storage).0);
+    (one, two)
+}
+
+/// How many call rows of `blob` a claim stated.
+fn claim_row_count(blob: &serde_json::Value) -> usize {
+    house_call_rows(blob)
+        .into_iter()
+        .filter(|row| !row.ends_with(" -"))
+        .count()
+}
+
+/// W2: the runner applies claims on a second scan over the first one's store
+/// and cache. A later scan given no answers file (a push, a pull request, a
+/// local check) reads the claims the stored index kept, and states the same
+/// rows (plan test 7).
+#[test]
+fn kept_claims_apply_on_a_later_scan_without_the_answers_file() {
+    let claims = fixture_dir("house-claims").join("house-claims.json");
+    let (cold, warm) = scan_twice_with_claims(None, |_| {}, Some(&claims));
+    assert_eq!(claim_row_count(&cold), 0);
+    assert_eq!(
+        claim_row_count(&warm),
+        claim_row_count(&house_claims_scans().0)
+    );
+    let (cold, warm) = scan_twice_with_claims(Some(&claims), |_| {}, None);
+    assert!(claim_row_count(&cold) > 0);
+    assert_eq!(house_call_rows(&warm), house_call_rows(&cold));
+    assert_eq!(warm["house_claims"], cold["house_claims"]);
+}
+
+/// W2: a change that edits a claimed wrapper makes its kept claim stale: the
+/// scan states none of its rows (they are read again once the wrapper is
+/// asked about again), keeps no claim for it, and every other claim's rows
+/// stand (plan test 10, the head's side).
+#[test]
+fn an_edited_wrapper_states_no_row_from_its_kept_claim() {
+    let claims = fixture_dir("house-claims").join("house-claims.json");
+    let (before, after) = scan_twice_with_claims(
+        Some(&claims),
+        |repo| {
+            let file = repo.join("src/net/audit.ts");
+            let text = std::fs::read_to_string(&file)
+                .unwrap()
+                .replace("/v1/audit/", "/v2/audit/");
+            std::fs::write(file, text).unwrap();
+        },
+        None,
+    );
+    assert_eq!(claim_rows_at(&before, "src/orders/place.ts").len(), 1);
+    assert!(claim_rows_at(&after, "src/orders/place.ts").is_empty());
+    assert!(
+        after["house_claims"]["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|claim| claim["definition"]["name"] != "AuditClient.post")
+    );
+    assert_eq!(claim_rows_at(&after, "src/health/ping.ts").len(), 1);
+}
+
+/// `CARRICK_READER_OFF=1`: no per-file reader answer reaches the index (the
+/// mock reader's rows are gone), and every other row stands.
+#[test]
+fn the_reader_off_switch_states_no_reader_row() {
+    let reader_rows = |blob: &serde_json::Value| {
+        blob["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["resolution_source"] == "model" && row.get("claim").is_none())
             .count()
     };
-    let (cold, warm) = scans(None, Some(&claims));
-    assert_eq!(claim_rows(&cold), 0);
-    assert_eq!(claim_rows(&warm), claim_rows(&house_claims_scans().0));
-    let (cold, warm) = scans(Some(&claims), None);
-    assert!(claim_rows(&cold) > 0);
-    assert_eq!(claim_rows(&warm), 0);
-    assert!(warm.get("house_claims").is_none());
+    let on = &house_claims_scans().1;
+    assert!(reader_rows(on) > 0, "{:#?}", house_call_rows(on));
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let repo = tmp.path().join("workspace");
+    copy_dir(&fixture_dir("house-claims").join("repo"), &repo);
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+    let storage = tmp.path().join("storage");
+    std::fs::create_dir_all(&storage).unwrap();
+    let mut cmd = scan_cmd(
+        "house-claims",
+        tmp.path(),
+        &repo,
+        &storage,
+        &tmp.path().join("home"),
+    );
+    cmd.env("CARRICK_LOCAL_STORAGE_ISOLATE", "1")
+        .env("CARRICK_READER_OFF", "1")
+        .env_remove("CARRICK_PROGRESS")
+        .env_remove("CARRICK_HOUSE_CLAIMS");
+    let off = one_blob(run_scan(&mut cmd, &storage).0);
+    assert_eq!(reader_rows(&off), 0, "{:#?}", house_call_rows(&off));
+    // The rows the code decided stand.
+    let decided = |blob: &serde_json::Value| -> Vec<String> {
+        house_call_rows(blob)
+            .into_iter()
+            .filter(|row| row.contains(" request_summary "))
+            .collect()
+    };
+    assert_eq!(decided(&off), decided(on));
 }
 
 /// W2 fallback: a call the walk reads keeps its row byte for byte with the

@@ -2760,10 +2760,24 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     // dropped: the PR comment fails only on findings the PR introduced, and
     // matching main's copy against the same peers is how the run tells which
     // those are (carrick-cloud#1369).
-    let (main_self_data, peers): (Vec<CloudRepoData>, Vec<CloudRepoData>) = all_repo_data
+    let (mut main_self_data, peers): (Vec<CloudRepoData>, Vec<CloudRepoData>) = all_repo_data
         .into_iter()
         .partition(|repo| repo.repo_name == repo_name);
     let all_repo_data = peers;
+    // A wrapper the pull request edited has a stale claim at its head: its
+    // rows are not read in this PR, and main's copy of them is held back so
+    // the delta reads no removed call and no lost pairing from it. They are
+    // read again on merge.
+    if is_pr_run {
+        let held =
+            crate::house_claims::hold_back_changed(&mut main_self_data, &current_services_data);
+        if held > 0 {
+            debug!(
+                held,
+                "house claims: main's rows of wrappers this PR changed, held back"
+            );
+        }
+    }
     // A pull request run takes main's stored outcome for each pair its change
     // cannot reach (carrick#3104). A run that uploads never settles, and the
     // reach decision's off switch turns it off too. Read here, before main's
@@ -6751,6 +6765,10 @@ fn reusable_model_answers(
     previous: &HashMap<String, crate::agents::file_analyzer_agent::FileAnalysisResult>,
     unchanged: &HashSet<String>,
 ) -> HashMap<String, crate::agents::file_analyzer_agent::FileAnalysisResult> {
+    // With the reader off, no previous reader answer is replayed.
+    if crate::local_mode::reader_off() {
+        return HashMap::new();
+    }
     discovered
         .filter(|(_, relative)| unchanged.contains(relative))
         .filter_map(|(key, relative)| Some((key, previous.get(&relative)?.clone())))
@@ -7257,7 +7275,7 @@ async fn analyze_current_repo_incremental(
             // scan meant to judge the edit. Carry the previous answer onto the
             // lines the edit left alone (carrick#2894); every row left behind
             // is counted in the boundary below.
-            let carried = if crate::local_mode::no_model() {
+            let carried = if crate::local_mode::no_model() && !crate::local_mode::reader_off() {
                 crate::model_carry::carry_edited_files(
                     repo_path,
                     prev_commit,
@@ -7528,6 +7546,7 @@ async fn analyze_current_repo_incremental(
                 service,
                 &claims,
                 SiteContext {
+                    stored: previous_data,
                     placements: Some(&placements),
                     responses: Some((&returned, &results)),
                     caller_stops: &caller_stops,
@@ -9840,10 +9859,17 @@ async fn site_rows_of(
     crate::site_rows::key_requests_canonically(&mut rows, &UrlNormalizer::new(service));
     // What the kept house claims state at each saved site with a labelled
     // end, read while the summaries' inputs are in hand; applied once the
-    // fold says which sites still wait, where the service's own claims are
-    // picked by the queue file's service id. A claim is keyed by its
-    // repo-relative file, so another service's never meets these sites.
-    let house = crate::house_claims::of_service(crate::house_claims::loaded(), None);
+    // fold says which sites still wait. The claims are the answers file's for
+    // this service when one is given, else what its stored index kept (main's
+    // copy on a pull request, the hosted copy in local mode).
+    rows.house_claims_read = crate::house_claims::input(
+        &service
+            .service_name
+            .clone()
+            .unwrap_or_else(|| get_repository_name(repo_path)),
+        context.stored,
+    );
+    let house = crate::house_claims::of_service(&rows.house_claims_read, None);
     if !house.is_empty() {
         let label_of = |package: &str, export: &str, member: Option<&str>| {
             site_labels.iter().find(|label| {
@@ -9983,6 +10009,10 @@ fn held_open_at_decided_sites(
 /// nothing of it.
 #[derive(Debug, Default, Clone, Copy)]
 struct SiteContext<'a> {
+    /// The service's previous generation: the house claims it kept are what
+    /// the service reads when no answers file is given
+    /// ([`crate::house_claims::input`]).
+    stored: Option<&'a CloudRepoData>,
     placements: Option<&'a crate::request_summary::decided_sites::SummaryPlacements>,
     /// What each function hands its caller, and the store's verified result
     /// labels: where each site's response is read (carrick#4371,
@@ -12005,10 +12035,9 @@ fn append_deterministic_protocol_operations(
         .attach(cloud_data);
         // The kept house claims state rows at the sites that still wait on
         // a claimed definition; a site a claim stated is read.
-        let house = crate::house_claims::of_service(
-            crate::house_claims::loaded(),
-            Some(&crate::claim_queue::service_id(cloud_data)),
-        );
+        // The claims the site pass read for this service (the answers
+        // file's, else its stored index's).
+        let house = crate::house_claims::of_service(&extractions.site.house_claims_read, None);
         let mut leads = site.leads.clone();
         if !house.is_empty() {
             let waiting = crate::claim_queue::waiting_sites(
@@ -18338,6 +18367,7 @@ async fn analyze_current_repo(
         service,
         &claims,
         SiteContext {
+            stored: stored_places,
             placements: Some(&placements),
             responses: Some((&returned, &results)),
             caller_stops: &caller_stops,

@@ -244,6 +244,9 @@ pub struct SiteRows {
     /// on a claimed definition ([`crate::house_claims`]); applied once the
     /// fold says which sites still wait.
     pub house: crate::request_summary::house_apply::SiteClaims,
+    /// The kept house claims this service read ([`crate::house_claims::input`]):
+    /// the answers file's, else what its stored index kept.
+    pub house_claims_read: Vec<crate::house_claims::HouseClaim>,
     /// Calls above a decided site on its chain (carrick#2614), whose reader
     /// rows fold onto the row the site holds.
     pub through: Vec<Through>,
@@ -1281,6 +1284,7 @@ pub fn of(
         unread: Vec::new(),
         callees: Default::default(),
         house: Default::default(),
+        house_claims_read: Vec::new(),
         through: decided.through.clone(),
         traced: TracedRoutes::default(),
         boundaries: Default::default(),

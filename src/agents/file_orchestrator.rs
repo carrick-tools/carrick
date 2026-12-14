@@ -4428,7 +4428,10 @@ impl FileOrchestrator {
         // model said nothing about this file" and freeze the skip for as long
         // as the cache lives (#478).
         let (mut to_dispatch, mut not_asked): (Vec<PendingFile>, Vec<PendingFile>) =
-            if crate::local_mode::no_model() || self.model_deferred {
+            if crate::local_mode::no_model()
+                || crate::local_mode::reader_off()
+                || self.model_deferred
+            {
                 (Vec::new(), to_dispatch)
             } else {
                 (to_dispatch, Vec::new())
