@@ -4336,13 +4336,15 @@ fn a_claim_whose_base_is_a_constructor_field_reads_injected() {
         claim_rows_at(with, "src/reports/field.ts"),
         vec!["src/reports/field.ts:12 POST /field/status model injected"]
     );
-    let call = with["calls"]
+    // The mark reads what the graph row's own base reads.
+    let graph = with["mount_graph"]["data_calls"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|row| row["file_path"] == "src/reports/field.ts:12")
+        .find(|row| row["file_location"] == "src/reports/field.ts:12")
         .unwrap();
-    assert_eq!(call["base"]["kind"], "injected", "{call}");
+    assert_eq!(graph["claim"]["base"], "injected", "{graph}");
+    assert_eq!(graph["base"]["kind"], "injected", "{graph}");
 }
 
 /// W2 rule (b): every HTTP claim row states a method the code proves, or
