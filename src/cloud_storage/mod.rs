@@ -854,6 +854,18 @@ pub struct CloudRepoData {
     /// cross-repo type checking by `attach_compat_verdicts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat_verdicts: Option<Vec<CompatVerdict>>,
+    /// The operation sides a matched pair waits on whose type the scan could
+    /// not place (model-built index T2,
+    /// [`crate::engine::type_compat_v2::type_queue`]): each a question the
+    /// runner may ask. Ranked by waiting calls, at most
+    /// [`crate::engine::type_compat_v2::type_queue::MAX_PER_SERVICE`].
+    /// Never an input to a verdict, a row or a finding. Additive and
+    /// optional: absent on a service with none and on older blobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_queue: Option<Vec<crate::engine::type_compat_v2::type_queue::TypeQueueEntry>>,
+    /// How many queued sides the cap left out of `type_queue`. Absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_queue_not_listed: Option<u32>,
     /// v2 capture stub package for this service ("tsc as the serializer"):
     /// the compiler-emitted declaration tree + pinned deps, captured at scan
     /// time and re-assembled into the synthetic check workspace at cross-repo
@@ -1309,6 +1321,8 @@ impl CloudRepoData {
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -3067,6 +3081,8 @@ mod tests {
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
