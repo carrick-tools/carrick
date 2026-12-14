@@ -293,6 +293,24 @@ pub struct PlaceRead {
     pub kind: PlaceKind,
     pub role: crate::cloud_storage::ManifestRole,
     pub part: crate::cloud_storage::ManifestTypeKind,
+    /// Which own reads of the side leave the gap the place fills. Scanner
+    /// only: never sent to the compiler engine.
+    #[serde(skip)]
+    pub gap: PlaceGap,
+}
+
+/// Which of a side's own reads leave the gap a model place fills
+/// (model-built index T3): the queue's own rule for why the side was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaceGap {
+    /// Queued for a root reason: an own read with a root reason is a gap only
+    /// when the queue asks for that reason.
+    #[default]
+    RootReason,
+    /// Queued for a consumer retype class: the judge found the call's own
+    /// declared result states no body, so a root reason of `declared` is the
+    /// gap too.
+    RetypeClass,
 }
 
 /// What a model-found place quotes (TYPES-FLOW's `place.kind`).

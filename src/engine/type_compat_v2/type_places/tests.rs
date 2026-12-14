@@ -129,6 +129,7 @@ impl Fixture {
     fn answered(&self, i: usize, place: ModelPlace) -> StoredTypePlace {
         StoredTypePlace {
             side: self.side(i),
+            reason: None,
             status: PlaceStatus::Answered,
             place: Some(place),
             no_type_reason: None,
@@ -139,6 +140,7 @@ impl Fixture {
     fn with_status(&self, i: usize, status: PlaceStatus) -> StoredTypePlace {
         StoredTypePlace {
             side: self.side(i),
+            reason: None,
             status,
             place: None,
             no_type_reason: None,
@@ -147,7 +149,7 @@ impl Fixture {
     }
 
     fn plan(&self, places: &[StoredTypePlace]) -> PlacePlan {
-        plan(places, &self.manifest, &self.defs, self.root())
+        plan(places, &self.manifest, &self.defs, self.root(), "")
     }
 }
 
@@ -157,7 +159,7 @@ impl Fixture {
 fn schema_place() -> ModelPlace {
     ModelPlace {
         file: "audit/src/routes.ts".to_string(),
-        quote: "AuditBody.parse(".to_string(),
+        quote: "AuditBody.parse(raw)".to_string(),
         occurrence: 1,
         in_function: Some("readBody".to_string()),
         kind: PlaceKind::Schema,
@@ -193,6 +195,7 @@ fn a_valid_place_becomes_an_expression_read_at_its_span_with_the_sides_role() {
             kind: PlaceKind::Schema,
             role: ManifestRole::Producer,
             part: ManifestTypeKind::Request,
+            gap: PlaceGap::RootReason,
         })
     );
     assert_eq!(
@@ -200,11 +203,11 @@ fn a_valid_place_becomes_an_expression_read_at_its_span_with_the_sides_role() {
         fx.root().join("audit/src/routes.ts").to_string_lossy()
     );
     assert_eq!(serving.line_number, 4);
-    let start = HANDLER.find("AuditBody.parse(").unwrap() as u32;
+    let start = HANDLER.find("AuditBody.parse(raw)").unwrap() as u32;
     assert_eq!(serving.span_start, Some(start));
     assert_eq!(
         serving.span_end,
-        Some(start + "AuditBody.parse(".len() as u32)
+        Some(start + "AuditBody.parse(raw)".len() as u32)
     );
 
     // The second `payload` in `sendAudit`: the argument, not the declaration.
@@ -296,6 +299,15 @@ fn a_moved_line_or_an_edit_elsewhere_is_not_stale() {
     assert!(plan.words.is_empty(), "{:?}", plan.words);
     assert_eq!(plan.requests.len(), 1);
     assert_eq!(plan.requests[0].line_number, 5);
+    // Still answered and kept, following its side: the queue asks nothing
+    // again for it (R12).
+    assert_eq!(plan.kept.len(), 1);
+    assert_eq!(plan.kept[0].side, fx.side(0));
+    assert_eq!(plan.kept[0].status, PlaceStatus::Answered);
+    // Read again, the kept answer matches its side exactly.
+    let again = fx.plan(&plan.kept);
+    assert!(again.words.is_empty());
+    assert_eq!(again.requests.len(), 1);
 }
 
 #[test]
@@ -460,7 +472,7 @@ fn a_place_backs_up_a_side_its_own_read_left_untyped() {
         inferred("P_audit", "unknown"),
         inferred("P_audit_Place", "{ actor: string }"),
     ]);
-    let adopted = adopt(&mut res);
+    let adopted = adopt(&mut res, &[]).adopted;
     assert_eq!(adopted, ["P_audit".to_string()].into());
     assert_eq!(res.inferred_types.len(), 1);
     assert_eq!(res.inferred_types[0].alias, "P_audit");
@@ -478,7 +490,7 @@ fn a_place_never_overrules_a_side_its_own_read_typed() {
         inferred("P_audit", "{ actor: string; at: number }"),
         inferred("P_audit_Place", "{ actor: string }"),
     ]);
-    assert!(adopt(&mut res).is_empty());
+    assert!(adopt(&mut res, &[]).adopted.is_empty());
     assert_eq!(res.inferred_types.len(), 1);
     assert_eq!(
         res.inferred_types[0].type_string,
@@ -495,13 +507,13 @@ fn a_place_never_overrules_a_side_its_own_read_typed() {
         is_explicit: true,
         home: None,
     });
-    assert!(adopt(&mut res).is_empty());
+    assert!(adopt(&mut res, &[]).adopted.is_empty());
 }
 
 #[test]
 fn a_place_that_reads_nothing_is_not_adopted() {
     let mut res = resolution(vec![inferred("P_audit_Place", "unknown")]);
-    assert!(adopt(&mut res).is_empty());
+    assert!(adopt(&mut res, &[]).adopted.is_empty());
     assert!(res.inferred_types.is_empty());
 }
 
@@ -571,7 +583,7 @@ fn an_adopted_side_is_marked_and_captured_from_its_place() {
             unread_cause: Some("not_located"),
         },
     ];
-    mark_anchors(&mut anchors, &adopted);
+    mark_anchors(&mut anchors, &adopted, &BTreeMap::new(), "/repo");
     let origins: Vec<String> = anchors
         .iter()
         .map(|a| {
@@ -704,6 +716,7 @@ fn the_cap_counts_what_it_leaves_out() {
             .unwrap();
         places.push(StoredTypePlace {
             side,
+            reason: None,
             status: PlaceStatus::Pending,
             place: None,
             no_type_reason: None,
@@ -711,7 +724,7 @@ fn the_cap_counts_what_it_leaves_out() {
         });
         manifest.push(entry);
     }
-    let plan = plan(&places, &manifest, &fx.defs, fx.root());
+    let plan = plan(&places, &manifest, &fx.defs, fx.root(), "");
     assert_eq!(plan.kept.len(), MAX_PER_SERVICE);
     assert_eq!(plan.not_listed, 2);
 }
@@ -760,6 +773,7 @@ fn two_sides_in_one_function_each_get_their_own_answer() {
     assert_eq!(side(0).sha256, side(1).sha256, "one holder");
     let answer = |i: usize, quote: &str| StoredTypePlace {
         side: side(i),
+        reason: None,
         status: PlaceStatus::Answered,
         place: Some(ModelPlace {
             file: "web/src/both.ts".to_string(),
@@ -773,7 +787,7 @@ fn two_sides_in_one_function_each_get_their_own_answer() {
     };
     // Listed second-first, so the order of the answers decides nothing.
     let places = [answer(1, "{ second: b }"), answer(0, "{ first: a }")];
-    let plan = plan(&places, &manifest, &defs, fx.root());
+    let plan = plan(&places, &manifest, &defs, fx.root(), "");
     let read: Vec<(Option<&str>, u32)> = plan
         .requests
         .iter()
@@ -804,7 +818,7 @@ fn a_quote_matches_across_whitespace_runs() {
         "return AuditBody\n    .parse(raw);",
     );
     let mut place = schema_place();
-    place.quote = "AuditBody .parse(".to_string();
+    place.quote = "AuditBody .parse(raw)".to_string();
     // The fixture over the spaced file: its sides are read from it.
     let mut fx = Fixture::new();
     std::fs::write(fx.root().join("audit/src/routes.ts"), &spaced).unwrap();
@@ -824,7 +838,7 @@ fn a_quote_matches_across_whitespace_runs() {
     assert_eq!(plan.requests[0].span_start, Some(start));
     assert_eq!(
         plan.requests[0].span_end,
-        Some(start + "AuditBody\n    .parse(".len() as u32)
+        Some(start + "AuditBody\n    .parse(raw)".len() as u32)
     );
 }
 
@@ -858,6 +872,7 @@ fn an_answer_joins_a_side_whose_expression_line_is_stored_later() {
     assert_ne!(queued.anchor.line, fx.side(1).anchor.line);
     let answer = StoredTypePlace {
         side: queued,
+        reason: None,
         status: PlaceStatus::Answered,
         place: Some(argument_place()),
         no_type_reason: None,
@@ -882,4 +897,222 @@ fn new_answers_in_the_file_make_a_carried_service_analysed() {
     assert!(answers_differ(std::slice::from_ref(&answer), None));
     assert!(answers_differ(&[], Some(std::slice::from_ref(&answer))));
     assert!(!answers_differ(&[], None));
+}
+
+/// An own read with a root finding, and the place read beside it.
+fn own_and_place(own_text: &str, own_reason: Option<&str>) -> TypeResolutionResult {
+    let mut own = inferred("P_audit", own_text);
+    if let Some(reason) = own_reason {
+        own.any_provenance = vec![TypeProvenance {
+            path: String::new(),
+            kind: "unknown".to_string(),
+            reason: reason.to_string(),
+            detail: None,
+        }];
+    }
+    resolution(vec![own, inferred("P_audit_Place", "{ actor: string }")])
+}
+
+/// A place request for `P_audit` under `gap`.
+fn place_request(gap: PlaceGap) -> InferRequestItem {
+    let fx = Fixture::new();
+    let mut request = fx.plan(&[fx.answered(0, schema_place())]).requests[0].clone();
+    request.place = request.place.map(|place| PlaceRead { gap, ..place });
+    request
+}
+
+#[test]
+fn a_decided_no_contract_is_not_a_gap() {
+    let requests = [place_request(PlaceGap::RootReason)];
+    // A read the engine decided states no contract, at its root.
+    let mut res = own_and_place("unknown", Some("no_request_body"));
+    let before = res.inferred_types[0].clone();
+    assert!(adopt(&mut res, &requests).adopted.is_empty());
+    assert_eq!(
+        serde_json::to_value(&res.inferred_types).unwrap(),
+        serde_json::to_value(vec![before]).unwrap(),
+        "the own read stands untouched"
+    );
+    // A body the handler works without, and one read as text.
+    for flag in 0..2 {
+        let mut res = own_and_place("unknown", None);
+        if flag == 0 {
+            res.inferred_types[0].absent_body_tolerated = true;
+        } else {
+            res.inferred_types[0].raw_text_read = true;
+        }
+        assert!(adopt(&mut res, &requests).adopted.is_empty(), "flag {flag}");
+    }
+    // Unknown for a reason the queue never asks: declared, a missing input.
+    for reason in ["declared", "unresolved_import", "body_member_undecided"] {
+        let mut res = own_and_place("unknown", Some(reason));
+        assert!(adopt(&mut res, &requests).adopted.is_empty(), "{reason}");
+    }
+}
+
+#[test]
+fn a_reason_the_queue_asks_is_a_gap() {
+    let requests = [place_request(PlaceGap::RootReason)];
+    for reason in [Some("not_located"), Some("machinery_envelope"), None] {
+        let mut res = own_and_place("unknown", reason);
+        assert_eq!(
+            adopt(&mut res, &requests).adopted,
+            ["P_audit".to_string()].into(),
+            "{reason:?}"
+        );
+    }
+    // No own read at all (the manifest alone named the side).
+    let mut res = resolution(vec![inferred("P_audit_Place", "{ actor: string }")]);
+    assert_eq!(adopt(&mut res, &requests).adopted.len(), 1);
+}
+
+#[test]
+fn a_retype_class_takes_the_declared_result_as_its_gap() {
+    let mut res = own_and_place("any", Some("declared"));
+    assert_eq!(
+        adopt(&mut res, &[place_request(PlaceGap::RetypeClass)]).adopted,
+        ["P_audit".to_string()].into()
+    );
+    // Still never a decided one.
+    let mut res = own_and_place("unknown", Some("no_request_body"));
+    assert!(
+        adopt(&mut res, &[place_request(PlaceGap::RetypeClass)])
+            .adopted
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_answers_queue_reason_picks_the_gap() {
+    let fx = Fixture::new();
+    let mut answer = fx.answered(1, argument_place());
+    answer.reason = Some("call_takes_no_type_argument".to_string());
+    let plan = fx.plan(&[answer.clone()]);
+    assert_eq!(plan.requests[0].place.unwrap().gap, PlaceGap::RetypeClass);
+    answer.reason = Some("not_located".to_string());
+    let plan = fx.plan(&[answer]);
+    assert_eq!(plan.requests[0].place.unwrap().gap, PlaceGap::RootReason);
+}
+
+#[test]
+fn a_place_the_engine_refused_states_a_failed_check() {
+    let mut refused = inferred("P_audit_Place", "unknown");
+    refused.any_provenance = vec![TypeProvenance {
+        path: String::new(),
+        kind: "unknown".to_string(),
+        reason: QUESTION_FAILED_CHECK.to_string(),
+        detail: Some("the quote is not one node".to_string()),
+    }];
+    let mut res = resolution(vec![refused]);
+    let reads = adopt(&mut res, &[place_request(PlaceGap::RootReason)]);
+    assert!(reads.adopted.is_empty());
+    assert_eq!(reads.refused, ["P_audit".to_string()].into());
+    let mut plan = PlacePlan::default();
+    plan.refused(&reads.refused);
+    assert_eq!(plan.words["P_audit"].reason, QUESTION_FAILED_CHECK);
+}
+
+#[test]
+fn a_quote_matches_on_token_boundaries_only() {
+    let fx = Fixture::new();
+    std::fs::write(
+        fx.root().join("web/src/send.ts"),
+        "export async function sendAudit(actor: string) {\n  \
+         const users = [actor];\n  \
+         await fetch('/audit', { method: 'POST', body: JSON.stringify(users) });\n}\n",
+    )
+    .unwrap();
+    // Neither a prefix nor a suffix of a token is a quote of it.
+    for quote in ["user", "sers"] {
+        let mut place = argument_place();
+        place.quote = quote.to_string();
+        place.occurrence = 1;
+        let plan = fx.plan(&[fx.answered(1, place)]);
+        assert!(plan.requests.is_empty(), "{quote}");
+        assert_eq!(
+            plan.words["C_audit"].reason, QUESTION_FAILED_CHECK,
+            "{quote}"
+        );
+    }
+}
+
+#[test]
+fn an_in_function_naming_no_function_or_several_is_a_failed_check() {
+    let mut fx = Fixture::new();
+    let mut place = schema_place();
+    place.in_function = Some("noSuchFunction".to_string());
+    let plan = fx.plan(&[fx.answered(0, place.clone())]);
+    assert!(plan.requests.is_empty());
+    assert_eq!(plan.words["P_audit"].reason, QUESTION_FAILED_CHECK);
+    // Two functions of that name in the file: the answer does not say which.
+    let mut twin = fx.defs["readBody"].clone();
+    twin.line_number = 6;
+    twin.end_line = 9;
+    fx.defs.insert("readBody#2".to_string(), twin);
+    place.in_function = Some("readBody".to_string());
+    let plan = fx.plan(&[fx.answered(0, place)]);
+    assert!(plan.requests.is_empty());
+    assert_eq!(plan.words["P_audit"].reason, QUESTION_FAILED_CHECK);
+}
+
+#[test]
+fn a_place_outside_the_service_is_a_failed_check() {
+    let fx = Fixture::new();
+    for file in [
+        "../audit/src/routes.ts",
+        "/abs/routes.ts",
+        "audit/../audit/src/routes.ts",
+    ] {
+        let mut place = schema_place();
+        place.file = file.to_string();
+        let plan = fx.plan(&[fx.answered(0, place)]);
+        assert!(plan.requests.is_empty(), "{file}");
+        assert_eq!(
+            plan.words["P_audit"].reason, QUESTION_FAILED_CHECK,
+            "{file}"
+        );
+    }
+    // Inside the repository, outside the service's own directory.
+    let answer = fx.answered(0, schema_place());
+    let outside = plan(&[answer.clone()], &fx.manifest, &fx.defs, fx.root(), "web");
+    assert_eq!(outside.words["P_audit"].reason, QUESTION_FAILED_CHECK);
+    let inside = plan(&[answer], &fx.manifest, &fx.defs, fx.root(), "audit");
+    assert_eq!(inside.requests.len(), 1);
+}
+
+#[test]
+fn an_alias_two_entries_share_reads_no_place() {
+    let mut fx = Fixture::new();
+    let mut twin = fx.manifest[0].clone();
+    twin.key = crate::operation::OperationKey::http("POST", "/audit/again");
+    fx.manifest.push(twin);
+    let plan = fx.plan(&[fx.answered(0, schema_place())]);
+    assert!(plan.requests.is_empty());
+    assert!(plan.words.is_empty());
+    assert_eq!(plan.kept.len(), 1, "the answer is kept as given");
+}
+
+#[test]
+fn an_adopted_literal_resolves_its_names_in_the_places_file() {
+    let fx = Fixture::new();
+    let plan = fx.plan(&[fx.answered(0, schema_place())]);
+    let adopted: BTreeSet<String> = ["P_audit".to_string()].into();
+    let files = place_files(&plan.requests, &adopted);
+    let root = fx.root().to_string_lossy().to_string();
+    let mut anchors = vec![CaptureAnchor::Literal {
+        alias: "P_audit".to_string(),
+        type_text: "AuditEntry".to_string(),
+        anchor_origin: AnchorOrigin::DeterministicInfer,
+        // The side's own request's file.
+        source_file: Some("web/src/send.ts".to_string()),
+        printed_names: Vec::new(),
+        raw_text_read: false,
+        absent_body_tolerated: false,
+        unread_cause: None,
+    }];
+    mark_anchors(&mut anchors, &adopted, &files, &root);
+    let CaptureAnchor::Literal { source_file, .. } = &anchors[0] else {
+        panic!("a literal");
+    };
+    assert_eq!(source_file.as_deref(), Some("audit/src/routes.ts"));
 }

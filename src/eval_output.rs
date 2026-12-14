@@ -117,6 +117,10 @@ pub struct EvalOp {
     /// "where is this type defined".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub defined_in: Option<crate::cloud_storage::TypeHome>,
+    /// The type above was read at a place a model found (model-built index
+    /// T3): a stated type. Absent on every other op.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub type_read_at_model_place: bool,
 }
 
 /// A structured producer→consumer edge (contract §2 FROZEN field set).
@@ -329,6 +333,8 @@ struct ManifestFields {
     /// Where the anchor symbol is DECLARED (carrick#649), as opposed to
     /// `file`/`line` on the op, which are where it is used.
     defined_in: Option<crate::cloud_storage::TypeHome>,
+    /// The definition was read at a place a model found (T3).
+    read_at_model_place: bool,
 }
 
 /// One manifest entry, kept whole (kind + site discriminators intact) so the
@@ -344,6 +350,7 @@ struct ManifestRecord {
     is_explicit: bool,
     primary_type_symbol: Option<String>,
     defined_in: Option<crate::cloud_storage::TypeHome>,
+    read_at_model_place: bool,
 }
 
 impl ManifestRecord {
@@ -393,6 +400,7 @@ impl ManifestIndex {
                     is_explicit: entry.is_explicit,
                     primary_type_symbol: entry.primary_type_symbol.clone(),
                     defined_in: entry.defined_in.clone(),
+                    read_at_model_place: entry.read_at_model_place(),
                 });
         }
         Self { by_key }
@@ -458,6 +466,7 @@ impl ManifestIndex {
             .or_else(|| site.iter().find_map(|r| r.defined_in.clone()));
         Some(ManifestFields {
             defined_in,
+            read_at_model_place: definition_record.read_at_model_place,
             type_alias: Some(definition_record.type_alias.clone()),
             type_state: Some(definition_record.type_state.clone()),
             resolved_definition: definition_record.resolved_definition.clone(),
@@ -550,7 +559,8 @@ impl EvalOp {
             // Where that anchor is DECLARED (carrick#649). `file`/`line` above
             // are the operation's site; a reader answering "where is this type
             // defined" from them answers wrongly.
-            defined_in: fields.and_then(|f| f.defined_in.clone()),
+            defined_in: fields.as_ref().and_then(|f| f.defined_in.clone()),
+            type_read_at_model_place: fields.is_some_and(|f| f.read_at_model_place),
         }
     }
 }
@@ -1099,6 +1109,53 @@ mod tests {
         // Empty match/dep arrays still serialize as present empty arrays.
         assert_eq!(json["cross_repo_matches"].as_array().unwrap().len(), 0);
         assert_eq!(json["dependency_conflicts"].as_array().unwrap().len(), 0);
+    }
+
+    /// Model-built index T3: an op whose type was read at a place a model
+    /// found carries the mark beside the type; any other op writes no key.
+    #[test]
+    fn a_type_read_at_a_model_place_is_marked_on_the_op() {
+        let key = OperationKey::http("GET", "/orders/:param");
+        let project = |placed: bool| -> Value {
+            let mut entry = manifest_entry(
+                key.clone(),
+                ManifestRole::Producer,
+                ManifestTypeState::Implicit,
+                false,
+                Some("{ id: string }"),
+                None,
+            );
+            entry.anchor_origin =
+                placed.then_some(crate::cloud_storage::ManifestAnchorOrigin::ModelPlace);
+            let result = ApiAnalysisResult {
+                endpoints: vec![endpoint("GET", "/orders/:param", "src/orders.ts:12")],
+                calls: vec![],
+                findings: vec![],
+                dependency_conflicts: vec![],
+                verified_endpoints: vec![],
+                sdk_edges: Vec::new(),
+                sdk_unresolved: Vec::new(),
+                unread_files: Vec::new(),
+                detected_graphql_libraries: vec![],
+                graphql_operations_indexed: false,
+                cross_repo_matches: vec![],
+                unpaired_calls: vec![],
+                unpaired_producers: vec![],
+            };
+            let projection = EvalProjection::from_results(
+                &result,
+                &[entry],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashSet::new(),
+            );
+            serde_json::to_value(&projection).unwrap()["endpoints"][0].clone()
+        };
+        let placed = project(true);
+        assert_eq!(placed["resolved_definition"], "{ id: string }");
+        assert_eq!(placed["type_read_at_model_place"], true);
+        assert!(project(false).get("type_read_at_model_place").is_none());
     }
 
     /// carrick#1926: the projection carries the own-route mark the persisted

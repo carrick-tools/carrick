@@ -186,6 +186,19 @@ fn retype_class(reason: &str) -> Option<Option<&'static str>> {
     )
 }
 
+/// True when `reason` is a root reason the queue asks for (the one list both
+/// the queue and the places applied to it read, T3).
+pub(crate) fn is_asked_root_reason(reason: &str) -> bool {
+    ASKED_ROOT_REASONS.contains(&reason)
+}
+
+/// True when `reason` is a retype class the queue asks for.
+pub(crate) fn is_asked_retype_class(reason: &str) -> bool {
+    ASKED_RETYPE_CLASSES
+        .iter()
+        .any(|(_, class)| *class == reason)
+}
+
 /// The asked root reason of an entry, if its stored type is unknown at its
 /// root for want of a place and nothing on it is an unresolved import.
 fn asked_root_reason(entry: &TypeManifestEntry) -> Option<&str> {

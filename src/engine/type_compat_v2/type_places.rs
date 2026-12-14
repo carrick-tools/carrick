@@ -38,8 +38,8 @@ use crate::cloud_storage::{
     CloudRepoData, ManifestAnchorOrigin, ManifestTypeState, TypeManifestEntry,
 };
 use crate::services::type_sidecar::{
-    AnchorOrigin, CaptureAnchor, InferKind, InferRequestItem, PlaceKind, PlaceRead, SymbolRequest,
-    TypeProvenance, TypeResolutionResult,
+    AnchorOrigin, CaptureAnchor, InferKind, InferRequestItem, InferredType, PlaceGap, PlaceKind,
+    PlaceRead, SymbolRequest, TypeProvenance, TypeResolutionResult,
 };
 
 /// At most this many answers per service are kept on the blob (R23b); the
@@ -62,6 +62,11 @@ pub(crate) const PLACE_SUFFIX: &str = "_Place";
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct StoredTypePlace {
     pub side: QueuedSide,
+    /// Why the queue listed the side (its entry's `reason`), copied by the
+    /// runner. It says which of the side's own reads leave the gap the place
+    /// fills; absent, only the queue's root reasons do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub status: PlaceStatus,
     /// The place, on an `answered` side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -283,6 +288,15 @@ impl PlacePlan {
         payload.type_places_not_listed = (self.not_listed > 0).then_some(self.not_listed);
     }
 
+    /// The sides whose place the compiler engine refused to read state
+    /// `question_failed_check`.
+    pub(crate) fn refused(&mut self, sides: &BTreeSet<String>) {
+        for side in sides {
+            self.words
+                .insert(side.clone(), word(QUESTION_FAILED_CHECK, None));
+        }
+    }
+
     /// One line for the run's record: counts only, no paths or names.
     pub(crate) fn summary_line(&self) -> String {
         let stale = self
@@ -374,12 +388,30 @@ fn locate(text: &str, place: &ModelPlace, holder: Option<(u32, u32)>) -> Option<
         None => (0, text.len()),
     };
     // Whitespace in the quote matches any run of whitespace in the source, as
-    // the runner's quote check squashes both; matches do not overlap.
+    // the runner's quote check squashes both; matches do not overlap. A quote
+    // that starts or ends with a word character matches only on a token
+    // boundary: `user` never matches inside `users`.
     let pieces: Vec<String> = place.quote.split_whitespace().map(regex::escape).collect();
     if pieces.is_empty() {
         return None;
     }
-    let pattern = regex::Regex::new(&pieces.join(r"\s+")).ok()?;
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let trimmed = place.quote.trim();
+    let pattern = format!(
+        "{}{}{}",
+        if word(trimmed.chars().next()) {
+            r"\b"
+        } else {
+            ""
+        },
+        pieces.join(r"\s+"),
+        if word(trimmed.chars().last()) {
+            r"\b"
+        } else {
+            ""
+        }
+    );
+    let pattern = regex::Regex::new(&pattern).ok()?;
     let found = pattern
         .find_iter(text.get(from..to)?)
         .nth((place.occurrence.max(1) - 1) as usize)?;
@@ -392,35 +424,74 @@ fn locate(text: &str, place: &ModelPlace, holder: Option<(u32, u32)>) -> Option<
     ))
 }
 
-/// The lines of the function named `name` in the repo-relative `file`.
+/// The lines of the one function named `name` in the repo-relative `file`
+/// (its own name, or the last segment of a qualified one). `None` when the
+/// file declares no such function or more than one: the answer does not say
+/// which, so it is not read.
 fn function_lines(
     definitions: &Definitions,
     reader: &SideReader<'_>,
     file: &str,
     name: &str,
 ) -> Option<(u32, u32)> {
-    definitions
-        .values()
-        .filter(|def| {
-            reader.relative(&def.file_path.to_string_lossy()) == file
-                && (def.name == name || def.name.rsplit('.').next() == Some(name))
-        })
-        .map(|def| (def.line_number, def.end_line))
-        .min_by_key(|(start, end)| (end - start, *start))
+    let mut found = definitions.values().filter(|def| {
+        reader.relative(&def.file_path.to_string_lossy()) == file
+            && (def.name == name || def.name.rsplit('.').next() == Some(name))
+    });
+    let one = found.next()?;
+    found
+        .next()
+        .is_none()
+        .then_some((one.line_number, one.end_line))
+}
+
+/// Why a place's read was not built.
+#[derive(Debug, PartialEq, Eq)]
+enum Miss {
+    /// The answer cannot be read as given: a file outside the service, an
+    /// `in_function` naming no function or several. Never the code moving.
+    Invalid,
+    /// The quote is not where the answer says, in a file the scan reads.
+    NotFound,
+}
+
+/// `file` as a path inside the service's directory `service_dir` (repo
+/// relative, empty for the repository root): relative, with no `..`, `.` or
+/// root part. `None` otherwise.
+fn inside_service(file: &str, service_dir: &str) -> Option<String> {
+    let path = Path::new(file);
+    if file.is_empty()
+        || !path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let dir = service_dir.trim_matches('/');
+    (dir.is_empty() || path.starts_with(dir)).then(|| file.to_string())
 }
 
 /// What `places` make of one service's manifest. `definitions` are the
 /// service's functions, as the queue read them; `repo_root` is the root the
-/// manifest's paths are under.
+/// manifest's paths are under; `service_dir` is the service's directory under
+/// it (empty for the root), which every place must be inside.
 pub(crate) fn plan(
     places: &[StoredTypePlace],
     manifest: &[TypeManifestEntry],
     definitions: &Definitions,
     repo_root: &Path,
+    service_dir: &str,
 ) -> PlacePlan {
     let mut out = PlacePlan::default();
     if places.is_empty() {
         return out;
+    }
+    // A place's read is asked under its side's alias. An alias two entries of
+    // the service share names no one side, so neither is read at a place (it
+    // would type, and mark, both); their answers are kept as given.
+    let mut alias_count: BTreeMap<&str, usize> = BTreeMap::new();
+    for entry in manifest {
+        *alias_count.entry(entry.type_alias.as_str()).or_default() += 1;
     }
     let mut reader = SideReader::new(repo_root);
     let sides: Vec<(&TypeManifestEntry, QueuedSide)> = manifest
@@ -447,18 +518,27 @@ pub(crate) fn plan(
         }
     }
     let mut kept: Vec<StoredTypePlace> = Vec::new();
-    for ((entry, _), slot) in sides.iter().zip(matched) {
+    for ((entry, side), slot) in sides.iter().zip(matched) {
         let Some((at, stale)) = slot else {
             continue;
         };
         let answer = &places[at];
         let alias = entry.type_alias.clone();
         let mut keep = answer.clone();
+        if alias_count[alias.as_str()] > 1 {
+            kept.push(keep);
+            continue;
+        }
+        // A stale answer is kept as given, so the runner sees it was asked
+        // and the side's `question_stale` asks it again once. A current one
+        // follows its side: a moved line is the same answer, still read and
+        // never asked again (R12).
         if stale {
             out.words.insert(alias, word(QUESTION_STALE, None));
             kept.push(keep);
             continue;
         }
+        keep.side = side.clone();
         match answer.status {
             PlaceStatus::Answered => {
                 let Some(place) = answer.place.as_ref() else {
@@ -466,8 +546,14 @@ pub(crate) fn plan(
                     kept.push(keep);
                     continue;
                 };
-                match read_request(&mut reader, definitions, entry, place) {
-                    Some((request, place_sha)) => {
+                let gap = match answer.reason.as_deref() {
+                    Some(reason) if super::type_queue::is_asked_retype_class(reason) => {
+                        PlaceGap::RetypeClass
+                    }
+                    _ => PlaceGap::RootReason,
+                };
+                match read_request(&mut reader, definitions, entry, place, service_dir, gap) {
+                    Ok((request, place_sha)) => {
                         if answer
                             .place_sha256
                             .as_ref()
@@ -479,13 +565,16 @@ pub(crate) fn plan(
                             out.requests.push(request);
                         }
                     }
+                    Err(Miss::Invalid) => {
+                        out.words.insert(alias, word(QUESTION_FAILED_CHECK, None));
+                    }
                     // The quote is not where the answer says. On the first
                     // read the answer never matched the code; after that,
                     // the code moved under it.
-                    None if answer.place_sha256.is_none() => {
+                    Err(Miss::NotFound) if answer.place_sha256.is_none() => {
                         out.words.insert(alias, word(QUESTION_FAILED_CHECK, None));
                     }
-                    None => {
+                    Err(Miss::NotFound) => {
                         out.words.insert(alias, word(QUESTION_STALE, None));
                     }
                 }
@@ -528,24 +617,29 @@ pub(crate) fn plan(
     out
 }
 
-/// The read at one place, and the hash of what holds it. `None` when the
-/// place's file cannot be read or its quote is not where the answer says.
+/// The read at one place, and the hash of what holds it. The compiler engine
+/// checks the rest: the file is in the side's program and the quote is one
+/// node, or the first line of one.
 fn read_request(
     reader: &mut SideReader<'_>,
     definitions: &Definitions,
     entry: &TypeManifestEntry,
     place: &ModelPlace,
-) -> Option<(InferRequestItem, String)> {
-    let file = reader.relative(&place.file);
+    service_dir: &str,
+    gap: PlaceGap,
+) -> Result<(InferRequestItem, String), Miss> {
+    let file = inside_service(&place.file, service_dir).ok_or(Miss::Invalid)?;
     let absolute = reader.root().join(&file);
-    let text = std::fs::read_to_string(&absolute).ok()?;
-    let holder = place
-        .in_function
-        .as_deref()
-        .and_then(|name| function_lines(definitions, reader, &file, name));
-    let (span_start, span_end, line) = locate(&text, place, holder)?;
-    let place_sha = reader.holder_sha(definitions, &file, line)?;
-    Some((
+    let text = std::fs::read_to_string(&absolute).map_err(|_| Miss::NotFound)?;
+    let holder = match place.in_function.as_deref() {
+        Some(name) => Some(function_lines(definitions, reader, &file, name).ok_or(Miss::Invalid)?),
+        None => None,
+    };
+    let (span_start, span_end, line) = locate(&text, place, holder).ok_or(Miss::NotFound)?;
+    let place_sha = reader
+        .holder_sha(definitions, &file, line)
+        .ok_or(Miss::NotFound)?;
+    Ok((
         InferRequestItem {
             file_path: absolute.to_string_lossy().into_owned(),
             line_number: line,
@@ -567,6 +661,7 @@ fn read_request(
                 kind: place.kind,
                 role: entry.role,
                 part: entry.type_kind,
+                gap,
             }),
         },
         place_sha,
@@ -578,35 +673,92 @@ pub(crate) fn placed_side(alias: &str) -> Option<&str> {
     alias.strip_suffix(PLACE_SUFFIX)
 }
 
-/// Adopt each place's read for its side where the side's own requests left
-/// it without a usable type (the place backs the engine up, never overrules
-/// it), and drop every other place read. Returns the sides adopted.
+/// What [`adopt`] made of the place reads.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlaceReads {
+    /// The sides whose type is now the place's.
+    pub adopted: BTreeSet<String>,
+    /// The sides whose place the compiler engine refused to read (the quote
+    /// is not one node, the file is not in the side's program, the kind's
+    /// reader found nothing): each states `question_failed_check`.
+    pub refused: BTreeSet<String>,
+}
+
+/// The root reason of one read, if it states one.
+fn root_reason(inf: &InferredType) -> Option<&str> {
+    inf.any_provenance
+        .iter()
+        .find(|finding| finding.path.is_empty())
+        .map(|finding| finding.reason.as_str())
+}
+
+/// True when the side's own reads leave the gap its place fills: nothing read
+/// at all, or reads that found no type for a reason the queue asks for.
+/// Every other own read stands untouched: one that read a type, one the
+/// engine decided states no contract (a decided root reason, a body the
+/// handler works without, a body read as text), and one unknown for a
+/// reason the queue never asks for (declared `any` or `unknown`, an
+/// unresolved import). A side the queue asked for a consumer retype class
+/// takes `declared` as its gap too: the judge found the call's own declared
+/// result states no body, which is the class.
+fn own_reads_leave_a_gap(own: &[&InferredType], gap: PlaceGap) -> bool {
+    own.iter().all(|inf| {
+        if super::usable_inferred_text(&inf.type_string).is_some()
+            || inf.absent_body_tolerated
+            || inf.raw_text_read
+        {
+            return false;
+        }
+        match root_reason(inf) {
+            None => true,
+            Some(reason) if super::reason_decided(reason, &inf.infer_kind) => false,
+            Some(reason) => {
+                super::type_queue::is_asked_root_reason(reason)
+                    || (gap == PlaceGap::RetypeClass && reason == "declared")
+            }
+        }
+    })
+}
+
+/// Adopt each place's read for its side where the side's own reads leave
+/// the gap the queue asked about (the place backs the engine up, never
+/// overrules it), and drop every other place read. `requests` are the
+/// stage's requests, the place requests among them.
 ///
 /// An adopted side's reads are the place's alone: the place's answer takes
-/// the side's alias and the side's own reads are dropped, so the manifest
-/// join and the capture read one answer.
-pub(crate) fn adopt(resolution: &mut TypeResolutionResult) -> BTreeSet<String> {
+/// the side's alias and the side's own reads are dropped, each with its
+/// unwidened reading and response modes, which ride on the read, so the
+/// manifest join and the capture read one answer and its readings agree.
+pub(crate) fn adopt(
+    resolution: &mut TypeResolutionResult,
+    requests: &[InferRequestItem],
+) -> PlaceReads {
+    let gaps: BTreeMap<&str, PlaceGap> = requests
+        .iter()
+        .filter_map(|request| {
+            let side = placed_side(request.alias.as_deref()?)?;
+            Some((side, request.place?.gap))
+        })
+        .collect();
     let place_reads: BTreeSet<String> = resolution
         .inferred_types
         .iter()
         .filter_map(|inf| placed_side(&inf.alias).map(str::to_string))
         .collect();
     if place_reads.is_empty() {
-        return BTreeSet::new();
+        return PlaceReads::default();
     }
-    let typed_by_own: BTreeSet<&str> = resolution
+    let refused: BTreeSet<String> = resolution
         .inferred_types
         .iter()
-        .filter(|inf| placed_side(&inf.alias).is_none())
-        .filter(|inf| super::usable_inferred_text(&inf.type_string).is_some())
-        .map(|inf| inf.alias.as_str())
-        .chain(
-            resolution
-                .explicit_manifest
-                .iter()
-                .filter(|entry| super::usable_inferred_text(&entry.type_string).is_some())
-                .map(|entry| entry.alias.as_str()),
-        )
+        .filter(|inf| root_reason(inf) == Some(QUESTION_FAILED_CHECK))
+        .filter_map(|inf| placed_side(&inf.alias).map(str::to_string))
+        .collect();
+    let typed_by_explicit: BTreeSet<&str> = resolution
+        .explicit_manifest
+        .iter()
+        .filter(|entry| super::usable_inferred_text(&entry.type_string).is_some())
+        .map(|entry| entry.alias.as_str())
         .collect();
     let usable_place: BTreeSet<&str> = resolution
         .inferred_types
@@ -617,7 +769,14 @@ pub(crate) fn adopt(resolution: &mut TypeResolutionResult) -> BTreeSet<String> {
     let adopted: BTreeSet<String> = place_reads
         .iter()
         .filter(|side| {
-            usable_place.contains(side.as_str()) && !typed_by_own.contains(side.as_str())
+            let own: Vec<&InferredType> = resolution
+                .inferred_types
+                .iter()
+                .filter(|inf| inf.alias == **side)
+                .collect();
+            usable_place.contains(side.as_str())
+                && !typed_by_explicit.contains(side.as_str())
+                && own_reads_leave_a_gap(&own, gaps.get(side.as_str()).copied().unwrap_or_default())
         })
         .cloned()
         .collect();
@@ -652,7 +811,7 @@ pub(crate) fn adopt(resolution: &mut TypeResolutionResult) -> BTreeSet<String> {
                 .extend(files);
         }
     }
-    adopted
+    PlaceReads { adopted, refused }
 }
 
 /// Mark the adopted sides' manifest entries `anchor_origin: model_place`.
@@ -710,9 +869,34 @@ pub(crate) fn for_capture(
     });
 }
 
+/// The file each adopted side's place is in, as its place request names it.
+pub(crate) fn place_files<'r>(
+    requests: &'r [InferRequestItem],
+    adopted: &BTreeSet<String>,
+) -> BTreeMap<String, &'r str> {
+    requests
+        .iter()
+        .filter(|request| request.place.is_some())
+        .filter_map(|request| {
+            let side = placed_side(request.alias.as_deref()?)?;
+            adopted
+                .contains(side)
+                .then(|| (side.to_string(), request.file_path.as_str()))
+        })
+        .collect()
+}
+
 /// Mark every capture anchor of an adopted side (its unwidened reading and
-/// its modes too) as read at a model place.
-pub(crate) fn mark_anchors(anchors: &mut [CaptureAnchor], adopted: &BTreeSet<String>) {
+/// its modes too) as read at a model place. A literal anchor's printed names
+/// are the place read's, so they resolve in the place's file (`files`, as
+/// [`place_files`] gives them, made relative to `capture_root`), never in
+/// the file of the side's own request.
+pub(crate) fn mark_anchors(
+    anchors: &mut [CaptureAnchor],
+    adopted: &BTreeSet<String>,
+    files: &BTreeMap<String, &str>,
+    capture_root: &str,
+) {
     if adopted.is_empty() {
         return;
     }
@@ -722,9 +906,18 @@ pub(crate) fn mark_anchors(anchors: &mut [CaptureAnchor], adopted: &BTreeSet<Str
             continue;
         }
         match anchor {
+            CaptureAnchor::Literal {
+                anchor_origin,
+                source_file,
+                ..
+            } => {
+                *anchor_origin = AnchorOrigin::ModelPlace;
+                if let Some(file) = files.get(&side) {
+                    *source_file = Some(crate::engine::repo_relative(file, capture_root));
+                }
+            }
             CaptureAnchor::Symbol { anchor_origin, .. }
             | CaptureAnchor::HandlerReturn { anchor_origin, .. }
-            | CaptureAnchor::Literal { anchor_origin, .. }
             | CaptureAnchor::Infer { anchor_origin, .. } => {
                 *anchor_origin = AnchorOrigin::ModelPlace
             }

@@ -59,6 +59,25 @@ export async function loadReport() {
   const report = await fetchJson<ReportJobPayload>('/reports/latest');
   return report;
 }
+
+/** Looks like a schema and states no output. */
+const Loose = { check(input: unknown) { return input; } };
+/** Holds schemas and is none. */
+const Bodies = { audit: AuditBody, again: AuditBody };
+
+export function readLoose(raw: unknown) {
+  return [Loose.check(raw), Bodies.audit];
+}
+
+export function sendReport(report: ReportJobPayload) {
+  return fetchJson<ReportJobPayload>(
+    '/reports/' + report.report
+  );
+}
+`;
+
+/** A file the side's program does not hold (outside the tsconfig include). */
+const OUTSIDE_TS = `export const stray = { lost: true };
 `;
 
 /** The same shapes through the installed schema library, both its APIs. */
@@ -80,6 +99,7 @@ export function readTag(raw: unknown) {
 interface Inferred {
   alias: string;
   type_string: string;
+  any_provenance?: { path: string; reason: string }[];
 }
 
 type Place = {
@@ -95,6 +115,7 @@ describe('model-built index T3: the read at a model-found place', () => {
   let repoDir: string;
   let routesPath: string;
   let zoddedPath: string;
+  let outsidePath: string;
 
   before(async () => {
     repoDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-t3-place-')));
@@ -115,6 +136,9 @@ describe('model-built index T3: the read at a model-found place', () => {
     );
     routesPath = path.join(repoDir, 'src', 'routes.ts');
     fs.writeFileSync(routesPath, ROUTES_TS);
+    fs.mkdirSync(path.join(repoDir, 'outside'), { recursive: true });
+    outsidePath = path.join(repoDir, 'outside', 'stray.ts');
+    fs.writeFileSync(outsidePath, OUTSIDE_TS);
     zoddedPath = path.join(repoDir, 'src', 'zodded.ts');
     fs.writeFileSync(zoddedPath, ZODDED_TS);
     // The compiler engine's own installed copy of the schema library.
@@ -139,19 +163,21 @@ describe('model-built index T3: the read at a model-found place', () => {
   async function readAt(
     quote: string,
     place?: Place,
-    source: 'routes' | 'zodded' = 'routes'
+    source: 'routes' | 'zodded' | 'outside' = 'routes',
+    nth = 1
   ): Promise<Inferred> {
-    const text = source === 'routes' ? ROUTES_TS : ZODDED_TS;
-    const start = text.indexOf(quote);
+    const text = { routes: ROUTES_TS, zodded: ZODDED_TS, outside: OUTSIDE_TS }[source];
+    let start = -1;
+    for (let i = 0; i < nth; i++) start = text.indexOf(quote, start + 1);
     assert.ok(start >= 0, `${quote} must be in the fixture`);
     const line = text.slice(0, start).split('\n').length;
-    const alias = `${source}:${quote}@${line}:${place ? place.kind : 'none'}`;
+    const alias = `${source}:${quote}@${line}#${nth}:${place ? place.kind : 'none'}`;
     const res = await client.send<{ inferred_types?: Inferred[] }>({
       action: 'infer',
       request_id: alias,
       requests: [
         {
-          file_path: source === 'routes' ? routesPath : zoddedPath,
+          file_path: { routes: routesPath, zodded: zoddedPath, outside: outsidePath }[source],
           line_number: line,
           span_start: start,
           span_end: start + quote.length,
@@ -169,7 +195,7 @@ describe('model-built index T3: the read at a model-found place', () => {
   const serving = (part: Place['part']): Place => ({ kind: 'schema', role: 'producer', part });
 
   it("reads an installed schema library's object schema as its output type", async () => {
-    const read = await readAt('NoteBody = z.object', serving('request'), 'zodded');
+    const read = await readAt('NoteBody', serving('request'), 'zodded');
     const text = collapse(read.type_string);
     assert.match(text, /author: string/, text);
     assert.match(text, /pinned\?: boolean \| undefined/, text);
@@ -177,7 +203,7 @@ describe('model-built index T3: the read at a model-found place', () => {
   });
 
   it("reads the same library's newer API schema as its output type", async () => {
-    const read = await readAt('TagBody.parse(', serving('request'), 'zodded');
+    const read = await readAt('TagBody.parse(raw)', serving('request'), 'zodded');
     const text = collapse(read.type_string);
     assert.match(text, /label: string/, text);
     assert.match(text, /weight: number/, text);
@@ -185,12 +211,12 @@ describe('model-built index T3: the read at a model-found place', () => {
   });
 
   it('reads an installed schema with no place as the schema itself', async () => {
-    const read = await readAt('NoteBody = z.object', undefined, 'zodded');
+    const read = await readAt('NoteBody', undefined, 'zodded');
     assert.match(collapse(read.type_string), /Zod/);
   });
 
-  it('reads a schema parse call quoted by its first line as the output type', async () => {
-    const read = await readAt('AuditBody.parse(', serving('request'));
+  it('reads a schema parse call as the output type', async () => {
+    const read = await readAt('AuditBody.parse(raw)', serving('request'));
     assert.strictEqual(collapse(read.type_string), 'AuditEntry');
   });
 
@@ -200,12 +226,12 @@ describe('model-built index T3: the read at a model-found place', () => {
   });
 
   it('reads a schema value as its output type', async () => {
-    const read = await readAt('AuditBody = new Schema', serving('request'));
+    const read = await readAt('AuditBody = new Schema<AuditEntry>()', serving('request'));
     assert.strictEqual(collapse(read.type_string), 'AuditEntry');
   });
 
   it('reads the same schema value with no place as the schema itself', async () => {
-    const read = await readAt('AuditBody = new Schema');
+    const read = await readAt('AuditBody = new Schema<AuditEntry>()');
     assert.strictEqual(collapse(read.type_string), 'Schema<AuditEntry>');
   });
 
@@ -244,5 +270,51 @@ describe('model-built index T3: the read at a model-found place', () => {
       part: 'response',
     });
     assert.strictEqual(collapse(read.type_string), 'ReportJobPayload');
+  });
+  const refused = (read: Inferred): void => {
+    assert.strictEqual(read.type_string, 'unknown', read.type_string);
+    assert.strictEqual(read.any_provenance?.[0]?.reason, 'question_failed_check');
+  };
+
+  it('refuses a schema-like value that states no output type', async () => {
+    refused(await readAt('Loose', serving('request')));
+  });
+
+  it('refuses a container of schemas under the schema kind', async () => {
+    refused(await readAt('Bodies', serving('request')));
+  });
+
+  it('refuses a quoted function under the annotation kind', async () => {
+    refused(
+      await readAt('export function runReport(payload: ReportJobPayload) {', {
+        kind: 'annotation',
+        role: 'consumer',
+        part: 'request',
+      })
+    );
+  });
+
+  it('refuses a call with no type argument under the type argument kind', async () => {
+    refused(
+      await readAt('readBody(raw)', { kind: 'type_argument', role: 'consumer', part: 'request' })
+    );
+  });
+
+  it('refuses a quote that is not one node, never reading what contains it', async () => {
+    refused(await readAt('body = readBody(', { kind: 'expression', role: 'consumer', part: 'request' }));
+  });
+
+  it("reads a node the quote is the first line of", async () => {
+    const read = await readAt(
+      'fetchJson<ReportJobPayload>(',
+      { kind: 'type_argument', role: 'consumer', part: 'response' },
+      'routes',
+      2
+    );
+    assert.strictEqual(collapse(read.type_string), 'ReportJobPayload');
+  });
+
+  it("refuses a file the side's program does not hold", async () => {
+    refused(await readAt('{ lost: true }', { kind: 'expression', role: 'consumer', part: 'request' }, 'outside'));
   });
 });

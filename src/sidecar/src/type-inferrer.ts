@@ -1521,6 +1521,11 @@ export class TypeInferrer {
     request: InferRequestItem,
     extractionConfig?: ExtractionConfig
   ): InferredType | null {
+    // Model-built index T3: a place is read only in a file of the side's own
+    // program, never one added to it for the read.
+    if (request.place && !this.project.getSourceFile(request.file_path)) {
+      return this.placeRefused(request, "the quoted file is not in the side's program");
+    }
     const sourceFile = this.getSourceFile(request.file_path);
     if (!sourceFile) {
       this.logError(`Source file not found: ${request.file_path}`);
@@ -4778,10 +4783,18 @@ export class TypeInferrer {
     request: InferRequestItem,
     extractionConfig?: ExtractionConfig
   ): InferredType | null {
-    const node = this.resolveTargetNode(sourceFile, request);
+    // Model-built index T3: a place a model found is the node it quotes, and
+    // only that node.
+    const place = request.place;
+    const node =
+      place && request.span_start !== undefined && request.span_end !== undefined
+        ? this.placeNode(sourceFile, request.span_start, request.span_end)
+        : this.resolveTargetNode(sourceFile, request);
 
     if (!node) {
-      return null;
+      return place
+        ? this.placeRefused(request, 'the quote is not one node of the code, or the first line of one')
+        : null;
     }
 
     const atCaller = this.typeAtThroughCall(node, request);
@@ -4789,8 +4802,15 @@ export class TypeInferrer {
     // carrick#5519: an entry of a map of argument lists is the one argument
     // its tuple holds, never the list.
     const read = this.argumentListEntryItem(node) ?? atCaller.type;
-    // Model-built index T3: a place a model found is read by what it quotes.
-    const type = request.place ? this.typeAtPlace(node, read, request.place) : read;
+    // A place is read by what it quotes; a kind whose reader finds nothing at
+    // the node names no type, and the node's own type never stands in.
+    const type = place ? this.typeAtPlace(node, read, place) : read;
+    if (!type) {
+      return this.placeRefused(
+        request,
+        `the quoted node holds no ${place?.kind.replace('_', ' ')} the engine can read`
+      );
+    }
     let typeString = typeText(type, node);
 
     // Apply extraction config
@@ -12949,30 +12969,65 @@ export class TypeInferrer {
    *   call is already its output.
    * - `expression`: `read` as it is.
    */
-  private typeAtPlace(node: Node, read: Type, place: PlaceRead): Type {
+  private typeAtPlace(node: Node, read: Type, place: PlaceRead): Type | undefined {
     switch (place.kind) {
       case 'annotation': {
+        if (Node.isTypeNode(node)) return node.getType();
         const typeNode = (node as { getTypeNode?: () => Node | undefined }).getTypeNode?.();
-        return typeNode ? typeNode.getType() : read;
+        return typeNode?.getType();
       }
       case 'type_argument': {
+        if (Node.isTypeNode(node)) return node.getType();
         if (Node.isCallExpression(node) || Node.isNewExpression(node)) {
           const args = node.getTypeArguments();
-          return args.length === 1 ? args[0].getType() : read;
+          return args.length === 1 ? args[0].getType() : undefined;
         }
-        return read;
+        return undefined;
       }
       case 'schema': {
         // The schema value: the node itself, the object of a quoted member
         // (`Body.parse`), or the object of a quoted call's member
-        // (`Body.parse(`, the first line of the call).
+        // (`Body.parse(raw)`).
         const callee = Node.isCallExpression(node) ? node.getExpression() : node;
         const schema = Node.isPropertyAccessExpression(callee) ? callee.getExpression() : node;
-        return this.schemaOutputType(schema.getType(), schema) ?? read;
+        return this.schemaOutputType(schema.getType(), schema);
       }
       case 'expression':
         return read;
     }
+  }
+
+  /**
+   * The node a model-found place quotes (model-built index T3): the node
+   * whose text is exactly the quoted span, or the node the span is the first
+   * line of (it starts at the span, runs onto a later line, and nothing but
+   * whitespace follows the span on its line). Of several such nodes, the
+   * innermost. No containing node stands in: a quote that is not one node
+   * names no place.
+   */
+  private placeNode(sourceFile: SourceFile, start: number, end: number): Node | undefined {
+    const starting = descendantsOf(sourceFile).filter(
+      (entry) => entry.kind !== SyntaxKind.SyntaxList && entry.start === start
+    );
+    const exact = starting.filter((entry) => entry.end === end);
+    if (exact.length > 0) return wrap(sourceFile, exact[exact.length - 1]);
+    const text = sourceFile.getFullText();
+    const lineEnd = text.indexOf('\n', end);
+    if (lineEnd < 0 || text.slice(end, lineEnd).trim() !== '') return undefined;
+    const firstLineOf = starting.filter((entry) => entry.end > lineEnd);
+    return firstLineOf.length > 0 ? wrap(sourceFile, firstLineOf[firstLineOf.length - 1]) : undefined;
+  }
+
+  /**
+   * The answer to a model-found place the engine will not read: unknown, with
+   * the reason `question_failed_check` and why.
+   */
+  private placeRefused(request: InferRequestItem, detail: string): InferredType {
+    return this.decidedAbstain(
+      request,
+      { file_path: request.file_path, start_line: request.line_number, end_line: request.line_number },
+      { path: '', kind: 'unknown', reason: 'question_failed_check', detail }
+    );
   }
 
   private schemaOutputType(schemaType: Type, at: Node): Type | undefined {

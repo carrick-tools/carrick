@@ -7845,7 +7845,7 @@ async fn analyze_current_repo_incremental(
             // index T3): the runner's file on a writing scan, else what main's
             // stored blob kept. Read before the reach decision, which compares
             // them with main's.
-            let place_plan = plan_type_places(&mut cloud_data, Some(prev), repo_path);
+            let mut place_plan = plan_type_places(&mut cloud_data, Some(prev), repo_path, config);
             protocol_infer.extend(place_plan.requests.iter().cloned());
 
             crate::phase_timing::mark(crate::phase_timing::Phase::Manifest);
@@ -7942,11 +7942,13 @@ async fn analyze_current_repo_incremental(
             // Type resolution via sidecar (+ v2 capture stub for this service).
             // A service no change reaches sends no request: main's types are
             // put in below (carrick#3103).
+            let mut place_refused: BTreeSet<String>;
             let (stub_dir, type_reach) = loop {
                 let TypesOutcome {
                     stub_dir,
                     type_reach,
                     sent,
+                    place_refused: refused,
                 } = if let Some(kept) = kept_main {
                     // A caller row asked at its own call keeps its response entry
                     // where main's kept one (carrick#4196).
@@ -7990,6 +7992,7 @@ async fn analyze_current_repo_incremental(
                         reached_only.as_ref(),
                     )
                 };
+                place_refused = refused;
                 crate::phase_timing::mark(crate::phase_timing::Phase::Types);
 
                 if kept_main.is_none()
@@ -8066,6 +8069,7 @@ async fn analyze_current_repo_incremental(
                 }
                 break (stub_dir, type_reach);
             };
+            place_plan.refused(&place_refused);
             stamp_type_place_words(&mut cloud_data, &place_plan);
             crate::phase_timing::mark(crate::phase_timing::Phase::Definitions);
             if let Some(stub_dir) = stub_dir {
@@ -14240,6 +14244,9 @@ struct TypesOutcome {
     type_reach: Option<crate::cloud_storage::TypeReachObject>,
     /// Every alias the stage sent a request for, as sent.
     sent: BTreeSet<String>,
+    /// The sides whose model place the compiler engine refused to read
+    /// (model-built index T3): each states `question_failed_check`.
+    place_refused: BTreeSet<String>,
 }
 
 /// Resolve types through the sidecar, read the service's type-reach record
@@ -14302,6 +14309,7 @@ fn plan_type_places(
     cloud_data: &mut CloudRepoData,
     stored: Option<&CloudRepoData>,
     repo_path: &str,
+    config: &Config,
 ) -> type_compat_v2::type_places::PlacePlan {
     let service_id = cloud_data
         .service_name
@@ -14316,6 +14324,7 @@ fn plan_type_places(
         cloud_data.type_manifest.as_deref().unwrap_or_default(),
         &cloud_data.function_definitions,
         Path::new(repo_path),
+        config.directory.as_deref().unwrap_or(""),
     );
     plan.attach(cloud_data);
     if !plan.is_empty() {
@@ -14424,9 +14433,10 @@ fn resolve_types_stage(
                     // A model place's read backs up its side's own read
                     // (model-built index T3), before any pass reads the
                     // answers. None without stored places.
-                    let placed = type_compat_v2::type_places::adopt(&mut type_resolution);
+                    let placed =
+                        type_compat_v2::type_places::adopt(&mut type_resolution, extra_infer);
                     if let Some(manifest) = cloud_data.type_manifest.as_mut() {
-                        type_compat_v2::type_places::mark_manifest(manifest, &placed);
+                        type_compat_v2::type_places::mark_manifest(manifest, &placed.adopted);
                     }
                     // Before any pass reads the manifest: a caller row whose
                     // own call named no body member has no entry for the
@@ -14524,6 +14534,7 @@ fn resolve_types_stage(
                             stub_dir: captured,
                             type_reach,
                             sent: type_resolution.request_files.keys().cloned().collect(),
+                            place_refused: placed.refused,
                         },
                         type_resolution.hand_back_bodies,
                     )
@@ -14986,7 +14997,12 @@ fn run_capture_for_service(
         &capture_root,
     );
     type_compat_v2::state_absent_document_modules(&mut anchors, unresolved_module_aliases);
-    type_compat_v2::type_places::mark_anchors(&mut anchors, &placed);
+    type_compat_v2::type_places::mark_anchors(
+        &mut anchors,
+        &placed,
+        &type_compat_v2::type_places::place_files(extra_infer, &placed),
+        &capture_root,
+    );
     if anchors.is_empty() {
         return None;
     }
@@ -18418,7 +18434,7 @@ async fn analyze_current_repo(
     // The answers to this service's type-place questions (model-built index
     // T3): the runner's file on a writing scan, else what the stored blob
     // kept.
-    let place_plan = plan_type_places(&mut cloud_data, stored_places, repo_path);
+    let mut place_plan = plan_type_places(&mut cloud_data, stored_places, repo_path, config);
     protocol_infer.extend(place_plan.requests.iter().cloned());
 
     crate::phase_timing::mark(crate::phase_timing::Phase::Manifest);
@@ -18426,6 +18442,7 @@ async fn analyze_current_repo(
     let TypesOutcome {
         stub_dir,
         type_reach,
+        place_refused,
         ..
     } = resolve_types_if_available(
         sidecar,
@@ -18460,6 +18477,7 @@ async fn analyze_current_repo(
         let _ = std::fs::remove_dir_all(stub_dir);
     }
     stamp_service_type_loss(&mut cloud_data);
+    place_plan.refused(&place_refused);
     stamp_type_place_words(&mut cloud_data, &place_plan);
     crate::phase_timing::mark(crate::phase_timing::Phase::Definitions);
 
@@ -18914,6 +18932,7 @@ async fn build_cross_repo_analyzer(
         .flat_map(|entries| entries.iter().cloned())
         .collect();
     analyzer.set_type_manifests(merged_manifests);
+    analyzer.set_model_placed_sides(&all_repo_data);
 
     // 6. Run the v2 type check (capture stubs -> synthetic workspace -> tsc
     //    probes) and store the structured pair outcomes for the verdict

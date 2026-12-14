@@ -2032,9 +2032,10 @@ pub struct Analyzer {
     /// Merged manifest entries across every participating repo, for the
     /// alias -> display-name map the findings projection uses.
     type_manifests: Vec<crate::cloud_storage::TypeManifestEntry>,
-    /// The aliases of those entries whose type was read at a place a model
+    /// The sides, as (service, alias), whose type was read at a place a model
     /// found (model-built index T3): a pair reading one is stated (R7).
-    model_placed_aliases: HashSet<String>,
+    /// Keyed by service: an alias names a side only within its service.
+    model_placed_sides: HashSet<(String, String)>,
 }
 
 /// One structured type-compat outcome for a matched (producer, consumer,
@@ -2239,7 +2240,7 @@ impl Analyzer {
             mount_graph: None,
             pair_outcomes: None,
             type_manifests: Vec::new(),
-            model_placed_aliases: HashSet::new(),
+            model_placed_sides: HashSet::new(),
         }
     }
 
@@ -2315,9 +2316,13 @@ impl Analyzer {
                     outcome.consumer_file, outcome.consumer_line
                 ))
                 .to_string(),
-                incompatible: outcome.bucket
-                    == crate::services::type_sidecar::VerdictBucket::Incompatible,
-                resolved: outcome.resolved,
+                // A verdict on a side read at a model place is stated, never
+                // main's judgement (A1): main's copy counts it as unjudged, so
+                // it is never the ground for reading a pull request's
+                // finding as already on main.
+                incompatible: !self.reads_model_place(outcome)
+                    && outcome.bucket == crate::services::type_sidecar::VerdictBucket::Incompatible,
+                resolved: outcome.resolved && !self.reads_model_place(outcome),
             })
             .collect()
     }
@@ -2334,19 +2339,38 @@ impl Analyzer {
 
     /// Store the merged manifest entries (all repos) for display-name mapping.
     pub fn set_type_manifests(&mut self, entries: Vec<crate::cloud_storage::TypeManifestEntry>) {
-        self.model_placed_aliases = entries
-            .iter()
-            .filter(|entry| entry.read_at_model_place())
-            .map(|entry| entry.type_alias.clone())
-            .collect();
         self.type_manifests = entries;
+    }
+
+    /// Store the sides of every participating service read at a model place
+    /// (model-built index T3), from each service's own manifest.
+    pub fn set_model_placed_sides(&mut self, services: &[crate::cloud_storage::CloudRepoData]) {
+        self.model_placed_sides = services
+            .iter()
+            .flat_map(|service| {
+                let id = service
+                    .service_name
+                    .clone()
+                    .unwrap_or_else(|| service.repo_name.clone());
+                service
+                    .type_manifest
+                    .iter()
+                    .flatten()
+                    .filter(|entry| entry.read_at_model_place())
+                    .map(move |entry| (id.clone(), entry.type_alias.clone()))
+            })
+            .collect();
     }
 
     /// True when either side of `outcome` reads a type at a place a model
     /// found (model-built index T3).
-    fn reads_model_place(&self, outcome: &PairCheckOutcome) -> bool {
-        self.model_placed_aliases.contains(&outcome.producer_alias)
-            || self.model_placed_aliases.contains(&outcome.consumer_alias)
+    pub(crate) fn reads_model_place(&self, outcome: &PairCheckOutcome) -> bool {
+        let side = |service: &str, alias: &str| {
+            self.model_placed_sides
+                .contains(&(service.to_string(), alias.to_string()))
+        };
+        side(&outcome.producer_service, &outcome.producer_alias)
+            || side(&outcome.consumer_service, &outcome.consumer_alias)
     }
 
     pub fn add_repo_packages(&mut self, repo_name: String, packages: Packages) {
@@ -7107,13 +7131,15 @@ mod tests {
             analyzer.calls.push(call);
         };
         let mismatch = || {
-            outcome(
+            let mut judged = outcome(
                 "PUBSUB",
                 "jobs.done",
                 "src/client.ts:9",
                 VerdictBucket::Incompatible,
                 None,
-            )
+            );
+            judged.resolved = true;
+            judged
         };
         let entry = |alias: &str, placed: bool| -> crate::cloud_storage::TypeManifestEntry {
             let mut entry: crate::cloud_storage::TypeManifestEntry =
@@ -7140,16 +7166,48 @@ mod tests {
             }
         };
 
-        // Control: the same pair with no model place is a fact.
+        // The services whose own blob holds each entry.
+        let blob = |service: &str, entries: Vec<crate::cloud_storage::TypeManifestEntry>| {
+            let mut blob: crate::cloud_storage::CloudRepoData =
+                serde_json::from_value(serde_json::json!({
+                    "repo_name": "shop", "service_name": service, "endpoints": [],
+                    "calls": [], "mounts": [], "apps": {}, "imported_handlers": [],
+                    "function_definitions": {}, "config_json": null, "package_json": null,
+                    "packages": null, "last_updated": "2026-12-14T00:00:00Z",
+                    "commit_hash": "abc"
+                }))
+                .expect("a minimal blob reads");
+            blob.type_manifest = Some(entries);
+            blob
+        };
+        let judged = |analyzer: &Analyzer| -> (bool, bool) {
+            let sites = analyzer.type_sites();
+            (sites[0].incompatible, sites[0].resolved)
+        };
+
+        // Control: the same pair with no model place is a fact, and main's
+        // copy counts it as judged.
         let mut analyzer = analyzer_with_outcomes(vec![mismatch()]);
         fact_rows(&mut analyzer);
-        analyzer.set_type_manifests(vec![entry("Producer_Alias", false)]);
+        analyzer
+            .set_model_placed_sides(&[blob("producer-svc", vec![entry("Producer_Alias", false)])]);
+        assert_eq!(edge(&analyzer), Some(EdgeSource::Fact));
+        assert_eq!(judged(&analyzer), (true, true));
+
+        // The same alias marked in another service's blob names another side.
+        let mut analyzer = analyzer_with_outcomes(vec![mismatch()]);
+        fact_rows(&mut analyzer);
+        analyzer
+            .set_model_placed_sides(&[blob("elsewhere-svc", vec![entry("Producer_Alias", true)])]);
         assert_eq!(edge(&analyzer), Some(EdgeSource::Fact));
 
-        for placed in ["Producer_Alias", "Consumer_Alias"] {
+        for (service, placed) in [
+            ("producer-svc", "Producer_Alias"),
+            ("consumer-svc", "Consumer_Alias"),
+        ] {
             let mut analyzer = analyzer_with_outcomes(vec![mismatch()]);
             fact_rows(&mut analyzer);
-            analyzer.set_type_manifests(vec![entry(placed, true)]);
+            analyzer.set_model_placed_sides(&[blob(service, vec![entry(placed, true)])]);
             assert_eq!(edge(&analyzer), Some(EdgeSource::Candidate), "{placed}");
             let directions = analyzer.pair_directions_with_sources();
             assert!(
@@ -7160,6 +7218,9 @@ mod tests {
                 "{placed}: {:?}",
                 directions.edge_sources
             );
+            // As main's copy, a stated verdict is no judgement: it never makes
+            // a pull request's finding read as already on main, nor as new.
+            assert_eq!(judged(&analyzer), (false, false), "{placed}");
         }
     }
 
