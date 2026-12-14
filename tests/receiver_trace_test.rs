@@ -3984,18 +3984,35 @@ fn the_helper_queue_lists_each_definition_waiting_sites_stop_on() {
 }
 
 /// A procedure (RPC) call's name comes from its router, never from a helper:
-/// the procedure client fixture's saved procedure calls are in no queue.
+/// every saved call whose label is a procedure client's, whatever its stop
+/// word (a router outside the repo, an untyped client, a subscription), is
+/// in no queue and is not counted as waiting. What is left counted is the
+/// two server routes written at module level, which no helper holds.
 #[test]
 fn a_procedure_call_is_never_queued() {
     let blobs = scan_fixture("procedure-client");
-    let procedure_sites: Vec<String> = unread_reasons(&blobs)
-        .into_iter()
-        .filter(|(_, reason)| reason.starts_with("procedure_"))
-        .map(|(at, _)| at)
-        .collect();
+    let mut procedure_sites: Vec<String> = Vec::new();
+    for text in blobs.values() {
+        let blob: serde_json::Value = serde_json::from_str(text).unwrap();
+        for site in blob["unread_sites"].as_array().into_iter().flatten() {
+            let package = site["labelled_end"]["package"].as_str().unwrap_or_default();
+            if package == "fixture-procs" || package.starts_with("fixture-sub-") {
+                procedure_sites.push(format!(
+                    "{}:{}",
+                    site["file"].as_str().unwrap(),
+                    site["line"]
+                ));
+            }
+        }
+        assert_eq!(
+            blob["claim_queue_unresolved"], 2,
+            "{}",
+            blob["unread_sites"]
+        );
+    }
     assert!(
-        !procedure_sites.is_empty(),
-        "the fixture saves procedure calls"
+        procedure_sites.len() >= 3,
+        "the fixture saves procedure calls: {procedure_sites:?}"
     );
     for text in blobs.values() {
         let blob: serde_json::Value = serde_json::from_str(text).unwrap();

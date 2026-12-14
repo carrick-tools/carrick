@@ -3623,12 +3623,32 @@ impl<'a> Walker<'a> {
             crate::claim_queue::CallAt {
                 holder: key.map(str::to_string),
                 reached,
-                procedure: outcome
+                library_named: outcome
                     .ends
                     .iter()
-                    .any(|found| found.end.procedure.is_some()),
+                    .any(|found| found.end.procedure.is_some() || self.library_names(&found.end)),
             },
         );
+    }
+
+    /// Whether the label of `end`'s member names a procedure (RPC) or
+    /// GraphQL op: its name comes from the library claim, never from a
+    /// helper ([`crate::claim_queue`]).
+    fn library_names(&self, end: &SiteEnd) -> bool {
+        use crate::services::type_sidecar::ClaimProtocol;
+        let Some(export) = self.labels.get(&end.package, &end.export) else {
+            return false;
+        };
+        export.claims.iter().any(|claim| {
+            matches!(
+                claim,
+                LibraryClaim::Op {
+                    member,
+                    protocol: Some(ClaimProtocol::Rpc | ClaimProtocol::Graphql),
+                    ..
+                } if *member == end.member
+            )
+        })
     }
 
     /// The records for every call `body` and the functions written in it

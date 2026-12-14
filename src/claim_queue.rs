@@ -7,15 +7,17 @@
 //! - **Which sites wait.** Every unread site ([`crate::unread_sites`]) that
 //!   reached a labelled library call, whose reason is not `no_op_claim` (a
 //!   library question, not a helper one), and that is no GraphQL call and no
-//!   procedure (RPC) call: their names come from library claims. One site is
-//!   one call, by file and span, however many rows stand at it.
+//!   procedure (RPC) call (by its kind, a `procedure_*` stop, a procedure
+//!   end, or its label op's protocol): their names come from library
+//!   claims. One site is one call, by file and span, however many rows
+//!   stand at it.
 //! - **Its definition.** What the walk's call reaches, read by the compiler
 //!   rows ([`Reached`]): a definition of the repository is the definition.
 //!   A call into the platform or a package, or through an interface member
 //!   (no body), waits on the named function whose body holds it. A call the
-//!   rows do not resolve, at module level, or on a definition the service's
-//!   definitions do not hold, is counted (`claim_queue_unresolved`) and
-//!   never queued.
+//!   rows do not resolve, at module level, on a definition the service's
+//!   definitions do not hold (another service's), or on one with no last
+//!   line, is counted (`claim_queue_unresolved`) and never queued.
 //! - **Identity.** A definition is its repo-relative file, its qualified
 //!   name as the extractor keys it in that file, its occurrence among
 //!   same-named definitions of that file in line order, its first line, and
@@ -68,14 +70,18 @@ pub struct CallAt {
     /// level.
     pub holder: Option<String>,
     pub reached: Reached,
-    /// The call is a procedure call on a proxy: its name comes from the
-    /// router, never from a helper.
-    pub procedure: bool,
+    /// The call reaches a procedure (RPC) or GraphQL op, by its labelled
+    /// end or its label's protocol: its name comes from the library claim,
+    /// never from a helper.
+    pub library_named: bool,
 }
 
 /// Each call discovery recorded a site, a stop or a miss at, by
 /// repo-relative file and SWC span (the span [`UnreadSite`] carries).
-pub type Callees = BTreeMap<(String, u32, u32), CallAt>;
+pub type Callees = BTreeMap<At, CallAt>;
+
+/// A call by repo-relative file and SWC span.
+pub type At = (String, u32, u32);
 
 /// One definition waiting call sites stop on (`claim_queue[]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +164,7 @@ pub fn of(
     definitions: &HashMap<String, FunctionDefinition>,
     root: &Path,
 ) -> Queue {
-    let mut sites: BTreeMap<(String, u32, u32), Waiting> = BTreeMap::new();
+    let mut sites: BTreeMap<At, Waiting> = BTreeMap::new();
     let mut note =
         |file: &str, line: u32, span: (u32, u32), kind: Option<&str>, role: Option<&str>| {
             let site = sites
@@ -203,14 +209,14 @@ pub fn of(
         }
     }
     let known = Known::of(definitions, root);
-    let mut groups: BTreeMap<Definition, Vec<((String, u32, u32), Waiting)>> = BTreeMap::new();
+    let mut groups: BTreeMap<Definition, Vec<(At, Waiting)>> = BTreeMap::new();
     let mut unresolved = 0u32;
     for (at, site) in sites {
         let Some(call) = callees.get(&at) else {
             unresolved += 1;
             continue;
         };
-        if call.procedure {
+        if call.library_named {
             continue;
         }
         let definition = match &call.reached {
@@ -246,7 +252,7 @@ pub fn of(
     }
 }
 
-fn entry(definition: Definition, sites: Vec<((String, u32, u32), Waiting)>) -> ClaimQueueEntry {
+fn entry(definition: Definition, sites: Vec<(At, Waiting)>) -> ClaimQueueEntry {
     let mut protocols: BTreeSet<String> = BTreeSet::new();
     let mut roles: BTreeSet<String> = BTreeSet::new();
     let mut at: BTreeSet<(String, u32)> = BTreeSet::new();
@@ -311,10 +317,11 @@ impl<'a> Known<'a> {
 
     fn definition(&self, file: &str, key: &str) -> Option<Definition> {
         let &(line, end, occurrence) = self.by_key.get(&(file.to_string(), key.to_string()))?;
-        if line == 0 {
+        // With no last line the hash could not see an edit inside it.
+        if line == 0 || end < line {
             return None;
         }
-        let sha256 = self.lines_hash(file, line, end.max(line))?;
+        let sha256 = self.lines_hash(file, line, end)?;
         Some(Definition {
             file: file.to_string(),
             name: key.to_string(),
@@ -352,9 +359,9 @@ impl<'a> Known<'a> {
 
 /// Write every service's queue to the file [`QUEUE_OUT_ENV`] names, when
 /// set: one object per scan run, `{"version", "claim_queue": [{"service",
-/// ...entry}], ...}`. A file already there is read and only this scan's
-/// services' `claim_queue` entries are replaced; every other key (the type
-/// queue) is kept. Written whether or not the run uploads.
+/// ...entry}], ...}`, every service of the run in one `claim_queue`. A file
+/// already there is read and its whole `claim_queue` replaced; every other
+/// key (the type queue) is kept. Written whether or not the run uploads.
 pub fn write_out<'a>(
     services: impl IntoIterator<Item = &'a crate::cloud_storage::CloudRepoData>,
 ) -> Result<(), String> {
@@ -385,8 +392,7 @@ pub fn write_out_to<'a>(
             _ => None,
         })
         .unwrap_or_default();
-    let mut ours: Vec<serde_json::Value> = Vec::new();
-    let mut ids: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<serde_json::Value> = Vec::new();
     for data in services {
         let id = service_id(data);
         for entry in data.claim_queue.iter().flatten() {
@@ -394,23 +400,9 @@ pub fn write_out_to<'a>(
             if let serde_json::Value::Object(fields) = &mut value {
                 fields.insert("service".to_string(), serde_json::Value::String(id.clone()));
             }
-            ours.push(value);
+            queue.push(value);
         }
-        ids.insert(id);
     }
-    let mut queue: Vec<serde_json::Value> = match object.remove("claim_queue") {
-        Some(serde_json::Value::Array(kept)) => kept
-            .into_iter()
-            .filter(|entry| {
-                entry
-                    .get("service")
-                    .and_then(serde_json::Value::as_str)
-                    .is_none_or(|service| !ids.contains(service))
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    queue.extend(ours);
     object.insert(
         "version".to_string(),
         serde_json::Value::String(QUEUE_OUT_VERSION.to_string()),
@@ -478,7 +470,7 @@ mod tests {
         CallAt {
             holder: holder.map(str::to_string),
             reached,
-            procedure: false,
+            library_named: false,
         }
     }
 
@@ -489,7 +481,7 @@ mod tests {
         }
     }
 
-    fn at(file: &str, start: u32) -> (String, u32, u32) {
+    fn at(file: &str, start: u32) -> At {
         (file.to_string(), start, start + 5)
     }
 
@@ -563,7 +555,7 @@ mod tests {
             site("src/a.ts", 5, 50, "several_values", Some("http")),
         ];
         let mut procedure = call(Some("list"), post());
-        procedure.procedure = true;
+        procedure.library_named = true;
         let callees = Callees::from([
             (at("src/a.ts", 10), call(Some("x"), post())),
             (at("src/a.ts", 20), call(Some("x"), post())),
@@ -745,10 +737,11 @@ mod tests {
         assert_eq!(back.claim_queue_unresolved, Some(4));
     }
 
-    /// The out file holds one object per run: a writer replaces only its own
-    /// services' `claim_queue` entries and keeps every other key.
+    /// The out file holds one object per run: the writer replaces the whole
+    /// `claim_queue` (an earlier run's entries never leak) and keeps every
+    /// other key.
     #[test]
-    fn the_out_file_keeps_other_keys_and_other_services() {
+    fn the_out_file_replaces_its_own_key_and_keeps_the_others() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("q/queue.json");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -784,13 +777,9 @@ mod tests {
             serde_json::json!([{"service": "api", "side": "request"}])
         );
         let queue = written["claim_queue"].as_array().unwrap();
-        assert_eq!(queue.len(), 2);
-        assert_eq!(
-            queue[0],
-            serde_json::json!({"service": "web", "waiting": 1})
-        );
-        assert_eq!(queue[1]["service"], "api");
-        assert_eq!(queue[1]["definition"]["name"], "AuditClient.post");
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0]["service"], "api");
+        assert_eq!(queue[0]["definition"]["name"], "AuditClient.post");
         // A fresh file is written whole.
         let fresh = dir.path().join("fresh.json");
         write_out_to(&fresh, [&api]).unwrap();
