@@ -317,3 +317,48 @@ fn a_helper_made_route_reads_the_body_its_callback_reads() {
         );
     }
 }
+
+/// The `web` consumer entry of `kind` for `POST path`: its state and printed
+/// type, or `None` when no entry was written.
+fn consumer_type(path: &str, kind: &str) -> Option<(String, String)> {
+    let entry = blobs()["web"]["type_manifest"]
+        .as_array()
+        .expect("type_manifest")
+        .iter()
+        .find(|entry| {
+            entry["role"] == "consumer"
+                && entry["type_kind"] == kind
+                && entry["method"] == "POST"
+                && entry["path"] == path
+        })?;
+    Some((
+        entry["type_state"].as_str().unwrap_or_default().to_string(),
+        collapse(entry["expanded_definition"].as_str().unwrap_or_default()),
+    ))
+}
+
+/// carrick#5495: a call that hands a helper its request options, with no
+/// payload the model located, reads its request body from the options'
+/// `body`, a serialised body as the value serialised.
+#[test]
+fn a_body_written_in_a_helpers_options_is_the_request() {
+    let (state, text) =
+        consumer_type("/api/v1/starts", "request").expect("the call's request entry");
+    assert!(
+        text.contains("jobKey: string"),
+        "POST /api/v1/starts request: {state} {text}"
+    );
+}
+
+/// Options that write no body, and a body a later spread may overwrite,
+/// state no request.
+#[test]
+fn options_with_no_settled_body_state_no_request() {
+    for path in ["/api/v1/pings", "/api/v1/resends"] {
+        let read = consumer_type(path, "request");
+        assert!(
+            read.as_ref().is_none_or(|(state, _)| state == "unknown"),
+            "POST {path} request: {read:?}"
+        );
+    }
+}
