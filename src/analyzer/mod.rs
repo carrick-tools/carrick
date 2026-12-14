@@ -2887,6 +2887,12 @@ impl Analyzer {
         let mut unique_calls = Vec::new();
         let mut seen_calls = HashSet::new();
         for call in &self.calls {
+            // A claim row whose base the resolver could not read pairs with
+            // nothing, as an external call does: stored and shown, never
+            // paired and never a finding (`house_claims::row_may_pair`).
+            if !crate::house_claims::row_may_pair(call.claim.as_ref()) {
+                continue;
+            }
             // Drop HTTP calls whose target is not a real outgoing-call shape.
             // The file-analyzer LLM sometimes emits SDK ops, bare identifiers,
             // or member expressions as a call target (e.g. `DynamoDB:PutItem`,
@@ -3634,6 +3640,10 @@ impl Analyzer {
         let mut seen_calls = HashSet::new();
         for call in &self.calls {
             if call.key.protocol() != protocol {
+                continue;
+            }
+            // As the HTTP loop: an unresolved claim row pairs with nothing.
+            if !crate::house_claims::row_may_pair(call.claim.as_ref()) {
                 continue;
             }
             // One call per site. The call's service and scope are part of the
@@ -7798,6 +7808,139 @@ mod tests {
             ],
             "the orphaned mock must carry the mock tag"
         );
+    }
+
+    fn claim_mark(base: crate::house_claims::BaseRead) -> crate::house_claims::ClaimMark {
+        crate::house_claims::ClaimMark {
+            definition: crate::house_claims::ClaimedDefinition {
+                file: "src/net/client.ts".to_string(),
+                name: "Client.send".to_string(),
+            },
+            base,
+        }
+    }
+
+    fn http_claim_fixture(base: Option<crate::house_claims::BaseRead>) -> MatcherOutput {
+        use crate::mount_graph::ResolvedEndpoint;
+        let mut analyzer = Analyzer::new(Config::default());
+        analyzer.calls.push(ApiEndpointDetails {
+            key: OperationKey::http("GET", "/health"),
+            file_path: PathBuf::from("web/client.ts:12"),
+            repo_name: Some("web".to_string()),
+            resolution_source: Some(crate::agents::file_analyzer_agent::ResolutionSource::Model),
+            claim: base.map(claim_mark),
+            ..Default::default()
+        });
+        let mut graph = MountGraph::new();
+        graph.endpoints.push(ResolvedEndpoint {
+            method: "GET".to_string(),
+            path: "/health".to_string(),
+            full_path: "/health".to_string(),
+            owner: "app".to_string(),
+            file_location: "server.ts:3".to_string(),
+            repo_name: Some("api".to_string()),
+            evidence: carrick_match::MatchEvidence::RouteDefinition,
+            ..Default::default()
+        });
+        graph.data_calls.push(crate::mount_graph::DataFetchingCall {
+            procedure: None,
+            method: "GET".to_string(),
+            target_url: "/health".to_string(),
+            canonical_path: "/health".to_string(),
+            client: "fetch".to_string(),
+            file_location: "web/client.ts:12".to_string(),
+            call_kind: None,
+            repo_name: Some("web".to_string()),
+            service_name: None,
+            host: None,
+            line: None,
+            base: None,
+            consumers_not_resolved: None,
+            resolution_source: None,
+            dispatch: None,
+            role: None,
+            reaches_request: None,
+            library_semantics: Vec::new(),
+            own_route: false,
+            static_asset: None,
+            claim: base.map(claim_mark),
+        });
+        analyzer.analyze_matches_with_mount_graph(&graph)
+    }
+
+    /// A claim row whose base the resolver could not read pairs with no
+    /// route, as an external call does (model-built index A9, W3). It adds
+    /// no finding: not a missing endpoint (it was never allowed to pair).
+    /// An env, literal or relative base, and a row with no claim, pair as
+    /// before. HTTP, `Analyzer::analyze_matches_with_mount_graph`.
+    #[test]
+    fn an_unresolved_claim_row_pairs_with_no_http_route_and_raises_no_finding() {
+        use crate::house_claims::BaseRead;
+        let (findings, _, edges) = http_claim_fixture(Some(BaseRead::Unresolved));
+        assert!(edges.is_empty(), "an unresolved row paired: {edges:?}");
+        assert!(
+            !findings
+                .iter()
+                .any(|f| matches!(f, Finding::MissingEndpoint { .. })),
+            "an unresolved row raised a missing endpoint: {findings:?}"
+        );
+        for base in [
+            None,
+            Some(BaseRead::Env),
+            Some(BaseRead::Literal),
+            Some(BaseRead::Relative),
+        ] {
+            let (_, _, edges) = http_claim_fixture(base);
+            assert_eq!(edges.len(), 1, "{base:?} must pair: {edges:?}");
+        }
+    }
+
+    /// The same rule at the exact-key loop: a socket emit and a topic
+    /// publish whose claim base is unresolved pair with their listener and
+    /// subscriber only when the base is stated. RPC and GraphQL rows are
+    /// never claim rows (no claim row is applied for them), so this guard
+    /// does not reach them.
+    #[test]
+    fn an_unresolved_claim_row_pairs_with_no_exact_key_producer() {
+        use crate::house_claims::BaseRead;
+        use crate::operation::{Protocol, SocketDirection};
+        let socket = || OperationKey::socket("status:ping", SocketDirection::ServerToClient);
+        let topic = || OperationKey::pubsub("status.ping");
+        for (protocol, key) in [
+            (Protocol::Websocket, socket as fn() -> OperationKey),
+            (Protocol::Pubsub, topic),
+        ] {
+            for (base, pairs) in [
+                (None, true),
+                (Some(BaseRead::Env), true),
+                (Some(BaseRead::Literal), true),
+                (Some(BaseRead::Unresolved), false),
+            ] {
+                let mut analyzer = Analyzer::new(Config::default());
+                analyzer
+                    .endpoints
+                    .push(op_details_in_repo(key(), "api/live.ts:8", "api"));
+                let mut call = op_details_in_repo(key(), "web/live.ts:9", "web");
+                call.resolution_source =
+                    Some(crate::agents::file_analyzer_agent::ResolutionSource::Model);
+                call.claim = base.map(claim_mark);
+                analyzer.calls.push(call);
+                let (findings, _, edges) = analyzer.analyze_exact_key_matches(protocol);
+                assert_eq!(
+                    edges.len(),
+                    usize::from(pairs),
+                    "{protocol:?} {base:?}: {edges:?}"
+                );
+                assert!(
+                    !findings
+                        .iter()
+                        .any(|f| matches!(f, Finding::MissingEndpoint { .. })),
+                    "{protocol:?} {base:?}: {findings:?}"
+                );
+                // Stored and shown: the row keeps its claim.
+                assert_eq!(analyzer.calls[0].claim.is_some(), base.is_some());
+            }
+        }
     }
 
     /// Exact-key protocols thread producer provenance onto the edge the same

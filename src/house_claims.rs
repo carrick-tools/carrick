@@ -203,8 +203,29 @@ pub enum BaseRead {
     /// The name is a path: no base is stated.
     Relative,
     /// The name opens with a value the resolver cannot evaluate: the row
-    /// pairs with nothing.
+    /// pairs with nothing. Also what a base word this build does not know
+    /// reads as (fail closed).
+    #[serde(other)]
     Unresolved,
+}
+
+/// May this row pair with a producer? The one answerer every pairing site
+/// reads (model-built index A9): a row without a claim always may; a claim
+/// row may only when its base is one the scanner states for a pairable row
+/// (`literal`, `env`, `relative`). An unresolved row is stored and shown,
+/// and pairs with nothing, as an external call does.
+///
+/// The same rule as the cloud's `rowMayPair`
+/// (`carrick-cloud/lambdas/mcp-server/src/utils/resolution-source.ts`): keep
+/// the two in step.
+pub fn row_may_pair(claim: Option<&ClaimMark>) -> bool {
+    match claim {
+        None => true,
+        Some(mark) => matches!(
+            mark.base,
+            BaseRead::Literal | BaseRead::Env | BaseRead::Relative
+        ),
+    }
 }
 
 /// The mark on a row a claim states (`claim`, on the call row and its graph
