@@ -3184,6 +3184,26 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     //     run here: the report below is about a scan that already happened, so
     //     it is printed, and the run exits non-zero naming them at the very end
     //     (carrick#1067).
+    //
+    // The sides the matched pairs wait on, for a questions run (model-built
+    // index T2): read from the judge's final outcomes, and written to the
+    // run's queue file whether or not this run uploads (scan 1 of a questions
+    // run does not).
+    let type_queues = {
+        let analysed: Vec<&CloudRepoData> = runs.iter().map(|run| &run.data).collect();
+        type_compat_v2::type_queue::build(
+            analyzer.pair_outcomes(),
+            &analysed,
+            std::path::Path::new(repo_path),
+        )
+    };
+    info!("{}", type_compat_v2::type_queue::summary_line(&type_queues));
+    if let Some(out) = std::env::var_os(type_compat_v2::type_queue::QUEUE_OUT_ENV)
+        && let Err(e) =
+            type_compat_v2::type_queue::write_queue_out(std::path::Path::new(&out), &type_queues)
+    {
+        warn!("could not write the type queue to the question-queue file: {e}");
+    }
     let mut unconfirmed_uploads: Vec<UnconfirmedUpload> = Vec::new();
     // The services left pending, the same set `incomplete` reads, and whether
     // this run's last write closed the scan (carrick-cloud#892). A budget
@@ -3210,6 +3230,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             &results.cross_repo_matches,
             &analyzer.pair_directions_with_sources(),
         );
+        type_compat_v2::type_queue::attach(&mut payloads, &type_queues);
         // Each consumer's final pair outcomes, for a pull request run to
         // settle the pairs its change cannot reach (carrick#3104).
         crate::cloud_storage::attach_pair_outcomes(
@@ -13956,6 +13977,8 @@ fn build_cloud_data_from_mount_graph(
         type_extraction_status: None,
         types_degraded: None,
         compat_verdicts: None,
+        type_queue: None,
+        type_queue_not_listed: None,
         capture_stub: None,
         external_call_candidates: None,
         sdk_surface: None,
@@ -21135,6 +21158,8 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -22476,6 +22501,8 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: Some(crate::cloud_storage::CaptureStubArtifact {
                 artifact_version: 1,
                 package_name: "@carrick/acme-app".to_string(),
@@ -22760,6 +22787,8 @@ unfollowed_member_calls_total: 0,
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -22829,6 +22858,8 @@ unfollowed_member_calls_total: 0,
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -22930,6 +22961,8 @@ unfollowed_member_calls_total: 0,
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -23852,6 +23885,8 @@ unfollowed_member_calls_total: 0,
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -23926,6 +23961,8 @@ unfollowed_member_calls_total: 0,
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24013,6 +24050,8 @@ unfollowed_member_calls_total: 0,
                 type_extraction_status: None,
                 types_degraded: None,
                 compat_verdicts: None,
+                type_queue: None,
+                type_queue_not_listed: None,
                 capture_stub: None,
                 external_call_candidates: None,
                 sdk_surface: None,
@@ -24109,6 +24148,8 @@ unfollowed_member_calls_total: 0,
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24353,6 +24394,8 @@ unfollowed_member_calls_total: 0,
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24596,6 +24639,8 @@ unfollowed_member_calls_total: 0,
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24749,6 +24794,8 @@ unfollowed_member_calls_total: 0,
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24885,6 +24932,8 @@ unfollowed_member_calls_total: 0,
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -42146,6 +42195,8 @@ io.on("bare:in", (event) => {});
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,

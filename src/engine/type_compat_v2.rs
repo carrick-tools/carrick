@@ -14,6 +14,8 @@
 //! the analyzer joins to `CrossRepoMatch` edges by structured identity.
 //! No verdict travels as a parsed human label anywhere on this path.
 
+pub(crate) mod type_queue;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -5282,6 +5284,8 @@ mod tests {
             type_extraction_status: None,
             types_degraded: None,
             compat_verdicts: None,
+            type_queue: None,
+            type_queue_not_listed: None,
             capture_stub,
             external_call_candidates: None,
             sdk_surface: None,
