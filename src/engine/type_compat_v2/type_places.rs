@@ -394,13 +394,6 @@ pub(crate) fn quote_pattern(quote: &str) -> Option<regex::Regex> {
     regex::Regex::new(&pattern).ok()
 }
 
-/// How many times the quote occurs in the whole file, by the finder
-/// [`locate`] uses.
-fn occurrences(text: &str, place: &ModelPlace) -> usize {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    quote_pattern(&place.quote).map_or(0, |pattern| pattern.find_iter(text).count())
-}
-
 /// Where a place's quote sits: its span in the compiler engine's numbering
 /// and its 1-based line. `None` when the occurrence is not in the file.
 fn locate(text: &str, place: &ModelPlace, holder: Option<(u32, u32)>) -> Option<(u32, u32, u32)> {
@@ -469,8 +462,7 @@ fn function_lines(
 #[derive(Debug, PartialEq, Eq)]
 enum Miss {
     /// The answer cannot be read as given: a file outside the repository, an
-    /// `in_function` naming several functions, or naming none over a quote
-    /// the file holds more than once. Never the code moving.
+    /// `in_function` naming several functions. Never the code moving.
     Invalid,
     /// The quote is not where the answer says, in a file the scan reads.
     NotFound,
@@ -647,13 +639,13 @@ fn read_request(
     let absolute = reader.root().join(&file);
     let text = std::fs::read_to_string(&absolute).map_err(|_| Miss::NotFound)?;
     // `in_function` disambiguates. A name no definition of the file answers
-    // to does not refuse a quote the whole file holds once.
+    // to does not refuse the quote: its occurrence counts over the whole file.
     let holder = match place.in_function.as_deref() {
         Some(name) => match function_lines(definitions, reader, &file, name) {
             Holder::One(start, end) => Some((start, end)),
             Holder::Several => return Err(Miss::Invalid),
-            Holder::Nothing if occurrences(&text, place) == 1 => None,
-            Holder::Nothing => return Err(Miss::Invalid),
+            // The occurrence is then counted over the whole file.
+            Holder::Nothing => None,
         },
         None => None,
     };
@@ -801,6 +793,13 @@ pub(crate) fn adopt(
         .filter(|inf| super::usable_inferred_text(&inf.type_string).is_some())
         .filter_map(|inf| placed_side(&inf.alias))
         .collect();
+    for side in &place_reads {
+        if !usable_place.contains(side.as_str()) && !refused.contains(side) {
+            debug!(
+                "type place read for {side} dropped: its type is open (any or unknown at some depth)"
+            );
+        }
+    }
     let adopted: BTreeSet<String> = place_reads
         .iter()
         .filter(|side| {

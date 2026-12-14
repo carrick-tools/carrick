@@ -107,6 +107,9 @@ const SizeBody = z
 export function readAction(raw: unknown) {
   return ActionBody.safeParse(raw);
 }
+
+const KindBody = z.object({ kind: z.literal('a').default('a'), size: z.number().optional() });
+const PageBody = z4.object({ page: z4.coerce.number(), label: z4.string().default('x') });
 `;
 
 /** A package of the same repository that the side's program holds. */
@@ -127,7 +130,12 @@ type Place = {
   part: 'request' | 'response';
 };
 
-const collapse = (text: string): string => text.replace(/\s+/g, ' ').trim();
+const KIND_DECL =
+  "KindBody = z.object({ kind: z.literal('a').default('a'), size: z.number().optional() })";
+const PAGE_DECL =
+  "PageBody = z4.object({ page: z4.coerce.number(), label: z4.string().default('x') })";
+
+const collapse =(text: string): string => text.replace(/\s+/g, ' ').trim();
 
 describe('model-built index T3: the read at a model-found place', () => {
   let client: SidecarClient;
@@ -267,6 +275,41 @@ describe('model-built index T3: the read at a model-found place', () => {
       'shared'
     );
     assert.match(collapse(read.type_string), /packed: boolean/);
+  });
+
+  it("reads a serving request's schema as what a caller sends: a defaulted member is optional", async () => {
+    const read = await readAt(KIND_DECL, serving('request'), 'zodded');
+    const text = collapse(read.type_string);
+    assert.match(text, /kind\?: "a"/, text);
+  });
+
+  it("reads a serving response's schema as the parsed output: a defaulted member is required", async () => {
+    const read = await readAt(KIND_DECL, serving('response'), 'zodded');
+    const text = collapse(read.type_string);
+    assert.match(text, /kind: "a"/, text);
+    assert.doesNotMatch(text, /kind\?/, text);
+  });
+
+  it("reads a consuming request's schema as what a caller sends", async () => {
+    const read = await readAt(KIND_DECL, { kind: 'schema', role: 'consumer', part: 'request' }, 'zodded');
+    assert.match(collapse(read.type_string), /kind\?: "a"/);
+  });
+
+  it("reads a consuming response's schema as the parsed output", async () => {
+    const read = await readAt(KIND_DECL, { kind: 'schema', role: 'consumer', part: 'response' }, 'zodded');
+    const text = collapse(read.type_string);
+    assert.match(text, /kind: "a"/, text);
+  });
+
+  it("reads a coerced member of a request schema as the own read does: the output, labelled", async () => {
+    const read = await readAt(PAGE_DECL, serving('request'), 'zodded');
+    const text = collapse(read.type_string);
+    assert.match(text, /page: number/, text);
+    assert.match(text, /label\?: string/, text);
+    assert.deepStrictEqual(
+      (read.any_provenance ?? []).map((p) => [p.path, p.reason]),
+      [['page', 'coerced_input']]
+    );
   });
 
   it('reads an installed schema with no place as the schema itself', async () => {
