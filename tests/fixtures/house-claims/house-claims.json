@@ -300,6 +300,61 @@
           }
         ]
       }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/events/publisher.ts",
+        "name": "Events.announce",
+        "occurrence": 1,
+        "line": 45,
+        "sha256": "5ccbae48524667769ba08834ea3714c1cfad026109d5011e24bd1f826a358362"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "send",
+            "protocol": "message",
+            "sink": { "quote": "bus.publish(topic, payload)", "in_function": "publish" },
+            "name": { "pieces": [{ "quote": "orders." }, { "param": "name" }] }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/events/publisher.ts",
+        "name": "Presence.say",
+        "occurrence": 1,
+        "line": 53,
+        "sha256": "61ed74c0c51b0f66e393124977b2e36c9630bfb9d1aeb8bf21e7763e4ff31f08"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "send",
+            "protocol": "socket",
+            "sink": { "quote": "this.live.emit(event, payload)", "in_function": "emit" },
+            "name": { "pieces": [{ "quote": "presence:" }, { "param": "name" }] }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/events/publisher.ts",
+        "name": "BusPublisher.publish",
+        "occurrence": 1,
+        "line": 9,
+        "sha256": "1327218255cd4b692285fda48ae2080bfe8037257a459527a99912fe52596794"
+      },
+      "status": "pending"
     }
   ]
 }

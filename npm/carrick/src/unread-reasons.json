@@ -58,5 +58,13 @@
   "procedure_no_adapter": "no adapter in this repository is handed this procedure's router, so Carrick can't find a path for it",
   "procedure_subscription_not_http": "it is a subscription, and the library's labels state no request method for it",
   "graphql_mount_path_unread": "the GraphQL server's endpoint path is not written in the code (often a library default), so Carrick can't tell where it is served",
-  "handler_not_located": "operation declared here, but Carrick found no handler or resolver that serves it"
+  "handler_not_located": "operation declared here, but Carrick found no handler or resolver that serves it",
+  "question_over_budget": "the index reached its spend limit before this wrapper, and nothing is wrong with the code",
+  "question_pending": "the wrapper has not been asked about yet and will be on a later index",
+  "question_cannot_tell": "what the wrapper sends could not be worked out from the code",
+  "question_stale": "the wrapper changed after it was read and will be read again on the next index",
+  "question_failed_check": "the answer for the wrapper failed Carrick's check against the source, so it is not used",
+  "question_none": "this call's wrapper was read and sends nothing over the network",
+  "question_name_fixed_inside": "this call has no request of its own, as its wrapper always sends one fixed request",
+  "question_changed_in_pr": "this pull request changed the wrapper, so it is read again on merge"
 }
