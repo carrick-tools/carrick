@@ -3931,3 +3931,159 @@ fn a_package_imported_by_two_spellings_reaches_its_label_at_each() {
         );
     }
 }
+
+/// Every blob's helper queue as `(file, name, waiting)`, in queue order.
+fn claim_queue(blobs: &Blobs) -> Vec<(String, String, u64)> {
+    blobs
+        .values()
+        .flat_map(|text| {
+            let blob: serde_json::Value = serde_json::from_str(text).unwrap();
+            blob["claim_queue"].as_array().cloned().unwrap_or_default()
+        })
+        .map(|entry| {
+            (
+                entry["definition"]["file"].as_str().unwrap().to_string(),
+                entry["definition"]["name"].as_str().unwrap().to_string(),
+                entry["waiting"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The helper queue. A house helper three files call sends through an
+/// interface whose two bodies disagree (one sends, one keeps the request in
+/// memory): it waits with its three callers and with its own call through
+/// the interface, whose member has no body to ask about. A method whose
+/// `fetch` reads its URL from an injected field waits on itself, and so does
+/// the sending body, whose path parameter no caller binds through the
+/// interface. Ties order by file.
+#[test]
+fn the_helper_queue_lists_each_definition_waiting_sites_stop_on() {
+    let blobs = scan_fixture("claim-queue");
+    assert_eq!(
+        claim_queue(&blobs),
+        vec![
+            (
+                "src/net/audit.ts".to_string(),
+                "AuditClient.post".to_string(),
+                4
+            ),
+            (
+                "src/health/ping.ts".to_string(),
+                "StatusProbe.pingStatus".to_string(),
+                1
+            ),
+            (
+                "src/net/transport.ts".to_string(),
+                "DirectTransport.send".to_string(),
+                1
+            ),
+        ],
+        "{blobs:?}"
+    );
+}
+
+/// A procedure (RPC) call's name comes from its router, never from a helper:
+/// every saved call whose label is a procedure client's, whatever its stop
+/// word (a router outside the repo, an untyped client, a subscription), is
+/// in no queue and is not counted as waiting. What is left counted is the
+/// two server routes written at module level, which no helper holds.
+#[test]
+fn a_procedure_call_is_never_queued() {
+    let blobs = scan_fixture("procedure-client");
+    let mut procedure_sites: Vec<String> = Vec::new();
+    for text in blobs.values() {
+        let blob: serde_json::Value = serde_json::from_str(text).unwrap();
+        for site in blob["unread_sites"].as_array().into_iter().flatten() {
+            let package = site["labelled_end"]["package"].as_str().unwrap_or_default();
+            if package == "fixture-procs" || package.starts_with("fixture-sub-") {
+                procedure_sites.push(format!(
+                    "{}:{}",
+                    site["file"].as_str().unwrap(),
+                    site["line"]
+                ));
+            }
+        }
+        assert_eq!(
+            blob["claim_queue_unresolved"], 2,
+            "{}",
+            blob["unread_sites"]
+        );
+    }
+    assert!(
+        procedure_sites.len() >= 3,
+        "the fixture saves procedure calls: {procedure_sites:?}"
+    );
+    for text in blobs.values() {
+        let blob: serde_json::Value = serde_json::from_str(text).unwrap();
+        for entry in blob["claim_queue"].as_array().into_iter().flatten() {
+            for sample in entry["sample"].as_array().into_iter().flatten() {
+                let sample = sample.as_str().unwrap();
+                assert!(
+                    !procedure_sites.iter().any(|at| at == sample),
+                    "{sample} is queued: {entry}"
+                );
+            }
+        }
+    }
+}
+
+/// `CARRICK_QUESTION_QUEUE_OUT` is written on a run that uploads nothing,
+/// as one object holding each service's entries under its id.
+#[test]
+fn the_queue_file_is_written_on_a_run_that_does_not_upload() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let repo = tmp.path().join("workspace");
+    copy_dir(&fixture_dir("claim-queue").join("repo"), &repo);
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+    let storage = tmp.path().join("storage");
+    std::fs::create_dir_all(&storage).unwrap();
+    let out = tmp.path().join("questions/queue.json");
+    let mut cmd = scan_cmd(
+        "claim-queue",
+        tmp.path(),
+        &repo,
+        &storage,
+        &tmp.path().join("home"),
+    );
+    cmd.arg("--no-upload")
+        .env("CARRICK_LOCAL_STORAGE_ISOLATE", "1")
+        .env("CARRICK_QUESTION_QUEUE_OUT", &out);
+    let output = cmd.output().expect("spawn carrick");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&out).expect("the queue file is written")).unwrap();
+    assert_eq!(written["version"], "carrick.question-queue/1");
+    let names: Vec<(&str, &str, u64)> = written["claim_queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["service"].as_str().unwrap(),
+                entry["definition"]["name"].as_str().unwrap(),
+                entry["waiting"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        names
+            .iter()
+            .map(|(_, name, waiting)| (*name, *waiting))
+            .collect::<Vec<_>>(),
+        vec![
+            ("AuditClient.post", 4),
+            ("StatusProbe.pingStatus", 1),
+            ("DirectTransport.send", 1)
+        ],
+        "{written}"
+    );
+    assert!(names.iter().all(|(service, _, _)| !service.is_empty()));
+}

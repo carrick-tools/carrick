@@ -3153,6 +3153,12 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         .findings
         .extend(crate::sdk_edges::type_mismatch_findings(&results.sdk_edges));
 
+    // The helper queue goes to the file a questions run reads, whether or not
+    // this run uploads ([`crate::claim_queue::write_out`]).
+    if let Err(error) = crate::claim_queue::write_out(runs.iter().map(|run| &run.data)) {
+        warn!(%error, "helper queue: the queue file was not written");
+    }
+
     // Eval harness output mode: emit a machine-readable projection of the
     // results and skip the human Markdown report + PR-comment relay. Consumed
     // by the offline scorer (Slice 1 of the evals plan). Deliberately terminal —
@@ -9671,6 +9677,7 @@ async fn site_rows_of(
         records,
         labels: site_labels,
         unread,
+        callees,
         handlers,
     } = site_records_of(inputs, root, claims, context);
     let answers = crate::site_questions::ask_service(
@@ -9758,6 +9765,7 @@ async fn site_rows_of(
         root,
     );
     unread.extend(own_decorators);
+    rows.callees = callees;
     rows.unread = unread
         .into_iter()
         .filter(|site| {
@@ -10181,6 +10189,9 @@ struct SiteRecordsOf {
     /// The calls the walks considered and stopped at, besides the possible
     /// calls ([`crate::unread_sites::from_scan`], carrick#3688 U3).
     unread: Vec<crate::unread_sites::UnreadSite>,
+    /// What each call discovery recorded reaches, for the helper queue
+    /// ([`crate::claim_queue`]).
+    callees: crate::claim_queue::Callees,
     /// With the receiver trace on: the handler records (carrick#2474 R4b)
     /// and how long building them took.
     handlers: Option<(
@@ -10427,6 +10438,7 @@ fn site_records_of(
             context.library_leads,
             root,
         ),
+        callees: discovery.callees,
         decided,
         records,
         labels,
@@ -11858,6 +11870,15 @@ fn append_deterministic_protocol_operations(
             repo_path,
             service,
         ));
+        // The helper queue reads the whole list, before the cap.
+        crate::claim_queue::of(
+            &unread,
+            &site.leads,
+            &extractions.site.callees,
+            &cloud_data.function_definitions,
+            Path::new(repo_path),
+        )
+        .attach(cloud_data);
         crate::unread_sites::attach(
             cloud_data,
             unread,
@@ -13998,6 +14019,9 @@ fn build_cloud_data_from_mount_graph(
         unread_sites: None,
         unread_sites_total: None,
         unread_sites_not_listed: None,
+        claim_queue: None,
+        claim_queue_not_listed: None,
+        claim_queue_unresolved: None,
         unread_sites_by_reason: None,
         call_through: None,
         route_boundaries: None,
@@ -21175,6 +21199,9 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             unread_sites: None,
             unread_sites_total: None,
             unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -22582,6 +22609,9 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             unread_sites: None,
             unread_sites_total: None,
             unread_sites_not_listed: None,
+claim_queue: None,
+claim_queue_not_listed: None,
+claim_queue_unresolved: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -22804,6 +22834,9 @@ unfollowed_member_calls_total: 0,
             unread_sites: None,
             unread_sites_total: None,
             unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -22875,6 +22908,9 @@ unfollowed_member_calls_total: 0,
             unread_sites: None,
             unread_sites_total: None,
             unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -22978,6 +23014,9 @@ unfollowed_member_calls_total: 0,
             unread_sites: None,
             unread_sites_total: None,
             unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -23902,6 +23941,9 @@ unfollowed_member_calls_total: 0,
             unread_sites: None,
             unread_sites_total: None,
             unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -23978,6 +24020,9 @@ unfollowed_member_calls_total: 0,
             unread_sites: None,
             unread_sites_total: None,
             unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24067,6 +24112,9 @@ unfollowed_member_calls_total: 0,
                 unread_sites: None,
                 unread_sites_total: None,
                 unread_sites_not_listed: None,
+                claim_queue: None,
+                claim_queue_not_listed: None,
+                claim_queue_unresolved: None,
                 unread_sites_by_reason: None,
                 call_through: None,
                 route_boundaries: None,
@@ -24165,6 +24213,9 @@ unfollowed_member_calls_total: 0,
             unread_sites: None,
             unread_sites_total: None,
             unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24411,6 +24462,9 @@ unfollowed_member_calls_total: 0,
             unread_sites: None,
             unread_sites_total: None,
             unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24656,6 +24710,9 @@ unfollowed_member_calls_total: 0,
             unread_sites: None,
             unread_sites_total: None,
             unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24811,6 +24868,9 @@ unfollowed_member_calls_total: 0,
             unread_sites: None,
             unread_sites_total: None,
             unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24949,6 +25009,9 @@ unfollowed_member_calls_total: 0,
             unread_sites: None,
             unread_sites_total: None,
             unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -42212,6 +42275,9 @@ io.on("bare:in", (event) => {});
             unread_sites: None,
             unread_sites_total: None,
             unread_sites_not_listed: None,
+            claim_queue: None,
+            claim_queue_not_listed: None,
+            claim_queue_unresolved: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
