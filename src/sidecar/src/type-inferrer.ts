@@ -1886,9 +1886,14 @@ export class TypeInferrer {
     // both forms reduce to `Order` before structural expansion / rule matching.
     // A returned library thenable (a query builder's un-awaited result) is
     // what `await` yields for it, the value the handler sends.
-    const awaitedType = this.unwrapAsyncIterableType(
+    const returnedValue = this.unwrapAsyncIterableType(
       this.awaitedBeyondPromise(returnType) ?? this.unwrapPromiseType(returnType)
     );
+    // carrick#5519: a result wrapper the helper the handler is handed to
+    // unwraps is the helper's bookkeeping; the handler answers its success.
+    const unwrappedByReceiver = this.resultUnwrappedByReceiver(func, returnedValue);
+    const awaitedType = unwrappedByReceiver ?? returnedValue;
+    if (unwrappedByReceiver) typeString = typeText(unwrappedByReceiver, func);
     // carrick#2200: a `{ statusCode, body: string }` return is transport the
     // handler built itself; its contract is the value it serialised into
     // `body`. Decided before the extraction config, whose rule for the
@@ -5990,6 +5995,86 @@ export class TypeInferrer {
    * the union is the client's bookkeeping, not a body, so it is not published
    * as written.
    */
+  /**
+   * The success type of a result carrier `func` returns, where the function
+   * `func` is handed to unwraps it (carrick#5519), or `undefined`.
+   *
+   * A route helper (`route((req) => loadTask(id))`) awaits what the handler
+   * returns and sends a member of it. Two facts decide, neither a name:
+   *  - the receiver reads a member out of the handler's result that holds
+   *    one of the carrier's type arguments, so the carrier is not sent whole;
+   *  - that argument is the carrier's one non-error side, by the platform's
+   *    error shape, as the carrier read of carrick#1376 tells them apart.
+   * A carrier whose sides the error shape cannot tell apart, a receiver that
+   * reads no member, and a handler handed to nothing all keep the return as
+   * written.
+   */
+  private resultUnwrappedByReceiver(func: FunctionLike, returned: Type): Type | undefined {
+    const shape = this.resultCarrierArguments(returned, func);
+    if (!shape) return undefined;
+    const { carrier, carried, bodies } = shape;
+
+    let handed: Node = func;
+    while (Node.isParenthesizedExpression(handed.getParent()) || Node.isAsExpression(handed.getParent())) {
+      handed = handed.getParentOrThrow();
+    }
+    const call = handed.getParentIfKind(SyntaxKind.CallExpression);
+    const index = call ? call.getArguments().indexOf(handed) : -1;
+    if (!call || index < 0) return undefined;
+    const receiver = calledFunction(call);
+    if (!receiver || !Node.isParametered(receiver)) return undefined;
+    const parameter = receiver.getParameters()[index];
+    const parameterSymbol = parameter?.getNameNode().getSymbol();
+    if (!parameterSymbol) return undefined;
+
+    // Members read off the receiver's own calls of the handler, awaited.
+    const read = new Set<string>();
+    const membersOf = (value: Node): void => {
+      let outer: Node = value;
+      while (Node.isAwaitExpression(outer.getParent()) || Node.isParenthesizedExpression(outer.getParent())) {
+        outer = outer.getParentOrThrow();
+      }
+      const parent = outer.getParent();
+      if (Node.isPropertyAccessExpression(parent) && parent.getExpression() === outer) {
+        read.add(parent.getName());
+        return;
+      }
+      if (!Node.isVariableDeclaration(parent) || !Node.isIdentifier(parent.getNameNode())) return;
+      const binding = parent.getNameNode().getSymbol();
+      if (!binding) return;
+      for (const access of receiver.getDescendantsOfKind(SyntaxKind.PropertyAccessExpression)) {
+        const target = access.getExpression();
+        if (Node.isIdentifier(target) && target.getSymbol() === binding) read.add(access.getName());
+      }
+    };
+    for (const inner of receiver.getDescendantsOfKind(SyntaxKind.CallExpression)) {
+      const callee = inner.getExpression();
+      if (Node.isIdentifier(callee) && callee.getSymbol() === parameterSymbol) membersOf(inner);
+    }
+    if (read.size === 0) return undefined;
+
+    const succeeded = carried.filter((arg) => !this.isErrorShaped(arg, func));
+    if (succeeded.length !== 1 || succeeded.length === carried.length) return undefined;
+    const success = succeeded[0];
+    const readsSuccess = carrier.getUnionTypes().some((branch) =>
+      branch.getProperties().some((property) => {
+        if (!read.has(property.getName())) return false;
+        try {
+          const held = property.getTypeAtLocation(func);
+          return held === success || held === bodies.get(success);
+        } catch {
+          return false;
+        }
+      })
+    );
+    if (!readsSuccess) return undefined;
+    this.log(
+      `Return of the handler at ${func.getSourceFile().getFilePath()}:${func.getStartLineNumber()} ` +
+        `is a result carrier the function it is handed to unwraps; answering its success type`
+    );
+    return bodies.get(success) ?? success;
+  }
+
   private resultCarrierPayload(
     type: Type,
     at: Node,
