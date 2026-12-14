@@ -3369,6 +3369,27 @@ mod tests {
         assert_eq!(reached_of(&decided), vec!["B"]);
     }
 
+    /// carrick#5500: an alias typed from a schema and a `.graphql` document
+    /// lists both as its request files, so a pull request that edits only the
+    /// document reaches it. Without them it is unreached.
+    #[test]
+    fn a_changed_document_reaches_the_alias_typed_from_it() {
+        let change = || vec![change('M', "web/parcels.graphql")];
+        let walker = Fake::reaching(&["web/parcels.graphql"]);
+        let typed = Case {
+            request_files: [(
+                "B".to_string(),
+                ["web/parcels.graphql".to_string()].into_iter().collect(),
+            )]
+            .into_iter()
+            .collect(),
+            ..Case::changing(change())
+        };
+        assert_eq!(reached_of(&typed.decide(&walker)), vec!["B"]);
+        let untyped = Case::changing(change());
+        assert!(reached_of(&untyped.decide(&walker)).is_empty());
+    }
+
     #[test]
     fn an_alias_only_mains_record_ties_to_a_changed_file_is_reached() {
         let mut tied = record();

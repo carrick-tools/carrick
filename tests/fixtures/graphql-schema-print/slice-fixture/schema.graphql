@@ -1,0 +1,40 @@
+scalar DateTime
+
+enum ParcelState {
+  WAITING
+  IN_TRANSIT
+  DELIVERED
+}
+
+type Depot {
+  code: String!
+  city: String
+  openedAt: DateTime
+}
+
+type Parcel {
+  id: ID!
+  weightGrams: Int
+  ratio: Float!
+  fragile: Boolean
+  state: ParcelState!
+  lastState: ParcelState
+  city: String
+  depot: Depot
+  tags: [String]
+  labels: [String!]!
+  history: [Depot!]
+  sentAt: DateTime!
+}
+
+type Query {
+  parcel(id: ID!): Parcel
+  parcels: [Parcel!]!
+  count: Int!
+  serverTime: DateTime!
+  depot(code: String!): Depot
+}
+
+type Mutation {
+  markDelivered(id: ID!): Parcel!
+}

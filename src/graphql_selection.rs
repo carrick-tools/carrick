@@ -32,6 +32,7 @@ use graphql_parser::query;
 use graphql_parser::schema;
 use serde::{Deserialize, Serialize};
 
+use crate::graphql::Leaf;
 use crate::operation::GraphqlOperationKind;
 
 /// What one field's selection set asks for, as the document states it.
@@ -44,12 +45,25 @@ pub struct SelectionSet {
     /// read through to their definition. `None` is an inline fragment with no
     /// type condition, which applies on the parent type.
     pub on_types: Vec<(Option<String>, SelectionSet)>,
+    /// `Some(fragment name)` on the set a named spread was read through;
+    /// `None` for an inline fragment and for a field's own set.
+    pub spread: Option<String>,
+    /// Spreads written in this set that were not read: the document holds no
+    /// such fragment, or the fragment is already being expanded.
+    pub unread_spreads: Vec<String>,
+    /// A field, inline fragment or spread written directly in this set
+    /// carries a directive. For the set a spread reads it is also true when
+    /// the fragment definition carries one, and a root field's own directives
+    /// are folded into its set.
+    pub directives: bool,
 }
 
 /// One selected field and what it selects in turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedField {
     pub name: String,
+    /// The alias as written; `None` when the field is selected by its name.
+    pub alias: Option<String>,
     pub selection: SelectionSet,
 }
 
@@ -288,11 +302,16 @@ fn read_set(
     let mut out = SelectionSet::default();
     for item in &set.items {
         match item {
-            query::Selection::Field(field) => out.fields.push(SelectedField {
-                name: field.name.clone(),
-                selection: read_set(&field.selection_set, fragments, expanding),
-            }),
+            query::Selection::Field(field) => {
+                out.directives |= !field.directives.is_empty();
+                out.fields.push(SelectedField {
+                    name: field.name.clone(),
+                    alias: field.alias.clone(),
+                    selection: read_set(&field.selection_set, fragments, expanding),
+                })
+            }
             query::Selection::InlineFragment(inline) => {
+                out.directives |= !inline.directives.is_empty();
                 let condition = inline
                     .type_condition
                     .as_ref()
@@ -304,16 +323,22 @@ fn read_set(
             }
             query::Selection::FragmentSpread(spread) => {
                 // A spread the document does not define is not read, and a
-                // fragment that spreads itself is read once.
+                // fragment that spreads itself is read once; both are listed
+                // so a reader that needs every field can tell.
+                out.directives |= !spread.directives.is_empty();
                 let Some(fragment) = fragments.get(spread.fragment_name.as_str()) else {
+                    out.unread_spreads.push(spread.fragment_name.clone());
                     continue;
                 };
                 if expanding.contains(&spread.fragment_name) {
+                    out.unread_spreads.push(spread.fragment_name.clone());
                     continue;
                 }
                 expanding.push(spread.fragment_name.clone());
                 let query::TypeCondition::On(condition) = &fragment.type_condition;
-                let selection = read_set(&fragment.selection_set, fragments, expanding);
+                let mut selection = read_set(&fragment.selection_set, fragments, expanding);
+                selection.spread = Some(spread.fragment_name.clone());
+                selection.directives |= !fragment.directives.is_empty();
                 expanding.pop();
                 out.on_types.push((Some(condition.clone()), selection));
             }
@@ -343,7 +368,15 @@ pub struct SchemaFile {
     /// Object and interface types, definitions and extensions together: name
     /// -> field name -> the field's named type, list and non-null markers
     /// stripped.
-    composite: HashMap<String, HashMap<String, String>>,
+    composite: HashMap<String, HashMap<String, Leaf>>,
+    /// Enum name -> its values in declaration order, extensions appended.
+    enums: HashMap<String, Vec<String>>,
+    /// Custom scalars the file defines.
+    scalars: HashSet<String>,
+    /// Names of the interface types the file defines or extends.
+    interfaces: HashSet<String>,
+    /// Names of the union types the file defines or extends.
+    unions: HashSet<String>,
     /// Root operation type names, from a `schema` definition or the defaults.
     roots: HashMap<GraphqlOperationKind, String>,
     /// Why this file alone may not be the whole schema, read from its text.
@@ -366,6 +399,7 @@ impl SchemaFile {
         let mut directives_applied: BTreeSet<String> = BTreeSet::new();
         let mut schema_definition = false;
         let mut has_type_system = false;
+        let mut enum_extensions: Vec<(String, Vec<String>)> = Vec::new();
 
         fn add_fields(
             file: &mut SchemaFile,
@@ -383,7 +417,10 @@ impl SchemaFile {
                     applied.extend(argument.directives.iter().map(|d| d.name.clone()));
                 }
                 applied.extend(field.directives.iter().map(|d| d.name.clone()));
-                entry.insert(field.name.clone(), named);
+                entry.insert(
+                    field.name.clone(),
+                    crate::graphql::sdl_leaf(&field.field_type),
+                );
             }
         }
 
@@ -421,6 +458,7 @@ impl SchemaFile {
                         }
                         schema::TypeDefinition::Interface(interface) => {
                             defined.insert(interface.name.clone());
+                            file.interfaces.insert(interface.name.clone());
                             referenced.extend(interface.implements_interfaces.iter().cloned());
                             directives_applied
                                 .extend(interface.directives.iter().map(|d| d.name.clone()));
@@ -434,17 +472,23 @@ impl SchemaFile {
                         }
                         schema::TypeDefinition::Union(union) => {
                             defined.insert(union.name.clone());
+                            file.unions.insert(union.name.clone());
                             referenced.extend(union.types.iter().cloned());
                             directives_applied
                                 .extend(union.directives.iter().map(|d| d.name.clone()));
                         }
                         schema::TypeDefinition::Scalar(scalar) => {
                             defined.insert(scalar.name.clone());
+                            file.scalars.insert(scalar.name.clone());
                             directives_applied
                                 .extend(scalar.directives.iter().map(|d| d.name.clone()));
                         }
                         schema::TypeDefinition::Enum(enumeration) => {
                             defined.insert(enumeration.name.clone());
+                            file.enums.insert(
+                                enumeration.name.clone(),
+                                enumeration.values.iter().map(|v| v.name.clone()).collect(),
+                            );
                             directives_applied
                                 .extend(enumeration.directives.iter().map(|d| d.name.clone()));
                         }
@@ -478,6 +522,7 @@ impl SchemaFile {
                         }
                         schema::TypeExtension::Interface(interface) => {
                             extended.insert(interface.name.clone());
+                            file.interfaces.insert(interface.name.clone());
                             directives_applied
                                 .extend(interface.directives.iter().map(|d| d.name.clone()));
                             add_fields(
@@ -490,6 +535,7 @@ impl SchemaFile {
                         }
                         schema::TypeExtension::Union(union) => {
                             extended.insert(union.name.clone());
+                            file.unions.insert(union.name.clone());
                             referenced.extend(union.types.iter().cloned());
                         }
                         schema::TypeExtension::Scalar(scalar) => {
@@ -497,6 +543,10 @@ impl SchemaFile {
                         }
                         schema::TypeExtension::Enum(enumeration) => {
                             extended.insert(enumeration.name.clone());
+                            enum_extensions.push((
+                                enumeration.name.clone(),
+                                enumeration.values.iter().map(|v| v.name.clone()).collect(),
+                            ));
                         }
                         schema::TypeExtension::InputObject(input) => {
                             extended.insert(input.name.clone());
@@ -517,6 +567,9 @@ impl SchemaFile {
         }
         if !has_type_system {
             return None;
+        }
+        for (name, values) in enum_extensions {
+            file.enums.entry(name).or_default().extend(values);
         }
         if !schema_definition {
             for (kind, name) in [
@@ -569,13 +622,18 @@ impl SchemaFile {
     /// file declares that field.
     pub fn root_field_type(&self, kind: GraphqlOperationKind, field: &str) -> Option<&str> {
         let root = self.roots.get(&kind)?;
-        self.composite.get(root)?.get(field).map(String::as_str)
+        self.composite.get(root)?.get(field).map(leaf_name)
     }
 
     /// The named type this file declares for `field` on the object or
     /// interface type `on_type`, list and non-null markers stripped.
     pub fn field_type(&self, on_type: &str, field: &str) -> Option<&str> {
-        self.composite.get(on_type)?.get(field).map(String::as_str)
+        self.composite.get(on_type)?.get(field).map(leaf_name)
+    }
+
+    /// The type this file declares for `field` on `on_type`, wrappers kept.
+    pub fn field_leaf(&self, on_type: &str, field: &str) -> Option<&Leaf> {
+        self.composite.get(on_type)?.get(field)
     }
 
     /// Whether `name` is a type this file reads as a leaf: not an object or
@@ -615,14 +673,14 @@ impl SchemaFile {
                 if field.name.starts_with("__") {
                     continue;
                 }
-                let Some(named) = fields.get(&field.name) else {
+                let Some(named) = fields.get(&field.name).map(leaf_name) else {
                     continue;
                 };
                 if self.is_leaf_type(named) {
                     out.insert(SelectedLeaf {
                         on_type: parent.to_string(),
                         field: field.name.clone(),
-                        named: named.clone(),
+                        named: named.to_string(),
                     });
                 } else {
                     self.collect_leaves(named, &field.selection, out);
@@ -667,7 +725,7 @@ impl SchemaFile {
                     continue;
                 }
                 match fields.get(&field.name) {
-                    Some(named) => self.walk(named, &field.selection, out),
+                    Some(named) => self.walk(leaf_name(named), &field.selection, out),
                     None => {
                         out.insert(UndeclaredField {
                             on_type: parent.to_string(),
@@ -680,6 +738,283 @@ impl SchemaFile {
         for (condition, nested) in &selection.on_types {
             self.walk(condition.as_deref().unwrap_or(parent), nested, out);
         }
+    }
+}
+
+/// Why a result type was not printed from a schema and a selection. Each
+/// variant is one fail-closed case: the row keeps its placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrintAbstain {
+    /// The file does not declare the root field.
+    RootNotDeclared,
+    /// The selection reads a field the parent type does not declare.
+    UndeclaredField { on_type: String, field: String },
+    /// A named type the file does not define (not built in, scalar, enum,
+    /// object or interface).
+    UndefinedType(String),
+    /// A union or interface type, or a fragment whose condition is not the
+    /// parent's own object type.
+    AbstractType(String),
+    /// A spread the document does not define, or one that spreads itself.
+    UnreadSpread(String),
+    /// A directive written on a field, an inline fragment, a spread or the
+    /// fragment a spread reads.
+    Directive,
+    /// An introspection field other than an unaliased `__typename`.
+    Introspection(String),
+    /// One response key names two different fields.
+    KeyNamesTwoFields(String),
+    /// A sub-selection on a leaf type.
+    SelectionOnLeaf(String),
+    /// An object-typed field with no selection.
+    MissingSelection(String),
+    /// The root field's type is a custom scalar, so the text would be a bare
+    /// `unknown`.
+    RootCustomScalar,
+    /// The text is over [`MAX_PRINTED_BYTES`].
+    TooLong,
+}
+
+/// The longest result type text printed from a schema: a backstop, since the
+/// text is linear in the selection it prints.
+pub const MAX_PRINTED_BYTES: usize = 65_536;
+
+/// The one table of built-in scalars and the type each sends. The compiler
+/// engine's `graphql-leaves.ts` reads the same file.
+const GRAPHQL_SCALARS: &str = include_str!("sidecar/src/capture/graphql-scalars.json");
+
+fn built_in_scalar_type(name: &str) -> Option<String> {
+    static TABLE: std::sync::OnceLock<HashMap<String, String>> = std::sync::OnceLock::new();
+    TABLE
+        .get_or_init(|| serde_json::from_str(GRAPHQL_SCALARS).unwrap_or_default())
+        .get(name)
+        .cloned()
+}
+
+fn is_empty_selection(set: &SelectionSet) -> bool {
+    set.fields.is_empty() && set.on_types.is_empty() && set.unread_spreads.is_empty()
+}
+
+impl SchemaFile {
+    /// The type of root field `field` of a `kind` operation, as the type a
+    /// client's generated result type states for the field's payload,
+    /// printed from this file and the field's `selection`. Slice one: object
+    /// types, scalars, enums and lists; any union, interface or fragment on
+    /// another type, and any directive, abstains.
+    pub fn print_result_type(
+        &self,
+        kind: GraphqlOperationKind,
+        field: &str,
+        selection: &SelectionSet,
+    ) -> Result<String, PrintAbstain> {
+        let root = self.roots.get(&kind).ok_or(PrintAbstain::RootNotDeclared)?;
+        let leaf = self
+            .composite
+            .get(root)
+            .and_then(|fields| fields.get(field))
+            .ok_or(PrintAbstain::RootNotDeclared)?;
+        let text = self.print_leaf(leaf, &[selection], true)?;
+        if text == "unknown" {
+            return Err(PrintAbstain::RootCustomScalar);
+        }
+        if text.len() > MAX_PRINTED_BYTES {
+            return Err(PrintAbstain::TooLong);
+        }
+        Ok(text)
+    }
+
+    fn print_leaf(
+        &self,
+        leaf: &Leaf,
+        sets: &[&SelectionSet],
+        nullable: bool,
+    ) -> Result<String, PrintAbstain> {
+        let wrap = |text: String| {
+            if nullable {
+                format!("{text} | null")
+            } else {
+                text
+            }
+        };
+        match leaf {
+            Leaf::NonNull(inner) => self.print_leaf(inner, sets, false),
+            Leaf::List(inner) => Ok(wrap(format!(
+                "Array<{}>",
+                self.print_leaf(inner, sets, true)?
+            ))),
+            Leaf::Scalar(name) | Leaf::Enum(name) | Leaf::Type(name) => {
+                let selected = sets.iter().any(|set| !is_empty_selection(set));
+                if let Some(text) = built_in_scalar_type(name) {
+                    if selected {
+                        return Err(PrintAbstain::SelectionOnLeaf(name.clone()));
+                    }
+                    return Ok(wrap(text));
+                }
+                if self.scalars.contains(name) {
+                    if selected {
+                        return Err(PrintAbstain::SelectionOnLeaf(name.clone()));
+                    }
+                    return Ok("unknown".to_string());
+                }
+                if let Some(values) = self.enums.get(name) {
+                    if selected {
+                        return Err(PrintAbstain::SelectionOnLeaf(name.clone()));
+                    }
+                    if values.is_empty() {
+                        return Err(PrintAbstain::UndefinedType(name.clone()));
+                    }
+                    let union = values
+                        .iter()
+                        .map(|value| format!("\"{value}\""))
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    return Ok(wrap(union));
+                }
+                if self.interfaces.contains(name) || self.unions.contains(name) {
+                    return Err(PrintAbstain::AbstractType(name.clone()));
+                }
+                if !self.composite.contains_key(name) {
+                    return Err(PrintAbstain::UndefinedType(name.clone()));
+                }
+                if !selected {
+                    return Err(PrintAbstain::MissingSelection(name.clone()));
+                }
+                Ok(wrap(self.print_object(name, sets)?))
+            }
+        }
+    }
+
+    /// The members of an object type's selection: flattened in codegen's
+    /// order, merged by response key, `__typename` first, then leaves, then
+    /// aliased leaves, then fields with a sub-selection.
+    fn print_object(&self, object: &str, sets: &[&SelectionSet]) -> Result<String, PrintAbstain> {
+        struct Group<'s> {
+            key: String,
+            name: &'s str,
+            aliased: bool,
+            nodes: Vec<&'s SelectedField>,
+        }
+        let mut nodes = Vec::new();
+        self.flatten(object, sets, &mut nodes)?;
+        let mut groups: Vec<Group<'_>> = Vec::new();
+        for node in nodes {
+            let key = node.alias.clone().unwrap_or_else(|| node.name.clone());
+            match groups.iter_mut().find(|group| group.key == key) {
+                Some(group) => {
+                    if group.name != node.name {
+                        return Err(PrintAbstain::KeyNamesTwoFields(key));
+                    }
+                    group.nodes.push(node);
+                }
+                None => groups.push(Group {
+                    key,
+                    name: &node.name,
+                    aliased: node.alias.is_some(),
+                    nodes: vec![node],
+                }),
+            }
+        }
+        let fields = self.composite.get(object);
+        let mut typename = false;
+        let (mut leaves, mut aliased, mut links) = (Vec::new(), Vec::new(), Vec::new());
+        for group in &groups {
+            if group.name == "__typename" {
+                if group.aliased {
+                    return Err(PrintAbstain::Introspection(group.key.clone()));
+                }
+                typename = true;
+                continue;
+            }
+            if group.name.starts_with("__") {
+                return Err(PrintAbstain::Introspection(group.name.to_string()));
+            }
+            let declared = fields
+                .and_then(|fields| fields.get(group.name))
+                .ok_or_else(|| PrintAbstain::UndeclaredField {
+                    on_type: object.to_string(),
+                    field: group.name.to_string(),
+                })?;
+            let sub: Vec<&SelectionSet> = group.nodes.iter().map(|n| &n.selection).collect();
+            let has_sub = sub.iter().any(|set| !is_empty_selection(set));
+            let optional = if matches!(declared, Leaf::NonNull(_)) {
+                ""
+            } else {
+                "?"
+            };
+            let text = format!(
+                "{}{optional}: {}",
+                group.key,
+                self.print_leaf(declared, &sub, true)?
+            );
+            if has_sub {
+                links.push(text);
+            } else if group.aliased {
+                aliased.push(text);
+            } else {
+                leaves.push(text);
+            }
+        }
+        let tn = format!(
+            "__typename{}: \"{object}\"",
+            if typename { "" } else { "?" }
+        );
+        let members: Vec<String> = std::iter::once(tn)
+            .chain(leaves)
+            .chain(aliased)
+            .chain(links)
+            .collect();
+        Ok(format!("{{ {} }}", members.join("; ")))
+    }
+
+    /// The fields `sets` selects on object type `object`: inline fragments
+    /// first (each flattened on its own), then the sets' own fields, then
+    /// the named spreads (each flattened on its own).
+    fn flatten<'s>(
+        &self,
+        object: &str,
+        sets: &[&'s SelectionSet],
+        out: &mut Vec<&'s SelectedField>,
+    ) -> Result<(), PrintAbstain> {
+        let mut inline = Vec::new();
+        let mut spreads = Vec::new();
+        for set in sets {
+            if let Some(name) = set.unread_spreads.first() {
+                return Err(PrintAbstain::UnreadSpread(name.clone()));
+            }
+            if set.directives {
+                return Err(PrintAbstain::Directive);
+            }
+            for (condition, nested) in &set.on_types {
+                if let Some(condition) = condition
+                    && condition != object
+                {
+                    return Err(PrintAbstain::AbstractType(condition.clone()));
+                }
+                if nested.spread.is_some() {
+                    spreads.push(nested);
+                } else {
+                    inline.push(nested);
+                }
+            }
+        }
+        for nested in inline {
+            self.flatten(object, &[nested], out)?;
+        }
+        for set in sets {
+            out.extend(set.fields.iter());
+        }
+        for nested in spreads {
+            self.flatten(object, &[nested], out)?;
+        }
+        Ok(())
+    }
+}
+
+/// The named type under a leaf's list and non-null wrappers.
+fn leaf_name(leaf: &Leaf) -> &str {
+    match leaf {
+        Leaf::Scalar(name) | Leaf::Enum(name) | Leaf::Type(name) => name,
+        Leaf::List(inner) | Leaf::NonNull(inner) => leaf_name(inner),
     }
 }
 
@@ -881,5 +1216,335 @@ mod tests {
             schema_text_types("extend type Parcel { etaDays: Int }"),
             BTreeSet::from(["Parcel".to_string()])
         );
+    }
+}
+
+#[cfg(test)]
+mod print_tests {
+    use super::*;
+    use crate::graphql_document_sites::parsed_operation;
+
+    const PARCELS: &str = r#"
+        scalar DateTime
+        enum State { WAITING IN_TRANSIT DELIVERED }
+        extend enum State { LOST }
+        interface Located { city: String }
+        union Stop = Parcel | Depot
+        type Depot implements Located { code: String!, city: String }
+        type Parcel implements Located {
+          id: ID!
+          city: String
+          weightGrams: Int
+          state: State!
+          sentAt: DateTime
+          depot: Depot
+          depots: [Depot!]
+        }
+        type Query {
+          parcel(id: ID!): Parcel
+          stop: Stop
+          located: Located
+          when: DateTime!
+          count: Int!
+          ghost: Ghost
+        }
+    "#;
+
+    fn parse_schema(text: &str) -> SchemaFile {
+        SchemaFile::parse(text).expect("schema")
+    }
+
+    type Printed = Vec<(String, String, Result<String, PrintAbstain>)>;
+
+    /// Every `(operation, root field)` of `document` with what the schema
+    /// prints for it.
+    fn print_all(schema: &SchemaFile, document: &str) -> Printed {
+        let document = query::parse_query::<String>(document).expect("document");
+        let fragments = fragments_of(&document);
+        let mut out = Vec::new();
+        for definition in &document.definitions {
+            let query::Definition::Operation(definition) = definition else {
+                continue;
+            };
+            let (operation, _) = parsed_operation(definition, &fragments);
+            for (field, selection) in operation.fields.iter().zip(&operation.selections) {
+                out.push((
+                    operation.name.clone().unwrap_or_default(),
+                    field.clone(),
+                    schema.print_result_type(operation.kind, field, selection),
+                ));
+            }
+        }
+        out
+    }
+
+    fn print_one(document: &str) -> Result<String, PrintAbstain> {
+        let mut all = print_all(&parse_schema(PARCELS), document);
+        assert_eq!(all.len(), 1, "{all:?}");
+        all.remove(0).2
+    }
+
+    /// A `goldens.jsonl` row's text is what the printer must print for it,
+    /// byte for byte, when the row is one of slice one's; every other row
+    /// states an abstract type, a directive or a root custom scalar, which
+    /// slice one abstains on.
+    fn check_goldens(schema: &str, ops: &str, goldens: &str, printed: &[&str]) {
+        let schema = parse_schema(schema);
+        let got = print_all(&schema, ops);
+        let mut seen = 0;
+        for line in goldens.lines() {
+            let golden: serde_json::Value = serde_json::from_str(line).expect("golden row");
+            let op = golden["op"].as_str().unwrap();
+            let field = golden["field"].as_str().unwrap();
+            let (_, _, result) = got
+                .iter()
+                .find(|(o, f, _)| o == op && f == field)
+                .unwrap_or_else(|| panic!("no row {op}.{field}"));
+            seen += 1;
+            if let Some(text) = golden["text"].as_str()
+                && printed.contains(&op)
+            {
+                assert_eq!(result.as_deref(), Ok(text), "{op}.{field}");
+                continue;
+            }
+            match (golden["abstain"].as_str(), result) {
+                (Some("directive in selection"), Err(PrintAbstain::Directive)) => {}
+                (Some("root custom scalar"), Err(PrintAbstain::RootCustomScalar)) => {}
+                (None, Err(PrintAbstain::AbstractType(_))) => {}
+                other => panic!("{op}.{field}: {other:?}"),
+            }
+        }
+        assert_eq!(seen, got.len(), "every printed row has a golden");
+    }
+
+    #[test]
+    fn the_slice_fixture_prints_its_goldens() {
+        check_goldens(
+            include_str!("../tests/fixtures/graphql-schema-print/slice-fixture/schema.graphql"),
+            include_str!("../tests/fixtures/graphql-schema-print/slice-fixture/ops.graphql"),
+            include_str!("../tests/fixtures/graphql-schema-print/slice-fixture/goldens.jsonl"),
+            &["ParcelView", "ParcelList", "ParcelCount", "Deliver"],
+        );
+    }
+
+    #[test]
+    fn the_shape_probes_print_the_goldens_slice_one_reaches_and_abstain_on_the_rest() {
+        check_goldens(
+            include_str!("../tests/fixtures/graphql-schema-print/shapes-1/schema.graphql"),
+            include_str!("../tests/fixtures/graphql-schema-print/shapes-1/ops.graphql"),
+            include_str!("../tests/fixtures/graphql-schema-print/shapes-1/goldens.jsonl"),
+            &["ParcelView", "ParcelList", "Deliver"],
+        );
+        check_goldens(
+            include_str!("../tests/fixtures/graphql-schema-print/shapes-2/schema.graphql"),
+            include_str!("../tests/fixtures/graphql-schema-print/shapes-2/ops.graphql"),
+            include_str!("../tests/fixtures/graphql-schema-print/shapes-2/goldens.jsonl"),
+            &["E"],
+        );
+        check_goldens(
+            include_str!("../tests/fixtures/graphql-schema-print/shapes-3/schema.graphql"),
+            include_str!("../tests/fixtures/graphql-schema-print/shapes-3/ops.graphql"),
+            include_str!("../tests/fixtures/graphql-schema-print/shapes-3/goldens.jsonl"),
+            &["H", "I"],
+        );
+    }
+
+    #[test]
+    fn the_printer_states_the_grammar() {
+        assert_eq!(print_one("query { count }").as_deref(), Ok("number"));
+        assert_eq!(
+            print_one("query { parcel(id: 1) { id state sentAt depots { code } } }").as_deref(),
+            Ok(
+                "{ __typename?: \"Parcel\"; id: string; state: \"WAITING\" | \"IN_TRANSIT\" | \"DELIVERED\" | \"LOST\"; sentAt?: unknown; depots?: Array<{ __typename?: \"Depot\"; code: string }> | null } | null"
+            )
+        );
+    }
+
+    #[test]
+    fn an_alias_is_the_key_and_follows_the_unaliased_leaves() {
+        assert_eq!(
+            print_one("query { parcel(id: 1) { grams: weightGrams id } }").as_deref(),
+            Ok("{ __typename?: \"Parcel\"; id: string; grams?: number | null } | null")
+        );
+    }
+
+    #[test]
+    fn a_named_spread_places_its_fields_after_the_own_leaves() {
+        assert_eq!(
+            print_one("query { parcel(id: 1) { ...Place id } } fragment Place on Parcel { city }")
+                .as_deref(),
+            Ok("{ __typename?: \"Parcel\"; id: string; city?: string | null } | null")
+        );
+    }
+
+    #[test]
+    fn an_inline_fragment_on_the_parents_own_type_is_read() {
+        assert_eq!(
+            print_one("query { parcel(id: 1) { id ... on Parcel { city } } }").as_deref(),
+            Ok("{ __typename?: \"Parcel\"; city?: string | null; id: string } | null")
+        );
+    }
+
+    #[test]
+    fn a_fragment_on_another_type_abstains() {
+        assert!(matches!(
+            print_one("query { parcel(id: 1) { id ... on Located { city } } }"),
+            Err(PrintAbstain::AbstractType(_))
+        ));
+    }
+
+    #[test]
+    fn a_union_or_interface_field_abstains() {
+        assert!(matches!(
+            print_one("query { stop { __typename } }"),
+            Err(PrintAbstain::AbstractType(_))
+        ));
+        assert!(matches!(
+            print_one("query { located { city } }"),
+            Err(PrintAbstain::AbstractType(_))
+        ));
+    }
+
+    #[test]
+    fn a_root_custom_scalar_abstains() {
+        assert_eq!(
+            print_one("query { when }"),
+            Err(PrintAbstain::RootCustomScalar)
+        );
+    }
+
+    #[test]
+    fn a_type_the_file_does_not_define_abstains() {
+        assert!(matches!(
+            print_one("query { ghost { id } }"),
+            Err(PrintAbstain::UndefinedType(_))
+        ));
+    }
+
+    #[test]
+    fn a_field_the_parent_does_not_declare_abstains() {
+        assert!(matches!(
+            print_one("query { parcel(id: 1) { nope } }"),
+            Err(PrintAbstain::UndeclaredField { .. })
+        ));
+        assert_eq!(
+            print_one("query { nothing }"),
+            Err(PrintAbstain::RootNotDeclared)
+        );
+    }
+
+    #[test]
+    fn a_missing_and_a_recursive_spread_abstain() {
+        assert!(matches!(
+            print_one("query { parcel(id: 1) { ...Gone } }"),
+            Err(PrintAbstain::UnreadSpread(_))
+        ));
+        assert!(matches!(
+            print_one("query { parcel(id: 1) { ...Loop } } fragment Loop on Parcel { id ...Loop }"),
+            Err(PrintAbstain::UnreadSpread(_))
+        ));
+    }
+
+    #[test]
+    fn a_directive_anywhere_abstains() {
+        for document in [
+            "query { parcel(id: 1) { city @include(if: true) } }",
+            "query { parcel(id: 1) { ... on Parcel @skip(if: true) { city } } }",
+            "query { parcel(id: 1) { ...P @include(if: true) } } fragment P on Parcel { city }",
+            "query { parcel(id: 1) { ...P } } fragment P on Parcel @a { city }",
+            "query { parcel(id: 1) @include(if: true) { city } }",
+            "query { parcel(id: 1) { depot { code @skip(if: true) } } }",
+        ] {
+            assert_eq!(
+                print_one(document),
+                Err(PrintAbstain::Directive),
+                "{document}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_introspection_field_other_than_typename_abstains() {
+        assert!(matches!(
+            print_one("query { parcel(id: 1) { __schema } }"),
+            Err(PrintAbstain::Introspection(_))
+        ));
+        assert!(matches!(
+            print_one("query { parcel(id: 1) { t: __typename } }"),
+            Err(PrintAbstain::Introspection(_))
+        ));
+    }
+
+    #[test]
+    fn one_key_naming_two_fields_abstains() {
+        assert!(matches!(
+            print_one("query { parcel(id: 1) { city: id city } }"),
+            Err(PrintAbstain::KeyNamesTwoFields(_))
+        ));
+    }
+
+    #[test]
+    fn a_selection_on_a_leaf_or_none_on_an_object_abstains() {
+        assert!(matches!(
+            print_one("query { parcel(id: 1) { id { x } } }"),
+            Err(PrintAbstain::SelectionOnLeaf(_))
+        ));
+        assert!(matches!(
+            print_one("query { parcel(id: 1) { depot } }"),
+            Err(PrintAbstain::MissingSelection(_))
+        ));
+    }
+
+    #[test]
+    fn field_type_strips_wrappers_and_field_leaf_keeps_them() {
+        let schema = parse_schema(PARCELS);
+        assert_eq!(schema.field_type("Parcel", "depots"), Some("Depot"));
+        assert_eq!(
+            schema.field_leaf("Parcel", "depots"),
+            Some(&Leaf::List(Box::new(Leaf::NonNull(Box::new(Leaf::Type(
+                "Depot".to_string()
+            ))))))
+        );
+    }
+
+    #[test]
+    fn enum_values_keep_declaration_order_with_extensions_last() {
+        let schema = parse_schema("extend enum E { C } enum E { A B } type Query { e: E }");
+        assert_eq!(schema.enums["E"], ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn unions_enums_and_scalars_stay_out_of_the_composite_types() {
+        let schema = parse_schema(PARCELS);
+        let names: BTreeSet<&str> = schema.type_names().collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["Depot", "Located", "Parcel", "Query"])
+        );
+    }
+
+    #[test]
+    fn the_reader_keeps_an_alias_and_states_what_it_could_not_read() {
+        let document = query::parse_query::<String>(
+            "query { a: parcel { city ...Gone ...Loop @x } } fragment Loop on Parcel { ...Loop }",
+        )
+        .expect("document");
+        let fragments = fragments_of(&document);
+        let query::Definition::Operation(query::OperationDefinition::Query(q)) =
+            &document.definitions[0]
+        else {
+            panic!("query");
+        };
+        let query::Selection::Field(root) = &q.selection_set.items[0] else {
+            panic!("field");
+        };
+        assert_eq!(root.alias.as_deref(), Some("a"));
+        let set = read_selection_set(&root.selection_set, &fragments);
+        assert_eq!(set.unread_spreads, ["Gone"]);
+        assert!(set.directives);
+        let (_, looped) = &set.on_types[0];
+        assert_eq!(looped.spread.as_deref(), Some("Loop"));
+        assert_eq!(looped.unread_spreads, ["Loop"]);
+        assert_eq!(set.fields[0].alias, None);
     }
 }

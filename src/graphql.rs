@@ -175,9 +175,26 @@ pub struct GraphqlOp {
     /// CONSUMER-only, scan-local (never written to the blob): the row sits at
     /// a call whose generated document module is not on the scanned tree
     /// (carrick#4642), so its result type is unread for that reason and no
-    /// other. Read by the capture to state `unresolved_import` where it would
-    /// state `not_located`.
-    pub document_module_absent: bool,
+    /// other. Holds the canonical path of the `.graphql` document file the
+    /// operation was read from. The capture states `unresolved_import` where
+    /// it would state `not_located`, or the schema-read text below.
+    pub absent_module_document: Option<PathBuf>,
+    /// CONSUMER-only, scan-local: the result type printed from the served
+    /// schema and this row's selection, for a row whose generated module is
+    /// absent ([`SchemaCatalogue::read_schema_result_types`]). `None` when
+    /// nothing was stated.
+    pub schema_result_type: Option<SchemaReadType>,
+}
+
+/// A result type read from a served schema and an operation's selection
+/// (carrick#5500).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaReadType {
+    /// The printed TypeScript type of the root field's payload.
+    pub text: String,
+    /// The repo-relative schema files that serve the root field, sorted: the
+    /// files the text was read from, which a change to any of them changes.
+    pub schemas: Vec<PathBuf>,
 }
 
 /// A schema root field's arguments, printed from the SDL (carrick#1158).
@@ -1713,6 +1730,81 @@ impl SchemaCatalogue {
         read
     }
 
+    /// For each consumer row at a call whose generated document module is not
+    /// on the tree and whose document is bound to a served schema, the result
+    /// type of its root field printed from every served schema file that
+    /// declares the field and the row's selection (carrick#5500,
+    /// [`crate::graphql_selection::SchemaFile::print_result_type`]). Returns
+    /// how many rows it stated a type for.
+    ///
+    /// Fail closed: a row keeps no text when a serving file abstains, when the
+    /// serving files print different texts, or when the operation selects the
+    /// root field more than once with different selections. A doubt about
+    /// the schema itself does not block: the client's own code generation
+    /// reads the same committed file, so a stale copy is stale for a tree
+    /// that has the module too.
+    pub fn read_schema_result_types(&self, extraction: &mut GraphqlExtraction) -> usize {
+        let mut read = 0;
+        for op in &mut extraction.consumers {
+            op.schema_result_type = None;
+            if op.absent_module_document.is_none()
+                || op.schema_binding != Some(SchemaBinding::Served)
+            {
+                continue;
+            }
+            let (OperationKey::Graphql { kind, field }, Some(operation)) =
+                (&op.key, op.operation.as_ref())
+            else {
+                continue;
+            };
+            let mut selections = operation.selections_of(field);
+            let Some(selection) = selections.next() else {
+                continue;
+            };
+            if selections.any(|other| other != selection) {
+                debug!("GraphQL {field}: selected twice with different selections; no type read");
+                continue;
+            }
+            let serving: Vec<&(PathBuf, crate::graphql_selection::SchemaFile)> = self
+                .served_schemas
+                .iter()
+                .filter(|(_, schema)| schema.root_field_type(*kind, field).is_some())
+                .collect();
+            let mut text: Option<String> = None;
+            let mut agreed = !serving.is_empty();
+            for (file, schema) in &serving {
+                match schema.print_result_type(*kind, field, selection) {
+                    Ok(printed) if text.as_ref().is_none_or(|previous| *previous == printed) => {
+                        text = Some(printed)
+                    }
+                    Ok(_) => {
+                        debug!(
+                            "GraphQL {field}: the served schemas print different types; none read"
+                        );
+                        agreed = false;
+                        break;
+                    }
+                    Err(abstain) => {
+                        debug!(
+                            "GraphQL {field}: no type read from {}: {abstain:?}",
+                            file.display()
+                        );
+                        agreed = false;
+                        break;
+                    }
+                }
+            }
+            let Some(text) = text.filter(|_| agreed) else {
+                continue;
+            };
+            let mut schemas: Vec<PathBuf> = serving.iter().map(|(file, _)| file.clone()).collect();
+            schemas.sort();
+            op.schema_result_type = Some(SchemaReadType { text, schemas });
+            read += 1;
+        }
+        read
+    }
+
     /// Whether `schema` is a copy printed from a code-first server's schema:
     /// a service names it in `graphqlSchemas`, or it sits under the walk of a
     /// service that builds its schema in code.
@@ -2646,7 +2738,8 @@ fn parse_document_text(
                     undeclared_selection: None,
                     arguments: sdl_arguments(field),
                     sdl_root_type: Some(name.clone()),
-                    document_module_absent: false,
+                    absent_module_document: None,
+                    schema_result_type: None,
                 });
             }
         }
@@ -2715,7 +2808,8 @@ fn parse_document_text(
                     undeclared_selection: None,
                     arguments: None,
                     sdl_root_type: None,
-                    document_module_absent: false,
+                    absent_module_document: None,
+                    schema_result_type: None,
                 });
             }
         }
@@ -2768,7 +2862,7 @@ fn sdl_output_type(
 
 /// A field's SDL type with its wrappers, every named type a [`Leaf::Type`]
 /// until [`graphql_types`] classifies it.
-fn sdl_leaf(ty: &graphql_parser::schema::Type<'_, String>) -> Leaf {
+pub(crate) fn sdl_leaf(ty: &graphql_parser::schema::Type<'_, String>) -> Leaf {
     use graphql_parser::schema::Type;
     match ty {
         Type::NamedType(name) => Leaf::Type(name.clone()),
@@ -6103,5 +6197,96 @@ export const typeDefs = gql`
         assert!(!selection(3).base_declared, "several schemas are not read");
         assert!(!selection(6).base_declared, "no base copy, no mark");
         assert_eq!((lifted, retyped), (1, 2), "the counts keep their meaning");
+    }
+
+    /// carrick#5500: a row at a call whose generated module is absent is
+    /// typed from every served schema that declares its root field and the
+    /// document's selection. The files must agree on the text, and an
+    /// abstaining or disagreeing file leaves the row untyped.
+    #[test]
+    fn a_module_absent_row_is_typed_from_the_served_schemas_when_they_agree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let schema = "type Depot { code: String! city: String } type Query { depot: Depot }";
+        let first = write("api/a.graphql", schema);
+        let second = write("api/b.graphql", schema);
+        let document = write("web/depot.graphql", "query Depot { depot { code } }");
+        let catalogue = |files: Vec<PathBuf>| {
+            SchemaCatalogue::build(
+                root,
+                &[ServedSchemaSources {
+                    roots: whole(vec![root.join("api")]),
+                    declared: files,
+                }],
+            )
+        };
+        let rows = || {
+            let mut extraction = scan_repo(&[root.join("web")], &[], &[]);
+            let text = std::fs::read_to_string(&document).unwrap();
+            let parsed = graphql_parser::parse_query::<String>(&text).unwrap();
+            let fragments = crate::graphql_selection::fragments_of(&parsed);
+            let graphql_parser::query::Definition::Operation(definition) = &parsed.definitions[0]
+            else {
+                panic!("an operation");
+            };
+            let (operation, _) =
+                crate::graphql_document_sites::parsed_operation(definition, &fragments);
+            for op in &mut extraction.consumers {
+                op.operation = Some(operation.clone());
+                op.schema_binding = Some(SchemaBinding::Served);
+                op.absent_module_document = Some(document.clone());
+            }
+            extraction
+        };
+
+        let mut both = rows();
+        assert_eq!(
+            catalogue(vec![first.clone(), second.clone()]).read_schema_result_types(&mut both),
+            1
+        );
+        let read = both.consumers[0].schema_result_type.clone().expect("typed");
+        assert_eq!(read.text, "{ __typename?: \"Depot\"; code: string } | null");
+        assert_eq!(
+            read.schemas,
+            vec![
+                PathBuf::from("api/a.graphql"),
+                PathBuf::from("api/b.graphql")
+            ]
+        );
+
+        // A module-present row is not touched.
+        let mut present = rows();
+        present.consumers[0].absent_module_document = None;
+        assert_eq!(
+            catalogue(vec![first.clone(), second.clone()]).read_schema_result_types(&mut present),
+            0
+        );
+        assert!(present.consumers[0].schema_result_type.is_none());
+
+        // A second served file that types the field differently: nothing.
+        write(
+            "api/b.graphql",
+            "type Depot { code: Int! city: String } type Query { depot: Depot }",
+        );
+        let mut differ = rows();
+        assert_eq!(
+            catalogue(vec![first.clone(), second.clone()]).read_schema_result_types(&mut differ),
+            0
+        );
+        assert!(differ.consumers[0].schema_result_type.is_none());
+
+        // A row not bound to a served schema: nothing.
+        let mut unbound = rows();
+        unbound.consumers[0].schema_binding = Some(SchemaBinding::NoLocalSchema);
+        assert_eq!(
+            catalogue(vec![first]).read_schema_result_types(&mut unbound),
+            0
+        );
     }
 }

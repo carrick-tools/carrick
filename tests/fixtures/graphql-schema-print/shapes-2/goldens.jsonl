@@ -1,0 +1,7 @@
+{"op":"A","field":"stop2","key":"stop2","text":"{ __typename?: \"Depot\"; code: string } | { __typename?: \"Parcel\"; id: string } | null"}
+{"op":"B","field":"places","key":"places","text":"Array<{ __typename?: \"Depot\"; code: string; city?: string | null } | { __typename?: \"Parcel\"; id: string; city?: string | null }>"}
+{"op":"C","field":"places","key":"places","text":"Array<{ __typename?: \"Depot\"; city?: string | null } | { __typename?: \"Parcel\"; id: string; city?: string | null }>"}
+{"op":"D","field":"parcel","key":"parcel","abstain":"directive in selection"}
+{"op":"E","field":"parcel","key":"parcel","text":"{ __typename?: \"Parcel\"; id: string; depot?: { __typename?: \"Depot\"; code: string; city?: string | null } | null } | null"}
+{"op":"F","field":"stop2","key":"stop2","text":"{ __typename: \"Depot\" } | { __typename: \"Parcel\" } | null"}
+{"op":"G","field":"stop","key":"stop","text":"{ __typename?: \"Parcel\"; city?: string | null } | { __typename?: \"Depot\"; city?: string | null } | null"}

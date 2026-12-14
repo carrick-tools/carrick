@@ -1,0 +1,28 @@
+query A($id: ID!) {
+  stop2(id: $id) { ... on Parcel { id } ... on Depot { code } }
+}
+query B {
+  places { city ... on Parcel { id } ... on Depot { code } }
+}
+query C {
+  places { ... on Parcel { id } city }
+}
+query D($id: ID!, $x: Boolean!) {
+  parcel(id: $id) {
+    where: depot { code }
+    id @include(if: $x)
+    city @skip(if: $x)
+    ...ParcelBits
+    weightGrams
+  }
+}
+fragment ParcelBits on Parcel { ratio id }
+query E($id: ID!) {
+  parcel(id: $id) { depot { code } depot { city } id }
+}
+query F($id: ID!) {
+  stop2(id: $id) { __typename }
+}
+query G($id: ID!) {
+  stop(id: $id) { ... on Located { city } }
+}

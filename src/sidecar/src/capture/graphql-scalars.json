@@ -1,0 +1,7 @@
+{
+  "String": "string",
+  "ID": "string",
+  "Int": "number",
+  "Float": "number",
+  "Boolean": "boolean"
+}

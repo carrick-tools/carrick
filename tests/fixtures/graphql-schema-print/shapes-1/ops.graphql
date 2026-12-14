@@ -1,0 +1,41 @@
+query ParcelView($id: ID!) {
+  parcel(id: $id) {
+    id
+    grams: weightGrams
+    ratio
+    fragile
+    state
+    lastState
+    tags
+    labels
+    sentAt
+    depot { code openedAt }
+    history { code }
+  }
+}
+
+query ParcelList {
+  parcels { __typename id city }
+  count
+}
+
+query StopView($id: ID!) {
+  stop(id: $id) {
+    __typename
+    ... on Parcel { id }
+    ...DepotBits
+  }
+}
+
+fragment DepotBits on Depot { code city }
+
+query PlaceView($id: ID!) {
+  place(id: $id) {
+    city
+    ... on Depot { code }
+  }
+}
+
+mutation Deliver($id: ID!) {
+  markDelivered(id: $id) { id state }
+}
