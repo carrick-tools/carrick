@@ -4191,14 +4191,35 @@ fn a_claim_states_the_constant_origin_at_each_caller() {
         rows,
         vec![
             "src/billing/charge.ts:4 POST https://audit.example.test/v1/audit/billing model literal",
+            "src/orders/cancel.ts:4 POST https://audit.example.test/v1/audit/orders/${id}/cancel model literal",
             "src/orders/place.ts:4 POST https://audit.example.test/v1/audit/orders model literal",
             "src/users/signup.ts:4 POST https://audit.example.test/v1/audit/users model literal",
         ],
         "{:#?}",
         house_call_rows(with)
     );
+    // Keyed as the same request written directly is.
+    let path_at = |at: &str| {
+        with["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["file_path"] == at)
+            .map(|row| row["key"]["path"].clone())
+            .unwrap()
+    };
+    assert_eq!(
+        path_at("src/orders/cancel.ts:4"),
+        path_at("src/orders/direct.ts:2")
+    );
     let mark = serde_json::json!({
-        "definition": { "file": "src/net/audit.ts", "name": "AuditClient.post" },
+        "definition": {
+            "file": "src/net/audit.ts",
+            "name": "AuditClient.post",
+            "occurrence": 1,
+            "line": 7,
+            "sha256": "3cb76baeb418b70df54f29a11807f2479b27dc51a2a31f323654ce749451a84a"
+        },
         "base": "literal"
     });
     let call = with["calls"]
@@ -4328,13 +4349,83 @@ fn a_claim_row_a_row_already_states_is_shadowed() {
     assert!(!unread_at(with).contains(&"src/health/beat.ts:6".to_string()));
 }
 
-/// W2: the blob keeps every claim the scan read, without its service.
+/// W2: the blob keeps every claim the scan read, without its service. A
+/// claim names its service as the queue file does; another service's claims
+/// state nothing here.
 #[test]
-fn the_blob_keeps_the_claims_it_read() {
+fn the_blob_keeps_the_claims_it_read_for_its_own_service() {
     let (with, _) = house_claims_scans();
-    let kept = with["house_claims"].as_array().unwrap();
+    assert_eq!(with["house_claims"]["version"], "carrick.house-claims/1");
+    let kept = with["house_claims"]["claims"].as_array().unwrap();
     assert_eq!(kept.len(), 9);
     assert!(kept.iter().all(|claim| claim.get("service").is_none()));
+    let tmp = tempfile::tempdir().unwrap();
+    let elsewhere = tmp.path().join("claims.json");
+    let text = std::fs::read_to_string(fixture_dir("house-claims").join("house-claims.json"))
+        .unwrap()
+        .replace("\"service\": \"workspace\"", "\"service\": \"elsewhere\"");
+    std::fs::write(&elsewhere, text).unwrap();
+    let other = one_blob(scan_with_claims("house-claims", Some(&elsewhere)));
+    assert!(
+        house_call_rows(&other)
+            .iter()
+            .all(|row| row.ends_with(" -"))
+    );
+    assert!(other.get("house_claims").is_none());
+}
+
+/// W2: the runner applies claims on a second scan over the first one's store
+/// and cache. Claims read on that warm scan state their rows; a warm scan
+/// after them that reads none keeps no claim row and no `house_claims`.
+#[test]
+fn claims_apply_and_leave_on_a_warm_scan() {
+    let claims = fixture_dir("house-claims").join("house-claims.json");
+    let scans = |first: Option<&Path>, second: Option<&Path>| {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let repo = tmp.path().join("workspace");
+        copy_dir(&fixture_dir("house-claims").join("repo"), &repo);
+        run_git(&repo, &["init", "-q"]);
+        run_git(&repo, &["add", "-A"]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        let storage = tmp.path().join("storage");
+        std::fs::create_dir_all(&storage).unwrap();
+        let mut cmd = scan_cmd(
+            "house-claims",
+            tmp.path(),
+            &repo,
+            &storage,
+            &tmp.path().join("home"),
+        );
+        cmd.env("CARRICK_LOCAL_STORAGE_ISOLATE", "1")
+            .env_remove("CARRICK_PROGRESS");
+        let set = |cmd: &mut Command, claims: Option<&Path>| match claims {
+            Some(path) => {
+                cmd.env("CARRICK_HOUSE_CLAIMS", path);
+            }
+            None => {
+                cmd.env_remove("CARRICK_HOUSE_CLAIMS");
+            }
+        };
+        set(&mut cmd, first);
+        let one = one_blob(run_scan(&mut cmd, &storage).0);
+        cmd.env_remove("CARRICK_LOCAL_STORAGE_ISOLATE");
+        set(&mut cmd, second);
+        let two = one_blob(run_scan(&mut cmd, &storage).0);
+        (one, two)
+    };
+    let claim_rows = |blob: &serde_json::Value| {
+        house_call_rows(blob)
+            .into_iter()
+            .filter(|row| !row.ends_with(" -"))
+            .count()
+    };
+    let (cold, warm) = scans(None, Some(&claims));
+    assert_eq!(claim_rows(&cold), 0);
+    assert_eq!(claim_rows(&warm), claim_rows(&house_claims_scans().0));
+    let (cold, warm) = scans(Some(&claims), None);
+    assert!(claim_rows(&cold) > 0);
+    assert_eq!(claim_rows(&warm), 0);
+    assert!(warm.get("house_claims").is_none());
 }
 
 /// W2 fallback: a call the walk reads keeps its row byte for byte with the

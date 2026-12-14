@@ -59,8 +59,8 @@ pub enum Reached {
     /// No function of the repository: the platform, a package, or a
     /// declaration with no body (an interface member).
     NoFunction,
-    /// The rows do not say.
-    Unknown,
+    /// The rows do not say: the stop word the walk read there.
+    Unknown(&'static str),
 }
 
 /// One call discovery read, as the queue reads it.
@@ -103,7 +103,7 @@ pub struct ClaimQueueEntry {
 }
 
 /// A definition's identity ([`crate::claim_queue`]).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Definition {
     /// Repo-relative, `/`-separated.
     pub file: String,
@@ -125,6 +125,8 @@ pub struct Queue {
     pub not_listed: u32,
     /// Waiting sites with no definition to ask about.
     pub unresolved: u32,
+    /// The same sites by why ([`cause`]); the counts sum to `unresolved`.
+    pub unresolved_by_cause: BTreeMap<String, u32>,
 }
 
 impl Queue {
@@ -133,6 +135,8 @@ impl Queue {
         data.claim_queue = (!self.entries.is_empty()).then_some(self.entries);
         data.claim_queue_not_listed = (self.not_listed > 0).then_some(self.not_listed);
         data.claim_queue_unresolved = (self.unresolved > 0).then_some(self.unresolved);
+        data.claim_queue_unresolved_by_cause =
+            (!self.unresolved_by_cause.is_empty()).then_some(self.unresolved_by_cause);
     }
 }
 
@@ -164,7 +168,8 @@ pub fn of(
     definitions: &HashMap<String, FunctionDefinition>,
     root: &Path,
 ) -> Queue {
-    let (groups, unresolved) = grouped(stops, listed, callees, definitions, root);
+    let (groups, unresolved_by_cause) = grouped(stops, listed, callees, definitions, root);
+    let unresolved = unresolved_by_cause.values().sum();
     let mut entries: Vec<ClaimQueueEntry> = groups
         .into_iter()
         .map(|(definition, sites)| entry(definition, sites))
@@ -182,6 +187,7 @@ pub fn of(
         entries,
         not_listed,
         unresolved,
+        unresolved_by_cause,
     }
 }
 
@@ -206,15 +212,18 @@ pub fn waiting_sites(
         .collect()
 }
 
+/// Waiting sites by the definition they wait on.
+type Groups = BTreeMap<Definition, Vec<(At, Waiting)>>;
+
 /// The waiting sites of [`of`]'s list grouped by definition, and how many
-/// have none to ask about.
+/// have none to ask about, by [`cause`].
 fn grouped(
     stops: &[UnreadSite],
     listed: &[PossibleCall],
     callees: &Callees,
     definitions: &HashMap<String, FunctionDefinition>,
     root: &Path,
-) -> (BTreeMap<Definition, Vec<(At, Waiting)>>, u32) {
+) -> (Groups, BTreeMap<String, u32>) {
     let mut sites: BTreeMap<At, Waiting> = BTreeMap::new();
     let mut note =
         |file: &str, line: u32, span: (u32, u32), kind: Option<&str>, role: Option<&str>| {
@@ -260,30 +269,55 @@ fn grouped(
         }
     }
     let known = Known::of(definitions, root);
-    let mut groups: BTreeMap<Definition, Vec<(At, Waiting)>> = BTreeMap::new();
-    let mut unresolved = 0u32;
+    let mut groups: Groups = BTreeMap::new();
+    let mut unresolved: BTreeMap<String, u32> = BTreeMap::new();
     for (at, site) in sites {
         let Some(call) = callees.get(&at) else {
-            unresolved += 1;
+            *unresolved.entry(cause::NOT_WALKED.to_string()).or_default() += 1;
             continue;
         };
         if call.library_named {
             continue;
         }
         let definition = match &call.reached {
-            Reached::Definition { file, key } => known.definition(file, key),
-            Reached::NoFunction => call
-                .holder
-                .as_deref()
-                .and_then(|holder| known.definition(&at.0, holder)),
-            Reached::Unknown => None,
+            Reached::Definition { file, key } => known.lookup(file, key),
+            Reached::NoFunction => match call.holder.as_deref() {
+                Some(holder) => known.lookup(&at.0, holder),
+                None => Err(cause::MODULE_LEVEL.to_string()),
+            },
+            Reached::Unknown(word) => Err(format!("{}{word}", cause::CALLEE_UNRESOLVED)),
         };
         match definition {
-            Some(definition) => groups.entry(definition).or_default().push((at, site)),
-            None => unresolved += 1,
+            Ok(definition) => groups.entry(definition).or_default().push((at, site)),
+            Err(cause) => *unresolved.entry(cause).or_default() += 1,
         }
     }
     (groups, unresolved)
+}
+
+/// Why a waiting site has no definition to ask about
+/// (`claim_queue_unresolved_by_cause`): one word per site, so the counts sum
+/// to `claim_queue_unresolved`.
+pub mod cause {
+    /// Discovery recorded nothing at the call.
+    pub const NOT_WALKED: &str = "not_walked";
+    /// A call into the platform, a package or an interface member written
+    /// at module level: no house definition holds it.
+    pub const MODULE_LEVEL: &str = "module_level";
+    /// The definition (or the one holding the call) is in a file none of
+    /// this service's definitions are in: another service of the repo, or
+    /// a file the service does not read.
+    pub const OTHER_SERVICE: &str = "other_service";
+    /// The file is this service's, but no definition of it has that key (a
+    /// function written as a value, a getter).
+    pub const NOT_KEYED: &str = "not_keyed";
+    /// The definition has no last line, so its hash could not see an edit.
+    pub const NO_LINE_SPAN: &str = "no_line_span";
+    /// The definition's file did not read, or is shorter than its lines.
+    pub const UNREADABLE: &str = "unreadable_file";
+    /// The compiler rows do not resolve the call; the stop word they read
+    /// follows (`callee_unresolved:unread_expression`).
+    pub const CALLEE_UNRESOLVED: &str = "callee_unresolved:";
 }
 
 fn entry(definition: Definition, sites: Vec<(At, Waiting)>) -> ClaimQueueEntry {
@@ -349,14 +383,26 @@ impl<'a> Known<'a> {
         }
     }
 
-    fn definition(&self, file: &str, key: &str) -> Option<Definition> {
-        let &(line, end, occurrence) = self.by_key.get(&(file.to_string(), key.to_string()))?;
+    /// The definition `key` of `file`, or why there is none ([`cause`]).
+    fn lookup(&self, file: &str, key: &str) -> Result<Definition, String> {
+        let Some(&(line, end, occurrence)) = self.by_key.get(&(file.to_string(), key.to_string()))
+        else {
+            let ours = self.by_key.keys().any(|(known, _)| known == file);
+            return Err(if ours {
+                cause::NOT_KEYED
+            } else {
+                cause::OTHER_SERVICE
+            }
+            .to_string());
+        };
         // With no last line the hash could not see an edit inside it.
         if line == 0 || end < line {
-            return None;
+            return Err(cause::NO_LINE_SPAN.to_string());
         }
-        let sha256 = self.lines_hash(file, line, end)?;
-        Some(Definition {
+        let sha256 = self
+            .lines_hash(file, line, end)
+            .ok_or_else(|| cause::UNREADABLE.to_string())?;
+        Ok(Definition {
             file: file.to_string(),
             name: key.to_string(),
             occurrence,
@@ -407,7 +453,7 @@ pub fn write_out<'a>(
 
 /// The service id a queue entry in the out file carries: the service's
 /// name, else the repository's.
-fn service_id(data: &crate::cloud_storage::CloudRepoData) -> String {
+pub fn service_id(data: &crate::cloud_storage::CloudRepoData) -> String {
     data.service_name
         .clone()
         .unwrap_or_else(|| data.repo_name.clone())
@@ -543,7 +589,10 @@ mod tests {
                 at("src/ping.ts", 40),
                 call(Some("ping"), Reached::NoFunction),
             ),
-            (at("src/d.ts", 10), call(Some("load"), Reached::Unknown)),
+            (
+                at("src/d.ts", 10),
+                call(Some("load"), Reached::Unknown("unread_expression")),
+            ),
         ]);
         let queue = of(&stops, &[], &callees, &definitions, dir.path());
         let names: Vec<(&str, u32)> = queue
@@ -627,16 +676,17 @@ mod tests {
         assert_eq!(entry.role.as_deref(), Some("mixed"));
     }
 
-    /// A call at module level, a holder or definition the service does not
-    /// hold, and a call discovery did not record are counted, never queued.
+    /// Every site with no definition to ask is counted by why, never
+    /// queued, and the causes sum to the total: a platform call at module
+    /// level, a definition in another service's file, a key the service's
+    /// file does not hold, a call the rows do not resolve (with its stop
+    /// word), and a call discovery did not record.
     #[test]
-    fn sites_with_no_definition_to_ask_are_counted() {
+    fn sites_with_no_definition_to_ask_are_counted_by_cause() {
         let (dir, definitions) = repo();
-        let stops = vec![
-            site("src/a.ts", 1, 10, "several_values", Some("http")),
-            site("src/a.ts", 2, 20, "several_values", Some("http")),
-            site("src/a.ts", 3, 30, "several_values", Some("http")),
-        ];
+        let stops: Vec<UnreadSite> = (1..=5)
+            .map(|n| site("src/a.ts", n, 10 * n, "several_values", Some("http")))
+            .collect();
         let callees = Callees::from([
             (at("src/a.ts", 10), call(None, Reached::NoFunction)),
             (
@@ -649,10 +699,63 @@ mod tests {
                     },
                 ),
             ),
+            (
+                at("src/a.ts", 30),
+                call(
+                    Some("x"),
+                    Reached::Definition {
+                        file: "src/audit.ts".to_string(),
+                        key: "AuditClient.get".to_string(),
+                    },
+                ),
+            ),
+            (
+                at("src/a.ts", 40),
+                call(Some("x"), Reached::Unknown("unread_expression")),
+            ),
         ]);
         let queue = of(&stops, &[], &callees, &definitions, dir.path());
         assert!(queue.entries.is_empty());
-        assert_eq!(queue.unresolved, 3);
+        assert_eq!(queue.unresolved, 5);
+        assert_eq!(
+            queue.unresolved_by_cause,
+            BTreeMap::from([
+                ("callee_unresolved:unread_expression".to_string(), 1),
+                (cause::MODULE_LEVEL.to_string(), 1),
+                (cause::NOT_KEYED.to_string(), 1),
+                (cause::NOT_WALKED.to_string(), 1),
+                (cause::OTHER_SERVICE.to_string(), 1),
+            ])
+        );
+        assert_eq!(
+            queue.unresolved_by_cause.values().sum::<u32>(),
+            queue.unresolved
+        );
+    }
+
+    /// A caller in this service of a helper another service of the repo
+    /// declares (a file none of this service's definitions are in) is
+    /// counted as `other_service`, never queued here.
+    #[test]
+    fn a_helper_of_another_service_is_counted_as_other_service() {
+        let (dir, definitions) = repo();
+        let stops = vec![site("src/a.ts", 1, 10, "several_values", Some("http"))];
+        let callees = Callees::from([(
+            at("src/a.ts", 10),
+            call(
+                Some("placeOrder"),
+                Reached::Definition {
+                    file: "services/billing/src/client.ts".to_string(),
+                    key: "BillingClient.charge".to_string(),
+                },
+            ),
+        )]);
+        let queue = of(&stops, &[], &callees, &definitions, dir.path());
+        assert!(queue.entries.is_empty());
+        assert_eq!(
+            queue.unresolved_by_cause,
+            BTreeMap::from([(cause::OTHER_SERVICE.to_string(), 1)])
+        );
     }
 
     /// Past the cap the rest are counted; the order is waiting, then file,
@@ -746,6 +849,7 @@ mod tests {
             "claim_queue",
             "claim_queue_not_listed",
             "claim_queue_unresolved",
+            "claim_queue_unresolved_by_cause",
         ] {
             assert!(bare.get(key).is_none(), "`{key}` is absent when unset");
         }
@@ -753,6 +857,7 @@ mod tests {
             entries: vec![entry("AuditClient.post")],
             not_listed: 0,
             unresolved: 4,
+            unresolved_by_cause: BTreeMap::from([(cause::MODULE_LEVEL.to_string(), 4)]),
         }
         .attach(&mut data);
         let wire = serde_json::to_value(&data).unwrap();
@@ -766,6 +871,10 @@ mod tests {
         );
         assert!(wire.get("claim_queue_not_listed").is_none());
         assert_eq!(wire["claim_queue_unresolved"], 4);
+        assert_eq!(
+            wire["claim_queue_unresolved_by_cause"],
+            serde_json::json!({ "module_level": 4 })
+        );
         let back: crate::cloud_storage::CloudRepoData = serde_json::from_value(wire).unwrap();
         assert_eq!(back.claim_queue, data.claim_queue);
         assert_eq!(back.claim_queue_unresolved, Some(4));

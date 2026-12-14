@@ -2,6 +2,7 @@
   "version": "carrick.house-claims/1",
   "claims": [
     {
+      "service": "workspace",
       "definition": {
         "file": "src/health/beat.ts",
         "name": "Beat.beat",
@@ -24,6 +25,7 @@
       }
     },
     {
+      "service": "workspace",
       "definition": {
         "file": "src/health/beat.ts",
         "name": "Pulse.pulse",
@@ -46,6 +48,7 @@
       }
     },
     {
+      "service": "workspace",
       "definition": {
         "file": "src/net/request.ts",
         "name": "request",
@@ -68,6 +71,7 @@
       }
     },
     {
+      "service": "workspace",
       "definition": {
         "file": "src/net/send.ts",
         "name": "sendTo",
@@ -90,6 +94,7 @@
       }
     },
     {
+      "service": "workspace",
       "definition": {
         "file": "src/net/audit.ts",
         "name": "AuditClient.post",
@@ -120,6 +125,7 @@
       }
     },
     {
+      "service": "workspace",
       "definition": {
         "file": "src/health/ping.ts",
         "name": "StatusProbe.pingStatus",
@@ -143,6 +149,7 @@
       }
     },
     {
+      "service": "workspace",
       "definition": {
         "file": "src/tunnel/client.ts",
         "name": "TunnelClient.forward",
@@ -173,6 +180,7 @@
       }
     },
     {
+      "service": "workspace",
       "definition": {
         "file": "src/tunnel/client.ts",
         "name": "FetchWire.request",
@@ -195,6 +203,7 @@
       }
     },
     {
+      "service": "workspace",
       "definition": {
         "file": "src/net/transport.ts",
         "name": "DirectTransport.send",

@@ -211,17 +211,10 @@ pub enum BaseRead {
 /// row).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ClaimMark {
-    pub definition: ClaimedDefinition,
+    /// The wrapper the row was read from, by the identity the queue and the
+    /// claim name it with (file, name, occurrence, line, sha256).
+    pub definition: Definition,
     pub base: BaseRead,
-}
-
-/// The wrapper a claim row was read from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ClaimedDefinition {
-    /// Repo-relative, `/`-separated.
-    pub file: String,
-    /// The qualified name (`AuditClient.post`).
-    pub name: String,
 }
 
 /// Every service's kept answers from the file `CARRICK_HOUSE_CLAIMS` names,
@@ -254,14 +247,21 @@ pub fn read(path: &std::path::Path) -> Result<Vec<HouseClaim>, String> {
 }
 
 /// The claims of the service `id` (a claim with no service is every
-/// service's), by definition file and name.
+/// service's; no `id`, every claim), by definition file and name. The id is
+/// the one the queue file names a service by ([`crate::claim_queue::service_id`]).
 pub fn of_service<'a>(
     claims: &'a [HouseClaim],
-    id: &str,
+    id: Option<&str>,
 ) -> BTreeMap<(String, String), &'a HouseClaim> {
     claims
         .iter()
-        .filter(|claim| claim.service.as_deref().is_none_or(|service| service == id))
+        .filter(|claim| {
+            claim
+                .service
+                .as_deref()
+                .zip(id)
+                .is_none_or(|(service, id)| service == id)
+        })
         .map(|claim| {
             (
                 (claim.definition.file.clone(), claim.definition.name.clone()),
@@ -474,9 +474,11 @@ pub fn restore(data: &mut crate::cloud_storage::CloudRepoData, aside: SetAside) 
     }
 }
 
-/// The claims a service read, as its blob keeps them: no service id, at
-/// most [`MAX_PER_SERVICE`], by definition. `None` when it read none.
-pub fn kept(claims: &BTreeMap<(String, String), &HouseClaim>) -> Option<Vec<HouseClaim>> {
+/// The claims a service read, as its blob keeps them: under their version
+/// tag (`{"version": "carrick.house-claims/1", "claims": [...]}`), with no
+/// service id (a kept claim is the blob's own service's), at most
+/// [`MAX_PER_SERVICE`], by definition. `None` when it read none.
+pub fn kept(claims: &BTreeMap<(String, String), &HouseClaim>) -> Option<ClaimsFile> {
     let kept: Vec<HouseClaim> = claims
         .values()
         .take(MAX_PER_SERVICE)
@@ -485,7 +487,26 @@ pub fn kept(claims: &BTreeMap<(String, String), &HouseClaim>) -> Option<Vec<Hous
             ..(*claim).clone()
         })
         .collect();
-    (!kept.is_empty()).then_some(kept)
+    (!kept.is_empty()).then(|| ClaimsFile {
+        version: VERSION.to_string(),
+        claims: kept,
+    })
+}
+
+/// The sha256 of every claim a service read, for its cache key (R23, the
+/// second half of W2 wires it): `None` when it read none, so a scan without
+/// claims keys as before.
+pub fn digest(claims: &BTreeMap<(String, String), &HouseClaim>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if claims.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    for claim in claims.values() {
+        hasher.update(serde_json::to_vec(claim).unwrap_or_default());
+        hasher.update(b"\n");
+    }
+    Some(format!("{:x}", hasher.finalize()))
 }
 
 #[cfg(test)]
@@ -546,11 +567,13 @@ mod tests {
                 .is_none()
         );
         assert!(written["claims"][0]["answer"].get("steps").is_none());
-        let by = of_service(&file.claims, "api");
+        let by = of_service(&file.claims, Some("api"));
         assert_eq!(by.len(), 1);
-        assert!(of_service(&file.claims, "web").is_empty());
+        assert!(of_service(&file.claims, Some("web")).is_empty());
+        assert_eq!(of_service(&file.claims, None).len(), 1);
         let kept = kept(&by).unwrap();
-        assert_eq!(kept[0].service, None);
+        assert_eq!(kept.version, VERSION);
+        assert_eq!(kept.claims[0].service, None);
         assert!(digest(&by).is_some());
         assert_eq!(digest(&BTreeMap::new()), None);
     }
@@ -567,19 +590,4 @@ mod tests {
         .unwrap();
         assert!(read(&path).unwrap_err().contains("is not"));
     }
-}
-
-/// The sha256 of every claim a service read, for its cache key (R23):
-/// `None` when it read none, so a scan without claims keys as before.
-pub fn digest(claims: &BTreeMap<(String, String), &HouseClaim>) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    if claims.is_empty() {
-        return None;
-    }
-    let mut hasher = Sha256::new();
-    for claim in claims.values() {
-        hasher.update(serde_json::to_vec(claim).unwrap_or_default());
-        hasher.update(b"\n");
-    }
-    Some(format!("{:x}", hasher.finalize()))
 }

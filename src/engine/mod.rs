@@ -9826,16 +9826,12 @@ async fn site_rows_of(
         );
     }
     crate::site_rows::key_requests_canonically(&mut rows, &UrlNormalizer::new(service));
-    // What the service's kept house claims state at each saved site with a
-    // labelled end, read while the summaries' inputs are in hand; applied
-    // once the fold says which sites still wait.
-    let house = crate::house_claims::of_service(
-        crate::house_claims::loaded(),
-        &service
-            .service_name
-            .clone()
-            .unwrap_or_else(|| get_repository_name(repo_path)),
-    );
+    // What the kept house claims state at each saved site with a labelled
+    // end, read while the summaries' inputs are in hand; applied once the
+    // fold says which sites still wait, where the service's own claims are
+    // picked by the queue file's service id. A claim is keyed by its
+    // repo-relative file, so another service's never meets these sites.
+    let house = crate::house_claims::of_service(crate::house_claims::loaded(), None);
     if !house.is_empty() {
         let label_of = |package: &str, export: &str, member: Option<&str>| {
             site_labels.iter().find(|label| {
@@ -11999,10 +11995,7 @@ fn append_deterministic_protocol_operations(
         // a claimed definition; a site a claim stated is read.
         let house = crate::house_claims::of_service(
             crate::house_claims::loaded(),
-            &cloud_data
-                .service_name
-                .clone()
-                .unwrap_or_else(|| cloud_data.repo_name.clone()),
+            Some(&crate::claim_queue::service_id(cloud_data)),
         );
         let mut leads = site.leads.clone();
         if !house.is_empty() {
@@ -14189,6 +14182,7 @@ fn build_cloud_data_from_mount_graph(
         claim_queue_not_listed: None,
         claim_queue_unresolved: None,
         house_claims: None,
+        claim_queue_unresolved_by_cause: None,
         unread_sites_by_reason: None,
         call_through: None,
         route_boundaries: None,
@@ -21453,6 +21447,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
             house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -22865,6 +22860,7 @@ claim_queue: None,
 claim_queue_not_listed: None,
 claim_queue_unresolved: None,
 house_claims: None,
+claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -23091,6 +23087,7 @@ unfollowed_member_calls_total: 0,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
             house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -23166,6 +23163,7 @@ unfollowed_member_calls_total: 0,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
             house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -23273,6 +23271,7 @@ unfollowed_member_calls_total: 0,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
             house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24205,6 +24204,7 @@ unfollowed_member_calls_total: 0,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
             house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24285,6 +24285,7 @@ unfollowed_member_calls_total: 0,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
             house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24378,6 +24379,7 @@ unfollowed_member_calls_total: 0,
                 claim_queue_not_listed: None,
                 claim_queue_unresolved: None,
                 house_claims: None,
+                claim_queue_unresolved_by_cause: None,
                 unread_sites_by_reason: None,
                 call_through: None,
                 route_boundaries: None,
@@ -24480,6 +24482,7 @@ unfollowed_member_calls_total: 0,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
             house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24730,6 +24733,7 @@ unfollowed_member_calls_total: 0,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
             house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24979,6 +24983,7 @@ unfollowed_member_calls_total: 0,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
             house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -25140,6 +25145,7 @@ unfollowed_member_calls_total: 0,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
             house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -25282,6 +25288,7 @@ unfollowed_member_calls_total: 0,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
             house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -42552,6 +42559,7 @@ io.on("bare:in", (event) => {});
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
             house_claims: None,
+            claim_queue_unresolved_by_cause: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,

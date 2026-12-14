@@ -68,6 +68,8 @@ pub enum Refused {
     ProtocolNotAsked,
     /// A serving op (a route factory): not applied in this slice.
     ServingHelperLater,
+    /// Inside the wrapper, the op's sink is another call than this one.
+    OtherSink,
 }
 
 impl Refused {
@@ -79,6 +81,7 @@ impl Refused {
             Refused::ParameterUnfilled => "parameter_unfilled",
             Refused::ProtocolNotAsked => "protocol_not_asked",
             Refused::ServingHelperLater => "serving_helper_later",
+            Refused::OtherSink => "other_sink",
         }
     }
 }
@@ -152,7 +155,7 @@ pub fn evaluate<'w>(
                 Some(holder) => ((site.at.0.clone(), holder.clone()), false),
                 None => continue,
             },
-            Reached::Unknown => continue,
+            Reached::Unknown(_) => continue,
         };
         let Some(claim) = claims.get(&definition) else {
             continue;
@@ -251,6 +254,12 @@ impl<'r> Reader<'r> {
             "request" | "send" | "execute" => RowSide::Call,
             _ => return Err(Refused::ServingHelperLater),
         };
+        // Inside the wrapper an op stands only at the call its sink quote
+        // is: a wrapper that sends twice states each op once, at its own
+        // call.
+        if scope.caller.is_none() && !self.sink_is(scope, op.sink.as_ref(), &site.at) {
+            return Err(Refused::OtherSink);
+        }
         let name = match op.name.as_ref().map(|slot| self.slot(scope, slot)) {
             Some(Read::Pieces(pieces)) => pieces,
             Some(Read::Retyped) => return Err(Refused::RetypedSlot),
@@ -263,7 +272,7 @@ impl<'r> Reader<'r> {
             Some(Read::Unread) => Some(vec![Piece::Unknown]),
             Some(Read::Absent) | None => None,
         };
-        let mut pieces = joined(base, name);
+        let mut pieces = merged(joined(base, name));
         if pieces.iter().any(Piece::is_parameter) && scope.caller.is_none() {
             return Err(Refused::ParameterUnfilled);
         }
@@ -281,10 +290,7 @@ impl<'r> Reader<'r> {
             };
         }
         let mark = ClaimMark {
-            definition: crate::house_claims::ClaimedDefinition {
-                file: scope.claim.definition.file.clone(),
-                name: scope.claim.definition.name.clone(),
-            },
+            definition: scope.claim.definition.clone(),
             base: base_read,
         };
         if kind != "http" {
@@ -316,6 +322,7 @@ impl<'r> Reader<'r> {
         let target = literal_text(&pieces)
             .filter(|text| text.starts_with('/') || text.contains("://"))
             .or_else(|| super::render_target(&pieces))
+            .or_else(|| with_literal_origin(&pieces))
             // A URL that is one value nothing reads, written as every other
             // row writes one: it pairs with nothing.
             .or_else(|| match pieces.as_slice() {
@@ -366,6 +373,22 @@ impl<'r> Reader<'r> {
             base,
             mark,
         })
+    }
+
+    /// Whether the answer's sink quote is the call written at `at`: it starts
+    /// where that call starts. With no sink, no call is.
+    fn sink_is(&self, scope: &Scope<'_>, sink: Option<&Quote>, at: &At) -> bool {
+        let Some(sink) = sink else {
+            return false;
+        };
+        let file = sink
+            .file
+            .clone()
+            .unwrap_or_else(|| scope.claim.definition.file.clone());
+        file == at.0
+            && self
+                .find(&file, sink)
+                .is_some_and(|(start, _)| start + SWC_SPAN_BASE == at.1)
     }
 
     /// The method the sink's own label states as its default (rule (b)):
@@ -606,6 +629,21 @@ fn joined(base: Option<Vec<Piece>>, name: Vec<Piece>) -> Vec<Piece> {
     merged(out)
 }
 
+/// A URL that opens with a literal origin (`https://host/path…`) and holds
+/// values after it, written as [`super::render_target`] writes the path
+/// after that origin.
+fn with_literal_origin(pieces: &[Piece]) -> Option<String> {
+    let Some(Piece::Lit(first)) = pieces.first() else {
+        return None;
+    };
+    let (scheme, rest) = first.split_once("://")?;
+    let slash = rest.find('/')?;
+    let origin = format!("{scheme}://{}", &rest[..slash]);
+    let mut path = vec![Piece::Lit(rest[slash..].to_string())];
+    path.extend(pieces[1..].iter().cloned());
+    Some(format!("{origin}{}", super::render_target(&path)?))
+}
+
 /// Adjacent literal pieces joined.
 fn merged(pieces: Vec<Piece>) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::new();
@@ -733,6 +771,21 @@ mod tests {
         assert!(in_written_text("\"/v1/audit/\"", 1, "/v1/audit/".len()));
         // Not a string or template: no text is written.
         assert!(!in_written_text("base + path", 0, 4));
+    }
+
+    /// A literal origin before a path holding a value is written as the
+    /// summaries write the path, after that origin.
+    #[test]
+    fn a_literal_origin_keeps_the_values_after_it() {
+        let pieces = vec![
+            Piece::Lit("https://a.test/v1/orders/".to_string()),
+            Piece::Param(0, "id".to_string()),
+        ];
+        assert_eq!(
+            with_literal_origin(&pieces).as_deref(),
+            Some("https://a.test/v1/orders/${id}")
+        );
+        assert_eq!(with_literal_origin(&[Piece::Lit("/v1".to_string())]), None);
     }
 
     /// A quoted literal is its text; anything with a value in it is not.
