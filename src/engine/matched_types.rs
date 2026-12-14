@@ -377,6 +377,7 @@ fn plan_end(pair: &MatchedPair, role: Role, services: &HashMap<&str, &MatchedSer
         result_unanswered: false,
         through_call: None,
         handler_lines: None,
+        place: None,
     };
     let entry = TypeManifestEntry {
         key,
@@ -410,6 +411,7 @@ fn plan_end(pair: &MatchedPair, role: Role, services: &HashMap<&str, &MatchedSer
         stated_values: Default::default(),
         graphql_root,
         v1_before_demotion: None,
+        anchor_origin: None,
     };
     Plan::Ask(Box::new(Ask {
         service: end.service.clone(),

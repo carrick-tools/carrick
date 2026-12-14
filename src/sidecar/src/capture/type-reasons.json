@@ -94,5 +94,29 @@
   "protocol_not_read": {
     "sentence": "the scan does not yet read the types of a model-found pair of this protocol",
     "decided": "never"
+  },
+  "question_stale": {
+    "sentence": "the code changed since the place of this type was found, so it is found again on the next index",
+    "decided": "never"
+  },
+  "question_over_budget": {
+    "sentence": "not read: the index reached its spending limit before the place of this type was looked for",
+    "decided": "never"
+  },
+  "question_pending": {
+    "sentence": "the place of this type has not been looked for yet",
+    "decided": "never"
+  },
+  "question_failed_check": {
+    "sentence": "the place found for this type did not match the code, so no type was read",
+    "decided": "never"
+  },
+  "no_body": {
+    "sentence": "the code sends or reads no body at this site",
+    "decided": "never"
+  },
+  "no_type_stated": {
+    "sentence": "no place in the code states a type for this value",
+    "decided": "never"
   }
 }

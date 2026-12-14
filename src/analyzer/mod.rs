@@ -2032,6 +2032,9 @@ pub struct Analyzer {
     /// Merged manifest entries across every participating repo, for the
     /// alias -> display-name map the findings projection uses.
     type_manifests: Vec<crate::cloud_storage::TypeManifestEntry>,
+    /// The aliases of those entries whose type was read at a place a model
+    /// found (model-built index T3): a pair reading one is stated (R7).
+    model_placed_aliases: HashSet<String>,
 }
 
 /// One structured type-compat outcome for a matched (producer, consumer,
@@ -2236,6 +2239,7 @@ impl Analyzer {
             mount_graph: None,
             pair_outcomes: None,
             type_manifests: Vec::new(),
+            model_placed_aliases: HashSet::new(),
         }
     }
 
@@ -2277,12 +2281,13 @@ impl Analyzer {
         for outcome in outcomes {
             let row = consumer_row_of(outcome, &consumer_rows);
             let input = format!(
-                "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}",
+                "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{}",
                 outcome.pseudo_method,
                 outcome.identity,
                 outcome.producer_service,
                 outcome.consumer_service,
                 row.map(|row| (row.source, row.name_scope)),
+                self.reads_model_place(outcome),
             );
             let source = *memo
                 .entry(input)
@@ -2329,7 +2334,19 @@ impl Analyzer {
 
     /// Store the merged manifest entries (all repos) for display-name mapping.
     pub fn set_type_manifests(&mut self, entries: Vec<crate::cloud_storage::TypeManifestEntry>) {
+        self.model_placed_aliases = entries
+            .iter()
+            .filter(|entry| entry.read_at_model_place())
+            .map(|entry| entry.type_alias.clone())
+            .collect();
         self.type_manifests = entries;
+    }
+
+    /// True when either side of `outcome` reads a type at a place a model
+    /// found (model-built index T3).
+    fn reads_model_place(&self, outcome: &PairCheckOutcome) -> bool {
+        self.model_placed_aliases.contains(&outcome.producer_alias)
+            || self.model_placed_aliases.contains(&outcome.consumer_alias)
     }
 
     pub fn add_repo_packages(&mut self, repo_name: String, packages: Packages) {
@@ -4337,6 +4354,13 @@ impl Analyzer {
                     consumer,
                 );
                 sources.push(row.source);
+                // A side read at a place a model found is a stated type, as a
+                // model row is a stated row (R7).
+                if self.reads_model_place(outcome) {
+                    sources.push(Some(
+                        crate::agents::file_analyzer_agent::ResolutionSource::Model,
+                    ));
+                }
                 crate::findings::EdgeSource::fold(sources)
             }
             // The verdict was reached at a consumer call this graph holds no
@@ -4537,6 +4561,7 @@ mod tests {
             stated_values: Default::default(),
             graphql_root: None,
             v1_before_demotion: None,
+            anchor_origin: None,
         };
         let socket = || OperationKey::Socket {
             event: "orders:subscribe".to_string(),
@@ -7058,6 +7083,84 @@ mod tests {
         };
         assert_eq!(*edge_source, Some(EdgeSource::Fact));
         assert_eq!(*producer_provenance, EndpointProvenance::Mock);
+    }
+
+    /// Model-built index T3 (R7): a mismatch on a pair whose side was read at
+    /// a place a model found is a stated finding, `candidate`, whatever the
+    /// rows' sources, here and in every surface that reads the pair's
+    /// direction; a peer's side is marked by its own blob's manifest.
+    #[test]
+    fn a_type_mismatch_on_a_side_read_at_a_model_place_is_a_candidate() {
+        use crate::agents::file_analyzer_agent::ResolutionSource::LibraryClaim;
+        use crate::cloud_storage::ManifestAnchorOrigin;
+        use crate::findings::EdgeSource;
+
+        let topic = || serde_json::json!({ "protocol": "pubsub", "topic": "jobs.done" });
+        let null = serde_json::json!({ "scope": "global", "namespace": null });
+        let fact_rows = |analyzer: &mut Analyzer| {
+            let mut topic_row =
+                peer_row(topic(), "src/subscribe.ts:7", "producer-svc", Some(&null));
+            topic_row.resolution_source = Some(LibraryClaim);
+            analyzer.endpoints.push(topic_row);
+            let mut call = peer_row(topic(), "src/client.ts:9", "consumer-svc", Some(&null));
+            call.resolution_source = Some(LibraryClaim);
+            analyzer.calls.push(call);
+        };
+        let mismatch = || {
+            outcome(
+                "PUBSUB",
+                "jobs.done",
+                "src/client.ts:9",
+                VerdictBucket::Incompatible,
+                None,
+            )
+        };
+        let entry = |alias: &str, placed: bool| -> crate::cloud_storage::TypeManifestEntry {
+            let mut entry: crate::cloud_storage::TypeManifestEntry =
+                serde_json::from_value(serde_json::json!({
+                    "protocol": "pubsub", "topic": "jobs.done",
+                    "role": "producer", "type_kind": "request", "type_alias": alias,
+                    "file_path": "src/subscribe.ts", "line_number": 7, "is_explicit": false,
+                    "type_state": "implicit",
+                    "evidence": {
+                        "file_path": "src/subscribe.ts", "span_start": null, "span_end": null,
+                        "line_number": 7, "infer_kind": "expression", "is_explicit": false,
+                        "type_state": "implicit"
+                    }
+                }))
+                .expect("an entry reads");
+            entry.anchor_origin = placed.then_some(ManifestAnchorOrigin::ModelPlace);
+            entry
+        };
+        let edge = |analyzer: &Analyzer| {
+            let findings = analyzer.get_type_mismatch_findings();
+            match findings.as_slice() {
+                [Finding::TypeMismatch { edge_source, .. }] => *edge_source,
+                other => panic!("expected one TypeMismatch finding, got {other:?}"),
+            }
+        };
+
+        // Control: the same pair with no model place is a fact.
+        let mut analyzer = analyzer_with_outcomes(vec![mismatch()]);
+        fact_rows(&mut analyzer);
+        analyzer.set_type_manifests(vec![entry("Producer_Alias", false)]);
+        assert_eq!(edge(&analyzer), Some(EdgeSource::Fact));
+
+        for placed in ["Producer_Alias", "Consumer_Alias"] {
+            let mut analyzer = analyzer_with_outcomes(vec![mismatch()]);
+            fact_rows(&mut analyzer);
+            analyzer.set_type_manifests(vec![entry(placed, true)]);
+            assert_eq!(edge(&analyzer), Some(EdgeSource::Candidate), "{placed}");
+            let directions = analyzer.pair_directions_with_sources();
+            assert!(
+                directions
+                    .edge_sources
+                    .values()
+                    .all(|source| *source == Some(EdgeSource::Candidate)),
+                "{placed}: {:?}",
+                directions.edge_sources
+            );
+        }
     }
 
     #[test]

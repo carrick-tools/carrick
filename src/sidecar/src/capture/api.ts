@@ -30,7 +30,10 @@ export type AnchorOrigin =
   /** A literal the scanner printed from a GraphQL schema and the operation's
    * document, for a call whose generated module is not on the scanned tree
    * (carrick#5500). */
-  | 'graphql-schema';
+  | 'graphql-schema'
+  /** The type the scanner read at a place a model found for the side
+   * (model-built index T3): a stated type. */
+  | 'model-place';
 
 /**
  * Serialization tier of a captured alias (design doc, Capture step 5):
@@ -477,7 +480,12 @@ export interface CaptureFidelity {
   total_aliases: number;
   by_serialization: Record<SerializationTier, number>;
   by_self_check: Record<SelfCheckOutcome, number>;
-  by_anchor_origin: Record<AnchorOrigin, number>;
+  /** Every origin but `model-place` is always present; `model-place` only
+   * when an alias has it, so a capture with none writes what it did before
+   * the origin existed. */
+  by_anchor_origin: Record<Exclude<AnchorOrigin, 'model-place'>, number> & {
+    'model-place'?: number;
+  };
   /** Aliases whose capture is usable at check time (self_check ok or
    * allowlisted_external) over total. */
   usable_rate: number;

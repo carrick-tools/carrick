@@ -572,6 +572,7 @@ pub fn declared_infer_requests(
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         };
         let response = alias(ManifestTypeKind::Response);
         if asked.insert((response.clone(), "response")) {

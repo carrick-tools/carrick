@@ -1,0 +1,717 @@
+//! Model-built index T3: the answers a scan applies to its queued sides.
+
+use super::*;
+use crate::cloud_storage::{ManifestRole, ManifestTypeKind};
+use crate::services::type_sidecar::{InferredType, ManifestEntry};
+
+/// The serving side parses its body with a schema inside a local helper, so
+/// the scan placed no type for it (T2's fixture).
+const HANDLER: &str = "import { z } from 'zod';\n\
+const AuditBody = z.object({ actor: z.string() });\n\
+function readBody(raw: unknown) {\n\
+  return AuditBody.parse(raw);\n\
+}\n\
+export function postAudit(req: Request, res: Response) {\n\
+  const body = readBody(req.body);\n\
+  res.json({ ok: true, actor: body.actor });\n\
+}\n";
+
+/// The calling side: an argument built across statements.
+const CALLER: &str = "export async function sendAudit(actor: string) {\n\
+  const payload = { actor, at: Date.now() };\n\
+  await fetch('/audit', { method: 'POST', body: JSON.stringify(payload) });\n\
+}\n";
+
+fn manifest_entry(
+    role: &str,
+    alias: &str,
+    file: &str,
+    line: u32,
+    root_reason: Option<&str>,
+) -> TypeManifestEntry {
+    let key = crate::operation::OperationKey::http("POST", "/audit");
+    let mut entry = serde_json::json!({
+        "role": role,
+        "type_kind": "request",
+        "type_alias": alias,
+        "file_path": file,
+        "line_number": line,
+        "is_explicit": false,
+        "type_state": "unknown",
+        "evidence": {
+            "file_path": file,
+            "span_start": null,
+            "span_end": null,
+            "line_number": line,
+            "infer_kind": "request_body",
+            "is_explicit": false,
+            "type_state": "unknown"
+        },
+        "any_provenance": root_reason
+            .map(|reason| serde_json::json!([{ "path": "", "kind": "unknown", "reason": reason }]))
+            .unwrap_or_else(|| serde_json::json!([]))
+    });
+    for (k, v) in serde_json::to_value(&key).unwrap().as_object().unwrap() {
+        entry[k] = v.clone();
+    }
+    serde_json::from_value(entry).expect("a manifest entry reads")
+}
+
+fn definitions(root: &Path) -> Definitions {
+    let defs = serde_json::json!({
+        "readBody": { "name": "readBody", "file_path": root.join("audit/src/routes.ts"), "node_type": "FunctionDeclaration", "arguments": [], "is_exported": false, "line_number": 3, "end_line": 5 },
+        "postAudit": { "name": "postAudit", "file_path": root.join("audit/src/routes.ts"), "node_type": "FunctionDeclaration", "arguments": [], "is_exported": true, "line_number": 6, "end_line": 9 },
+        "sendAudit": { "name": "sendAudit", "file_path": root.join("web/src/send.ts"), "node_type": "FunctionDeclaration", "arguments": [], "is_exported": true, "line_number": 1, "end_line": 4 }
+    });
+    serde_json::from_value(defs).expect("definitions read")
+}
+
+/// A service's blob with nothing in it.
+fn blob() -> CloudRepoData {
+    serde_json::from_value(serde_json::json!({
+        "repo_name": "shop", "service_name": "audit", "endpoints": [], "calls": [], "mounts": [],
+        "apps": {}, "imported_handlers": [], "function_definitions": {}, "config_json": null,
+        "package_json": null, "packages": null, "last_updated": "2026-12-14T00:00:00Z",
+        "commit_hash": "abc"
+    }))
+    .expect("a minimal blob reads")
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    manifest: Vec<TypeManifestEntry>,
+    defs: Definitions,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("audit/src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("web/src")).unwrap();
+        std::fs::write(dir.path().join("audit/src/routes.ts"), HANDLER).unwrap();
+        std::fs::write(dir.path().join("web/src/send.ts"), CALLER).unwrap();
+        // Paths as a scan holds them before it relativises: absolute.
+        let manifest = vec![
+            manifest_entry(
+                "producer",
+                "P_audit",
+                &dir.path().join("audit/src/routes.ts").to_string_lossy(),
+                6,
+                Some("not_located"),
+            ),
+            manifest_entry(
+                "consumer",
+                "C_audit",
+                &dir.path().join("web/src/send.ts").to_string_lossy(),
+                3,
+                Some("not_located"),
+            ),
+        ];
+        let defs = definitions(dir.path());
+        Self {
+            dir,
+            manifest,
+            defs,
+        }
+    }
+
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// The side the queue would name for manifest entry `i`.
+    fn side(&self, i: usize) -> QueuedSide {
+        SideReader::new(self.root())
+            .side_of(&self.defs, &self.manifest[i])
+            .expect("the anchor reads")
+    }
+
+    fn answered(&self, i: usize, place: ModelPlace) -> StoredTypePlace {
+        StoredTypePlace {
+            side: self.side(i),
+            status: PlaceStatus::Answered,
+            place: Some(place),
+            no_type_reason: None,
+            place_sha256: None,
+        }
+    }
+
+    fn with_status(&self, i: usize, status: PlaceStatus) -> StoredTypePlace {
+        StoredTypePlace {
+            side: self.side(i),
+            status,
+            place: None,
+            no_type_reason: None,
+            place_sha256: None,
+        }
+    }
+
+    fn plan(&self, places: &[StoredTypePlace]) -> PlacePlan {
+        plan(places, &self.manifest, &self.defs, self.root())
+    }
+}
+
+/// The places file of the ticket: the serving side at the helper's
+/// `schema.parse(` (kind `schema`), the calling side at the caller's
+/// argument (kind `expression`).
+fn schema_place() -> ModelPlace {
+    ModelPlace {
+        file: "audit/src/routes.ts".to_string(),
+        quote: "AuditBody.parse(".to_string(),
+        occurrence: 1,
+        in_function: Some("readBody".to_string()),
+        kind: PlaceKind::Schema,
+    }
+}
+
+fn argument_place() -> ModelPlace {
+    ModelPlace {
+        file: "web/src/send.ts".to_string(),
+        quote: "payload".to_string(),
+        occurrence: 2,
+        in_function: Some("sendAudit".to_string()),
+        kind: PlaceKind::Expression,
+    }
+}
+
+#[test]
+fn a_valid_place_becomes_an_expression_read_at_its_span_with_the_sides_role() {
+    let fx = Fixture::new();
+    let plan = fx.plan(&[
+        fx.answered(0, schema_place()),
+        fx.answered(1, argument_place()),
+    ]);
+    assert!(plan.words.is_empty(), "{:?}", plan.words);
+    assert_eq!(plan.requests.len(), 2);
+
+    let serving = &plan.requests[0];
+    assert_eq!(serving.alias.as_deref(), Some("P_audit_Place"));
+    assert_eq!(serving.infer_kind, InferKind::Expression);
+    assert_eq!(
+        serving.place,
+        Some(PlaceRead {
+            kind: PlaceKind::Schema,
+            role: ManifestRole::Producer,
+            part: ManifestTypeKind::Request,
+        })
+    );
+    assert_eq!(
+        serving.file_path,
+        fx.root().join("audit/src/routes.ts").to_string_lossy()
+    );
+    assert_eq!(serving.line_number, 4);
+    let start = HANDLER.find("AuditBody.parse(").unwrap() as u32;
+    assert_eq!(serving.span_start, Some(start));
+    assert_eq!(
+        serving.span_end,
+        Some(start + "AuditBody.parse(".len() as u32)
+    );
+
+    // The second `payload` in `sendAudit`: the argument, not the declaration.
+    let calling = &plan.requests[1];
+    assert_eq!(calling.alias.as_deref(), Some("C_audit_Place"));
+    assert_eq!(calling.line_number, 3);
+    assert_eq!(
+        calling.place.map(|p| (p.role, p.kind)),
+        Some((ManifestRole::Consumer, PlaceKind::Expression))
+    );
+    // The answers are kept with the hash of what holds each place.
+    assert_eq!(plan.kept.len(), 2);
+    assert!(plan.kept.iter().all(|kept| kept.place_sha256.is_some()));
+}
+
+#[test]
+fn the_request_carries_the_place_on_the_wire_and_no_key_without_one() {
+    let fx = Fixture::new();
+    let plan = fx.plan(&[fx.answered(0, schema_place())]);
+    let wire = serde_json::to_value(&plan.requests[0]).unwrap();
+    assert_eq!(
+        wire["place"],
+        serde_json::json!({ "kind": "schema", "role": "producer", "part": "request" })
+    );
+    let mut without = plan.requests[0].clone();
+    without.place = None;
+    assert!(
+        serde_json::to_value(&without)
+            .unwrap()
+            .get("place")
+            .is_none()
+    );
+}
+
+#[test]
+fn an_edit_to_the_anchors_holder_makes_the_answer_stale() {
+    let fx = Fixture::new();
+    let places = [fx.answered(0, schema_place())];
+    std::fs::write(
+        fx.root().join("audit/src/routes.ts"),
+        HANDLER.replace("ok: true", "ok: false"),
+    )
+    .unwrap();
+    let plan = fx.plan(&places);
+    assert!(plan.requests.is_empty());
+    assert_eq!(plan.words["P_audit"].reason, QUESTION_STALE);
+    // The stale answer is kept for the runner, which re-asks on the hash.
+    assert_eq!(plan.kept.len(), 1);
+}
+
+#[test]
+fn an_edit_to_the_places_holder_makes_the_answer_stale() {
+    let fx = Fixture::new();
+    let first = fx.plan(&[fx.answered(0, schema_place())]);
+    let kept = first.kept.clone();
+    // The helper holding the place changes; the handler holding the anchor
+    // does not.
+    std::fs::write(
+        fx.root().join("audit/src/routes.ts"),
+        HANDLER.replace(
+            "return AuditBody.parse(raw);",
+            "return AuditBody.parse(raw ?? {});",
+        ),
+    )
+    .unwrap();
+    let plan = fx.plan(&kept);
+    assert!(plan.requests.is_empty());
+    assert_eq!(plan.words["P_audit"].reason, QUESTION_STALE);
+}
+
+#[test]
+fn a_moved_line_or_an_edit_elsewhere_is_not_stale() {
+    let fx = Fixture::new();
+    let kept = fx.plan(&[fx.answered(0, schema_place())]).kept;
+    std::fs::write(
+        fx.root().join("audit/src/routes.ts"),
+        format!("// a comment above\n{HANDLER}export const unrelated = 1;\n"),
+    )
+    .unwrap();
+    // The scan's own anchor moved with the line.
+    let mut fx = fx;
+    fx.manifest[0].line_number = 7;
+    fx.manifest[0].evidence.line_number = 7;
+    for def in fx.defs.values_mut() {
+        def.line_number += 1;
+        def.end_line += 1;
+    }
+    let plan = fx.plan(&kept);
+    assert!(plan.words.is_empty(), "{:?}", plan.words);
+    assert_eq!(plan.requests.len(), 1);
+    assert_eq!(plan.requests[0].line_number, 5);
+}
+
+#[test]
+fn every_status_states_its_reason() {
+    let fx = Fixture::new();
+    for (status, reason) in [
+        (PlaceStatus::None, Some("no_body")),
+        (PlaceStatus::FailedCheck, Some(QUESTION_FAILED_CHECK)),
+        (PlaceStatus::OverBudget, Some(QUESTION_OVER_BUDGET)),
+        (PlaceStatus::Pending, Some(QUESTION_PENDING)),
+        (PlaceStatus::ProtocolNotAsked, None),
+    ] {
+        let plan = fx.plan(&[fx.with_status(0, status)]);
+        assert!(plan.requests.is_empty());
+        assert_eq!(
+            plan.words.get("P_audit").map(|w| w.reason.as_str()),
+            reason,
+            "{status:?}"
+        );
+    }
+    let mut no_type = fx.with_status(0, PlaceStatus::NoTypeStated);
+    no_type.no_type_reason = Some(NoTypeReason::BuiltAcrossStatements);
+    let word = &fx.plan(&[no_type]).words["P_audit"];
+    assert_eq!(word.reason, "no_type_stated");
+    assert!(
+        word.detail
+            .as_deref()
+            .unwrap()
+            .contains("several statements")
+    );
+}
+
+#[test]
+fn every_stated_reason_is_in_the_one_list() {
+    let list = super::super::type_reasons();
+    for word in [
+        QUESTION_STALE,
+        QUESTION_OVER_BUDGET,
+        QUESTION_PENDING,
+        QUESTION_FAILED_CHECK,
+        NO_BODY,
+        NO_TYPE_STATED,
+    ] {
+        assert!(
+            list.contains_key(word),
+            "{word} is not in type-reasons.json"
+        );
+        // None of them decides a verdict.
+        assert!(!super::super::reason_decided(word, &InferKind::Expression));
+    }
+}
+
+#[test]
+fn a_stale_side_stays_in_the_type_queue() {
+    let fx = Fixture::new();
+    let mut manifest = fx.manifest.clone();
+    let plan = PlacePlan {
+        words: [("P_audit".to_string(), word(QUESTION_STALE, None))].into(),
+        ..Default::default()
+    };
+    stamp_words(&mut manifest, &plan.words);
+    assert_eq!(manifest[0].any_provenance[0].reason, QUESTION_STALE);
+    assert_eq!(
+        manifest[0]
+            .any_provenance
+            .iter()
+            .filter(|f| f.path.is_empty())
+            .count(),
+        1,
+        "the reason replaces the root finding"
+    );
+    let mut audit = blob();
+    audit.function_definitions = fx.defs.clone();
+    audit.type_manifest = Some(manifest);
+    let outcome = crate::analyzer::PairCheckOutcome {
+        pair_key: "audit/P_audit~web/C_audit".to_string(),
+        pseudo_method: "POST".to_string(),
+        identity: "/audit".to_string(),
+        consumer_file: "web/src/send.ts".to_string(),
+        consumer_line: 3,
+        type_kind: ManifestTypeKind::Request,
+        bucket: crate::services::type_sidecar::VerdictBucket::Unverifiable,
+        gate: None,
+        diagnostic: None,
+        producer_alias: "P_audit".to_string(),
+        consumer_alias: "C_audit".to_string(),
+        producer_service: "audit".to_string(),
+        consumer_service: "web".to_string(),
+        resolved: false,
+        unresolved_reason: Some("the producer type is 'unknown'".to_string()),
+        notes: Vec::new(),
+        consumer_reads: Vec::new(),
+        spec_hash: String::new(),
+        judged: true,
+        producer_surface_hash: None,
+        consumer_surface_hash: None,
+        left_to_consumer: false,
+        decided_by_pr_diff: false,
+    };
+    let queues = super::super::type_queue::build(&[outcome], &[&audit], fx.root());
+    let entry = &queues.by_service["audit"].entries[0];
+    assert_eq!(entry.reason, QUESTION_STALE);
+    assert_eq!(entry.side, fx.side(0));
+}
+
+#[test]
+fn a_reason_never_overwrites_a_typed_side() {
+    let fx = Fixture::new();
+    let mut manifest = fx.manifest.clone();
+    manifest[0].type_state = ManifestTypeState::Implicit;
+    manifest[1].anchor_origin = Some(ManifestAnchorOrigin::ModelPlace);
+    let words: BTreeMap<String, TypeProvenance> = [
+        ("P_audit".to_string(), word(QUESTION_STALE, None)),
+        ("C_audit".to_string(), word(QUESTION_STALE, None)),
+    ]
+    .into();
+    let before = serde_json::to_value(&manifest).unwrap();
+    stamp_words(&mut manifest, &words);
+    assert_eq!(serde_json::to_value(&manifest).unwrap(), before);
+}
+
+#[test]
+fn no_answers_plan_nothing() {
+    let fx = Fixture::new();
+    let plan = fx.plan(&[]);
+    assert!(plan.is_empty());
+    let mut payload = blob();
+    plan.attach(&mut payload);
+    let wire = serde_json::to_value(&payload).unwrap();
+    assert!(wire.get("type_places").is_none());
+    assert!(wire.get("type_places_not_listed").is_none());
+}
+
+fn inferred(alias: &str, text: &str) -> InferredType {
+    InferredType {
+        alias: alias.to_string(),
+        type_string: text.to_string(),
+        ..Default::default()
+    }
+}
+
+fn resolution(inferred: Vec<InferredType>) -> TypeResolutionResult {
+    TypeResolutionResult {
+        dts_content: None,
+        explicit_manifest: Vec::new(),
+        inferred_types: inferred,
+        symbol_failures: Vec::new(),
+        errors: Vec::new(),
+        anchor_changes: Vec::new(),
+        request_files: [
+            ("P_audit".to_string(), ["a.ts".to_string()].into()),
+            ("P_audit_Place".to_string(), ["b.ts".to_string()].into()),
+        ]
+        .into(),
+        hand_back_bodies: Default::default(),
+    }
+}
+
+#[test]
+fn a_place_backs_up_a_side_its_own_read_left_untyped() {
+    let mut res = resolution(vec![
+        inferred("P_audit", "unknown"),
+        inferred("P_audit_Place", "{ actor: string }"),
+    ]);
+    let adopted = adopt(&mut res);
+    assert_eq!(adopted, ["P_audit".to_string()].into());
+    assert_eq!(res.inferred_types.len(), 1);
+    assert_eq!(res.inferred_types[0].alias, "P_audit");
+    assert_eq!(res.inferred_types[0].type_string, "{ actor: string }");
+    assert_eq!(
+        res.request_files["P_audit"],
+        ["a.ts".to_string(), "b.ts".to_string()].into()
+    );
+    assert!(!res.request_files.contains_key("P_audit_Place"));
+}
+
+#[test]
+fn a_place_never_overrules_a_side_its_own_read_typed() {
+    let mut res = resolution(vec![
+        inferred("P_audit", "{ actor: string; at: number }"),
+        inferred("P_audit_Place", "{ actor: string }"),
+    ]);
+    assert!(adopt(&mut res).is_empty());
+    assert_eq!(res.inferred_types.len(), 1);
+    assert_eq!(
+        res.inferred_types[0].type_string,
+        "{ actor: string; at: number }"
+    );
+    assert!(!res.request_files.contains_key("P_audit_Place"));
+    // An explicit answer is the side's own read too.
+    let mut res = resolution(vec![inferred("P_audit_Place", "{ actor: string }")]);
+    res.explicit_manifest.push(ManifestEntry {
+        alias: "P_audit".to_string(),
+        original_name: "AuditBody".to_string(),
+        source_file: "audit/src/routes.ts".to_string(),
+        type_string: "AuditBody".to_string(),
+        is_explicit: true,
+        home: None,
+    });
+    assert!(adopt(&mut res).is_empty());
+}
+
+#[test]
+fn a_place_that_reads_nothing_is_not_adopted() {
+    let mut res = resolution(vec![inferred("P_audit_Place", "unknown")]);
+    assert!(adopt(&mut res).is_empty());
+    assert!(res.inferred_types.is_empty());
+}
+
+#[test]
+fn an_adopted_side_is_marked_and_captured_from_its_place() {
+    let fx = Fixture::new();
+    let mut manifest = fx.manifest.clone();
+    let adopted: BTreeSet<String> = ["P_audit".to_string()].into();
+    mark_manifest(&mut manifest, &adopted);
+    assert!(manifest[0].read_at_model_place());
+    assert!(!manifest[1].read_at_model_place());
+    assert_eq!(adopted_in(&manifest), adopted);
+    let wire = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(wire[0]["anchor_origin"], "model_place");
+    assert!(wire[1].get("anchor_origin").is_none());
+
+    // The capture: the place request stands in for a side with no request
+    // of its own, and any symbol for it goes.
+    let plan = fx.plan(&[
+        fx.answered(0, schema_place()),
+        fx.answered(1, argument_place()),
+    ]);
+    let mut infer = plan.requests.clone();
+    let mut explicit = vec![SymbolRequest {
+        symbol_name: "AuditBody".to_string(),
+        source_file: "audit/src/routes.ts".to_string(),
+        alias: Some("P_audit".to_string()),
+        array_depth: None,
+        payload_borrow_witness: false,
+        consumer_response: false,
+    }];
+    for_capture(&mut infer, &mut explicit, &adopted);
+    assert!(explicit.is_empty());
+    assert_eq!(infer.len(), 1, "the unadopted place request goes");
+    assert_eq!(infer[0].alias.as_deref(), Some("P_audit"));
+    assert!(infer[0].place.is_some());
+
+    let mut anchors = vec![
+        CaptureAnchor::Literal {
+            alias: "P_audit".to_string(),
+            type_text: "{ actor: string }".to_string(),
+            anchor_origin: AnchorOrigin::DeterministicInfer,
+            source_file: None,
+            printed_names: Vec::new(),
+            raw_text_read: false,
+            absent_body_tolerated: false,
+            unread_cause: None,
+        },
+        CaptureAnchor::Literal {
+            alias: "P_audit_Unwidened".to_string(),
+            type_text: "{ actor: string }".to_string(),
+            anchor_origin: AnchorOrigin::DeterministicInfer,
+            source_file: None,
+            printed_names: Vec::new(),
+            raw_text_read: false,
+            absent_body_tolerated: false,
+            unread_cause: None,
+        },
+        CaptureAnchor::Literal {
+            alias: "C_audit".to_string(),
+            type_text: "unknown".to_string(),
+            anchor_origin: AnchorOrigin::ManifestPlaceholder,
+            source_file: None,
+            printed_names: Vec::new(),
+            raw_text_read: false,
+            absent_body_tolerated: false,
+            unread_cause: Some("not_located"),
+        },
+    ];
+    mark_anchors(&mut anchors, &adopted);
+    let origins: Vec<String> = anchors
+        .iter()
+        .map(|a| {
+            serde_json::to_value(a).unwrap()["anchor_origin"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        origins,
+        ["model-place", "model-place", "manifest-placeholder"]
+    );
+}
+
+#[test]
+fn the_capture_keeps_a_sides_own_request() {
+    let fx = Fixture::new();
+    let plan = fx.plan(&[fx.answered(0, schema_place())]);
+    let own = InferRequestItem {
+        alias: Some("P_audit".to_string()),
+        place: None,
+        ..plan.requests[0].clone()
+    };
+    let mut infer = vec![own.clone(), plan.requests[0].clone()];
+    let mut explicit = Vec::new();
+    for_capture(&mut infer, &mut explicit, &["P_audit".to_string()].into());
+    assert_eq!(infer.len(), 1);
+    assert!(infer[0].place.is_none(), "the side's own request stays");
+}
+
+#[test]
+fn the_blob_keeps_answers_without_type_text_and_reads_unknown_ones_leniently() {
+    let fx = Fixture::new();
+    let plan = fx.plan(&[fx.answered(0, schema_place())]);
+    let mut payload = blob();
+    plan.attach(&mut payload);
+    let wire = serde_json::to_value(&payload).unwrap();
+    let stored = &wire["type_places"][0];
+    assert_eq!(stored["status"], "answered");
+    assert_eq!(stored["place"]["kind"], "schema");
+    assert!(stored.get("steps").is_none());
+    // The bytes one stored place adds to a blob, on this fixture.
+    let bytes = serde_json::to_vec(stored).unwrap().len();
+    eprintln!("type_places: {bytes} bytes per stored place");
+    assert!(bytes < 700, "{bytes}");
+    let back: CloudRepoData = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(back.type_places, payload.type_places);
+
+    let side = stored["side"].clone();
+    let mut later = wire;
+    later["type_places"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({ "side": side, "status": "a_later_status" }));
+    let back = crate::cloud_storage::read_peer_blob_value(later).expect("the blob still reads");
+    assert_eq!(back.type_places.map(|p| p.len()), Some(1));
+}
+
+#[test]
+fn an_unknown_anchor_origin_reads_as_none() {
+    let fx = Fixture::new();
+    let mut wire = serde_json::to_value(&fx.manifest[0]).unwrap();
+    wire["anchor_origin"] = serde_json::json!("a_later_origin");
+    let entry: TypeManifestEntry = serde_json::from_value(wire).unwrap();
+    assert_eq!(entry.anchor_origin, None);
+}
+
+#[test]
+fn the_answers_file_is_read_for_one_service_and_version() {
+    let fx = Fixture::new();
+    let answer = serde_json::to_value(fx.answered(0, schema_place())).unwrap();
+    let mut mine = answer.clone();
+    mine["service"] = "audit".into();
+    let mut theirs = answer;
+    theirs["service"] = "web".into();
+    let path = fx.root().join("type-places.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(
+            &serde_json::json!({ "version": PLACES_VERSION, "places": [mine, theirs] }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(read_file(&path, "audit").unwrap().len(), 1);
+    std::fs::write(
+        &path,
+        r#"{ "version": "carrick.type-places/9", "places": [] }"#,
+    )
+    .unwrap();
+    assert!(read_file(&path, "audit").is_err());
+}
+
+#[test]
+fn a_run_without_the_file_reads_the_stored_answers() {
+    let fx = Fixture::new();
+    let mut stored = blob();
+    stored.type_places = Some(vec![fx.answered(0, schema_place())]);
+    // `input` reads the file only when the variable names one; no test sets
+    // it, so this is the pull request run's and the carried scan's path.
+    if std::env::var_os(PLACES_ENV).is_none() {
+        assert_eq!(input("audit", Some(&stored)).len(), 1);
+        assert!(input("audit", None).is_empty());
+    }
+}
+
+#[test]
+fn the_cap_counts_what_it_leaves_out() {
+    let fx = Fixture::new();
+    let mut manifest = Vec::new();
+    let mut places = Vec::new();
+    // MAX_PER_SERVICE + 2 sides at distinct lines of one file, each with an
+    // answer of its own.
+    let lines: String = (0..MAX_PER_SERVICE + 2)
+        .map(|i| format!("const v{i} = {i};\n"))
+        .collect();
+    std::fs::write(fx.root().join("many.ts"), &lines).unwrap();
+    for i in 0..MAX_PER_SERVICE + 2 {
+        let mut entry = manifest_entry(
+            "producer",
+            &format!("P_{i}"),
+            &fx.root().join("many.ts").to_string_lossy(),
+            i as u32 + 1,
+            Some("not_located"),
+        );
+        entry.key = crate::operation::OperationKey::http("POST", &format!("/m/{i}"));
+        let side = SideReader::new(fx.root())
+            .side_of(&fx.defs, &entry)
+            .unwrap();
+        places.push(StoredTypePlace {
+            side,
+            status: PlaceStatus::Pending,
+            place: None,
+            no_type_reason: None,
+            place_sha256: None,
+        });
+        manifest.push(entry);
+    }
+    let plan = plan(&places, &manifest, &fx.defs, fx.root());
+    assert_eq!(plan.kept.len(), MAX_PER_SERVICE);
+    assert_eq!(plan.not_listed, 2);
+}

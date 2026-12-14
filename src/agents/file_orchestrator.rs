@@ -1899,6 +1899,7 @@ pub(crate) fn route_response_request(
         result_unanswered: false,
         through_call: None,
         handler_lines: None,
+        place: None,
     }
 }
 
@@ -5814,6 +5815,7 @@ impl FileOrchestrator {
                         result_unanswered,
                         through_call: None,
                         handler_lines: None,
+                        place: None,
                     });
                     true
                 }
@@ -5845,6 +5847,7 @@ impl FileOrchestrator {
                         result_unanswered,
                         through_call: None,
                         handler_lines: None,
+                        place: None,
                     });
                     true
                 }
@@ -5875,6 +5878,7 @@ impl FileOrchestrator {
                         result_unanswered,
                         through_call: None,
                         handler_lines: None,
+                        place: None,
                     });
                     true
                 }
@@ -6865,6 +6869,7 @@ impl FileOrchestrator {
                 result_unanswered: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             });
         }
         debug!(
@@ -7243,6 +7248,7 @@ impl FileOrchestrator {
                         result_unanswered: false,
                         through_call: None,
                         handler_lines: None,
+                        place: None,
                     },
                     ManifestRole::Producer => InferRequestItem {
                         member: None,
@@ -7268,6 +7274,7 @@ impl FileOrchestrator {
                         result_unanswered: false,
                         through_call: None,
                         handler_lines: None,
+                        place: None,
                     },
                 };
                 requests.push(request);
@@ -7527,6 +7534,7 @@ impl FileOrchestrator {
                 result_unanswered: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             });
         }
         debug!(
@@ -7716,6 +7724,7 @@ impl FileOrchestrator {
                     result_unanswered: false,
                     through_call: None,
                     handler_lines: None,
+                    place: None,
                 });
             }
         }

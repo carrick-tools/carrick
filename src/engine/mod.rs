@@ -7841,6 +7841,12 @@ async fn analyze_current_repo_incremental(
                 &declared_handlers,
                 repo_path,
             ));
+            // The answers to this service's type-place questions (model-built
+            // index T3): the runner's file on a writing scan, else what main's
+            // stored blob kept. Read before the reach decision, which compares
+            // them with main's.
+            let place_plan = plan_type_places(&mut cloud_data, Some(prev), repo_path);
+            protocol_infer.extend(place_plan.requests.iter().cloned());
 
             crate::phase_timing::mark(crate::phase_timing::Phase::Manifest);
 
@@ -8060,6 +8066,7 @@ async fn analyze_current_repo_incremental(
                 }
                 break (stub_dir, type_reach);
             };
+            stamp_type_place_words(&mut cloud_data, &place_plan);
             crate::phase_timing::mark(crate::phase_timing::Phase::Definitions);
             if let Some(stub_dir) = stub_dir {
                 let _ = std::fs::remove_dir_all(&stub_dir);
@@ -8199,6 +8206,7 @@ async fn analyze_current_repo_incremental(
         run_intents,
         graphql_schemas,
         &siblings,
+        previous_data,
     )
     .await?;
     if let Some(boundary) = analysis.data.boundary.as_mut() {
@@ -13245,6 +13253,7 @@ fn add_graphql_request_entry(
         stated_values: Default::default(),
         graphql_root: None,
         v1_before_demotion: None,
+        anchor_origin: None,
     });
 }
 
@@ -13392,6 +13401,7 @@ fn site_infer_requests(
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         }
     };
     let mut requests = Vec::new();
@@ -13563,6 +13573,7 @@ fn add_protocol_manifest_entry(
         stated_values: Default::default(),
         graphql_root: None,
         v1_before_demotion: None,
+        anchor_origin: None,
     });
 }
 
@@ -14018,6 +14029,8 @@ fn build_cloud_data_from_mount_graph(
         compat_verdicts: None,
         type_queue: None,
         type_queue_not_listed: None,
+        type_places: None,
+        type_places_not_listed: None,
         capture_stub: None,
         external_call_candidates: None,
         sdk_surface: None,
@@ -14281,6 +14294,47 @@ fn resolve_types_if_available(
     outcome
 }
 
+/// What this service's type-place answers make of its manifest (model-built
+/// index T3), with the answers it keeps put on the payload. The answers are
+/// the runner's file when `CARRICK_TYPE_PLACES` names one, else `stored`'s.
+/// Empty, and the payload untouched, when there are none.
+fn plan_type_places(
+    cloud_data: &mut CloudRepoData,
+    stored: Option<&CloudRepoData>,
+    repo_path: &str,
+) -> type_compat_v2::type_places::PlacePlan {
+    let service_id = cloud_data
+        .service_name
+        .clone()
+        .unwrap_or_else(|| cloud_data.repo_name.clone());
+    let places = type_compat_v2::type_places::input(&service_id, stored);
+    if places.is_empty() {
+        return Default::default();
+    }
+    let plan = type_compat_v2::type_places::plan(
+        &places,
+        cloud_data.type_manifest.as_deref().unwrap_or_default(),
+        &cloud_data.function_definitions,
+        Path::new(repo_path),
+    );
+    plan.attach(cloud_data);
+    if !plan.is_empty() {
+        info!("{}", plan.summary_line());
+    }
+    plan
+}
+
+/// State the reasons the service's type-place answers give its sides whose
+/// type is still unknown, once every pass that writes a side's reason ran.
+fn stamp_type_place_words(
+    cloud_data: &mut CloudRepoData,
+    plan: &type_compat_v2::type_places::PlacePlan,
+) {
+    if let Some(manifest) = cloud_data.type_manifest.as_mut() {
+        type_compat_v2::type_places::stamp_words(manifest, &plan.words);
+    }
+}
+
 /// `kept` and the aliases a reached-only stage carries from main: a carried
 /// caller row keeps its entry as main's did, which main's row then replaces
 /// (carrick#3105).
@@ -14367,6 +14421,13 @@ fn resolve_types_stage(
                         &mut type_resolution.request_files,
                         unresolved_module_aliases,
                     );
+                    // A model place's read backs up its side's own read
+                    // (model-built index T3), before any pass reads the
+                    // answers. None without stored places.
+                    let placed = type_compat_v2::type_places::adopt(&mut type_resolution);
+                    if let Some(manifest) = cloud_data.type_manifest.as_mut() {
+                        type_compat_v2::type_places::mark_manifest(manifest, &placed);
+                    }
                     // Before any pass reads the manifest: a caller row whose
                     // own call named no body member has no entry for the
                     // anchors, the enrichment or the capture to keep
@@ -14788,6 +14849,12 @@ fn run_capture_for_service(
     infer.extend_from_slice(extra_infer);
     crate::site_payloads::take_over(&mut infer, payload_infer);
     crate::site_payloads::drop_answered_symbols(&mut explicit, payload_infer);
+    // The sides the resolution read at a model place are captured from that
+    // read (model-built index T3); no place request reaches the capture.
+    let placed = type_compat_v2::type_places::adopted_in(
+        cloud_data.type_manifest.as_deref().unwrap_or_default(),
+    );
+    type_compat_v2::type_places::for_capture(&mut infer, &mut explicit, &placed);
     // Main's capture stands in for the aliases a reached-only stage carries
     // (carrick#3105): none is anchored here.
     if let Some(only) = reached_only {
@@ -14919,6 +14986,7 @@ fn run_capture_for_service(
         &capture_root,
     );
     type_compat_v2::state_absent_document_modules(&mut anchors, unresolved_module_aliases);
+    type_compat_v2::type_places::mark_anchors(&mut anchors, &placed);
     if anchors.is_empty() {
         return None;
     }
@@ -17518,6 +17586,7 @@ fn add_manifest_pair(
             stated_values: Default::default(),
             graphql_root: None,
             v1_before_demotion: None,
+            anchor_origin: None,
         });
     }
 }
@@ -17768,6 +17837,7 @@ async fn analyze_current_repo(
     run_intents: &RunIntentMemo,
     graphql_schemas: &crate::graphql::SchemaCatalogue,
     siblings: &siblings::Siblings,
+    stored_places: Option<&CloudRepoData>,
 ) -> Result<ServiceAnalysis, Box<dyn std::error::Error>> {
     debug!("Running multi-agent analysis on: {}", repo_path);
 
@@ -18345,6 +18415,11 @@ async fn analyze_current_repo(
         &declared_handlers,
         repo_path,
     ));
+    // The answers to this service's type-place questions (model-built index
+    // T3): the runner's file on a writing scan, else what the stored blob
+    // kept.
+    let place_plan = plan_type_places(&mut cloud_data, stored_places, repo_path);
+    protocol_infer.extend(place_plan.requests.iter().cloned());
 
     crate::phase_timing::mark(crate::phase_timing::Phase::Manifest);
 
@@ -18385,6 +18460,7 @@ async fn analyze_current_repo(
         let _ = std::fs::remove_dir_all(stub_dir);
     }
     stamp_service_type_loss(&mut cloud_data);
+    stamp_type_place_words(&mut cloud_data, &place_plan);
     crate::phase_timing::mark(crate::phase_timing::Phase::Definitions);
 
     // 7. Populate cache fields for future incremental runs. The MODEL's raw
@@ -21281,6 +21357,8 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -22615,6 +22693,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 stated_values: Default::default(),
                 graphql_root: None,
                 v1_before_demotion: None,
+                anchor_origin: None,
             }]),
             file_results: Some(file_results),
             cached_detection: None,
@@ -22627,6 +22706,8 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: Some(crate::cloud_storage::CaptureStubArtifact {
                 artifact_version: 1,
                 package_name: "@carrick/acme-app".to_string(),
@@ -22916,6 +22997,8 @@ unfollowed_member_calls_total: 0,
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -22990,6 +23073,8 @@ unfollowed_member_calls_total: 0,
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -23096,6 +23181,8 @@ unfollowed_member_calls_total: 0,
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24023,6 +24110,8 @@ unfollowed_member_calls_total: 0,
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24102,6 +24191,8 @@ unfollowed_member_calls_total: 0,
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24194,6 +24285,8 @@ unfollowed_member_calls_total: 0,
                 compat_verdicts: None,
                 type_queue: None,
                 type_queue_not_listed: None,
+                type_places: None,
+                type_places_not_listed: None,
                 capture_stub: None,
                 external_call_candidates: None,
                 sdk_surface: None,
@@ -24295,6 +24388,8 @@ unfollowed_member_calls_total: 0,
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24544,6 +24639,8 @@ unfollowed_member_calls_total: 0,
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24792,6 +24889,8 @@ unfollowed_member_calls_total: 0,
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24950,6 +25049,8 @@ unfollowed_member_calls_total: 0,
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -25091,6 +25192,8 @@ unfollowed_member_calls_total: 0,
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -29345,6 +29448,7 @@ unfollowed_member_calls_total: 0,
             stated_values: Default::default(),
             graphql_root: None,
             v1_before_demotion: None,
+            anchor_origin: None,
         }
     }
 
@@ -38117,6 +38221,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 result_unanswered: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             })
             .collect();
         crate::scan_health::forget_service_losses(Some(SERVICE));
@@ -42357,6 +42462,8 @@ io.on("bare:in", (event) => {});
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,

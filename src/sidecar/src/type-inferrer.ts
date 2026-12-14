@@ -46,6 +46,7 @@ import { typeToStringAsDeclared } from './print-type.js';
 import { functionBodyOf, peelValueWrappers } from './function-body.js';
 import type {
   InferRequestItem,
+  PlaceRead,
   InferResult,
   InferSlotTiming,
   InferredType,
@@ -4787,7 +4788,9 @@ export class TypeInferrer {
     if (atCaller.kind === 'open') return atCaller.abstain;
     // carrick#5519: an entry of a map of argument lists is the one argument
     // its tuple holds, never the list.
-    const type = this.argumentListEntryItem(node) ?? atCaller.type;
+    const read = this.argumentListEntryItem(node) ?? atCaller.type;
+    // Model-built index T3: a place a model found is read by what it quotes.
+    const type = request.place ? this.typeAtPlace(node, read, request.place) : read;
     let typeString = typeText(type, node);
 
     // Apply extraction config
@@ -4818,6 +4821,16 @@ export class TypeInferrer {
         ? unwrapResult.payloadType
         : (yielded ?? type);
     const anchor = this.unwrapArrayLevels(this.unwrapPromiseType(anchorSource));
+    // Model-built index T3: a serving side's reply read at a model place is
+    // printed in the form it is sent in, as the reply read prints it
+    // (`wireFormatFor`): a `Date` member is the string it serialises to.
+    if (request.place?.role === 'producer' && request.place.part === 'response') {
+      typeString = this.expandResolvedTypeStructural(
+        this.unwrapPromiseType(anchorSource),
+        typeString,
+        'json'
+      );
+    }
     return this.unwidenedAtCaller(node, atCaller, this.createInferredType(
       request,
       typeString,
@@ -12924,6 +12937,44 @@ export class TypeInferrer {
    * unavailable (an uninstalled dependency resolves the schema to `any`), which
    * must abstain rather than publish `any` as a contract.
    */
+  /**
+   * The type a place a model found states (model-built index T3), by what it
+   * quotes. `read` is the type at the node as an expression read finds it.
+   *
+   * - `annotation`: the type node the declaration states (a parameter, a
+   *   variable, a property), else the node's own type.
+   * - `type_argument`: the type node's type; at a call or `new` with exactly
+   *   one type argument, that argument's type.
+   * - `schema`: the schema value's output type (`schemaOutputType`); a parse
+   *   call is already its output.
+   * - `expression`: `read` as it is.
+   */
+  private typeAtPlace(node: Node, read: Type, place: PlaceRead): Type {
+    switch (place.kind) {
+      case 'annotation': {
+        const typeNode = (node as { getTypeNode?: () => Node | undefined }).getTypeNode?.();
+        return typeNode ? typeNode.getType() : read;
+      }
+      case 'type_argument': {
+        if (Node.isCallExpression(node) || Node.isNewExpression(node)) {
+          const args = node.getTypeArguments();
+          return args.length === 1 ? args[0].getType() : read;
+        }
+        return read;
+      }
+      case 'schema': {
+        // The schema value: the node itself, the object of a quoted member
+        // (`Body.parse`), or the object of a quoted call's member
+        // (`Body.parse(`, the first line of the call).
+        const callee = Node.isCallExpression(node) ? node.getExpression() : node;
+        const schema = Node.isPropertyAccessExpression(callee) ? callee.getExpression() : node;
+        return this.schemaOutputType(schema.getType(), schema) ?? read;
+      }
+      case 'expression':
+        return read;
+    }
+  }
+
   private schemaOutputType(schemaType: Type, at: Node): Type | undefined {
     const usable = (type: Type | undefined): Type | undefined => {
       if (!type) {

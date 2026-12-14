@@ -502,6 +502,7 @@ fn item(alias: &str, line: u32) -> InferRequestItem {
         result_unanswered: false,
         through_call: None,
         handler_lines: None,
+        place: None,
     }
 }
 

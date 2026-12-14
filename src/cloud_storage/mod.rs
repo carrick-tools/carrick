@@ -227,11 +227,50 @@ pub struct TypeManifestEntry {
     /// the SDL producer's Response entry only; `None` on every other entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graphql_root: Option<crate::graphql::GraphqlRoot>,
+    /// Where the entry's type was read, when that is not the scan's own
+    /// locator (model-built index T3): `model_place` for a type read at a
+    /// place a model found. Such a type is stated: a finding on a pair that
+    /// reads it folds to `candidate` ([`Self::read_at_model_place`]). Absent
+    /// on every other entry.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "ManifestAnchorOrigin::read_leniently"
+    )]
+    pub anchor_origin: Option<ManifestAnchorOrigin>,
     /// What v1 printed for this entry before a top type inside its printed
     /// shape demoted it to `Unknown` (carrick#1752). `None` on every entry
     /// v1 did not answer with a shape. Scan-local: never written to the blob.
     #[serde(skip)]
     pub v1_before_demotion: Option<V1Demotion>,
+}
+
+/// Where a manifest entry's type was read ([`TypeManifestEntry::anchor_origin`]).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ManifestAnchorOrigin {
+    /// At a place a model found for the side (model-built index T3).
+    ModelPlace,
+}
+
+impl ManifestAnchorOrigin {
+    /// A value this build does not know (a later release's) reads as none,
+    /// never as an unreadable manifest.
+    fn read_leniently<'de, D>(deserializer: D) -> Result<Option<Self>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+        Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+    }
+}
+
+impl TypeManifestEntry {
+    /// True when the entry's type was read at a place a model found: the one
+    /// test every fold of a finding's source reads (R7).
+    pub fn read_at_model_place(&self) -> bool {
+        self.anchor_origin == Some(ManifestAnchorOrigin::ModelPlace)
+    }
 }
 
 /// What a demoted v1 shape said, kept for the rest of the scan
@@ -870,6 +909,23 @@ pub struct CloudRepoData {
     /// How many queued sides the cap left out of `type_queue`. Absent when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_queue_not_listed: Option<u32>,
+    /// The answers to this service's type-place questions the scan read
+    /// (model-built index T3, [`crate::engine::type_compat_v2::type_places`]):
+    /// each queued side's status, and for an answered side the place a model
+    /// found, never the type read there. Carried from scan to scan, and read
+    /// back from the base blob by a pull request run. At most
+    /// [`crate::engine::type_compat_v2::type_places::MAX_PER_SERVICE`].
+    /// Additive and optional: absent on a service with none and on older
+    /// blobs.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::engine::type_compat_v2::type_places::read_leniently"
+    )]
+    pub type_places: Option<Vec<crate::engine::type_compat_v2::type_places::StoredTypePlace>>,
+    /// How many answers the cap left out of `type_places`. Absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_places_not_listed: Option<u32>,
     /// v2 capture stub package for this service ("tsc as the serializer"):
     /// the compiler-emitted declaration tree + pinned deps, captured at scan
     /// time and re-assembled into the synthetic check workspace at cross-repo
@@ -1343,6 +1399,8 @@ impl CloudRepoData {
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -2702,6 +2760,7 @@ mod tests {
             stated_values: Default::default(),
             graphql_root: None,
             v1_before_demotion: None,
+            anchor_origin: None,
         };
 
         let json: serde_json::Value = serde_json::to_value(&entry).unwrap();
@@ -3106,6 +3165,8 @@ mod tests {
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,

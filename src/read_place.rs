@@ -314,6 +314,7 @@ mod tests {
             stated_values: Default::default(),
             graphql_root: None,
             v1_before_demotion: None,
+            anchor_origin: None,
         }
     }
 
@@ -335,6 +336,7 @@ mod tests {
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         }
     }
 

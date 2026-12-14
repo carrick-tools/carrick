@@ -149,6 +149,15 @@ export const InferRequestItemSchema = z.object({
     .optional(),
   // The handler's lines: a node found by text or line outside them is refused.
   handler_lines: HandlerLinesSchema.optional(),
+  // A place a model found for one operation side (model-built index T3).
+  place: z
+    .object({
+      kind: z.enum(['expression', 'annotation', 'type_argument', 'schema']),
+      role: z.enum(['producer', 'consumer']),
+      part: z.enum(['request', 'response']),
+    })
+    .strict()
+    .optional(),
 });
 
 /**
@@ -221,6 +230,7 @@ const AnchorOriginSchema = z.enum([
   'anchor-backfill',
   'manifest-placeholder',
   'graphql-schema',
+  'model-place',
 ]);
 
 const CaptureAnchorRequestSchema = z.discriminatedUnion('kind', [

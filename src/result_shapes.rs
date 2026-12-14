@@ -646,6 +646,7 @@ mod tests {
                 at_registration: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             }
         };
         let aliases: Vec<String> = (0..ends.len()).map(|i| format!("Call{i}")).collect();
