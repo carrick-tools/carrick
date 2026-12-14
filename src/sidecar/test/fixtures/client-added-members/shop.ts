@@ -120,6 +120,12 @@ export async function pendingConsumers(client: ShopClient) {
   const lines = (await client.openCart('4')).lines;
   return { item, cartId: await cartId, lines };
 }
+// Control: the function hands back a promise of one member it read out of the
+// result, not the call's own value.
+export function traceOf(client: ShopClient) {
+  return client.openCart('5').then((reply) => reply.trace);
+}
+
 // A function hands the caller the promise the call returns.
 export function signedItem(client: ShopClient) {
   return client.addSignedItem('2');

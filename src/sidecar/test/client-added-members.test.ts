@@ -114,6 +114,10 @@ describe('a client method result without the members the client adds', () => {
 
   // Controls: each keeps today's read.
 
+  it('keeps a returned promise of one member read out of the result', async () => {
+    assert.strictEqual(await callResult('Trace', "client.openCart('5')"), 'string');
+  });
+
   it('keeps a method that returns the transport call unchanged', async () => {
     assert.strictEqual(await callResult('Passed', "client.passThrough('1')"), '{ cartId: string; lines: number; }');
   });
