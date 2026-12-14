@@ -1962,6 +1962,19 @@ pub(crate) fn build_check_pairs(all_repo_data: &[CloudRepoData]) -> Vec<BuiltPai
             continue;
         };
         let call_cases = cases_by_site(&repo.calls);
+        // The sites of claim rows that may not pair (W3, model-built index
+        // A9): no consumer entry at one is a side of any pair, a verdict or a
+        // queue entry. The one answerer is `house_claims::row_may_pair`.
+        let unpairable: HashSet<(String, u32, String)> = repo
+            .calls
+            .iter()
+            .filter(|call| !crate::house_claims::row_may_pair(call.claim.as_ref()))
+            .map(|call| {
+                let (file, line) =
+                    crate::type_manifest::parse_file_location(&call.file_path.to_string_lossy());
+                (file, line, call.key.canonical())
+            })
+            .collect();
         let scopes = name_scopes_by_site(repo);
         let procedures = super::procedure_sites(&repo.endpoints, &repo.calls);
         for entry in entries {
@@ -1984,6 +1997,13 @@ pub(crate) fn build_check_pairs(all_repo_data: &[CloudRepoData]) -> Vec<BuiltPai
             match entry.role {
                 ManifestRole::Producer => producers.push(side),
                 ManifestRole::Consumer => {
+                    if unpairable.contains(&(
+                        entry.file_path.clone(),
+                        entry.line_number,
+                        entry.key.canonical(),
+                    )) {
+                        continue;
+                    }
                     let cases = entry
                         .key
                         .as_http()
@@ -5471,6 +5491,63 @@ mod tests {
             );
         };
         assert!(reason.contains("no v2 type surface"), "{reason}");
+    }
+
+    /// A claim row whose base is unresolved gets no type pair against a
+    /// matching route; an env-base row at the same site does (W3).
+    #[test]
+    fn an_unresolved_claim_row_gets_no_type_pair() {
+        use crate::claim_queue::Definition;
+        use crate::house_claims::{BaseRead, ClaimMark};
+        let pairs_for = |base: BaseRead| {
+            let key = OperationKey::http("GET", "/health");
+            let producer = repo(
+                "api",
+                None,
+                vec![entry(
+                    key.clone(),
+                    ManifestRole::Producer,
+                    ManifestTypeKind::Response,
+                    "P",
+                    "src/routes.ts",
+                    3,
+                    ManifestTypeState::Explicit,
+                )],
+                Some(fake_artifact()),
+            );
+            let mut consumer = repo(
+                "web",
+                None,
+                vec![entry(
+                    key.clone(),
+                    ManifestRole::Consumer,
+                    ManifestTypeKind::Response,
+                    "C",
+                    "src/client.ts",
+                    8,
+                    ManifestTypeState::Explicit,
+                )],
+                Some(fake_artifact()),
+            );
+            consumer.calls.push(crate::analyzer::ApiEndpointDetails {
+                key,
+                file_path: std::path::PathBuf::from("src/client.ts:8"),
+                claim: Some(ClaimMark {
+                    definition: Definition {
+                        file: "src/net.ts".to_string(),
+                        name: "Client.get".to_string(),
+                        occurrence: 1,
+                        line: 1,
+                        sha256: String::new(),
+                    },
+                    base,
+                }),
+                ..Default::default()
+            });
+            build_check_pairs(&[producer, consumer]).len()
+        };
+        assert_eq!(pairs_for(BaseRead::Unresolved), 0);
+        assert_eq!(pairs_for(BaseRead::Env), 1);
     }
 
     fn fake_artifact() -> CaptureStubArtifact {
