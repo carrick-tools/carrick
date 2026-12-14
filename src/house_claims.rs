@@ -299,8 +299,12 @@ pub struct Applied {
     pub stated_inside: usize,
     /// Per claimed definition (file, name): rows stated, and ops withheld
     /// by cause, for the per-claim log line.
-    pub by_claim: BTreeMap<(String, String), (usize, BTreeMap<&'static str, usize>)>,
+    pub by_claim: ClaimOutcomes,
 }
+
+/// Per claimed definition (file, name): rows stated, and ops withheld by
+/// cause.
+pub type ClaimOutcomes = BTreeMap<(String, String), (usize, BTreeMap<&'static str, usize>)>;
 
 /// State the rows `house` holds at each site of `waiting` (each waiting
 /// site and the definition it waits on, [`crate::claim_queue::waiting_sites`])
