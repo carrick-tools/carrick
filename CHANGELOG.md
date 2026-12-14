@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.209](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.208...carrick-v0.3.209) (2026-12-14)
+
+
+### Bug Fixes
+
+* **scanner:** a body written in a helper's request options is the call's request ([#5495](https://github.com/carrick-tools/carrick/issues/5495)) ([#5502](https://github.com/carrick-tools/carrick/issues/5502)) ([2ca476b](https://github.com/carrick-tools/carrick/commit/2ca476bf4f476b4fb430e52ba7edb198be85034b))
+* **scanner:** a file route built by a helper call reads its handler at the callback ([#5501](https://github.com/carrick-tools/carrick/issues/5501)) ([1a6d49c](https://github.com/carrick-tools/carrick/commit/1a6d49c16c8678ce5fd6efdeb86d7014f7966ea0))
+
 ## [0.3.208](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.207...carrick-v0.3.208) (2026-12-14)
 
 
