@@ -3910,15 +3910,15 @@ export class TypeInferrer {
     if (atCaller && 'abstain' in atCaller) return atCaller.abstain;
     // A client method whose callback adds members to the body it parsed: the
     // call result is the parsed body, read only where the terminal holds the
-    // call's own value unchanged, never a member read out of it.
+    // call's own value unchanged, never a member read out of it. The terminal
+    // may hold the value awaited or still pending (a promise kept, handed on or
+    // returned), so both sides are compared awaited.
+    const awaitedText = (type: Type): string =>
+      typeText(this.awaitedBeyondPromise(type) ?? this.unwrapPromiseType(type), terminalNode);
     const parsedBody =
       !atCaller &&
       !use.handedUnreadBody &&
-      typeText(terminalNode.getType(), terminalNode) ===
-        typeText(
-          this.awaitedBeyondPromise(callExpr.getType()) ?? this.unwrapPromiseType(callExpr.getType()),
-          terminalNode
-        )
+      awaitedText(terminalNode.getType()) === awaitedText(callExpr.getType())
         ? this.parsedBodyBelowAddedMembers(callExpr)
         : undefined;
     const returnType = parsedBody ?? atCaller?.type ?? terminalNode.getType();
