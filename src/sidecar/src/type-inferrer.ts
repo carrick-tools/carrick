@@ -77,6 +77,7 @@ import {
 import { reachedOnlyOnFailure } from './failure-path.js';
 import { readResponseModes, type JoinedBody, type MessageSource, type ResponseModes } from './response-modes.js';
 import { callInto, calledFunction, narrowByArguments } from './argument-modes.js';
+import { constraintDemandsArgumentLists } from './argument-list-map.js';
 import { functionAtLine } from './function-line-index.js';
 import { attributedDeclaration, installedPackageOf } from './declaration-attribution.js';
 import { endLineOf, startLineOf } from './line-index.js';
@@ -1886,9 +1887,14 @@ export class TypeInferrer {
     // both forms reduce to `Order` before structural expansion / rule matching.
     // A returned library thenable (a query builder's un-awaited result) is
     // what `await` yields for it, the value the handler sends.
-    const awaitedType = this.unwrapAsyncIterableType(
+    const returnedValue = this.unwrapAsyncIterableType(
       this.awaitedBeyondPromise(returnType) ?? this.unwrapPromiseType(returnType)
     );
+    // carrick#5519: a result wrapper the helper the handler is handed to
+    // unwraps is the helper's bookkeeping; the handler answers its success.
+    const unwrappedByReceiver = this.resultUnwrappedByReceiver(func, returnedValue);
+    const awaitedType = unwrappedByReceiver ?? returnedValue;
+    if (unwrappedByReceiver) typeString = typeText(unwrappedByReceiver, func);
     // carrick#2200: a `{ statusCode, body: string }` return is transport the
     // handler built itself; its contract is the value it serialised into
     // `body`. Decided before the extraction config, whose rule for the
@@ -4779,7 +4785,9 @@ export class TypeInferrer {
 
     const atCaller = this.typeAtThroughCall(node, request);
     if (atCaller.kind === 'open') return atCaller.abstain;
-    const type = atCaller.type;
+    // carrick#5519: an entry of a map of argument lists is the one argument
+    // its tuple holds, never the list.
+    const type = this.argumentListEntryItem(node) ?? atCaller.type;
     let typeString = typeText(type, node);
 
     // Apply extraction config
@@ -4790,6 +4798,16 @@ export class TypeInferrer {
 
     typeString = this.unwrapPromise(typeString, type);
 
+    // carrick#5519: a thenable the names do not peel (a class with
+    // `Promise<T>` in its base chain, or one with a `then` of its own) is
+    // read as what `await` yields for it, as the call-result read does
+    // (carrick#1877). A rule that matched the type as written keeps its
+    // answer.
+    const yielded = unwrapResult.wasUnwrapped ? undefined : this.awaitedBeyondPromise(type);
+    if (yielded) {
+      typeString = typeText(yielded, node);
+    }
+
     // Deterministic anchor for the pub/sub two-anchor arbitration
     // (carrick#413). When an unwrap rule fired (envelope publishers), the
     // anchor follows the extracted PAYLOAD type, so a correct explicit
@@ -4798,7 +4816,7 @@ export class TypeInferrer {
     const anchorSource =
       unwrapResult.wasUnwrapped && unwrapResult.payloadType
         ? unwrapResult.payloadType
-        : type;
+        : (yielded ?? type);
     const anchor = this.unwrapArrayLevels(this.unwrapPromiseType(anchorSource));
     return this.unwidenedAtCaller(node, atCaller, this.createInferredType(
       request,
@@ -4812,6 +4830,108 @@ export class TypeInferrer {
       this.unwrapPromiseType(anchorSource),
       anchor.element
     ));
+  }
+
+  /**
+   * The one item of a one-item tuple at an entry of a map of argument lists
+   * (carrick#5519), or `undefined` for any other node.
+   *
+   * A typed emitter takes its event map as the argument list of each event:
+   * `{ jobFailed: [ { id: string } ] }` is one argument, the object. `node` is
+   * the entry (a property signature) or its tuple type node. The map is a map
+   * of argument lists only by what the compiler says about it, never by a
+   * name: every member of it is a tuple, and it is handed as a type argument
+   * to a type parameter whose constraint demands array values
+   * (`constraintDemandsArgumentLists`), which is how a library declares it
+   * takes such a map. A tuple a body declares, in a map no such parameter
+   * takes or beside a member that is no tuple, is left as it is, and so is an
+   * entry of more than one argument.
+   */
+  private argumentListEntryItem(node: Node): Type | undefined {
+    const entry = Node.isPropertySignature(node)
+      ? node
+      : Node.isTupleTypeNode(node)
+        ? node.getParentIfKind(SyntaxKind.PropertySignature)
+        : undefined;
+    const tuple = entry?.getTypeNode();
+    if (!entry || !tuple || !Node.isTupleTypeNode(tuple)) return undefined;
+    const elements = tuple.getElements();
+    if (elements.length !== 1) return undefined;
+    const only = elements[0];
+    if (
+      Node.isRestTypeNode(only) ||
+      Node.isOptionalTypeNode(only) ||
+      (Node.isNamedTupleMember(only) && (only.hasQuestionToken() || only.getDotDotDotToken()))
+    ) {
+      return undefined;
+    }
+
+    const holder = entry.getParent();
+    const named = Node.isInterfaceDeclaration(holder)
+      ? holder
+      : Node.isTypeLiteral(holder)
+        ? holder.getParentIfKind(SyntaxKind.TypeAliasDeclaration)
+        : undefined;
+    if (!named || !Node.isTypeElementMembered(holder)) return undefined;
+    const members = holder.getMembers();
+    if (
+      members.length === 0 ||
+      !members.every((member) => Node.isPropertySignature(member) && member.getType().isTuple())
+    ) {
+      return undefined;
+    }
+
+    let references: Node[];
+    try {
+      references = named.getNameNode().findReferencesAsNodes();
+    } catch {
+      return undefined;
+    }
+    const takenAsArgumentList = references.some((reference) => {
+      const written = reference.getParentIfKind(SyntaxKind.TypeReference);
+      const generic = written?.getParent();
+      if (!written || !generic) return false;
+      const typeArguments =
+        Node.isTypeReference(generic) ||
+        Node.isExpressionWithTypeArguments(generic) ||
+        Node.isNewExpression(generic) ||
+        Node.isCallExpression(generic)
+          ? generic.getTypeArguments()
+          : [];
+      const index = typeArguments.indexOf(written);
+      if (index < 0) return false;
+      const target = Node.isTypeReference(generic)
+        ? generic.getTypeName()
+        : Node.isExpressionWithTypeArguments(generic) ||
+            Node.isNewExpression(generic) ||
+            Node.isCallExpression(generic)
+          ? generic.getExpression()
+          : undefined;
+      const symbol = target?.getSymbol();
+      const resolved = symbol?.isAlias() ? symbol.getAliasedSymbol() : symbol;
+      return (resolved?.getDeclarations() ?? []).some((declaration) => {
+        const parameters = Node.isTypeParametered(declaration)
+          ? declaration.getTypeParameters()
+          : [];
+        const constraint = parameters[index]?.getConstraint();
+        return (
+          constraint !== undefined &&
+          constraintDemandsArgumentLists(
+            this.project.getTypeChecker().compilerObject,
+            constraint.compilerNode
+          )
+        );
+      });
+    });
+    if (!takenAsArgumentList) return undefined;
+    const item = entry.getType().getTupleElements()[0];
+    if (item) {
+      this.log(
+        `Entry '${entry.getName()}' of '${named.getName()}' is a one-argument list; ` +
+          'reading the argument'
+      );
+    }
+    return item;
   }
 
   /**
@@ -5884,6 +6004,113 @@ export class TypeInferrer {
    * the union is the client's bookkeeping, not a body, so it is not published
    * as written.
    */
+  /**
+   * The success type of a result carrier `func` returns, where the function
+   * `func` is handed to unwraps it (carrick#5519), or `undefined`.
+   *
+   * A route helper (`route((req) => loadTask(id))`) awaits what the handler
+   * returns and sends a member of it. Two facts decide, neither a name:
+   *  - the receiver reads a member out of the handler's result that holds
+   *    one of the carrier's type arguments, so the carrier is not sent whole;
+   *  - that argument is the carrier's one non-error side, by the platform's
+   *    error shape, as the carrier read of carrick#1376 tells them apart.
+   * A carrier whose sides the error shape cannot tell apart, a receiver that
+   * reads no member, and a handler handed to nothing all keep the return as
+   * written.
+   */
+  private resultUnwrappedByReceiver(func: FunctionLike, returned: Type): Type | undefined {
+    const shape = this.resultCarrierArguments(returned, func);
+    if (!shape) return undefined;
+    const { carrier, carried, bodies } = shape;
+
+    let handed: Node = func;
+    while (Node.isParenthesizedExpression(handed.getParent()) || Node.isAsExpression(handed.getParent())) {
+      handed = handed.getParentOrThrow();
+    }
+    const call = handed.getParentIfKind(SyntaxKind.CallExpression);
+    const index = call ? call.getArguments().indexOf(handed) : -1;
+    if (!call || index < 0) return undefined;
+    const receiver = calledFunction(call);
+    if (!receiver || !Node.isParametered(receiver)) return undefined;
+    const parameter = receiver.getParameters()[index];
+    const parameterSymbol = parameter?.getNameNode().getSymbol();
+    if (!parameterSymbol) return undefined;
+
+    // Members the receiver hands on as they are (an argument of a call, or
+    // its own return) off its calls of the handler, awaited. A member built
+    // into a value of the receiver's own (`{ data: result.value }`) is not
+    // handed on as it is, and a result handed on whole is sent whole: the
+    // carrier is then the body, and the return is left as written.
+    const read = new Set<string>();
+    let sentWhole = false;
+    const outermost = (start: Node): Node => {
+      let outer = start;
+      while (Node.isAwaitExpression(outer.getParent()) || Node.isParenthesizedExpression(outer.getParent())) {
+        outer = outer.getParentOrThrow();
+      }
+      return outer;
+    };
+    const handedOn = (value: Node): boolean => {
+      const outer = outermost(value);
+      const parent = outer.getParent();
+      return (
+        (Node.isCallExpression(parent) && parent.getArguments().includes(outer)) ||
+        (Node.isReturnStatement(parent) && parent.getExpression() === outer) ||
+        (Node.isArrowFunction(parent) && parent.getBody() === outer)
+      );
+    };
+    const membersOf = (value: Node): void => {
+      const outer = outermost(value);
+      if (handedOn(outer)) {
+        sentWhole = true;
+        return;
+      }
+      const parent = outer.getParent();
+      if (Node.isPropertyAccessExpression(parent) && parent.getExpression() === outer) {
+        if (handedOn(parent)) read.add(parent.getName());
+        return;
+      }
+      if (!Node.isVariableDeclaration(parent) || !Node.isIdentifier(parent.getNameNode())) return;
+      const binding = parent.getNameNode().getSymbol();
+      if (!binding) return;
+      for (const use of receiver.getDescendantsOfKind(SyntaxKind.Identifier)) {
+        if (use === parent.getNameNode() || use.getSymbol() !== binding) continue;
+        const access = use.getParent();
+        if (Node.isPropertyAccessExpression(access) && access.getExpression() === use) {
+          if (handedOn(access)) read.add(access.getName());
+        } else if (handedOn(use)) {
+          sentWhole = true;
+        }
+      }
+    };
+    for (const inner of receiver.getDescendantsOfKind(SyntaxKind.CallExpression)) {
+      const callee = inner.getExpression();
+      if (Node.isIdentifier(callee) && callee.getSymbol() === parameterSymbol) membersOf(inner);
+    }
+    if (sentWhole || read.size === 0) return undefined;
+
+    const succeeded = carried.filter((arg) => !this.isErrorShaped(arg, func));
+    if (succeeded.length !== 1 || succeeded.length === carried.length) return undefined;
+    const success = succeeded[0];
+    const readsSuccess = carrier.getUnionTypes().some((branch) =>
+      branch.getProperties().some((property) => {
+        if (!read.has(property.getName())) return false;
+        try {
+          const held = property.getTypeAtLocation(func);
+          return held === success || held === bodies.get(success);
+        } catch {
+          return false;
+        }
+      })
+    );
+    if (!readsSuccess) return undefined;
+    this.log(
+      `Return of the handler at ${func.getSourceFile().getFilePath()}:${func.getStartLineNumber()} ` +
+        `is a result carrier the function it is handed to unwraps; answering its success type`
+    );
+    return bodies.get(success) ?? success;
+  }
+
   private resultCarrierPayload(
     type: Type,
     at: Node,
