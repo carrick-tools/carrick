@@ -7,3 +7,7 @@ const tunnel = new TunnelClient(
 export async function relay(body: unknown): Promise<void> {
   await tunnel.forward(body);
 }
+
+export async function store(body: unknown): Promise<void> {
+  await tunnel.send("PUT", body);
+}

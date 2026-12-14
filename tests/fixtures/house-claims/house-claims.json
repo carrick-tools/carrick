@@ -4,6 +4,82 @@
     {
       "service": "workspace",
       "definition": {
+        "file": "src/tunnel/client.ts",
+        "name": "TunnelClient.send",
+        "occurrence": 1,
+        "line": 26,
+        "sha256": "9bd908f2361eb07af12164e160258a5b087cd07e5099c630197fa22924e45db9"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "this.wire.request(\"/tunnel/send\"", "in_function": "send" },
+            "name": { "quote": "\"/tunnel/send\"" },
+            "method": { "param": "verb" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/net/chain.ts",
+        "name": "auditOrders",
+        "occurrence": 1,
+        "line": 3,
+        "sha256": "960f21dee428357d224a0d321d7cb2d081dbfa3cf462a97e64ff9f89d0ebb614"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "file": "src/net/transport.ts", "quote": "fetch(url, {", "in_function": "send" },
+            "name": {
+              "pieces": [
+                { "file": "src/net/audit.ts", "quote": "API_BASE", "occurrence": 2 },
+                { "file": "src/net/audit.ts", "quote": "/v1/audit/" },
+                { "file": "src/net/chain.ts", "quote": "\"orders\"" }
+              ]
+            },
+            "method": { "file": "src/net/transport.ts", "quote": "\"POST\"" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/net/hosted.ts",
+        "name": "hosted",
+        "occurrence": 1,
+        "line": 1,
+        "sha256": "d59193f4416958f82ea30e7217c79b431622346be6eb4162d9b03cef0f9e9292"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(`${base}${path}`)", "in_function": "hosted" },
+            "name": { "param": "path" },
+            "base": { "param": "base" },
+            "method": { "default": "default, not written" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
         "file": "src/health/beat.ts",
         "name": "Beat.beat",
         "occurrence": 1,
@@ -40,7 +116,7 @@
           {
             "op": "request",
             "protocol": "http",
-            "sink": { "quote": "fetch(this.url)", "occurrence": 2, "in_function": "pulse" },
+            "sink": { "quote": "fetch(this.url)", "occurrence": 1, "in_function": "pulse" },
             "name": { "quote": "this.url", "occurrence": 2 },
             "method": { "default": "default, not written" }
           }

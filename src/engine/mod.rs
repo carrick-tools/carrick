@@ -12027,12 +12027,27 @@ fn append_deterministic_protocol_operations(
                     .sites
                     .contains(&(lead.file_path.clone(), lead.span_start, lead.span_end))
             });
-            cloud_data.house_claims = crate::house_claims::kept(&house);
+            let kept = crate::house_claims::kept(
+                &house,
+                crate::claim_queue::current(&cloud_data.function_definitions, Path::new(repo_path)),
+            );
+            if kept.not_kept > 0 {
+                warn!(
+                    not_kept = kept.not_kept,
+                    cap = crate::house_claims::MAX_PER_SERVICE,
+                    "house claims: past the cap, not kept (they are asked again)"
+                );
+            }
+            cloud_data.house_claims = kept.file;
             debug!(
                 rows = applied.rows,
                 sites = applied.sites.len(),
                 shadowed = applied.shadowed,
                 stale = applied.stale,
+                not_kept_stale = kept.stale,
+                not_kept_cap = kept.not_kept,
+                stated_inside = applied.stated_inside,
+                claim_rows_beside_a_reader_row = applied.beside_reader,
                 refused = ?applied.refused,
                 "house claims: applied"
             );

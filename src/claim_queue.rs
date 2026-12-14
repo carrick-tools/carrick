@@ -212,6 +212,22 @@ pub fn waiting_sites(
         .collect()
 }
 
+/// Each definition's identity as this scan reads it, by the identity a
+/// claim names (file, name, occurrence): what tells a kept answer current
+/// from stale ([`crate::house_claims::kept`]).
+pub fn current<'a>(
+    definitions: &HashMap<String, FunctionDefinition>,
+    root: &'a Path,
+) -> impl Fn(&Definition) -> Option<Definition> + 'a {
+    let known = Known::of(definitions, root);
+    move |claimed| {
+        known
+            .lookup(&claimed.file, &claimed.name)
+            .ok()
+            .filter(|now| now.occurrence == claimed.occurrence)
+    }
+}
+
 /// Waiting sites by the definition they wait on.
 type Groups = BTreeMap<Definition, Vec<(At, Waiting)>>;
 

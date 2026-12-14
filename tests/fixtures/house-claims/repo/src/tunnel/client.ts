@@ -22,4 +22,8 @@ export class TunnelClient {
   forward(body: unknown): Promise<void> {
     return this.wire.request("/tunnel", body);
   }
+
+  send(verb: string, body: unknown): Promise<void> {
+    return this.wire.request("/tunnel/send", { verb, body });
+  }
 }

@@ -70,6 +70,14 @@ pub enum Refused {
     ServingHelperLater,
     /// Inside the wrapper, the op's sink is another call than this one.
     OtherSink,
+    /// An HTTP op whose method the code does not prove: a slot nothing
+    /// reads, a value left out with no default, a word that is no method,
+    /// or a parameter read inside the wrapper. No row is stated with no
+    /// method.
+    MethodUnread,
+    /// A quote the answer names is not in its file, or not inside the
+    /// function the answer names: the code moved under the answer.
+    QuoteMoved,
 }
 
 impl Refused {
@@ -82,6 +90,8 @@ impl Refused {
             Refused::ProtocolNotAsked => "protocol_not_asked",
             Refused::ServingHelperLater => "serving_helper_later",
             Refused::OtherSink => "other_sink",
+            Refused::MethodUnread => "method_unread",
+            Refused::QuoteMoved => "quote_moved",
         }
     }
 }
@@ -97,6 +107,9 @@ pub type SiteClaims = BTreeMap<At, SiteClaim>;
 pub struct SiteClaim {
     /// The definition (repo-relative file, key) the site waits on.
     pub definition: (String, String),
+    /// The definition (repo-relative file, key) whose body holds the site;
+    /// none at module level.
+    pub holder: Option<(String, String)>,
     /// The site's 1-based line, where its rows stand.
     pub line: u32,
     /// The site is a call of the definition (its arguments fill the
@@ -128,7 +141,7 @@ pub type LabelledExport = (String, String, Option<String>);
 pub fn evaluate<'w>(
     inputs: &RequestSummaryInputs,
     root: &Path,
-    claims: &BTreeMap<(String, String), &HouseClaim>,
+    claims: &crate::house_claims::ClaimsBy<'_>,
     sites: impl IntoIterator<Item = Waiting<'w>>,
     callees: &Callees,
     labelled: &LabelledCalls<'_>,
@@ -157,7 +170,9 @@ pub fn evaluate<'w>(
             },
             Reached::Unknown(_) => continue,
         };
-        let Some(claim) = claims.get(&definition) else {
+        // The queue names a key's first definition in its file
+        // ([`crate::claim_queue`]): occurrence 1.
+        let Some(claim) = claims.get(&(definition.0.clone(), definition.1.clone(), 1)) else {
             continue;
         };
         let Some(answer) = claim
@@ -188,6 +203,10 @@ pub fn evaluate<'w>(
             site.at.clone(),
             SiteClaim {
                 definition,
+                holder: call
+                    .holder
+                    .as_ref()
+                    .map(|holder| (site.at.0.clone(), holder.clone())),
                 line: site.line,
                 caller,
                 outcomes,
@@ -219,6 +238,8 @@ enum Read {
     Absent,
     Retyped,
     Unread,
+    /// The quote is not where the answer says ([`Refused::QuoteMoved`]).
+    Moved,
 }
 
 impl<'r> Reader<'r> {
@@ -254,26 +275,46 @@ impl<'r> Reader<'r> {
             "request" | "send" | "execute" => RowSide::Call,
             _ => return Err(Refused::ServingHelperLater),
         };
-        // Inside the wrapper an op stands only at the call its sink quote
-        // is: a wrapper that sends twice states each op once, at its own
-        // call.
-        if scope.caller.is_none() && !self.sink_is(scope, op.sink.as_ref(), &site.at) {
-            return Err(Refused::OtherSink);
+        // The sink quote must still be where the answer says, at a caller as
+        // inside. Inside the wrapper an op stands only at the call its sink
+        // quote is: a wrapper that sends twice states each op once, at its
+        // own call.
+        match op.sink.as_ref() {
+            Some(sink) => match self.find(&self.quote_file(scope, sink), sink) {
+                None => return Err(Refused::QuoteMoved),
+                Some((start, _)) => {
+                    if scope.caller.is_none()
+                        && !(self.quote_file(scope, sink) == site.at.0
+                            && start + SWC_SPAN_BASE == site.at.1)
+                    {
+                        return Err(Refused::OtherSink);
+                    }
+                }
+            },
+            None if scope.caller.is_none() => return Err(Refused::OtherSink),
+            None => {}
         }
         let name = match op.name.as_ref().map(|slot| self.slot(scope, slot)) {
             Some(Read::Pieces(pieces)) => pieces,
             Some(Read::Retyped) => return Err(Refused::RetypedSlot),
+            Some(Read::Moved) => return Err(Refused::QuoteMoved),
             Some(Read::Unread | Read::Absent) | None => return Err(Refused::NameNotWire),
         };
         let base = match op.base.as_ref().map(|slot| self.slot(scope, slot)) {
             Some(Read::Pieces(pieces)) => Some(pieces),
             Some(Read::Retyped) => return Err(Refused::RetypedSlot),
-            // A base nothing reads is an unresolved value before the name.
-            Some(Read::Unread) => Some(vec![Piece::Unknown]),
-            Some(Read::Absent) | None => None,
+            Some(Read::Moved) => return Err(Refused::QuoteMoved),
+            // A base slot nothing reads, or one the caller leaves out with
+            // no default the wrapper writes, is an unresolved value before
+            // the name: stored and shown, never paired, never "no base".
+            Some(Read::Unread | Read::Absent) => Some(vec![Piece::Unknown]),
+            // No base slot at all: the name is read as it is written.
+            None => None,
         };
         let mut pieces = merged(joined(base, name));
-        if pieces.iter().any(Piece::is_parameter) && scope.caller.is_none() {
+        // A piece still a parameter is a value no caller filled here (inside
+        // the wrapper, or a caller's own enclosing parameter): no row.
+        if pieces.iter().any(Piece::is_parameter) {
             return Err(Refused::ParameterUnfilled);
         }
         let base_read = base_read(&pieces);
@@ -308,12 +349,17 @@ impl<'r> Reader<'r> {
                 false,
             )
             .ok_or(Refused::NameNotWire)?;
+            // A message or socket name is text the source writes whole: no
+            // base, nothing unresolved in it.
             return Ok(ClaimRow {
                 key,
                 side,
                 name_scope,
                 base: None,
-                mark,
+                mark: ClaimMark {
+                    base: BaseRead::Literal,
+                    ..mark
+                },
             });
         }
         if site.kind.is_some_and(|kind| kind != "http") {
@@ -330,10 +376,13 @@ impl<'r> Reader<'r> {
                 _ => None,
             })
             .ok_or(Refused::NameNotWire)?;
-        // Rule (b): the sink's default only where the code writes no method:
-        // the caller leaves the argument out, or its object states the key
-        // absent; or the answer names no slot and the sink call itself writes
-        // none. A method written as something nothing reads is no method.
+        // Rule (b): a method the code proves, or no row. The sink's default
+        // only where the code writes no method: the caller leaves the
+        // argument out (and the wrapper writes no default), or its object
+        // states the key absent; or the answer names no slot and the sink
+        // call itself writes none. A method written as something nothing
+        // reads, a word that is no method, or a parameter read inside the
+        // wrapper is no method, and the op is withheld.
         let method = match op.method.as_ref() {
             Some(slot @ (Slot::Param(_) | Slot::Quote(_) | Slot::Pieces { .. })) => {
                 match self.slot(scope, slot) {
@@ -343,6 +392,7 @@ impl<'r> Reader<'r> {
                         self.sink_default(scope, op.sink.as_ref(), false)
                     }
                     Read::Retyped => return Err(Refused::RetypedSlot),
+                    Read::Moved => return Err(Refused::QuoteMoved),
                     Read::Absent | Read::Unread => None,
                 }
             }
@@ -352,7 +402,8 @@ impl<'r> Reader<'r> {
                 .flatten(),
             Some(Slot::TypeArgument { .. }) => None,
             None => self.sink_default(scope, op.sink.as_ref(), true),
-        };
+        }
+        .ok_or(Refused::MethodUnread)?;
         let leading = match pieces.first() {
             Some(Piece::Opaque { end, .. }) => Some(end),
             _ => None,
@@ -364,10 +415,7 @@ impl<'r> Reader<'r> {
             &Default::default(),
         );
         Ok(ClaimRow {
-            key: crate::operation::OperationKey::http(
-                method.as_deref().unwrap_or_default(),
-                target,
-            ),
+            key: crate::operation::OperationKey::http(&method, target),
             side,
             name_scope: None,
             base,
@@ -375,20 +423,12 @@ impl<'r> Reader<'r> {
         })
     }
 
-    /// Whether the answer's sink quote is the call written at `at`: it starts
-    /// where that call starts. With no sink, no call is.
-    fn sink_is(&self, scope: &Scope<'_>, sink: Option<&Quote>, at: &At) -> bool {
-        let Some(sink) = sink else {
-            return false;
-        };
-        let file = sink
+    /// The file a quote is in: its own, else the definition's.
+    fn quote_file(&self, scope: &Scope<'_>, quote: &Quote) -> String {
+        quote
             .file
             .clone()
-            .unwrap_or_else(|| scope.claim.definition.file.clone());
-        file == at.0
-            && self
-                .find(&file, sink)
-                .is_some_and(|(start, _)| start + SWC_SPAN_BASE == at.1)
+            .unwrap_or_else(|| scope.claim.definition.file.clone())
     }
 
     /// The method the sink's own label states as its default (rule (b)):
@@ -402,10 +442,7 @@ impl<'r> Reader<'r> {
         unwritten: bool,
     ) -> Option<String> {
         let sink = sink?;
-        let file = sink
-            .file
-            .clone()
-            .unwrap_or_else(|| scope.claim.definition.file.clone());
+        let file = self.quote_file(scope, sink);
         let (start, _) = self.find(&file, sink)?;
         let span_start = start + SWC_SPAN_BASE;
         let label = self.labelled.get(&(file.clone(), span_start))?;
@@ -428,15 +465,35 @@ impl<'r> Reader<'r> {
     }
 
     /// Where `quote` is in `file`: its byte offsets, from the occurrence the
-    /// answer names (the first when none).
+    /// answer names (the first when none). With `in_function`, only matches
+    /// inside a function of that name (its last segment: `send` for
+    /// `DirectTransport.send`) count, so an identical text added elsewhere in
+    /// the file never moves the read; with none there, the quote is not
+    /// found.
     fn find(&self, file: &str, quote: &Quote) -> Option<(u32, u32)> {
         let text = std::fs::read_to_string(self.path(file)).ok()?;
         let wanted = quote.quote.trim();
         if wanted.is_empty() {
             return None;
         }
+        let within: Option<Vec<(usize, usize)>> = match quote.in_function.as_deref() {
+            Some(name) => {
+                let name = name.rsplit('.').next().unwrap_or(name);
+                Some(function_spans(&self.path(file), &text, name))
+            }
+            None => None,
+        };
         let occurrence = quote.occurrence.unwrap_or(1).max(1) as usize;
-        let (at, _) = text.match_indices(wanted).nth(occurrence - 1)?;
+        let (at, _) = text
+            .match_indices(wanted)
+            .filter(|(at, _)| {
+                within.as_ref().is_none_or(|spans| {
+                    spans
+                        .iter()
+                        .any(|(lo, hi)| *lo <= *at && at + wanted.len() <= *hi)
+                })
+            })
+            .nth(occurrence - 1)?;
         let start = u32::try_from(at).ok()?;
         Some((start, start + u32::try_from(wanted.len()).ok()?))
     }
@@ -479,16 +536,27 @@ impl<'r> Reader<'r> {
         if caller.spread_from.is_some_and(|from| from <= name.index) {
             return Read::Unread;
         }
-        let Some(mut value) = caller.args.get(name.index) else {
-            return Read::Absent;
+        // Left out by the caller: the default the wrapper writes for that
+        // key, as the summaries read it, else nothing is written there.
+        let keys: Vec<&String> = name.keys.iter().chain(slot.key.iter()).collect();
+        let absent = || match keys.as_slice() {
+            [key] => scope
+                .function
+                .key_defaults
+                .get(&(name.index, (*key).clone()))
+                .map_or(Read::Absent, |pieces| Read::Pieces(pieces.clone())),
+            _ => Read::Absent,
         };
-        for key in name.keys.iter().chain(slot.key.iter()) {
+        let Some(mut value) = caller.args.get(name.index) else {
+            return absent();
+        };
+        for key in &keys {
             let Value::Obj(object) = value else {
                 return Read::Unread;
             };
             match object.key(key) {
                 super::KeyState::Known(inner) => value = inner,
-                super::KeyState::Absent => return Read::Absent,
+                super::KeyState::Absent => return absent(),
                 _ => return Read::Unread,
             }
         }
@@ -500,12 +568,9 @@ impl<'r> Reader<'r> {
 
     /// A quote, read as the summaries read the expression it is.
     fn quote(&self, scope: &Scope<'_>, quote: &Quote) -> Read {
-        let file = quote
-            .file
-            .clone()
-            .unwrap_or_else(|| scope.claim.definition.file.clone());
+        let file = self.quote_file(scope, quote);
         let Some((start, end)) = self.find(&file, quote) else {
-            return Read::Unread;
+            return Read::Moved;
         };
         let text = quote.quote.trim();
         if let Some(literal) = string_literal(text) {
@@ -667,9 +732,116 @@ fn base_read(pieces: &[Piece]) -> BaseRead {
             end: Root::Env { .. },
             ..
         }) => BaseRead::Env,
-        Some(Piece::Lit(_)) => BaseRead::Literal,
+        // Text with no scheme and no host states no origin.
         _ => BaseRead::Unresolved,
     }
+}
+
+/// The byte spans of every function in `text` (the source of `path`) whose
+/// name is `name`: a function declaration, a method of a class or an object,
+/// or a binding or class field holding a function. Empty when the file does
+/// not parse.
+fn function_spans(path: &Path, text: &str, name: &str) -> Vec<(usize, usize)> {
+    use swc_common::{FileName, SourceMap, Spanned, sync::Lrc};
+    use swc_ecma_ast::*;
+    use swc_ecma_visit::{Visit, VisitWith};
+
+    struct Named<'n> {
+        name: &'n str,
+        spans: Vec<(usize, usize)>,
+    }
+    impl Named<'_> {
+        fn note(&mut self, span: swc_common::Span) {
+            let lo = span.lo.0.saturating_sub(SWC_SPAN_BASE) as usize;
+            let hi = span.hi.0.saturating_sub(SWC_SPAN_BASE) as usize;
+            self.spans.push((lo, hi));
+        }
+        fn is(&self, key: &PropName) -> bool {
+            match key {
+                PropName::Ident(ident) => ident.sym == *self.name,
+                PropName::Str(text) => text.value == *self.name,
+                _ => false,
+            }
+        }
+    }
+    impl Visit for Named<'_> {
+        fn visit_fn_decl(&mut self, decl: &FnDecl) {
+            if decl.ident.sym == *self.name {
+                self.note(decl.span());
+            }
+            decl.visit_children_with(self);
+        }
+        fn visit_class_method(&mut self, method: &ClassMethod) {
+            if self.is(&method.key) {
+                self.note(method.span);
+            }
+            method.visit_children_with(self);
+        }
+        fn visit_private_method(&mut self, method: &PrivateMethod) {
+            if method.key.name == *self.name {
+                self.note(method.span);
+            }
+            method.visit_children_with(self);
+        }
+        fn visit_constructor(&mut self, constructor: &Constructor) {
+            if self.name == "constructor" {
+                self.note(constructor.span);
+            }
+            constructor.visit_children_with(self);
+        }
+        fn visit_method_prop(&mut self, method: &MethodProp) {
+            if self.is(&method.key) {
+                self.note(method.span());
+            }
+            method.visit_children_with(self);
+        }
+        fn visit_key_value_prop(&mut self, prop: &KeyValueProp) {
+            if self.is(&prop.key) && matches!(&*prop.value, Expr::Arrow(_) | Expr::Fn(_)) {
+                self.note(prop.span());
+            }
+            prop.visit_children_with(self);
+        }
+        fn visit_class_prop(&mut self, prop: &ClassProp) {
+            if self.is(&prop.key)
+                && prop
+                    .value
+                    .as_deref()
+                    .is_some_and(|value| matches!(value, Expr::Arrow(_) | Expr::Fn(_)))
+            {
+                self.note(prop.span);
+            }
+            prop.visit_children_with(self);
+        }
+        fn visit_var_declarator(&mut self, declarator: &VarDeclarator) {
+            if let Pat::Ident(binding) = &declarator.name
+                && binding.id.sym == *self.name
+                && declarator
+                    .init
+                    .as_deref()
+                    .is_some_and(|init| matches!(init, Expr::Arrow(_) | Expr::Fn(_)))
+            {
+                self.note(declarator.span);
+            }
+            declarator.visit_children_with(self);
+        }
+    }
+
+    let source_map: Lrc<SourceMap> = Default::default();
+    let Ok(module) = crate::parser::try_parse_source(
+        path,
+        FileName::Real(path.to_path_buf()),
+        text.to_string(),
+        &source_map,
+        None,
+    ) else {
+        return Vec::new();
+    };
+    let mut named = Named {
+        name,
+        spans: Vec::new(),
+    };
+    module.visit_with(&mut named);
+    named.spans
 }
 
 /// The text, when every piece is text the source writes.
@@ -823,5 +995,8 @@ mod tests {
             vec![env]
         );
         assert_eq!(base_read(&[Piece::Unknown]), BaseRead::Unresolved);
+        // Text with no scheme and no host is no literal origin.
+        assert_eq!(base_read(&[lit("orders/1")]), BaseRead::Unresolved);
+        assert_eq!(base_read(&[lit("//cdn.test/a")]), BaseRead::Literal);
     }
 }

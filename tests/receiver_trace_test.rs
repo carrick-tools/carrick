@@ -4129,6 +4129,20 @@ fn house_claims_scans() -> &'static (serde_json::Value, serde_json::Value) {
     })
 }
 
+/// One scan of the fixture `house-claims` with its claims file edited by
+/// `edit` (handed the `claims` array).
+fn scan_with_edited_claims(edit: impl FnOnce(&mut serde_json::Value)) -> serde_json::Value {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("claims.json");
+    let mut file: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture_dir("house-claims").join("house-claims.json")).unwrap(),
+    )
+    .unwrap();
+    edit(&mut file["claims"]);
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    one_blob(scan_with_claims("house-claims", Some(&path)))
+}
+
 /// The claim rows of `blob` at `file` (a `file:line` prefix), as
 /// [`house_call_rows`] writes them.
 fn claim_rows_at(blob: &serde_json::Value, file: &str) -> Vec<String> {
@@ -4191,26 +4205,11 @@ fn a_claim_states_the_constant_origin_at_each_caller() {
         rows,
         vec![
             "src/billing/charge.ts:4 POST https://audit.example.test/v1/audit/billing model literal",
-            "src/orders/cancel.ts:4 POST https://audit.example.test/v1/audit/orders/${id}/cancel model literal",
             "src/orders/place.ts:4 POST https://audit.example.test/v1/audit/orders model literal",
             "src/users/signup.ts:4 POST https://audit.example.test/v1/audit/users model literal",
         ],
         "{:#?}",
         house_call_rows(with)
-    );
-    // Keyed as the same request written directly is.
-    let path_at = |at: &str| {
-        with["calls"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["file_path"] == at)
-            .map(|row| row["key"]["path"].clone())
-            .unwrap()
-    };
-    assert_eq!(
-        path_at("src/orders/cancel.ts:4"),
-        path_at("src/orders/direct.ts:2")
     );
     let mark = serde_json::json!({
         "definition": {
@@ -4246,7 +4245,9 @@ fn a_claim_states_the_constant_origin_at_each_caller() {
 
 /// W2 rule (a): a name or base nothing reads (a field set from a parsed
 /// file, a caller's argument read from one) is one opaque value with an
-/// `unresolved` base, never the quote's text.
+/// `unresolved` base, never the quote's text. A base slot the caller leaves
+/// out (and the wrapper gives no default) is unresolved too, never "no
+/// base": the row is not read as a path on this service.
 #[test]
 fn a_claim_name_nothing_reads_is_an_unresolved_value() {
     let (with, _) = house_claims_scans();
@@ -4258,28 +4259,43 @@ fn a_claim_name_nothing_reads_is_an_unresolved_value() {
         claim_rows_at(with, "src/reports/custom.ts"),
         vec!["src/reports/custom.ts:6 GET ${target.url} model unresolved"]
     );
+    // Keyed as every call row is (a leading value no env var names is not
+    // part of the key); the mark says the base is unresolved, which W3's
+    // guard reads to pair it with nothing.
+    assert_eq!(
+        claim_rows_at(with, "src/reports/hosted.ts"),
+        vec!["src/reports/hosted.ts:4 GET /reports/hosted model unresolved"]
+    );
 }
 
-/// W2 rule (b): a method "default, not written" is the sink label's default
-/// only where the code writes no method. One wrapper over `fetch(url, init)`
-/// and four callers: no `init` is GET, `{ method: "POST" }` is POST, a
-/// variable and a spread name no method. Over an in-house wire (not a
-/// labelled call with a default) there is no method either.
+/// W2 rule (b): every HTTP claim row states a method the code proves, or
+/// there is no row. One wrapper over `fetch(url, init)` and four callers: no
+/// `init` is GET, `{ method: "POST" }` is POST; a variable and a spread
+/// state nothing. Over an in-house wire (not a labelled call with a
+/// default) nothing is stated. A method the wrapper takes as a parameter
+/// is read at each caller (`PUT`), never inside the wrapper.
 #[test]
-fn a_claim_method_default_applies_only_where_no_method_is_written() {
+fn a_claim_states_only_a_method_the_code_proves() {
     let (with, _) = house_claims_scans();
     assert_eq!(
         claim_rows_at(with, "src/reports/many.ts"),
         vec![
-            "src/reports/many.ts:10 UNKNOWN ${targets.spread} model unresolved",
             "src/reports/many.ts:7 GET ${targets.plain} model unresolved",
             "src/reports/many.ts:8 POST ${targets.posted} model unresolved",
-            "src/reports/many.ts:9 UNKNOWN ${targets.passed} model unresolved",
         ]
     );
+    assert!(claim_rows_at(with, "src/tunnel/client.ts").is_empty());
     assert_eq!(
-        claim_rows_at(with, "src/tunnel/client.ts:23"),
-        vec!["src/tunnel/client.ts:23 UNKNOWN /tunnel model relative"]
+        claim_rows_at(with, "src/tunnel/use.ts"),
+        vec!["src/tunnel/use.ts:12 PUT /tunnel/send model relative"]
+    );
+    assert!(
+        house_call_rows(with)
+            .iter()
+            .filter(|row| !row.ends_with(" -"))
+            .all(|row| !row.contains(" UNKNOWN ")),
+        "{:#?}",
+        house_call_rows(with)
     );
 }
 
@@ -4288,20 +4304,63 @@ fn a_claim_method_default_applies_only_where_no_method_is_written() {
 #[test]
 fn a_claim_op_with_no_wire_name_or_a_typed_piece_states_nothing() {
     let (with, _) = house_claims_scans();
-    // TunnelClient.forward's second op is named `this.wire.request`.
-    assert_eq!(claim_rows_at(with, "src/tunnel/client.ts:23").len(), 1);
     // FetchWire.request's only op types a path piece.
     assert!(claim_rows_at(with, "src/tunnel/client.ts:7").is_empty());
     assert!(unread_at(with).contains(&"src/tunnel/client.ts:7".to_string()));
 }
 
-/// W2: one request, one row. The op the wrapper's own call states (its name
-/// needs no parameter) is not stated again at its caller, which is read.
+/// W2: a name holding a parameter no caller fills (a caller hands on its
+/// own enclosing function's parameter) states nothing.
+#[test]
+fn a_claim_with_an_unfilled_parameter_states_nothing() {
+    let (with, _) = house_claims_scans();
+    assert!(claim_rows_at(with, "src/orders/cancel.ts").is_empty());
+    assert!(
+        house_call_rows(with)
+            .iter()
+            .filter(|row| !row.ends_with(" -"))
+            .all(|row| !row.contains("${id}")),
+        "{:#?}",
+        house_call_rows(with)
+    );
+}
+
+/// W2: one request, one row, down a chain of claimed wrappers. `auditOrders`
+/// calls `AuditClient.post` with a literal path: the call inside it states
+/// the request, and `auditOrders`'s caller, read all the same, does not
+/// state it again.
 #[test]
 fn a_claim_states_a_request_once_where_the_wrapper_decides_it() {
     let (with, _) = house_claims_scans();
-    assert!(claim_rows_at(with, "src/tunnel/use.ts").is_empty());
-    assert!(!unread_at(with).contains(&"src/tunnel/use.ts:8".to_string()));
+    assert_eq!(
+        claim_rows_at(with, "src/net/chain.ts"),
+        vec!["src/net/chain.ts:4 POST https://audit.example.test/v1/audit/orders model literal"]
+    );
+    assert!(claim_rows_at(with, "src/orders/bulk.ts").is_empty());
+    assert!(!unread_at(with).contains(&"src/orders/bulk.ts:4".to_string()));
+}
+
+/// W2: a quote is read inside the function the answer names. A name quote
+/// and a sink quote whose named function does not hold them state nothing,
+/// at the wrapper's own call and at its callers alike.
+#[test]
+fn a_quote_outside_its_named_function_states_nothing() {
+    let edited = scan_with_edited_claims(|claims| {
+        for claim in claims.as_array_mut().unwrap() {
+            let name = claim["definition"]["name"].as_str().unwrap().to_string();
+            let op = &mut claim["answer"]["ops"][0];
+            if name == "StatusProbe.pingStatus" {
+                op["name"]["in_function"] = serde_json::json!("probeElsewhere");
+            }
+            if name == "AuditClient.post" {
+                op["sink"]["in_function"] = serde_json::json!("missing");
+            }
+        }
+    });
+    assert!(claim_rows_at(&edited, "src/health/ping.ts").is_empty());
+    assert!(claim_rows_at(&edited, "src/orders/place.ts").is_empty());
+    // An untouched claim still states its row.
+    assert_eq!(claim_rows_at(&edited, "src/reports/custom.ts").len(), 1);
 }
 
 /// W2: a claim whose definition changed since it was kept states nothing,
@@ -4349,16 +4408,40 @@ fn a_claim_row_a_row_already_states_is_shadowed() {
     assert!(!unread_at(with).contains(&"src/health/beat.ts:6".to_string()));
 }
 
-/// W2: the blob keeps every claim the scan read, without its service. A
-/// claim names its service as the queue file does; another service's claims
-/// state nothing here.
+/// W2: the blob keeps every valid claim the scan read, of every status,
+/// without its service; a stale claim (its definition changed) is not kept.
+/// A claim names its service as the queue file does; another service's
+/// claims state nothing here.
 #[test]
 fn the_blob_keeps_the_claims_it_read_for_its_own_service() {
     let (with, _) = house_claims_scans();
     assert_eq!(with["house_claims"]["version"], "carrick.house-claims/1");
     let kept = with["house_claims"]["claims"].as_array().unwrap();
-    assert_eq!(kept.len(), 9);
+    let names: Vec<&str> = kept
+        .iter()
+        .map(|claim| claim["definition"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(kept.len(), 10, "{names:?}");
+    assert!(!names.contains(&"Pulse.pulse") && !names.contains(&"DirectTransport.send"));
     assert!(kept.iter().all(|claim| claim.get("service").is_none()));
+    // An answer of none is kept, with no answer to apply.
+    let none = scan_with_edited_claims(|claims| {
+        for claim in claims.as_array_mut().unwrap() {
+            if claim["definition"]["name"] == "FetchWire.request" {
+                claim["status"] = serde_json::json!("none");
+                claim["reason"] = serde_json::json!("in_process");
+                claim.as_object_mut().unwrap().remove("answer");
+            }
+        }
+    });
+    assert!(
+        none["house_claims"]["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|claim| claim["definition"]["name"] == "FetchWire.request"
+                && claim["status"] == "none")
+    );
     let tmp = tempfile::tempdir().unwrap();
     let elsewhere = tmp.path().join("claims.json");
     let text = std::fs::read_to_string(fixture_dir("house-claims").join("house-claims.json"))

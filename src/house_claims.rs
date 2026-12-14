@@ -246,13 +246,14 @@ pub fn read(path: &std::path::Path) -> Result<Vec<HouseClaim>, String> {
     Ok(file.claims)
 }
 
+/// Claims by definition file, name and occurrence.
+pub type ClaimsBy<'a> = BTreeMap<(String, String, u32), &'a HouseClaim>;
+
 /// The claims of the service `id` (a claim with no service is every
-/// service's; no `id`, every claim), by definition file and name. The id is
-/// the one the queue file names a service by ([`crate::claim_queue::service_id`]).
-pub fn of_service<'a>(
-    claims: &'a [HouseClaim],
-    id: Option<&str>,
-) -> BTreeMap<(String, String), &'a HouseClaim> {
+/// service's; no `id`, every claim), by definition file, name and
+/// occurrence. The id is the one the queue file names a service by
+/// ([`crate::claim_queue::service_id`]).
+pub fn of_service<'a>(claims: &'a [HouseClaim], id: Option<&str>) -> ClaimsBy<'a> {
     claims
         .iter()
         .filter(|claim| {
@@ -264,7 +265,11 @@ pub fn of_service<'a>(
         })
         .map(|claim| {
             (
-                (claim.definition.file.clone(), claim.definition.name.clone()),
+                (
+                    claim.definition.file.clone(),
+                    claim.definition.name.clone(),
+                    claim.definition.occurrence,
+                ),
                 claim,
             )
         })
@@ -285,6 +290,13 @@ pub struct Applied {
     pub stale: usize,
     /// Ops that applied no row, by check.
     pub refused: BTreeMap<&'static str, usize>,
+    /// Claim rows stated at a place and side where a per-file reader row
+    /// (no claim mark) of another operation already stands: counted only,
+    /// until a measured rule says which stands.
+    pub beside_reader: usize,
+    /// Rows not stated at a caller because a call inside the wrapper (or
+    /// down a chain of claimed wrappers) states the same operation.
+    pub stated_inside: usize,
 }
 
 /// State the rows `house` holds at each site of `waiting` (each waiting
@@ -296,7 +308,7 @@ pub fn apply(
     data: &mut crate::cloud_storage::CloudRepoData,
     waiting: &BTreeMap<crate::claim_queue::At, Definition>,
     house: &crate::request_summary::house_apply::SiteClaims,
-    claims: &BTreeMap<(String, String), &HouseClaim>,
+    claims: &ClaimsBy<'_>,
     root: &std::path::Path,
     make: impl Fn(
         crate::operation::OperationKey,
@@ -322,34 +334,36 @@ pub fn apply(
         if site.definition != (definition.file.clone(), definition.name.clone()) {
             continue;
         }
-        let Some(claim) = claims.get(&site.definition) else {
+        let Some(claim) = claims.get(&(
+            definition.file.clone(),
+            definition.name.clone(),
+            definition.occurrence,
+        )) else {
             continue;
         };
-        if claim.definition.sha256 != definition.sha256
-            || claim.definition.occurrence != definition.occurrence
-        {
+        if claim.definition.sha256 != definition.sha256 {
             out.stale += 1;
             continue;
         }
         valid.push((at, site));
     }
-    // One request, one row: an op the wrapper's own call states (its name
-    // needs no parameter) is stated there, and its callers state it again
-    // nowhere; they are read all the same.
-    let inside: std::collections::BTreeSet<(&(String, String), usize)> = valid
+    // One request, one row: an operation a call inside a definition states
+    // (the wrapper's own call, or a call to another claimed wrapper down a
+    // chain) is stated there, and the callers of that definition state it
+    // again nowhere; they are read all the same.
+    let inside: std::collections::HashSet<(&(String, String), &OperationKey)> = valid
         .iter()
-        .filter(|(_, site)| !site.caller)
-        .flat_map(|(_, site)| {
+        .filter_map(|(_, site)| Some((site.holder.as_ref()?, site)))
+        .flat_map(|(holder, site)| {
             site.outcomes
                 .iter()
-                .enumerate()
-                .filter(|(_, outcome)| outcome.is_ok())
-                .map(|(index, _)| (&site.definition, index))
+                .flatten()
+                .map(move |row| (holder, &row.key))
         })
         .collect();
     for (at, site) in valid {
         let mut stated_here = false;
-        for (index, outcome) in site.outcomes.iter().enumerate() {
+        for outcome in &site.outcomes {
             let row = match outcome {
                 Ok(row) => row,
                 Err(refused) => {
@@ -358,21 +372,31 @@ pub fn apply(
                 }
             };
             stated_here = true;
-            if site.caller && inside.contains(&(&site.definition, index)) {
+            if site.caller && inside.contains(&(&site.definition, &row.key)) {
+                out.stated_inside += 1;
                 continue;
             }
             let rows = match row.side {
                 RowSide::Call => &mut data.calls,
                 RowSide::Endpoint => &mut data.endpoints,
             };
-            let held = rows.iter().any(|existing| {
-                existing.key == row.key
-                    && crate::site_rows::place(root, existing)
-                        .is_some_and(|(file, line)| file == at.0 && line == site.line)
-            });
-            if held {
+            let here = |existing: &crate::analyzer::ApiEndpointDetails| {
+                crate::site_rows::place(root, existing)
+                    .is_some_and(|(file, line)| file == at.0 && line == site.line)
+            };
+            if rows
+                .iter()
+                .any(|existing| existing.key == row.key && here(existing))
+            {
                 out.shadowed += 1;
                 continue;
+            }
+            if rows.iter().any(|existing| {
+                existing.claim.is_none()
+                    && existing.resolution_source == Some(ResolutionSource::Model)
+                    && here(existing)
+            }) {
+                out.beside_reader += 1;
             }
             let mut stated = make(
                 row.key.clone(),
@@ -439,12 +463,12 @@ pub struct SetAside {
 
 /// Take every row a claim stated out of `data`, with its graph row, so a
 /// pass that reads `model` rows as the per-file reader's (the call-through
-/// pass) never reads one; [`restore`] puts them back as they were.
+/// pass) never reads one; [`restore`] puts them back as they were. Read by
+/// the mark on each row, whatever else the blob holds: a carried service, a
+/// changed-only scan and a run without the claims file all hold claim rows
+/// from an earlier generation.
 pub fn set_aside(data: &mut crate::cloud_storage::CloudRepoData) -> SetAside {
     let mut out = SetAside::default();
-    if data.house_claims.is_none() {
-        return out;
-    }
     let (claimed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut data.calls)
         .into_iter()
         .partition(|row| row.claim.is_some());
@@ -474,35 +498,56 @@ pub fn restore(data: &mut crate::cloud_storage::CloudRepoData, aside: SetAside) 
     }
 }
 
-/// The claims a service read, as its blob keeps them: under their version
-/// tag (`{"version": "carrick.house-claims/1", "claims": [...]}`), with no
-/// service id (a kept claim is the blob's own service's), at most
-/// [`MAX_PER_SERVICE`], by definition. `None` when it read none.
-pub fn kept(claims: &BTreeMap<(String, String), &HouseClaim>) -> Option<ClaimsFile> {
-    let kept: Vec<HouseClaim> = claims
-        .values()
-        .take(MAX_PER_SERVICE)
-        .map(|claim| HouseClaim {
-            service: None,
-            ..(*claim).clone()
-        })
-        .collect();
-    (!kept.is_empty()).then(|| ClaimsFile {
-        version: VERSION.to_string(),
-        claims: kept,
-    })
+/// The claims a service keeps, and how many the cap left out.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Kept {
+    /// `None` when none is kept.
+    pub file: Option<ClaimsFile>,
+    /// Valid claims past [`MAX_PER_SERVICE`], not kept.
+    pub not_kept: usize,
+    /// Claims whose definition changed (or is gone), not kept.
+    pub stale: usize,
 }
 
-/// The sha256 of every claim a service read, for its cache key (R23, the
-/// second half of W2 wires it): `None` when it read none, so a scan without
-/// claims keys as before.
-pub fn digest(claims: &BTreeMap<(String, String), &HouseClaim>) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    if claims.is_empty() {
-        return None;
-    }
-    let mut hasher = Sha256::new();
+/// The claims a service keeps on its blob: every claim of every status
+/// whose definition this scan reads as the claim names it (`current` gives
+/// the definition's identity now, by file, name and occurrence; a `none`
+/// or `cannot_tell` answer is kept until the code changes), under their
+/// version tag, with no service id (a kept claim is the blob's own
+/// service's), at most [`MAX_PER_SERVICE`] by definition. A stale claim is
+/// not kept, so it is asked again.
+pub fn kept(claims: &ClaimsBy<'_>, current: impl Fn(&Definition) -> Option<Definition>) -> Kept {
+    let mut out = Kept::default();
+    let mut kept: Vec<HouseClaim> = Vec::new();
     for claim in claims.values() {
+        if current(&claim.definition).is_none_or(|now| now.sha256 != claim.definition.sha256) {
+            out.stale += 1;
+            continue;
+        }
+        if kept.len() == MAX_PER_SERVICE {
+            out.not_kept += 1;
+            continue;
+        }
+        kept.push(HouseClaim {
+            service: None,
+            ..(*claim).clone()
+        });
+    }
+    out.file = (!kept.is_empty()).then(|| ClaimsFile {
+        version: VERSION.to_string(),
+        claims: kept,
+    });
+    out
+}
+
+/// The sha256 of exactly the claims a service keeps ([`kept`]), for its
+/// cache key (R23, the second half of W2 wires it): `None` when it keeps
+/// none, so a scan without claims keys as before.
+pub fn digest(kept: Option<&ClaimsFile>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let kept = kept.filter(|file| !file.claims.is_empty())?;
+    let mut hasher = Sha256::new();
+    for claim in &kept.claims {
         hasher.update(serde_json::to_vec(claim).unwrap_or_default());
         hasher.update(b"\n");
     }
@@ -571,11 +616,75 @@ mod tests {
         assert_eq!(by.len(), 1);
         assert!(of_service(&file.claims, Some("web")).is_empty());
         assert_eq!(of_service(&file.claims, None).len(), 1);
-        let kept = kept(&by).unwrap();
-        assert_eq!(kept.version, VERSION);
-        assert_eq!(kept.claims[0].service, None);
-        assert!(digest(&by).is_some());
-        assert_eq!(digest(&BTreeMap::new()), None);
+        let held = kept(&by, |definition| Some(definition.clone()));
+        let file = held.file.unwrap();
+        assert_eq!(file.version, VERSION);
+        assert_eq!(file.claims[0].service, None);
+        assert!(digest(Some(&file)).is_some());
+        assert_eq!(digest(None), None);
+        // A claim whose definition reads otherwise now is stale: not kept.
+        let changed = kept(&by, |definition| {
+            Some(Definition {
+                sha256: "changed".to_string(),
+                ..definition.clone()
+            })
+        });
+        assert_eq!((changed.file, changed.stale), (None, 1));
+    }
+
+    fn definition(occurrence: u32) -> Definition {
+        Definition {
+            file: "src/a.ts".to_string(),
+            name: "A.post".to_string(),
+            occurrence,
+            line: occurrence * 10,
+            sha256: format!("{occurrence}"),
+        }
+    }
+
+    /// Two definitions of one name in one file are two claims.
+    #[test]
+    fn claims_are_keyed_by_occurrence_too() {
+        let claim = |occurrence| HouseClaim {
+            service: None,
+            definition: definition(occurrence),
+            status: Status::None,
+            reason: None,
+            answer: None,
+        };
+        let claims = vec![claim(1), claim(2)];
+        assert_eq!(of_service(&claims, None).len(), 2);
+    }
+
+    /// A row with a claim mark is set aside from the call-through pass
+    /// whatever else the blob holds: a carried service, a changed-only scan
+    /// and a run without the claims file all keep claim rows from it.
+    #[test]
+    fn claim_rows_are_set_aside_on_any_blob() {
+        let mut data: crate::cloud_storage::CloudRepoData =
+            serde_json::from_value(serde_json::json!({
+                "repo_name": "r",
+                "endpoints": [], "calls": [], "mounts": [], "apps": {},
+                "imported_handlers": [], "function_definitions": {},
+                "config_json": null, "package_json": null, "packages": null,
+                "last_updated": "2026-11-13T00:00:00Z", "commit_hash": "abc"
+            }))
+            .unwrap();
+        assert!(data.house_claims.is_none());
+        data.calls.push(crate::analyzer::ApiEndpointDetails {
+            claim: Some(ClaimMark {
+                definition: definition(1),
+                base: BaseRead::Relative,
+            }),
+            ..Default::default()
+        });
+        data.calls
+            .push(crate::analyzer::ApiEndpointDetails::default());
+        let aside = set_aside(&mut data);
+        assert_eq!(data.calls.len(), 1);
+        assert!(data.calls[0].claim.is_none());
+        restore(&mut data, aside);
+        assert_eq!(data.calls.len(), 2);
     }
 
     /// A file of another version is not read.
