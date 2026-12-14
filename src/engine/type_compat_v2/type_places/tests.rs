@@ -710,7 +710,7 @@ fn the_cap_counts_what_it_leaves_out() {
             i as u32 + 1,
             Some("not_located"),
         );
-        entry.key = crate::operation::OperationKey::http("POST", &format!("/m/{i}"));
+        entry.key = crate::operation::OperationKey::http("POST", format!("/m/{i}"));
         let side = SideReader::new(fx.root())
             .side_of(&fx.defs, &entry)
             .unwrap();
@@ -1074,7 +1074,13 @@ fn a_place_outside_the_service_is_a_failed_check() {
     }
     // Inside the repository, outside the service's own directory.
     let answer = fx.answered(0, schema_place());
-    let outside = plan(&[answer.clone()], &fx.manifest, &fx.defs, fx.root(), "web");
+    let outside = plan(
+        std::slice::from_ref(&answer),
+        &fx.manifest,
+        &fx.defs,
+        fx.root(),
+        "web",
+    );
     assert_eq!(outside.words["P_audit"].reason, QUESTION_FAILED_CHECK);
     let inside = plan(&[answer], &fx.manifest, &fx.defs, fx.root(), "audit");
     assert_eq!(inside.requests.len(), 1);
