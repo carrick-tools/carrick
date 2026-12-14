@@ -3,7 +3,8 @@
 Kept answers about the service's own wrappers, applied where the walk stopped (`src/house_claims.rs`, `src/request_summary/house_apply.rs`). `house-claims.json` is the `carrick.house-claims/1` file a questions run writes and `CARRICK_HOUSE_CLAIMS` names; its `sha256` values are the fixture's own definitions.
 
 - `src/net/audit.ts`: `AuditClient.post` sends through the `Transport` interface, whose two bodies disagree, so its four callers wait on it. Its claim names the request in pieces: the constant `API_BASE` it imports from `src/net/config.ts`, the text `/v1/audit/` inside its template, and the `path` parameter. Each caller gets a row with the constant's origin. `src/orders/cancel.ts` passes a path holding a value; its row is keyed as `src/orders/direct.ts` keys the same request written directly.
-- `src/orders/cancel.ts` hands on its own parameter (`orders/${id}/cancel`): no row, because the parameter is unfilled.
+- `src/orders/cancel.ts` passes its own parameter in one path segment (`orders/${id}/cancel`): an ordinary path parameter, so its row is keyed `.../orders/${id}/cancel`. `src/orders/forward.ts` hands its own parameter on as the whole path: no row, because the parameter is unfilled.
+- `src/net/wrapped.ts`: two wrappers whose `fetch(` call spans three lines, each claim quoting it with other line breaks and indentation than the source (whitespace runs read as one). `wrappedB`'s quote also occurs in `wrappedA`, so it names `occurrence` 2.
 - `src/net/chain.ts`: `auditOrders` calls `AuditClient.post` with a literal path, and both are claimed. The call inside `auditOrders` states the request; its caller `src/orders/bulk.ts` is read and states nothing more.
 - `src/net/hosted.ts`: `hosted(path, base?)`. Its caller in `src/reports/hosted.ts` leaves `base` out, so the row's base is unresolved, not relative.
 - `src/tunnel/client.ts`: `TunnelClient.send(verb, body)` takes its method as a parameter. Inside the wrapper nothing is stated; its caller in `src/tunnel/use.ts` states `PUT`.
@@ -15,5 +16,6 @@ Kept answers about the service's own wrappers, applied where the walk stopped (`
 - `src/health/beat.ts`: `Beat.beat`'s claim states the operation a row at its line already states, so it is shadowed and counted. `Pulse.pulse`'s claim is stale (its hash is not the definition's), so its site still waits.
 - `src/net/transport.ts`: `DirectTransport.send`'s claim is stale too, so its site's stop word is `question_stale`.
 - `src/events/publisher.ts`: `Events.announce` publishes `orders.<name>` on the `@fixture/queue` bus and `Presence.say` emits `presence:<name>` on a `@fixture/live-wire` socket, each through an interface with an in-memory body. Their claims give a topic row and a socket row at the callers in `src/events/use.ts`. `BusPublisher.publish`'s question is `pending`, so its site's stop word is `question_pending`.
+- `src/net/field.ts`: `FieldClient.get` fetches `${this.baseUrl}${path}`, where `baseUrl` is a field the constructor sets from its parameter. Its caller in `src/reports/field.ts` passes a value read from a parsed file. The row's base is an expression read and not a value, so it reads `injected` and pairs like any other row with an injected base.
 
 The tests are in `tests/receiver_trace_test.rs`.

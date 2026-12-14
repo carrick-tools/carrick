@@ -7824,10 +7824,18 @@ mod tests {
     }
 
     fn http_claim_fixture(base: Option<crate::house_claims::BaseRead>) -> MatcherOutput {
+        http_claim_fixture_at(base, "/health", "/health")
+    }
+
+    fn http_claim_fixture_at(
+        base: Option<crate::house_claims::BaseRead>,
+        call_path: &str,
+        route_path: &str,
+    ) -> MatcherOutput {
         use crate::mount_graph::ResolvedEndpoint;
         let mut analyzer = Analyzer::new(Config::default());
         analyzer.calls.push(ApiEndpointDetails {
-            key: OperationKey::http("GET", "/health"),
+            key: OperationKey::http("GET", call_path),
             file_path: PathBuf::from("web/client.ts:12"),
             repo_name: Some("web".to_string()),
             resolution_source: Some(crate::agents::file_analyzer_agent::ResolutionSource::Model),
@@ -7837,8 +7845,8 @@ mod tests {
         let mut graph = MountGraph::new();
         graph.endpoints.push(ResolvedEndpoint {
             method: "GET".to_string(),
-            path: "/health".to_string(),
-            full_path: "/health".to_string(),
+            path: route_path.to_string(),
+            full_path: route_path.to_string(),
             owner: "app".to_string(),
             file_location: "server.ts:3".to_string(),
             repo_name: Some("api".to_string()),
@@ -7848,8 +7856,8 @@ mod tests {
         graph.data_calls.push(crate::mount_graph::DataFetchingCall {
             procedure: None,
             method: "GET".to_string(),
-            target_url: "/health".to_string(),
-            canonical_path: "/health".to_string(),
+            target_url: call_path.to_string(),
+            canonical_path: route_path.to_string(),
             client: "fetch".to_string(),
             file_location: "web/client.ts:12".to_string(),
             call_kind: None,
@@ -7892,9 +7900,29 @@ mod tests {
             Some(BaseRead::Env),
             Some(BaseRead::Literal),
             Some(BaseRead::Relative),
+            Some(BaseRead::Injected),
         ] {
             let (_, _, edges) = http_claim_fixture(base);
             assert_eq!(edges.len(), 1, "{base:?} must pair: {edges:?}");
+        }
+    }
+
+    /// A claim row keyed on one whole value and no path (`${presignedUrl}`)
+    /// is no path anyone can pair: injected or not, it pairs with no route,
+    /// even a parameter-only one, as a walk row keyed so does (an unknown
+    /// call path, carrick#537). It raises no missing-endpoint finding.
+    #[test]
+    fn a_claim_row_keyed_on_one_whole_value_pairs_with_nothing() {
+        use crate::house_claims::BaseRead;
+        for base in [None, Some(BaseRead::Injected), Some(BaseRead::Env)] {
+            let (findings, _, edges) = http_claim_fixture_at(base, "${presignedUrl}", "/:id");
+            assert!(edges.is_empty(), "{base:?} paired: {edges:?}");
+            assert!(
+                !findings
+                    .iter()
+                    .any(|f| matches!(f, Finding::MissingEndpoint { .. })),
+                "{base:?}: {findings:?}"
+            );
         }
     }
 
@@ -7917,6 +7945,7 @@ mod tests {
                 (None, true),
                 (Some(BaseRead::Env), true),
                 (Some(BaseRead::Literal), true),
+                (Some(BaseRead::Injected), true),
                 (Some(BaseRead::Unresolved), false),
             ] {
                 let mut analyzer = Analyzer::new(Config::default());

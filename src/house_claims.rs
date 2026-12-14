@@ -203,9 +203,14 @@ pub enum BaseRead {
     Env,
     /// The name is a path: no base is stated.
     Relative,
-    /// The name opens with a value the resolver cannot evaluate: the row
-    /// pairs with nothing. Also what a base word this build does not know
-    /// reads as (fail closed).
+    /// The name opens with a value the resolver read as an expression and
+    /// not as a value (a field, a parameter of the enclosing code, a config
+    /// property that reads no environment variable): the kind
+    /// [`crate::call_base::CallBaseKind::Injected`] gives any other row.
+    Injected,
+    /// Nothing read the base (a slot the caller leaves out, or text with no
+    /// scheme, host or leading slash): the row pairs with nothing. Also
+    /// what a base word this build does not know reads as (fail closed).
     #[serde(other)]
     Unresolved,
 }
@@ -213,7 +218,7 @@ pub enum BaseRead {
 /// May this row pair with a producer? The one answerer every pairing site
 /// reads (model-built index A9): a row without a claim always may; a claim
 /// row may only when its base is one the scanner states for a pairable row
-/// (`literal`, `env`, `relative`). An unresolved row is stored and shown,
+/// (`literal`, `env`, `relative`, `injected`). An unresolved row is stored and shown,
 /// and pairs with nothing, as an external call does.
 ///
 /// The same rule as the cloud's `rowMayPair`
@@ -224,7 +229,7 @@ pub fn row_may_pair(claim: Option<&ClaimMark>) -> bool {
         None => true,
         Some(mark) => matches!(
             mark.base,
-            BaseRead::Literal | BaseRead::Env | BaseRead::Relative
+            BaseRead::Literal | BaseRead::Env | BaseRead::Relative | BaseRead::Injected
         ),
     }
 }
@@ -1013,5 +1018,34 @@ mod tests {
         )
         .unwrap();
         assert!(read(&path).unwrap_err().contains("is not"));
+    }
+
+    /// The base words round-trip, and one this build does not know reads as
+    /// `unresolved` (fail closed): an older blob never pairs on a word it
+    /// cannot read. Only `injected` and the three stated kinds may pair.
+    #[test]
+    fn a_base_word_reads_and_an_unknown_one_fails_closed() {
+        let read =
+            |word: &str| -> BaseRead { serde_json::from_str(&format!("\"{word}\"")).unwrap() };
+        assert_eq!(read("injected"), BaseRead::Injected);
+        assert_eq!(
+            serde_json::to_string(&BaseRead::Injected).unwrap(),
+            "\"injected\""
+        );
+        assert_eq!(read("a_word_from_a_later_build"), BaseRead::Unresolved);
+        let may_pair = |base| {
+            row_may_pair(Some(&ClaimMark {
+                definition: crate::claim_queue::Definition {
+                    file: "a.ts".to_string(),
+                    name: "a".to_string(),
+                    occurrence: 1,
+                    line: 1,
+                    sha256: String::new(),
+                },
+                base,
+            }))
+        };
+        assert!(may_pair(BaseRead::Injected));
+        assert!(!may_pair(BaseRead::Unresolved));
     }
 }

@@ -364,18 +364,19 @@ fn answer_for(
         .map(|(i, _)| (*i, true))
 }
 
-/// The pattern a place's quote matches by. Whitespace in the quote matches
-/// any run of whitespace in the source, as the runner's quote check squashes
-/// both; matches do not overlap. A quote that starts or ends with a word
-/// character matches only on a token boundary: `user` never matches inside
-/// `users`.
-fn quote_pattern(place: &ModelPlace) -> Option<regex::Regex> {
-    let pieces: Vec<String> = place.quote.split_whitespace().map(regex::escape).collect();
+/// The pattern a quote is found by: whitespace in the quote matches any run
+/// of whitespace in the source, as the runner's quote check squashes both;
+/// matches do not overlap. A quote that starts or ends with a word character
+/// matches only on a token boundary: `user` never matches inside `users`.
+/// The one matcher of the type track and the claim track
+/// (`request_summary::house_apply`). `None` for a quote of only whitespace.
+pub(crate) fn quote_pattern(quote: &str) -> Option<regex::Regex> {
+    let pieces: Vec<String> = quote.split_whitespace().map(regex::escape).collect();
     if pieces.is_empty() {
         return None;
     }
     let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    let trimmed = place.quote.trim();
+    let trimmed = quote.trim();
     let pattern = format!(
         "{}{}{}",
         if word(trimmed.chars().next()) {
@@ -397,7 +398,7 @@ fn quote_pattern(place: &ModelPlace) -> Option<regex::Regex> {
 /// [`locate`] uses.
 fn occurrences(text: &str, place: &ModelPlace) -> usize {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    quote_pattern(place).map_or(0, |pattern| pattern.find_iter(text).count())
+    quote_pattern(&place.quote).map_or(0, |pattern| pattern.find_iter(text).count())
 }
 
 /// Where a place's quote sits: its span in the compiler engine's numbering
@@ -421,7 +422,7 @@ fn locate(text: &str, place: &ModelPlace, holder: Option<(u32, u32)>) -> Option<
         }
         None => (0, text.len()),
     };
-    let pattern = quote_pattern(place)?;
+    let pattern = quote_pattern(&place.quote)?;
     let found = pattern
         .find_iter(text.get(from..to)?)
         .nth((place.occurrence.max(1) - 1) as usize)?;

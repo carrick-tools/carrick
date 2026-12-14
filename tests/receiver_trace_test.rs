@@ -4261,6 +4261,7 @@ fn a_claim_states_the_constant_origin_at_each_caller() {
         rows,
         vec![
             "src/billing/charge.ts:4 POST https://audit.example.test/v1/audit/billing model literal",
+            "src/orders/cancel.ts:4 POST https://audit.example.test/v1/audit/orders/${id}/cancel model literal",
             "src/orders/place.ts:4 POST https://audit.example.test/v1/audit/orders model literal",
             "src/users/signup.ts:4 POST https://audit.example.test/v1/audit/users model literal",
         ],
@@ -4299,21 +4300,22 @@ fn a_claim_states_the_constant_origin_at_each_caller() {
     assert!(unread_at(with).contains(&"src/net/audit.ts:8".to_string()));
 }
 
-/// W2 rule (a): a name or base nothing reads (a field set from a parsed
-/// file, a caller's argument read from one) is one opaque value with an
-/// `unresolved` base, never the quote's text. A base slot the caller leaves
-/// out (and the wrapper gives no default) is unresolved too, never "no
-/// base": the row is not read as a path on this service.
+/// W2 rule (a): a name or base the resolver reads as an expression and not
+/// as a value (a field set from a parsed file, a caller's argument read from
+/// one) is one opaque value with an `injected` base (R11a), never the
+/// quote's text. A base slot the caller leaves out (and the wrapper gives no
+/// default) is `unresolved`, never "no base": the row is not read as a path
+/// on this service and pairs with nothing.
 #[test]
 fn a_claim_name_nothing_reads_is_an_unresolved_value() {
     let (with, _) = house_claims_scans();
     assert_eq!(
         claim_rows_at(with, "src/health/ping.ts"),
-        vec!["src/health/ping.ts:5 GET ${this.statusUrl} model unresolved"]
+        vec!["src/health/ping.ts:5 GET ${this.statusUrl} model injected"]
     );
     assert_eq!(
         claim_rows_at(with, "src/reports/custom.ts"),
-        vec!["src/reports/custom.ts:6 GET ${target.url} model unresolved"]
+        vec!["src/reports/custom.ts:6 GET ${target.url} model injected"]
     );
     // Keyed as every call row is (a leading value no env var names is not
     // part of the key); the mark says the base is unresolved, which W3's
@@ -4322,6 +4324,25 @@ fn a_claim_name_nothing_reads_is_an_unresolved_value() {
         claim_rows_at(with, "src/reports/hosted.ts"),
         vec!["src/reports/hosted.ts:4 GET /reports/hosted model unresolved"]
     );
+}
+
+/// R11a: a base the code injects at run time (a class field the constructor
+/// sets from its parameter) is read as an expression and not as a value:
+/// the row's mark is `injected`, as `row.base` says, and not `unresolved`.
+#[test]
+fn a_claim_whose_base_is_a_constructor_field_reads_injected() {
+    let (with, _) = house_claims_scans();
+    assert_eq!(
+        claim_rows_at(with, "src/reports/field.ts"),
+        vec!["src/reports/field.ts:12 POST /field/status model injected"]
+    );
+    let call = with["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["file_path"] == "src/reports/field.ts:12")
+        .unwrap();
+    assert_eq!(call["base"]["kind"], "injected", "{call}");
 }
 
 /// W2 rule (b): every HTTP claim row states a method the code proves, or
@@ -4336,8 +4357,8 @@ fn a_claim_states_only_a_method_the_code_proves() {
     assert_eq!(
         claim_rows_at(with, "src/reports/many.ts"),
         vec![
-            "src/reports/many.ts:7 GET ${targets.plain} model unresolved",
-            "src/reports/many.ts:8 POST ${targets.posted} model unresolved",
+            "src/reports/many.ts:7 GET ${targets.plain} model injected",
+            "src/reports/many.ts:8 POST ${targets.posted} model injected",
         ]
     );
     assert!(claim_rows_at(with, "src/tunnel/client.ts").is_empty());
@@ -4365,17 +4386,38 @@ fn a_claim_op_with_no_wire_name_or_a_typed_piece_states_nothing() {
     assert!(unread_at(with).contains(&"src/tunnel/client.ts:7".to_string()));
 }
 
-/// W2: a name holding a parameter no caller fills (a caller hands on its
-/// own enclosing function's parameter) states nothing.
+/// A caller's own enclosing parameter in one path segment is an ordinary
+/// path parameter, rendered as the walk renders it (this corrects the fix
+/// round of #5533, which withheld every such row). A caller that hands its
+/// parameter on as the whole path states nothing (`parameter_unfilled`), and
+/// so does a read inside the wrapper itself.
 #[test]
-fn a_claim_with_an_unfilled_parameter_states_nothing() {
+fn a_claim_caller_parameter_in_a_segment_is_a_path_parameter() {
     let (with, _) = house_claims_scans();
-    assert!(claim_rows_at(with, "src/orders/cancel.ts").is_empty());
-    assert!(
+    assert_eq!(
+        claim_rows_at(with, "src/orders/cancel.ts"),
+        vec![
+            "src/orders/cancel.ts:4 POST https://audit.example.test/v1/audit/orders/${id}/cancel model literal"
+        ],
+        "{:#?}",
         house_call_rows(with)
-            .iter()
-            .filter(|row| !row.ends_with(" -"))
-            .all(|row| !row.contains("${id}")),
+    );
+    assert!(claim_rows_at(with, "src/orders/forward.ts").is_empty());
+    assert!(claim_rows_at(with, "src/net/audit.ts").is_empty());
+}
+
+/// R11b: a claim's quote reads any run of whitespace as one, as the
+/// runner's check does: a sink quote over two lines with other indentation
+/// is found, inside the function and by its occurrence.
+#[test]
+fn a_claim_quote_matches_across_whitespace_runs() {
+    let (with, _) = house_claims_scans();
+    assert_eq!(
+        claim_rows_at(with, "src/reports/wrapped.ts"),
+        vec![
+            "src/reports/wrapped.ts:10 POST https://wrapped.example.test/wrapped/b model literal",
+            "src/reports/wrapped.ts:9 POST https://wrapped.example.test/wrapped/a model literal",
+        ],
         "{:#?}",
         house_call_rows(with)
     );
@@ -4453,7 +4495,7 @@ fn a_stale_claim_states_nothing() {
     let applied = one_blob(scan_with_claims("house-claims", Some(&fresh)));
     assert_eq!(
         claim_rows_at(&applied, "src/health/beat.ts:13"),
-        vec!["src/health/beat.ts:13 GET ${this.url} model unresolved"]
+        vec!["src/health/beat.ts:13 GET ${this.url} model injected"]
     );
 }
 
@@ -4480,8 +4522,8 @@ fn the_blob_keeps_the_claims_it_read_for_its_own_service() {
         .iter()
         .map(|claim| claim["definition"]["name"].as_str().unwrap())
         .collect();
-    // Thirteen valid claims: the pending one is kept with the answered.
-    assert_eq!(kept.len(), 13, "{names:?}");
+    // Sixteen valid claims: the pending one is kept with the answered.
+    assert_eq!(kept.len(), 16, \"{names:?}\");
     assert!(names.contains(&"BusPublisher.publish"));
     assert!(!names.contains(&"Pulse.pulse") && !names.contains(&"DirectTransport.send"));
     assert!(kept.iter().all(|claim| claim.get("service").is_none()));
