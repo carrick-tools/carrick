@@ -1613,6 +1613,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: true,
             static_asset: None,
+            claim: None,
         });
         let data = CloudRepoData {
             calls: vec![

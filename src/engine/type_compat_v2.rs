@@ -11680,6 +11680,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             name_scope: None,
             library_semantics: Vec::new(),
             inference: None,
+            claim: None,
         }
     }
 
@@ -11916,6 +11917,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             }),
             library_semantics: Vec::new(),
             inference: None,
+            claim: None,
         }
     }
 

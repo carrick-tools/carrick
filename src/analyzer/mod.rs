@@ -380,6 +380,11 @@ pub struct ApiEndpointDetails {
     /// pass never read ([`crate::site_rows`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference: Option<crate::site_rows::Inference>,
+    /// On a row a kept house claim stated ([`crate::house_claims`]): the
+    /// wrapper it was read from and how its base was read. Such a row is
+    /// `model` and never the per-file reader's. Absent on every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<crate::house_claims::ClaimMark>,
 }
 
 /// Every optional field absent, every flag off. `key` and `file_path` have no
@@ -416,6 +421,7 @@ impl Default for ApiEndpointDetails {
             name_scope: None,
             library_semantics: Vec::new(),
             inference: None,
+            claim: None,
         }
     }
 }
@@ -5903,6 +5909,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         };
         (call, row)
     }
@@ -6402,6 +6409,7 @@ mod tests {
                 library_semantics: Vec::new(),
                 own_route: false,
                 static_asset: None,
+                claim: None,
             });
 
             let (findings, _verified, _edges) =
@@ -6478,6 +6486,7 @@ mod tests {
                     library_semantics: Vec::new(),
                     own_route: false,
                     static_asset: None,
+                    claim: None,
                 });
             }
 
@@ -6746,6 +6755,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
         analyzer.mount_graph = Some(mount_graph);
 
@@ -6827,6 +6837,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
         analyzer.mount_graph = Some(mount_graph);
 
@@ -7196,6 +7207,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
 
         let (findings, _verified, _edges) = analyzer.analyze_matches_with_mount_graph(&mount_graph);
@@ -7388,6 +7400,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
 
         analyzer.analyze_matches_with_mount_graph(&mount_graph)
@@ -7592,6 +7605,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
 
         let (findings, verified, edges) = analyzer.analyze_matches_with_mount_graph(&mount_graph);
@@ -7704,6 +7718,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
         analyzer
             .calls
@@ -7786,6 +7801,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
         analyzer
             .calls
@@ -7850,6 +7866,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
         analyzer.calls.push(http_call(
             "POST",
@@ -9605,6 +9622,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         }
     }
 

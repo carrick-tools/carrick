@@ -406,6 +406,11 @@ pub struct DataFetchingCall {
     /// no static call is byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub static_asset: Option<String>,
+    /// On a row a kept house claim stated ([`crate::house_claims`]): the
+    /// wrapper it was read from and how its base was read. Such a row is
+    /// `model` and never the per-file reader's. Absent on every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<crate::house_claims::ClaimMark>,
 }
 
 /// The complete mount and endpoint graph
@@ -884,6 +889,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         };
         assert_eq!(
             serde_json::to_value(&call).unwrap(),
@@ -985,6 +991,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route,
             static_asset: None,
+            claim: None,
         };
         let mut graph = MountGraph::new();
         graph.data_calls = vec![
@@ -1744,6 +1751,7 @@ mod tests {
                 library_semantics: Vec::new(),
                 own_route: false,
                 static_asset: None,
+                claim: None,
             });
         let merged = MountGraph::merge_from_repos(&[repo]);
         assert_eq!(merged.data_calls.len(), 1);
@@ -1785,6 +1793,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         };
         repo.mount_graph.as_mut().unwrap().data_calls.extend([
             call("shelf.list"),

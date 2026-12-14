@@ -829,6 +829,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         }];
         data.mount_graph = Some(graph);
         data
@@ -976,6 +977,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         }];
         sdk.mount_graph = Some(graph);
 
@@ -1041,6 +1043,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         }];
         data.mount_graph = Some(graph);
         data

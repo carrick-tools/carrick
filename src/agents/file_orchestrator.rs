@@ -13184,6 +13184,7 @@ impl FileOrchestrator {
                         // Stamped over the folded rows by
                         // `stamp_static_assets` (carrick#1989).
                         static_asset: data_call.static_asset.clone(),
+                        claim: None,
                     },
                     data_call.call_expression_span_start.is_some(),
                 ));

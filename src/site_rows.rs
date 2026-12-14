@@ -137,23 +137,6 @@ pub struct Inference {
     pub answer: Option<SiteInference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alternative: Option<Alternative>,
-    /// On a row a kept house claim stated ([`crate::house_claims`]): the
-    /// wrapper it was read from and how its base was read. Such a row is
-    /// the model's, never the per-file reader's.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claim: Option<crate::house_claims::ClaimMark>,
-}
-
-impl Inference {
-    /// Whether `row` was stated from a kept house claim: a `model` row that
-    /// is not the per-file reader's, so no path built for the reader's rows
-    /// (call-through re-keying, the reader-row folds, the withdraw guards,
-    /// the line carry) reads it.
-    pub fn is_claim(row: &ApiEndpointDetails) -> bool {
-        row.inference
-            .as_ref()
-            .is_some_and(|inference| inference.claim.is_some())
-    }
 }
 
 /// One row a site states.
@@ -1830,6 +1813,7 @@ pub fn fold(
                 own_route,
                 static_asset: None,
                 procedure: row.procedure.as_ref().map(|procedure| procedure.key(&repo)),
+                claim: None,
             });
         }
     }
@@ -2037,7 +2021,6 @@ pub fn fold_rows(
                         side: row.side,
                         key: row.key.clone(),
                     }),
-                    claim: None,
                 });
             }
             continue;
@@ -2090,7 +2073,6 @@ pub fn fold_rows(
         stated.inference = row.inference.clone().map(|answer| Inference {
             answer: Some(answer),
             alternative: None,
-            claim: None,
         });
         rows.push(stated);
         out.stated.push(row.clone());
@@ -2266,7 +2248,9 @@ fn code_decided(row: &ApiEndpointDetails) -> bool {
 
 /// A row the file reader stated, which no site answer has touched.
 fn is_reader(row: &ApiEndpointDetails) -> bool {
-    row.resolution_source == Some(ResolutionSource::Model) && row.inference.is_none()
+    row.resolution_source == Some(ResolutionSource::Model)
+        && row.inference.is_none()
+        && row.claim.is_none()
 }
 
 /// The row at a held request line ([`SiteRows::held_open`]) that reads the

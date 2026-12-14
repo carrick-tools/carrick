@@ -1540,6 +1540,7 @@ mod tests {
             name_scope: None,
             library_semantics: Vec::new(),
             inference: None,
+            claim: None,
         });
 
         let findings = dispatch_operation_findings(&[&producer, &consumer]);
@@ -1633,6 +1634,7 @@ mod tests {
             name_scope: None,
             library_semantics: Vec::new(),
             inference: None,
+            claim: None,
         }
     }
 

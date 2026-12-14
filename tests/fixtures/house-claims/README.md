@@ -4,8 +4,10 @@ Kept answers about the service's own wrappers, applied where the walk stopped (`
 
 - `src/net/audit.ts`: `AuditClient.post` sends through the `Transport` interface, whose two bodies disagree, so its three callers wait on it. Its claim names the request in pieces: the constant `API_BASE` it imports from `src/net/config.ts`, the text `/v1/audit/` inside its template, and the `path` parameter. Each caller gets a row with the constant's origin.
 - `src/health/ping.ts`: `StatusProbe.pingStatus` fetches a URL held in a field that `src/config/status.ts` sets from a parsed file. Its claim's name and base read nothing, so its row is one opaque value with an `unresolved` base, and the platform `fetch` gives it GET.
-- `src/tunnel/client.ts`: `TunnelClient.forward` sends through the `Wire` interface. Its method is "default, not written" over that in-house wire, so its row at `src/tunnel/use.ts` has no method. Its second op is named by a member, not wire text, and states nothing. `FetchWire.request`'s claim types a path piece, and states nothing.
+- `src/tunnel/client.ts`: `TunnelClient.forward` sends `/tunnel` through the `Wire` interface. Its method is "default, not written" over that in-house wire, so its row has no method. The wrapper's own call states it, so its caller in `src/tunnel/use.ts` is read and states no second row. Its second op is named by a member, not wire text, and states nothing. `FetchWire.request`'s claim types a path piece, and states nothing.
 - `src/net/send.ts`: `sendTo` is read at `src/reports/daily.ts` (a literal path) and waits at `src/reports/custom.ts` (a URL from a parsed file): only the second gains a row.
-- `src/net/transport.ts`: `DirectTransport.send`'s claim is stale (its hash is not the definition's), so its site still waits.
+- `src/net/request.ts`: `request(url, init?)` over `fetch(url, init)`, called four ways in `src/reports/many.ts`: no `init` (GET, the platform default), `{ method: "POST" }` (POST), a variable and a spread (no method).
+- `src/health/beat.ts`: `Beat.beat`'s claim states the operation a row at its line already states, so it is shadowed and counted. `Pulse.pulse`'s claim is stale (its hash is not the definition's), so its site still waits.
+- `src/net/transport.ts`: `DirectTransport.send`'s claim is stale too.
 
 The tests are in `tests/receiver_trace_test.rs`.

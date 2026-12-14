@@ -3,6 +3,72 @@
   "claims": [
     {
       "definition": {
+        "file": "src/health/beat.ts",
+        "name": "Beat.beat",
+        "occurrence": 1,
+        "line": 5,
+        "sha256": "67c6eecd1034252bfba24d36e2a74fae88f45ad6508ab0e84cf4c34bbe3f1b72"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(this.url)", "occurrence": 1, "in_function": "beat" },
+            "name": { "quote": "\"https://api.example.com\"" },
+            "method": { "default": "default, not written" }
+          }
+        ]
+      }
+    },
+    {
+      "definition": {
+        "file": "src/health/beat.ts",
+        "name": "Pulse.pulse",
+        "occurrence": 1,
+        "line": 12,
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(this.url)", "occurrence": 2, "in_function": "pulse" },
+            "name": { "quote": "this.url", "occurrence": 2 },
+            "method": { "default": "default, not written" }
+          }
+        ]
+      }
+    },
+    {
+      "definition": {
+        "file": "src/net/request.ts",
+        "name": "request",
+        "occurrence": 1,
+        "line": 1,
+        "sha256": "8a56aa551a63c941c786c78e9d9c4ee18aacecc23105ad8901371b1cbb426bff"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(url, init)", "in_function": "request" },
+            "name": { "param": "url" },
+            "method": { "param": "init", "key": "method", "default": "default, not written" }
+          }
+        ]
+      }
+    },
+    {
+      "definition": {
         "file": "src/net/send.ts",
         "name": "sendTo",
         "occurrence": 1,
@@ -97,10 +163,11 @@
             "payload": { "param": "body" }
           },
           {
-            "op": "send",
-            "protocol": "message",
+            "op": "request",
+            "protocol": "http",
             "sink": { "quote": "this.wire.request(\"/tunnel\", body)", "in_function": "forward" },
-            "name": { "quote": "this.wire.request" }
+            "name": { "quote": "this.wire.request" },
+            "method": { "default": "default, not written" }
           }
         ]
       }

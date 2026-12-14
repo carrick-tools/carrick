@@ -2855,6 +2855,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
 
         let (endpoints, calls) = mount_graph_to_api_details(&graph);
@@ -2926,6 +2927,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
 
         let (endpoints, calls) = mount_graph_to_api_details(&graph);
@@ -3054,6 +3056,7 @@ mod tests {
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
 
         let (endpoints, calls) = mount_graph_to_api_details(&graph);

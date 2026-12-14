@@ -15,11 +15,14 @@
 //! - **Valid.** A claim applies only when its definition's identity (file,
 //!   name, occurrence and the sha256 of its lines) is the one this scan
 //!   reads; else it is stale and applies nothing.
-//! - **Stated, never a fact.** A row from a claim has source `model` and an
-//!   `inference.claim` mark naming the definition and how its base was read
-//!   ([`ClaimMark`]). Every reader of candidate-ness reads `model`; every
-//!   path built for the per-file reader's rows skips a row with the mark
-//!   ([`crate::site_rows::Inference::is_claim`]).
+//! - **Stated, never a fact.** A row from a claim has source `model` and a
+//!   `claim` mark naming the definition and how its base was read
+//!   ([`ClaimMark`]), on the call row and on its graph row. Every reader of
+//!   candidate-ness reads `model`; the reader-row fold skips a row with the
+//!   mark, and the call-through pass never sees one ([`set_aside`]).
+//! - **One request, one row.** Where the wrapper's own call states an op (its
+//!   name needs no parameter), its callers are read but state it again
+//!   nowhere, as a decided request is stated once.
 //! - **The four apply rules** ([`crate::request_summary::house_apply`]): a
 //!   quoted base is evaluated by the value resolver, never read as text; a
 //!   method the code does not write is the sink's own label's default, else
@@ -204,14 +207,21 @@ pub enum BaseRead {
     Unresolved,
 }
 
-/// The mark on a row a claim states (`inference.claim`).
+/// The mark on a row a claim states (`claim`, on the call row and its graph
+/// row).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ClaimMark {
-    /// The claimed definition's repo-relative file.
-    pub file: String,
-    /// Its qualified name.
-    pub name: String,
+    pub definition: ClaimedDefinition,
     pub base: BaseRead,
+}
+
+/// The wrapper a claim row was read from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ClaimedDefinition {
+    /// Repo-relative, `/`-separated.
+    pub file: String,
+    /// The qualified name (`AuditClient.post`).
+    pub name: String,
 }
 
 /// Every service's kept answers from the file `CARRICK_HOUSE_CLAIMS` names,
@@ -299,6 +309,12 @@ pub fn apply(
     use crate::operation::OperationKey;
     use crate::site_rows::RowSide;
     let mut out = Applied::default();
+    // Each waiting site with a valid claim: its site claim. A claim whose
+    // definition changed is stale and states nothing.
+    let mut valid: Vec<(
+        &crate::claim_queue::At,
+        &crate::request_summary::house_apply::SiteClaim,
+    )> = Vec::new();
     for (at, definition) in waiting {
         let Some(site) = house.get(at) else {
             continue;
@@ -315,8 +331,25 @@ pub fn apply(
             out.stale += 1;
             continue;
         }
+        valid.push((at, site));
+    }
+    // One request, one row: an op the wrapper's own call states (its name
+    // needs no parameter) is stated there, and its callers state it again
+    // nowhere; they are read all the same.
+    let inside: std::collections::BTreeSet<(&(String, String), usize)> = valid
+        .iter()
+        .filter(|(_, site)| !site.caller)
+        .flat_map(|(_, site)| {
+            site.outcomes
+                .iter()
+                .enumerate()
+                .filter(|(_, outcome)| outcome.is_ok())
+                .map(|(index, _)| (&site.definition, index))
+        })
+        .collect();
+    for (at, site) in valid {
         let mut stated_here = false;
-        for outcome in &site.outcomes {
+        for (index, outcome) in site.outcomes.iter().enumerate() {
             let row = match outcome {
                 Ok(row) => row,
                 Err(refused) => {
@@ -325,6 +358,9 @@ pub fn apply(
                 }
             };
             stated_here = true;
+            if site.caller && inside.contains(&(&site.definition, index)) {
+                continue;
+            }
             let rows = match row.side {
                 RowSide::Call => &mut data.calls,
                 RowSide::Endpoint => &mut data.endpoints,
@@ -346,11 +382,7 @@ pub fn apply(
             );
             stated.resolution_source = Some(ResolutionSource::Model);
             stated.name_scope = row.name_scope.clone();
-            stated.inference = Some(crate::site_rows::Inference {
-                answer: None,
-                alternative: None,
-                claim: Some(row.mark.clone()),
-            });
+            stated.claim = Some(row.mark.clone());
             rows.push(stated);
             out.rows += 1;
             // An HTTP call joins the graph too: the cross-service pass and
@@ -385,6 +417,7 @@ pub fn apply(
                     own_route: crate::call_through::serves_own_route(graph, method, path),
                     static_asset: None,
                     procedure: None,
+                    claim: Some(row.mark.clone()),
                 });
             }
         }
@@ -408,45 +441,24 @@ pub struct SetAside {
 /// pass that reads `model` rows as the per-file reader's (the call-through
 /// pass) never reads one; [`restore`] puts them back as they were.
 pub fn set_aside(data: &mut crate::cloud_storage::CloudRepoData) -> SetAside {
-    use crate::site_rows::Inference;
     let mut out = SetAside::default();
     if data.house_claims.is_none() {
         return out;
     }
     let (claimed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut data.calls)
         .into_iter()
-        .partition(Inference::is_claim);
+        .partition(|row| row.claim.is_some());
     data.calls = kept;
     out.calls = claimed;
     let (claimed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut data.endpoints)
         .into_iter()
-        .partition(Inference::is_claim);
+        .partition(|row| row.claim.is_some());
     data.endpoints = kept;
     out.endpoints = claimed;
-    let places: std::collections::BTreeSet<(String, String, String)> = out
-        .calls
-        .iter()
-        .filter_map(|row| {
-            let (method, path) = row.key.as_http()?;
-            Some((
-                row.file_path.to_string_lossy().into_owned(),
-                method.to_string(),
-                path.to_string(),
-            ))
-        })
-        .collect();
     if let Some(graph) = data.mount_graph.as_mut() {
         let (claimed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut graph.data_calls)
             .into_iter()
-            .partition(|call| {
-                call.resolution_source
-                    == Some(crate::agents::file_analyzer_agent::ResolutionSource::Model)
-                    && places.contains(&(
-                        call.file_location.clone(),
-                        call.method.clone(),
-                        call.canonical_path.clone(),
-                    ))
-            });
+            .partition(|call| call.claim.is_some());
         graph.data_calls = kept;
         out.graph = claimed;
     }

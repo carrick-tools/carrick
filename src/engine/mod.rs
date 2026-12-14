@@ -9880,6 +9880,17 @@ async fn site_rows_of(
             &rows.callees,
             &labelled,
         );
+        // Keyed as every other call row is ([`crate::site_rows::key_requests_canonically`]).
+        let normalizer = UrlNormalizer::new(service);
+        for site in rows.house.values_mut() {
+            for row in site.outcomes.iter_mut().flatten() {
+                if row.side == crate::site_rows::RowSide::Call
+                    && let OperationKey::Http { path, .. } = &mut row.key
+                {
+                    *path = normalizer.consumer_call_path(path, row.base.as_ref());
+                }
+            }
+        }
     }
     let mut leads_by_reason: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
@@ -22630,6 +22641,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         });
 
         let mut function_definitions = HashMap::new();
@@ -23400,6 +23412,7 @@ unfollowed_member_calls_total: 0,
                 library_semantics: Vec::new(),
                 own_route: false,
                 static_asset: None,
+                claim: None,
             }
         };
         let mut mount_graph = MountGraph::new();
@@ -23558,6 +23571,7 @@ unfollowed_member_calls_total: 0,
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         };
         let mut mount_graph = MountGraph::new();
         mount_graph.data_calls = vec![
@@ -23716,6 +23730,7 @@ unfollowed_member_calls_total: 0,
             library_semantics: Vec::new(),
             own_route,
             static_asset: None,
+            claim: None,
         };
         let mut mount_graph = MountGraph::new();
         mount_graph.data_calls = vec![
@@ -23884,6 +23899,7 @@ unfollowed_member_calls_total: 0,
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         }];
 
         let entries = build_type_manifest_entries(&mount_graph, &config, ".");
@@ -25037,6 +25053,7 @@ unfollowed_member_calls_total: 0,
                 library_semantics: Vec::new(),
                 own_route: false,
                 static_asset: None,
+                claim: None,
             },
             crate::mount_graph::DataFetchingCall {
                 procedure: None,
@@ -25066,6 +25083,7 @@ unfollowed_member_calls_total: 0,
                 library_semantics: Vec::new(),
                 own_route: false,
                 static_asset: None,
+                claim: None,
             },
         ];
 
@@ -31564,6 +31582,7 @@ unfollowed_member_calls_total: 0,
                 name_scope: None,
                 library_semantics: Vec::new(),
                 inference: None,
+                claim: None,
             };
         let procedures = procedure_sites(
             &[
@@ -32805,6 +32824,7 @@ unfollowed_member_calls_total: 0,
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         }
     }
 
@@ -32869,6 +32889,7 @@ unfollowed_member_calls_total: 0,
             library_semantics: Vec::new(),
             own_route: false,
             static_asset: None,
+            claim: None,
         }];
         let graphql = crate::graphql::GraphqlExtraction {
             producers: vec![],
