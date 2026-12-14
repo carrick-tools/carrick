@@ -1751,6 +1751,7 @@ fn fidelity_of(records: &[serde_json::Value]) -> serde_json::Value {
         "deterministic-infer",
         "anchor-backfill",
         "manifest-placeholder",
+        "graphql-schema",
     ]
     .map(|k| (k.to_string(), 0))
     .into();

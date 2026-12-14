@@ -889,25 +889,36 @@ pub(crate) fn derive_capture_anchors(
     anchors
 }
 
-/// A consumer alias whose result type is unread only because its generated
-/// document module is not on the scanned tree says so: the placeholder
-/// [`derive_capture_anchors`] wrote for it states `unresolved_import` where it
-/// stated `not_located`. An alias any other anchor answers has no placeholder
-/// and is untouched, and so is every alias outside `aliases`.
-pub(crate) fn state_unresolved_imports(
+/// A consumer alias whose generated document module is not on the scanned
+/// tree is read from what stands in for it. The placeholder
+/// [`derive_capture_anchors`] wrote for it becomes the literal the scanner
+/// printed from the served schema and the document's selection
+/// (`graphql-schema`, carrick#5500), or, when none was printed, states
+/// `unresolved_import` where it stated `not_located`. An alias any other
+/// anchor answers has no placeholder and is untouched, and so is every alias
+/// outside `absent`.
+pub(crate) fn state_absent_document_modules(
     anchors: &mut [CaptureAnchor],
-    aliases: &std::collections::HashSet<String>,
+    absent: &std::collections::BTreeMap<String, super::AbsentModuleType>,
 ) {
     for anchor in anchors {
         if let CaptureAnchor::Literal {
             alias,
-            anchor_origin: AnchorOrigin::ManifestPlaceholder,
+            type_text,
+            anchor_origin: origin @ AnchorOrigin::ManifestPlaceholder,
             unread_cause,
             ..
         } = anchor
-            && aliases.contains(alias.as_str())
+            && let Some(read) = absent.get(alias.as_str())
         {
-            *unread_cause = Some("unresolved_import");
+            match &read.schema_text {
+                Some(text) => {
+                    *type_text = text.clone();
+                    *origin = AnchorOrigin::GraphqlSchema;
+                    *unread_cause = None;
+                }
+                None => *unread_cause = Some("unresolved_import"),
+            }
         }
     }
 }
@@ -9087,7 +9098,7 @@ mod tests {
     /// the aliases the engine named; an alias another anchor answers keeps
     /// that anchor.
     #[test]
-    fn a_placeholder_for_an_absent_document_module_states_unresolved_import() {
+    fn a_placeholder_for_an_absent_document_module_is_read_from_the_schema_or_states_why_not() {
         let absent = "C_GraphqlResponse_absent".to_string();
         let other = "C_GraphqlResponse_other".to_string();
         let answered = "C_GraphqlResponse_answered".to_string();
@@ -9101,7 +9112,13 @@ mod tests {
             absent_body_tolerated: false,
             unread_cause: None,
         };
-        let manifest = [absent.clone(), other.clone(), answered.clone()];
+        let read = "C_GraphqlResponse_read".to_string();
+        let manifest = [
+            absent.clone(),
+            other.clone(),
+            answered.clone(),
+            read.clone(),
+        ];
         let mut anchors = derive_capture_anchors(
             &[],
             &[],
@@ -9111,13 +9128,21 @@ mod tests {
             "/repo",
         );
         anchors.push(literal("C_GraphqlResponse_literal"));
-        let named: std::collections::HashSet<String> = [
-            absent.clone(),
-            answered.clone(),
-            "C_GraphqlResponse_literal".to_string(),
+        let none = || super::super::AbsentModuleType::default();
+        let named: std::collections::BTreeMap<String, super::super::AbsentModuleType> = [
+            (absent.clone(), none()),
+            (
+                read.clone(),
+                super::super::AbsentModuleType {
+                    schema_text: Some("{ id: string } | null".to_string()),
+                    ..none()
+                },
+            ),
+            (answered.clone(), none()),
+            ("C_GraphqlResponse_literal".to_string(), none()),
         ]
         .into();
-        state_unresolved_imports(&mut anchors, &named);
+        state_absent_document_modules(&mut anchors, &named);
         let cause = |wanted: &str| {
             anchors.iter().find_map(|anchor| match anchor {
                 CaptureAnchor::Literal {
@@ -9129,6 +9154,25 @@ mod tests {
             })
         };
         assert_eq!(cause(&absent), Some(Some("unresolved_import")));
+        let (text, origin) = anchors
+            .iter()
+            .find_map(|anchor| match anchor {
+                CaptureAnchor::Literal {
+                    alias,
+                    type_text,
+                    anchor_origin,
+                    ..
+                } if *alias == read => Some((type_text.clone(), *anchor_origin)),
+                _ => None,
+            })
+            .expect("the read alias keeps its literal");
+        assert_eq!(text, "{ id: string } | null");
+        assert_eq!(origin, AnchorOrigin::GraphqlSchema);
+        assert_eq!(
+            cause(&read),
+            Some(None),
+            "a printed type has no unread cause"
+        );
         assert_eq!(
             cause(&other),
             Some(Some("not_located")),

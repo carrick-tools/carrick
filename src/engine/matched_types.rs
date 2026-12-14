@@ -514,7 +514,7 @@ fn type_service(
         &manifest_aliases,
         &capture_root,
     );
-    type_compat_v2::state_unresolved_imports(&mut anchors, &HashSet::new());
+    type_compat_v2::state_absent_document_modules(&mut anchors, &std::collections::BTreeMap::new());
     let backfill_texts = type_compat_v2::derive_backfill_texts(
         &resolution.explicit_manifest,
         &resolution.inferred_types,

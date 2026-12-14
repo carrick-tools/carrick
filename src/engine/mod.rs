@@ -14853,10 +14853,7 @@ fn run_capture_for_service(
         &manifest_aliases,
         &capture_root,
     );
-    type_compat_v2::state_unresolved_imports(
-        &mut anchors,
-        &unresolved_module_aliases.keys().cloned().collect(),
-    );
+    type_compat_v2::state_absent_document_modules(&mut anchors, unresolved_module_aliases);
     if anchors.is_empty() {
         return None;
     }

@@ -13,20 +13,17 @@
  */
 
 import type { GraphqlLeaf, GraphqlRoot, GraphqlTypes } from './api.js';
+import scalars from './graphql-scalars.json' with { type: 'json' };
 
 /**
  * The type each built-in scalar sends, by the GraphQL spec: `String` and `ID`
  * serialise to a string, `Int` and `Float` to a number, `Boolean` to a
- * boolean. Every other scalar keeps the JSON form.
+ * boolean. Every other scalar keeps the JSON form. The table is
+ * `./graphql-scalars.json`, which the Rust driver reads too when it prints a
+ * result type from a schema (carrick#5500).
  */
 export const GRAPHQL_SCALAR_SENT: Readonly<Record<string, 'string' | 'number' | 'boolean'>> =
-  Object.freeze({
-    String: 'string',
-    ID: 'string',
-    Int: 'number',
-    Float: 'number',
-    Boolean: 'boolean',
-  });
+  Object.freeze({ ...scalars } as Record<string, 'string' | 'number' | 'boolean'>);
 
 /**
  * The type a built-in scalar's serializer rejects for every value of it

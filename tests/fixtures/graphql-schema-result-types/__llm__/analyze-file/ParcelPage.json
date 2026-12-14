@@ -1,0 +1,13 @@
+{
+  "mounts": [],
+  "endpoints": [],
+  "data_calls": [],
+  "graphql_consumer_locates": [
+    {
+      "kind": "query",
+      "field": "parcel",
+      "result_type_symbol": "ParcelViewQuery",
+      "result_type_source": "../generated/graphql"
+    }
+  ]
+}

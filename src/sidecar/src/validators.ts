@@ -220,6 +220,7 @@ const AnchorOriginSchema = z.enum([
   'deterministic-infer',
   'anchor-backfill',
   'manifest-placeholder',
+  'graphql-schema',
 ]);
 
 const CaptureAnchorRequestSchema = z.discriminatedUnion('kind', [
