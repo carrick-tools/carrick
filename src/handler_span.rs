@@ -36,6 +36,12 @@
 //! A named definition that opens above the registration line and contains it
 //! is the function the route is registered FROM (a plugin), never the handler
 //! (carrick#2824), and places nothing.
+//!
+//! A file route has no registration call: its row is joined to the handler's
+//! export. An export that is a helper call's result (`export const loader =
+//! helper(opts, async () => …)`, or `const { action } = helper(…)` exported
+//! by name) hands in the function that call is given last, read as a
+//! literal is (carrick#5494, [`crate::swc_scanner::BuilderCallback`]).
 
 use crate::agents::file_analyzer_agent::FileAnalysisResult;
 use crate::call_graph::ImportedBindings;
@@ -356,6 +362,40 @@ fn last_arguments(file: &str, text: String, asked: &Wanted) -> HandedInByCall {
         found: HandedInByCall::default(),
     };
     module.visit_with(&mut reader);
+    // A file route's row is joined to its export, not to a call. An export
+    // that is a helper call's result hands in the callback that call is
+    // given last (carrick#5494): that function is the handler. A row asked
+    // by its line is the export on that line; two exports built on one line
+    // cannot be told apart, as two registrations cannot. A registration the
+    // visitor found at the row's line keeps its reading.
+    let mut by_line: HashMap<u32, HandedIn> = HashMap::new();
+    for handler in crate::swc_scanner::module_exports_of(&source_map, &module).handlers {
+        let Some(built_by) = handler.built_by else {
+            continue;
+        };
+        let lines = HandedIn::Literal(HandlerSpan {
+            start_line: reader.line(swc_common::BytePos(built_by.callback_start)),
+            end_line: reader.line(swc_common::BytePos(built_by.callback_end)),
+        });
+        let key = (handler.span_start, handler.span_end);
+        if asked.spans.contains(&key) {
+            reader.found.by_span.entry(key).or_insert(lines.clone());
+        }
+        let line = handler.line_number as u32;
+        by_line
+            .entry(line)
+            .and_modify(|held| *held = HandedIn::Other)
+            .or_insert(lines);
+    }
+    for key in &asked.lines {
+        if let Some(handed_in) = by_line.get(&key.0) {
+            reader
+                .found
+                .by_line
+                .entry(key.clone())
+                .or_insert_with(|| handed_in.clone());
+        }
+    }
     reader.found
 }
 

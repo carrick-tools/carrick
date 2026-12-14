@@ -5926,6 +5926,11 @@ impl FileOrchestrator {
             // follow, by span start, read once and only when the file holds
             // a descriptor row (carrick#2094).
             let mut followable_descriptors: Option<HashSet<u32>> = None;
+            // The file's exported handlers that are a helper call's result, by
+            // the export's span start, read once and only when the file holds
+            // a file-route row (carrick#5494).
+            let mut built_handlers: Option<HashMap<u32, crate::swc_scanner::BuilderCallback>> =
+                None;
 
             // Process endpoints
             for endpoint in &result.endpoints {
@@ -6058,6 +6063,41 @@ impl FileOrchestrator {
                     if endpoint.handler_name == FILE_ROUTE_HANDLER_NOT_LOCATED {
                         continue;
                     }
+                    // An export that is a helper call's result names no
+                    // function at its line (`export { action }`, which the
+                    // type layer abstains on, carrick#1785). The handler is
+                    // the callback the call hands in last (carrick#5494): the
+                    // response and the request are asked at the line the
+                    // call opens on, where the type layer reads the
+                    // registration exactly as it reads one on the export's
+                    // own line: the response is what the callback returns (a
+                    // callback that returns nothing states none), the request
+                    // its declared contract, else the body the callback reads
+                    // off the platform request. For `export const x =
+                    // helper(…)` that line is the export's, so it asks what it
+                    // asked before.
+                    let built_by = endpoint.call_expression_span_start.and_then(|start| {
+                        built_handlers
+                            .get_or_insert_with(|| {
+                                std::fs::read_to_string(&file_path_absolute)
+                                    .map(|content| {
+                                        self.swc_scanner
+                                            .module_exports(
+                                                Path::new(&file_path_absolute),
+                                                &content,
+                                            )
+                                            .handlers
+                                            .into_iter()
+                                            .filter_map(|handler| {
+                                                Some((handler.span_start, handler.built_by?))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            })
+                            .get(&start)
+                            .copied()
+                    });
                     // A no-payload claim is about what the handler SENDS, so
                     // the response entry stays honestly unknown while the
                     // request side, which the claim says nothing about, is
@@ -6079,7 +6119,7 @@ impl FileOrchestrator {
                             // inline-alias fallback is needed here.
                             push_infer(
                                 &file_path_absolute,
-                                line_number,
+                                built_by.map_or(line_number, |built_by| built_by.call_line),
                                 InferKind::FunctionReturn,
                                 response_alias.clone(),
                                 InferLocator::Line,
@@ -6098,7 +6138,7 @@ impl FileOrchestrator {
                             },
                         ) || push_infer(
                             &file_path_absolute,
-                            line_number,
+                            built_by.map_or(line_number, |built_by| built_by.call_line),
                             InferKind::RequestBody,
                             request_alias.clone(),
                             InferLocator::Line,
