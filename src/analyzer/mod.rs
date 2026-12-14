@@ -7812,9 +7812,12 @@ mod tests {
 
     fn claim_mark(base: crate::house_claims::BaseRead) -> crate::house_claims::ClaimMark {
         crate::house_claims::ClaimMark {
-            definition: crate::house_claims::ClaimedDefinition {
+            definition: crate::claim_queue::Definition {
                 file: "src/net/client.ts".to_string(),
                 name: "Client.send".to_string(),
+                occurrence: 1,
+                line: 1,
+                sha256: String::new(),
             },
             base,
         }

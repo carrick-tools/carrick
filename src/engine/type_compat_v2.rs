@@ -5497,7 +5497,8 @@ mod tests {
     /// matching route; an env-base row at the same site does (W3).
     #[test]
     fn an_unresolved_claim_row_gets_no_type_pair() {
-        use crate::house_claims::{BaseRead, ClaimMark, ClaimedDefinition};
+        use crate::claim_queue::Definition;
+        use crate::house_claims::{BaseRead, ClaimMark};
         let pairs_for = |base: BaseRead| {
             let key = OperationKey::http("GET", "/health");
             let producer = repo(
@@ -5532,9 +5533,12 @@ mod tests {
                 key,
                 file_path: std::path::PathBuf::from("src/client.ts:8"),
                 claim: Some(ClaimMark {
-                    definition: ClaimedDefinition {
+                    definition: Definition {
                         file: "src/net.ts".to_string(),
                         name: "Client.get".to_string(),
+                        occurrence: 1,
+                        line: 1,
+                        sha256: String::new(),
                     },
                     base,
                 }),
