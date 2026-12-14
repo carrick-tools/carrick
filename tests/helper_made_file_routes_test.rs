@@ -290,6 +290,17 @@ fn a_helper_made_route_reads_its_request_from_the_body_schema() {
     }
 }
 
+/// A callback that returns nothing sends no body: its response states no
+/// type, never `void`.
+#[test]
+fn a_callback_that_sends_nothing_states_no_response() {
+    let (state, text) = producer_type("GET", "/api/v1/quiet", "response");
+    assert_eq!(
+        state, "unknown",
+        "GET /api/v1/quiet response: {state} {text}"
+    );
+}
+
 /// A callback handed the platform request states its body where it reads it,
 /// whether the helper call opens on the export's line or on the line of a
 /// binding exported by name.

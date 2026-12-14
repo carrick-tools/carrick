@@ -16,6 +16,7 @@ handler.
 | `api.v1.shelves.ts` | the same over several lines | handler at the callback; response read |
 | `api.v1.notes.ts` | `export const action = makeRaw(opts, cb)`, the callback reading a typed body off the platform request | request read where the callback reads it, as before |
 | `api.v1.pins.ts` | the same bound first and exported by name | request read where the callback reads it |
+| `api.v1.quiet.ts` | a multi-line loader whose callback returns nothing, exported by name | response unknown, never `void` |
 | `api.v1.plain.ts` | `export async function action` (control) | unchanged |
 | `api.v1.member.ts` | handler read off the helper's result as a member | no handler placed, types unknown |
 | `api.v1.named.ts` | helper handed a name, not a function written at the call | no handler placed, types unknown |

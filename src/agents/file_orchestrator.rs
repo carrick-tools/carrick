@@ -6067,13 +6067,15 @@ impl FileOrchestrator {
                     // function at its line (`export { action }`, which the
                     // type layer abstains on, carrick#1785). The handler is
                     // the callback the call hands in last (carrick#5494): the
-                    // response is what that function returns, asked at the
-                    // function itself, and the request is asked at the line
-                    // the call opens on: a registration on that line is read
-                    // exactly as one on the export's own line is (its
-                    // declared contract, else the body the handler reads off
-                    // the platform request), so `export const x = helper(…)`
-                    // asks what it asked before.
+                    // response and the request are asked at the line the
+                    // call opens on, where the type layer reads the
+                    // registration exactly as it reads one on the export's
+                    // own line: the response is what the callback returns (a
+                    // callback that returns nothing states none), the request
+                    // its declared contract, else the body the callback reads
+                    // off the platform request. For `export const x =
+                    // helper(…)` that line is the export's, so it asks what it
+                    // asked before.
                     let built_by = endpoint.call_expression_span_start.and_then(|start| {
                         built_handlers
                             .get_or_insert_with(|| {
@@ -6112,26 +6114,12 @@ impl FileOrchestrator {
                                     expression_line: endpoint.response_expression_line,
                                 },
                             );
-                        let at_callback = !located
-                            && built_by.is_some_and(|built_by| {
-                                push_infer(
-                                    &file_path_absolute,
-                                    line_number,
-                                    InferKind::FunctionReturn,
-                                    response_alias.clone(),
-                                    InferLocator::Span {
-                                        span_start: Some(built_by.callback_start),
-                                        span_end: Some(built_by.callback_end),
-                                        at_registration: false,
-                                    },
-                                )
-                            });
-                        if !located && !at_callback {
+                        if !located {
                             // The Line locator is infallible, so no
                             // inline-alias fallback is needed here.
                             push_infer(
                                 &file_path_absolute,
-                                line_number,
+                                built_by.map_or(line_number, |built_by| built_by.call_line),
                                 InferKind::FunctionReturn,
                                 response_alias.clone(),
                                 InferLocator::Line,
