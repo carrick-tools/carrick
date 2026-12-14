@@ -1,0 +1,28 @@
+{
+  "version": "carrick.house-claims/1",
+  "claims": [
+    {
+      "service": "app",
+      "definition": {
+        "file": "packages/client/src/send.ts",
+        "name": "sendTo",
+        "occurrence": 1,
+        "line": 1,
+        "sha256": "940ad6ed08965275ab565bef35c82823f11e767f41513e2fad4b753101d2694a"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(url)", "in_function": "sendTo" },
+            "name": { "param": "url" },
+            "method": { "default": "default, not written" }
+          }
+        ]
+      }
+    }
+  ]
+}

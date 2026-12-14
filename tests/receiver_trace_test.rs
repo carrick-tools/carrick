@@ -4555,3 +4555,214 @@ fn a_claim_never_touches_a_site_the_walk_read() {
         assert!(rows_with.contains(&row), "{row} lost: {rows_with:#?}");
     }
 }
+
+/// One offline scan of the fixture `house-claims-shared` (a shared client
+/// package holding a wrapper, and an app whose files call it), reading the
+/// kept house claims in `claims` when given. `edit` is handed the committed
+/// copy's root before it is committed. The stored blobs and the queue file
+/// the run wrote.
+fn scan_shared(claims: Option<&Path>, edit: impl FnOnce(&Path)) -> (Blobs, serde_json::Value) {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let repo = tmp.path().join("workspace");
+    copy_dir(&fixture_dir("house-claims-shared").join("repo"), &repo);
+    edit(&repo);
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+    let storage = tmp.path().join("storage");
+    std::fs::create_dir_all(&storage).unwrap();
+    let out = tmp.path().join("questions/queue.json");
+    let mut cmd = scan_cmd(
+        "house-claims-shared",
+        tmp.path(),
+        &repo,
+        &storage,
+        &tmp.path().join("home"),
+    );
+    cmd.env("CARRICK_LOCAL_STORAGE_ISOLATE", "1")
+        .env("CARRICK_QUESTION_QUEUE_OUT", &out)
+        .env_remove("CARRICK_PROGRESS");
+    match claims {
+        Some(path) => cmd.env("CARRICK_HOUSE_CLAIMS", path),
+        None => cmd.env_remove("CARRICK_HOUSE_CLAIMS"),
+    };
+    let blobs = run_scan(&mut cmd, &storage).0;
+    let queue = serde_json::from_slice(&std::fs::read(&out).expect("the queue file is written"))
+        .expect("the queue file is JSON");
+    (blobs, queue)
+}
+
+/// The queue entries of `service` in a queue file.
+fn queued_for<'q>(queue: &'q serde_json::Value, service: &str) -> Vec<&'q serde_json::Value> {
+    queue["claim_queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["service"] == service)
+        .collect()
+}
+
+/// The fixture's own kept answer, `house-claims-shared/house-claims.json`.
+fn shared_claims() -> PathBuf {
+    fixture_dir("house-claims-shared").join("house-claims.json")
+}
+
+/// The app's `claim_queue[]` entry for the wrapper `sendTo`, if it lists one.
+fn app_entry(queue: &serde_json::Value) -> Option<&serde_json::Value> {
+    queued_for(queue, "app")
+        .into_iter()
+        .find(|entry| entry["definition"]["name"] == "sendTo")
+}
+
+/// The count `blob` states for `cause` among its waiting sites with no
+/// definition to ask about, and whether the causes sum to the total.
+fn unresolved_for(blob: &serde_json::Value, cause: &str) -> (u64, bool) {
+    let causes = blob["claim_queue_unresolved_by_cause"].as_object();
+    let sum: u64 = causes
+        .map(|causes| causes.values().map(|n| n.as_u64().unwrap()).sum())
+        .unwrap_or(0);
+    let of = causes
+        .and_then(|causes| causes.get(cause))
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    (
+        of,
+        sum == blob["claim_queue_unresolved"].as_u64().unwrap_or(0),
+    )
+}
+
+/// A wrapper in another package of the repository, read where it stands
+/// (carrick#5538): the app whose files call it queues it with the identity
+/// the package's own scan gives it (file, line, sha256), and none of its
+/// sites is left under `other_service`.
+#[test]
+fn a_wrapper_in_another_package_is_queued_for_the_app_that_calls_it() {
+    let (blobs, queue) = scan_shared(None, |_| {});
+    let own = queued_for(&queue, "client");
+    let own = own
+        .iter()
+        .find(|entry| entry["definition"]["name"] == "sendTo")
+        .unwrap_or_else(|| panic!("the package queues its wrapper: {queue}"));
+    let entry = app_entry(&queue).unwrap_or_else(|| panic!("the app queues the wrapper: {queue}"));
+    assert_eq!(entry["definition"], own["definition"]);
+    assert_eq!(entry["waiting"], 2, "{entry}");
+    assert_eq!(
+        entry["sample"],
+        serde_json::json!(["apps/web/src/custom.ts:6", "apps/web/src/hook.ts:6"])
+    );
+    assert_eq!(
+        unresolved_for(&blob_of(&blobs, "app"), "other_service"),
+        (0, true)
+    );
+}
+
+/// A kept answer for that wrapper (named for the app, as the queue file
+/// names it) states a row at each of the app's call sites, marked `model`
+/// and `claim`, and the sites are read; the package, which the answer does
+/// not name, states none.
+#[test]
+fn a_kept_answer_about_a_wrapper_in_another_package_states_rows_at_the_apps_sites() {
+    let (blobs, _) = scan_shared(Some(&shared_claims()), |_| {});
+    let app = blob_of(&blobs, "app");
+    assert_eq!(
+        claim_rows_at(&app, "apps/web/src/custom.ts"),
+        vec!["apps/web/src/custom.ts:6 GET ${target.url} model unresolved"]
+    );
+    assert_eq!(
+        claim_rows_at(&app, "apps/web/src/hook.ts"),
+        vec!["apps/web/src/hook.ts:6 GET ${settings.hook} model unresolved"]
+    );
+    let marked: Vec<&serde_json::Value> = app["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row.get("claim").is_some())
+        .collect();
+    assert_eq!(marked.len(), 2);
+    for row in marked {
+        assert_eq!(row["claim"]["definition"]["name"], "sendTo");
+        assert_eq!(
+            row["claim"]["definition"]["file"],
+            "packages/client/src/send.ts"
+        );
+    }
+    assert!(!unread_at(&app).contains(&"apps/web/src/custom.ts:6".to_string()));
+    assert!(!unread_at(&app).contains(&"apps/web/src/hook.ts:6".to_string()));
+    assert_eq!(app["house_claims"]["claims"].as_array().unwrap().len(), 1);
+    let client = blob_of(&blobs, "client");
+    assert!(
+        house_call_rows(&client)
+            .iter()
+            .all(|row| row.ends_with(" -")),
+        "{:#?}",
+        house_call_rows(&client)
+    );
+    assert!(client.get("house_claims").is_none());
+}
+
+/// Editing the wrapper's body in its own package makes the app's kept answer
+/// stale: the app states no row, keeps no claim, and its sites wait again
+/// under the wrapper's new hash.
+#[test]
+fn editing_the_wrapper_in_another_package_makes_the_apps_answer_stale() {
+    let (blobs, queue) = scan_shared(Some(&shared_claims()), |repo| {
+        let send = repo.join("packages/client/src/send.ts");
+        let text = std::fs::read_to_string(&send).unwrap();
+        std::fs::write(
+            &send,
+            text.replace(
+                "  await fetch(url);",
+                "  // a later edit\n  await fetch(url);",
+            ),
+        )
+        .unwrap();
+    });
+    let app = blob_of(&blobs, "app");
+    assert!(
+        claim_rows_at(&app, "apps/web/src").is_empty(),
+        "{:#?}",
+        house_call_rows(&app)
+    );
+    assert!(app.get("house_claims").is_none());
+    assert!(unread_at(&app).contains(&"apps/web/src/custom.ts:6".to_string()));
+    let entry = app_entry(&queue).expect("the app queues the edited wrapper");
+    assert_ne!(
+        entry["definition"]["sha256"],
+        "940ad6ed08965275ab565bef35c82823f11e767f41513e2fad4b753101d2694a"
+    );
+}
+
+/// A wrapper in a file outside the repository root is never read: the
+/// app's sites stay unresolved, no entry is queued, no kept answer states a
+/// row, and the causes still sum to the total.
+#[test]
+fn a_wrapper_outside_the_repository_root_stays_unresolved() {
+    let (blobs, queue) = scan_shared(Some(&shared_claims()), |repo| {
+        let outside = repo.parent().unwrap().join("outside");
+        copy_dir(&repo.join("packages/client"), &outside.join("client"));
+        std::fs::remove_dir_all(repo.join("packages")).unwrap();
+        std::fs::write(
+            repo.join("carrick.json"),
+            r#"{ "services": [ { "name": "app", "directory": "apps/web", "tsconfig": "tsconfig.json" } ] }"#,
+        )
+        .unwrap();
+        let tsconfig = repo.join("apps/web/tsconfig.json");
+        let text = std::fs::read_to_string(&tsconfig).unwrap();
+        std::fs::write(
+            &tsconfig,
+            text.replace(
+                "../../packages/client/src/index.ts",
+                "../../../outside/client/src/index.ts",
+            ),
+        )
+        .unwrap();
+    });
+    assert!(app_entry(&queue).is_none(), "{queue}");
+    let app = blob_of(&blobs, "app");
+    assert!(
+        claim_rows_at(&app, "apps/web/src").is_empty(),
+        "{:#?}",
+        house_call_rows(&app)
+    );
+    assert!(unresolved_for(&app, "other_service").1);
+}

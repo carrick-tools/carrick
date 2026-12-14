@@ -150,8 +150,11 @@ pub fn evaluate<'w>(
     if claims.is_empty() {
         return out;
     }
+    let sites: Vec<Waiting<'w>> = sites.into_iter().collect();
+    let elsewhere = read_elsewhere(inputs, root, claims, &sites, callees);
     let reader = Reader {
         inputs,
+        elsewhere: &elsewhere,
         root,
         labelled,
     };
@@ -224,8 +227,48 @@ struct Scope<'s> {
     caller: Option<&'s CallIr>,
 }
 
+/// The claimed definitions' files the service's own inputs do not hold (a
+/// wrapper of another package of the repository, which `waiting` reached),
+/// read where they stand: the same reading the service's own files get. A
+/// file outside the root, or one that does not read, is left out, and its
+/// claims state nothing ([`crate::claim_queue::read_inside_root`]).
+fn read_elsewhere(
+    inputs: &RequestSummaryInputs,
+    root: &Path,
+    claims: &crate::house_claims::ClaimsBy<'_>,
+    sites: &[Waiting<'_>],
+    callees: &Callees,
+) -> HashMap<PathBuf, FileIr> {
+    let mut out: HashMap<PathBuf, FileIr> = HashMap::new();
+    for site in sites {
+        let Some(Reached::Definition { file, key }) =
+            callees.get(&site.at).map(|call| &call.reached)
+        else {
+            continue;
+        };
+        let path = file
+            .split('/')
+            .fold(root.to_path_buf(), |path, part| path.join(part));
+        if inputs.files.contains_key(&path)
+            || out.contains_key(&path)
+            || !claims.contains_key(&(file.clone(), key.clone(), 1))
+        {
+            continue;
+        }
+        if let Some(text) = crate::claim_queue::read_inside_root(root, file)
+            && let Some(ir) = super::file_ir_of(&path, &text)
+        {
+            out.insert(path, ir);
+        }
+    }
+    out
+}
+
 struct Reader<'r> {
     inputs: &'r RequestSummaryInputs,
+    /// Files of the repository the service holds none of
+    /// ([`read_elsewhere`]).
+    elsewhere: &'r HashMap<PathBuf, FileIr>,
     root: &'r Path,
     labelled: &'r LabelledCalls<'r>,
 }
@@ -249,7 +292,16 @@ impl<'r> Reader<'r> {
     }
 
     fn file(&self, file: &str) -> Option<&'r FileIr> {
-        self.inputs.files.get(&self.path(file))
+        self.ir_at(&self.path(file))
+    }
+
+    /// The reading of the file at `path`: the service's own, else one read
+    /// where it stands.
+    fn ir_at(&self, path: &Path) -> Option<&'r FileIr> {
+        self.inputs
+            .files
+            .get(path)
+            .or_else(|| self.elsewhere.get(path))
     }
 
     fn function(&self, file: &str, key: &str) -> Option<&'r FnIr> {
@@ -649,7 +701,7 @@ impl<'r> Reader<'r> {
             Some((path, declared)) => (path.to_path_buf(), declared.to_string()),
             None => (importer, name.to_string()),
         };
-        let ir = self.inputs.files.get(&declared_in)?;
+        let ir = self.ir_at(&declared_in)?;
         match ir.names.get(&declared)? {
             super::library_sites::NameValue::Text(pieces) => pieces
                 .iter()

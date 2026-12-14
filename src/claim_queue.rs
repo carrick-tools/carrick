@@ -321,9 +321,12 @@ pub mod cause {
     /// at module level: no house definition holds it.
     pub const MODULE_LEVEL: &str = "module_level";
     /// The definition (or the one holding the call) is in a file none of
-    /// this service's definitions are in: another service of the repo, or
-    /// a file the service does not read.
+    /// this service's definitions are in, and the repository does not hold
+    /// it to read: outside the root, missing, unreadable or not parsing.
     pub const OTHER_SERVICE: &str = "other_service";
+    /// The file is another service's, read where it stands, and no
+    /// definition of it has that key.
+    pub const NOT_KEYED_ELSEWHERE: &str = "not_keyed_elsewhere";
     /// The file is this service's, but no definition of it has that key (a
     /// function written as a value, a getter).
     pub const NOT_KEYED: &str = "not_keyed";
@@ -369,6 +372,10 @@ struct Known<'a> {
     root: &'a Path,
     by_key: HashMap<(String, String), (u32, u32, u32)>,
     texts: std::cell::RefCell<HashMap<String, Option<String>>>,
+    /// The definitions of files this service holds none of, read where
+    /// they stand ([`Self::elsewhere`]): each key's first and last line;
+    /// none when the file is not read.
+    elsewhere: std::cell::RefCell<HashMap<String, Option<HashMap<String, (u32, u32)>>>>,
 }
 
 impl<'a> Known<'a> {
@@ -396,6 +403,7 @@ impl<'a> Known<'a> {
             root,
             by_key,
             texts: Default::default(),
+            elsewhere: Default::default(),
         }
     }
 
@@ -403,13 +411,10 @@ impl<'a> Known<'a> {
     fn lookup(&self, file: &str, key: &str) -> Result<Definition, String> {
         let Some(&(line, end, occurrence)) = self.by_key.get(&(file.to_string(), key.to_string()))
         else {
-            let ours = self.by_key.keys().any(|(known, _)| known == file);
-            return Err(if ours {
-                cause::NOT_KEYED
-            } else {
-                cause::OTHER_SERVICE
+            if self.by_key.keys().any(|(known, _)| known == file) {
+                return Err(cause::NOT_KEYED.to_string());
             }
-            .to_string());
+            return self.elsewhere(file, key);
         };
         // With no last line the hash could not see an edit inside it.
         if line == 0 || end < line {
@@ -425,6 +430,58 @@ impl<'a> Known<'a> {
             line,
             sha256,
         })
+    }
+
+    /// The definition `key` of a file none of this service's definitions are
+    /// in, read where it stands: a wrapper of another package of the
+    /// repository, which the walk reached. Its lines are the ones the
+    /// package's own scan gives it (the extractor discovery runs reads
+    /// them), so its identity is the same on both sides. A file outside the
+    /// root, or one that does not read, stays [`cause::OTHER_SERVICE`]; a
+    /// span is never guessed.
+    fn elsewhere(&self, file: &str, key: &str) -> Result<Definition, String> {
+        let (line, end) = match self
+            .elsewhere
+            .borrow_mut()
+            .entry(file.to_string())
+            .or_insert_with(|| self.read_elsewhere(file))
+        {
+            None => return Err(cause::OTHER_SERVICE.to_string()),
+            Some(spans) => match spans.get(key) {
+                None => return Err(cause::NOT_KEYED_ELSEWHERE.to_string()),
+                Some(&lines) => lines,
+            },
+        };
+        if line == 0 || end < line {
+            return Err(cause::NO_LINE_SPAN.to_string());
+        }
+        let sha256 = self
+            .lines_hash(file, line, end)
+            .ok_or_else(|| cause::UNREADABLE.to_string())?;
+        Ok(Definition {
+            file: file.to_string(),
+            name: key.to_string(),
+            occurrence: 1,
+            line,
+            sha256,
+        })
+    }
+
+    /// Every definition of `file` by key, with its first and last line:
+    /// none unless the file is inside the repository root, reads and
+    /// parses.
+    fn read_elsewhere(&self, file: &str) -> Option<HashMap<String, (u32, u32)>> {
+        let text = read_inside_root(self.root, file)?;
+        let path = file
+            .split('/')
+            .fold(self.root.to_path_buf(), |path, part| path.join(part));
+        let stated = crate::pr_functions::stated_in(&path, file.to_string(), text)?;
+        Some(
+            stated
+                .into_iter()
+                .map(|(name, stated)| (name, (stated.line, stated.end_line)))
+                .collect(),
+        )
     }
 
     /// sha256 hex of lines `first..=last` (1-based) of `file`, joined by
@@ -451,6 +508,30 @@ impl<'a> Known<'a> {
             Sha256::digest(lines[from..to].join("\n").as_bytes())
         ))
     }
+}
+
+/// The text of the repo-relative `file` when it is inside the repository
+/// `root` and reads: the one place a definition outside the service's own
+/// files is read from ([`Known::elsewhere`], and the applier reading the
+/// wrapper a kept answer names). A path that climbs out of the root or
+/// names a root of its own, and a link that leaves it, are not the
+/// repository's file.
+pub(crate) fn read_inside_root(root: &Path, file: &str) -> Option<String> {
+    use std::path::Component;
+    if Path::new(file)
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return None;
+    }
+    let path = file
+        .split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part));
+    let inside = path.canonicalize().ok()?;
+    if !inside.starts_with(root.canonicalize().ok()?) {
+        return None;
+    }
+    std::fs::read_to_string(inside).ok()
 }
 
 /// Write every service's queue to the file [`QUEUE_OUT_ENV`] names, when
@@ -747,6 +828,85 @@ mod tests {
             queue.unresolved_by_cause.values().sum::<u32>(),
             queue.unresolved
         );
+    }
+
+    /// A definition in a file of the repository that none of this service's
+    /// definitions are in is read where it stands (carrick#5538): a method
+    /// by its qualified key, with the lines and hash the same text gets as
+    /// the service's own definition. A key the readable file does not hold
+    /// is `not_keyed_elsewhere`, and the causes still sum to the total.
+    #[test]
+    fn a_definition_in_another_package_is_read_where_it_stands() {
+        let (dir, definitions) = repo();
+        std::fs::create_dir_all(dir.path().join("packages/shared/src")).unwrap();
+        std::fs::write(dir.path().join("packages/shared/src/audit.ts"), AUDIT).unwrap();
+        let stops = vec![
+            site("src/a.ts", 1, 10, "several_values", Some("http")),
+            site("src/a.ts", 2, 20, "several_values", Some("http")),
+        ];
+        let reaches = |key: &str| Reached::Definition {
+            file: "packages/shared/src/audit.ts".to_string(),
+            key: key.to_string(),
+        };
+        let callees = Callees::from([
+            (
+                at("src/a.ts", 10),
+                call(Some("x"), reaches("AuditClient.post")),
+            ),
+            (
+                at("src/a.ts", 20),
+                call(Some("x"), reaches("AuditClient.gone")),
+            ),
+        ]);
+        let queue = of(&stops, &[], &callees, &definitions, dir.path());
+        assert_eq!(queue.entries.len(), 1);
+        let entry = &queue.entries[0].definition;
+        assert_eq!(entry.file, "packages/shared/src/audit.ts");
+        assert_eq!(
+            (entry.name.as_str(), entry.occurrence, entry.line),
+            ("AuditClient.post", 1, 2)
+        );
+        // The text the same definition gets as the service's own.
+        let lines = "  post(path: string) {\n    return send(path);\n  }";
+        assert_eq!(
+            entry.sha256,
+            format!("{:x}", Sha256::digest(lines.as_bytes()))
+        );
+        assert_eq!(
+            queue.unresolved_by_cause,
+            BTreeMap::from([(cause::NOT_KEYED_ELSEWHERE.to_string(), 1)])
+        );
+        assert_eq!(queue.unresolved, 1);
+        // The staleness check reads it too, by the identity a claim names.
+        let now = current(&definitions, dir.path());
+        assert_eq!(now(entry).as_ref(), Some(entry));
+        std::fs::write(
+            dir.path().join("packages/shared/src/audit.ts"),
+            AUDIT.replace("send(path)", "send(path + \"/\")"),
+        )
+        .unwrap();
+        let after = current(&definitions, dir.path())(entry).unwrap();
+        assert_ne!(after.sha256, entry.sha256);
+    }
+
+    /// A file outside the repository root is never read, however the path
+    /// reaches it (a path that climbs out of the root, or one that names a
+    /// root of its own): it stays `other_service`.
+    #[test]
+    fn a_file_outside_the_repository_root_is_never_read() {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(outer.path().join("audit.ts"), AUDIT).unwrap();
+        let known = Known::of(&HashMap::new(), &root);
+        let absolute = outer.path().join("audit.ts").to_string_lossy().to_string();
+        for file in ["../audit.ts", absolute.as_str()] {
+            assert_eq!(
+                known.lookup(file, "AuditClient.post"),
+                Err(cause::OTHER_SERVICE.to_string()),
+                "{file}"
+            );
+        }
     }
 
     /// A caller in this service of a helper another service of the repo

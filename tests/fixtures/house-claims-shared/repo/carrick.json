@@ -1,0 +1,6 @@
+{
+  "services": [
+    { "name": "client", "directory": "packages/client", "tsconfig": "tsconfig.json" },
+    { "name": "app", "directory": "apps/web", "tsconfig": "tsconfig.json" }
+  ]
+}
