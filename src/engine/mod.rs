@@ -305,6 +305,18 @@ fn upload_decision(switch: Option<bool>, context: UploadContext<'_>) -> Result<b
 /// not to upload (carrick#2207).
 const NO_UPLOAD_REASON: &str = "no_upload";
 
+/// True when this run was asked to write a question queue
+/// (`CARRICK_QUESTION_QUEUE_OUT` set to a non-empty value).
+///
+/// Such a run is by construction the first of two scans in one cloud run, so
+/// with `--no-upload` it must leave the scan row open for the second scan.
+/// The variable's name is also `QUEUE_OUT_ENV` in the open PRs carrick#5523
+/// (`type_queue.rs`) and carrick#5525 (`claim_queue.rs`); whichever merges
+/// first can point this at its constant.
+fn question_queue_requested() -> bool {
+    std::env::var("CARRICK_QUESTION_QUEUE_OUT").is_ok_and(|value| !value.is_empty())
+}
+
 /// The `owner/name` the cloud is told this run is: `--repo` when it was
 /// passed, else the checkout's origin remote (carrick#2207).
 fn repo_full_name(repo_path: &str) -> Option<String> {
@@ -1191,6 +1203,7 @@ pub async fn run_analysis_engine_with_sidecar<T: CloudStorage + Sync>(
         &result,
         upload_switch(),
         crate::pr_context::declared().is_some(),
+        question_queue_requested(),
     )
     .await;
     upload_run_logs(&storage, repo_path).await;
@@ -1220,7 +1233,10 @@ fn note_declared_services<T: CloudStorage>(storage: &T, services: &[Config], dir
 /// A failure says so with `scan-failed`. A `--pr` run closes with
 /// `pull_request`, and a run told `--no-upload` sends no
 /// write and so no `scan_final`, and without `close-scan` the slot
-/// `start-scan` opened stays held for the quiet window (carrick#2207). Every
+/// `start-scan` opened stays held for the quiet window (carrick#2207). The
+/// one exception is a `--no-upload` run that writes a question queue: it is
+/// the first of two scans in one cloud run and leaves the row open for the
+/// second, which ends it. A failure is reported either way. Every
 /// other success closed its scan with its last write. Each marker is a no-op
 /// on a storage that opened no scan.
 async fn report_run_end<T: CloudStorage + Sync>(
@@ -1229,6 +1245,7 @@ async fn report_run_end<T: CloudStorage + Sync>(
     result: &Result<(), Box<dyn std::error::Error>>,
     upload_switch: Option<bool>,
     pr_flag: bool,
+    first_of_two: bool,
 ) {
     match result {
         Err(error) => report_scan_failure(storage, repo_path, error.as_ref()).await,
@@ -1240,6 +1257,7 @@ async fn report_run_end<T: CloudStorage + Sync>(
                 .report_scan_closed(crate::pr_context::CLOSE_REASON)
                 .await
         }
+        Ok(()) if upload_switch == Some(false) && first_of_two => {}
         Ok(()) if upload_switch == Some(false) => {
             storage.report_scan_closed(NO_UPLOAD_REASON).await
         }
@@ -19752,7 +19770,7 @@ mod tests {
                 false,
             );
             storage.adopt_scan_id("scan_01J");
-            report_run_end(&storage, "/repos/api", &Ok(()), switch, true).await;
+            report_run_end(&storage, "/repos/api", &Ok(()), switch, true, false).await;
 
             // A run that sent no marker leaves the one answer to this probe;
             // a run that did finds nobody listening.
@@ -19826,7 +19844,7 @@ mod tests {
         );
         storage.adopt_scan_id("scan_01J");
 
-        report_run_end(&storage, "/repos/api", &Ok(()), Some(false), false).await;
+        report_run_end(&storage, "/repos/api", &Ok(()), Some(false), false, false).await;
 
         // The stub has one answer. A run that sent no marker leaves it to
         // this probe, which the stub then records in the marker's place; a
@@ -19855,6 +19873,85 @@ mod tests {
         assert_eq!(body["reason"], "no_upload");
     }
 
+    /// What a finished `--no-upload` run sent the cloud, with a probe after
+    /// it so a silent run still yields one request.
+    async fn markers_sent_by_run_end(
+        result: Result<(), Box<dyn std::error::Error>>,
+        first_of_two: bool,
+        answers: usize,
+    ) -> Vec<String> {
+        // The stub serves exactly `answers` requests and then its thread
+        // ends, so the caller says how many the run is expected to send,
+        // the probe included.
+        let (base, server) = crate::agent_service::tests::stub_server(
+            (0..answers)
+                .map(|_| (200, serde_json::json!({ "ok": true }).to_string()))
+                .collect(),
+        );
+        let url = format!("{base}/types/check-or-upload");
+        let storage = crate::cloud_storage::AwsStorage::for_test(
+            &url,
+            crate::credentials::CloudAuth::Bearer("carrick_sk_live_test".to_string()),
+            false,
+        );
+        storage.adopt_scan_id("scan_01J");
+        report_run_end(
+            &storage,
+            "/repos/api",
+            &result,
+            Some(false),
+            false,
+            first_of_two,
+        )
+        .await;
+        let _ = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("a client")
+            .post(&url)
+            .json(&serde_json::json!({ "action": "carrick-r4b-probe" }))
+            .send()
+            .await;
+        server
+            .join()
+            .expect("the stub server thread")
+            .into_iter()
+            .map(|request| request.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+            .collect()
+    }
+
+    /// The first of two scans in one cloud run leaves the row open: no
+    /// `close-scan` at all, so the second scan finds it open.
+    #[tokio::test]
+    async fn a_no_upload_run_writing_a_question_queue_sends_no_close() {
+        let seen = markers_sent_by_run_end(Ok(()), true, 1).await;
+        assert_eq!(seen.len(), 1, "{seen:#?}");
+        assert!(seen[0].contains("carrick-r4b-probe"), "{seen:#?}");
+    }
+
+    /// Without the queue variable the same run still closes with `no_upload`.
+    #[tokio::test]
+    async fn a_no_upload_run_without_a_question_queue_still_closes() {
+        let seen = markers_sent_by_run_end(Ok(()), false, 1).await;
+        let body: serde_json::Value = serde_json::from_str(&seen[0]).expect("JSON");
+        assert_eq!(body["action"], "close-scan");
+        assert_eq!(body["reason"], "no_upload");
+    }
+
+    /// A failing first scan reports its failure exactly as any other run.
+    #[tokio::test]
+    async fn a_failing_run_writing_a_question_queue_reports_its_failure_as_usual() {
+        let boom = || -> Result<(), Box<dyn std::error::Error>> { Err("boom".into()) };
+        let with_queue = markers_sent_by_run_end(boom(), true, 2).await;
+        let without = markers_sent_by_run_end(boom(), false, 2).await;
+        assert_eq!(with_queue, without);
+        assert!(
+            !with_queue[0].contains("carrick-r4b-probe"),
+            "{with_queue:#?}"
+        );
+    }
+
     /// A run that uploaded, or decided as it always did, closed its scan with
     /// its last write and sends no marker of its own.
     #[tokio::test]
@@ -19873,7 +19970,7 @@ mod tests {
                 false,
             );
             storage.adopt_scan_id("scan_01J");
-            report_run_end(&storage, "/repos/api", &Ok(()), switch, false).await;
+            report_run_end(&storage, "/repos/api", &Ok(()), switch, false, false).await;
 
             reqwest::Client::builder()
                 .no_proxy()
