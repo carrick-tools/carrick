@@ -238,6 +238,8 @@ pub struct SiteRows {
     /// ([`crate::unread_sites::from_scan`], carrick#3688 U3). The fold keeps
     /// one only where no row stands at its line.
     pub unread: Vec<crate::unread_sites::UnreadSite>,
+    /// What each call discovery recorded reaches ([`crate::claim_queue`]).
+    pub callees: crate::claim_queue::Callees,
     /// Calls above a decided site on its chain (carrick#2614), whose reader
     /// rows fold onto the row the site holds.
     pub through: Vec<Through>,
@@ -1273,6 +1275,7 @@ pub fn of(
         leads: crate::possible_calls::from_sites(decided, records),
         routes: Vec::new(),
         unread: Vec::new(),
+        callees: Default::default(),
         through: decided.through.clone(),
         traced: TracedRoutes::default(),
         boundaries: Default::default(),

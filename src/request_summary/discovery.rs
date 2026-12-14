@@ -265,6 +265,12 @@ pub struct Discovery {
     /// graph writes as edges where resolution and the rows state none
     /// ([`crate::call_graph::plan_edges`]).
     pub entered: Vec<Entered>,
+    /// Each call of a body walked that reached a labelled export, stopped
+    /// or missed something inside, by repo-relative file and SWC span: the
+    /// definition that holds it and what the compiler rows say it reaches.
+    /// What the helper queue groups unread sites by
+    /// ([`crate::claim_queue`]).
+    pub callees: crate::claim_queue::Callees,
 }
 
 /// One call and the functions of the repository the walk entered from it
@@ -3588,6 +3594,43 @@ impl<'a> Walker<'a> {
         })
     }
 
+    /// Note what `call`, held by the definition `key` of `file`, reaches
+    /// ([`Discovery::callees`]): the first reading of a call stands.
+    fn note_callee(
+        &self,
+        file: &Path,
+        key: Option<&str>,
+        call: &CallIr,
+        outcome: &Outcome<'_>,
+        discovery: &mut Discovery,
+    ) {
+        let at = (self.rel(file), call.site.span_start, call.site.span_end);
+        if discovery.callees.contains_key(&at) {
+            return;
+        }
+        let reached = match self.reach(file, call) {
+            Reach::Function(target, key) | Reach::OutsideService(target, key) => {
+                crate::claim_queue::Reached::Definition {
+                    file: self.rel(&target),
+                    key,
+                }
+            }
+            Reach::NoFunction => crate::claim_queue::Reached::NoFunction,
+            Reach::Unknown(_) => crate::claim_queue::Reached::Unknown,
+        };
+        discovery.callees.insert(
+            at,
+            crate::claim_queue::CallAt {
+                holder: key.map(str::to_string),
+                reached,
+                procedure: outcome
+                    .ends
+                    .iter()
+                    .any(|found| found.end.procedure.is_some()),
+            },
+        );
+    }
+
     /// The records for every call `body` and the functions written in it
     /// make. `body` is `depth` functions inside the definition `key` of
     /// `file` (`None` at module level): a value a parameter of that
@@ -3607,6 +3650,9 @@ impl<'a> Walker<'a> {
             let outcome = self.call(file, body, call, construction);
             let outcome = self.settle_at_callers(outcome, file, key, depth);
             let missed = self.misses(file, body, call, construction, &outcome);
+            if !outcome.ends.is_empty() || outcome.stop.is_some() || missed {
+                self.note_callee(file, key, call, &outcome, discovery);
+            }
             let record =
                 |end: Option<SiteEnd>, chain: Vec<ChainHop>, stop: Option<Stop>| DiscoverySite {
                     file: self.rel(file),

@@ -256,6 +256,22 @@ impl Stop {
         Stop::HandlerNotLocated,
     ];
 
+    /// Whether the stop is one only a procedure (RPC) call or route says:
+    /// its name comes from a router, never from a helper
+    /// ([`crate::claim_queue`]).
+    pub fn is_procedure(self) -> bool {
+        matches!(
+            self,
+            Stop::ProcedureRouterOutsideRepo
+                | Stop::ProcedureRouterAmbiguous
+                | Stop::ProcedurePathUnread
+                | Stop::ProcedureFirstKeyAbsent
+                | Stop::ProcedureUnmounted
+                | Stop::ProcedureNoAdapter
+                | Stop::ProcedureSubscriptionNotHttp
+        )
+    }
+
     /// The word as it is written on the wire.
     pub fn as_str(self) -> &'static str {
         match self {
