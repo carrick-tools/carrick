@@ -12051,6 +12051,18 @@ fn append_deterministic_protocol_operations(
                 refused = ?applied.refused,
                 "house claims: applied"
             );
+            // One line per claimed definition: what its claim stated here.
+            // Written to the run log file (`carrick=debug`), never the
+            // terminal.
+            for ((file, name), (rows, refused)) in &applied.by_claim {
+                debug!(
+                    file = %file,
+                    name = %name,
+                    rows_stated = rows,
+                    refused = ?refused,
+                    "house claim outcome"
+                );
+            }
             site.claim_rows_shadowed = applied.shadowed;
         }
         crate::unread_sites::attach(

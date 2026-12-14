@@ -297,6 +297,9 @@ pub struct Applied {
     /// Rows not stated at a caller because a call inside the wrapper (or
     /// down a chain of claimed wrappers) states the same operation.
     pub stated_inside: usize,
+    /// Per claimed definition (file, name): rows stated, and ops withheld
+    /// by cause, for the per-claim log line.
+    pub by_claim: BTreeMap<(String, String), (usize, BTreeMap<&'static str, usize>)>,
 }
 
 /// State the rows `house` holds at each site of `waiting` (each waiting
@@ -368,6 +371,12 @@ pub fn apply(
                 Ok(row) => row,
                 Err(refused) => {
                     *out.refused.entry(refused.as_str()).or_default() += 1;
+                    *out.by_claim
+                        .entry(site.definition.clone())
+                        .or_default()
+                        .1
+                        .entry(refused.as_str())
+                        .or_default() += 1;
                     continue;
                 }
             };
@@ -409,6 +418,7 @@ pub fn apply(
             stated.claim = Some(row.mark.clone());
             rows.push(stated);
             out.rows += 1;
+            out.by_claim.entry(site.definition.clone()).or_default().0 += 1;
             // An HTTP call joins the graph too: the cross-service pass and
             // the cloud read the graph's HTTP rows.
             if let (RowSide::Call, OperationKey::Http { method, path }) = (row.side, &row.key)
