@@ -4790,6 +4790,16 @@ export class TypeInferrer {
 
     typeString = this.unwrapPromise(typeString, type);
 
+    // carrick#5519: a thenable the names do not peel (a class with
+    // `Promise<T>` in its base chain, or one with a `then` of its own) is
+    // read as what `await` yields for it, as the call-result read does
+    // (carrick#1877). A rule that matched the type as written keeps its
+    // answer.
+    const yielded = unwrapResult.wasUnwrapped ? undefined : this.awaitedBeyondPromise(type);
+    if (yielded) {
+      typeString = typeText(yielded, node);
+    }
+
     // Deterministic anchor for the pub/sub two-anchor arbitration
     // (carrick#413). When an unwrap rule fired (envelope publishers), the
     // anchor follows the extracted PAYLOAD type, so a correct explicit
@@ -4798,7 +4808,7 @@ export class TypeInferrer {
     const anchorSource =
       unwrapResult.wasUnwrapped && unwrapResult.payloadType
         ? unwrapResult.payloadType
-        : type;
+        : (yielded ?? type);
     const anchor = this.unwrapArrayLevels(this.unwrapPromiseType(anchorSource));
     return this.unwidenedAtCaller(node, atCaller, this.createInferredType(
       request,
