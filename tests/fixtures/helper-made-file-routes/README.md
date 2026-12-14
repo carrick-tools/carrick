@@ -25,5 +25,11 @@ handler.
 `web/src/tasks-client.ts` posts a typed body to `/api/v1/tasks` and reads a
 typed response; the pair reads compatible.
 
+`web/src/jobs-client.ts` (carrick#5495) hands the project's fetch helper
+(`web/src/fetch.ts`) its request options, and its model answers locate no
+payload. The body the options write (`body: JSON.stringify({ jobKey })`) is
+the request. Options that write no body, and a body a later spread
+may overwrite, state none.
+
 The model answers in `__llm__/` state nothing for the `api` files, so every
 `api` row and type comes from the file layout and the compiler engine.

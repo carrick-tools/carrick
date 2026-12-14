@@ -1,0 +1,45 @@
+{
+  "mounts": [],
+  "endpoints": [],
+  "data_calls": [
+    {
+      "candidate_id": "@line:7",
+      "line_number": 7,
+      "target": "/api/v1/starts",
+      "method": "POST",
+      "pattern_matched": "wrapFetch(",
+      "call_expression_text": null,
+      "call_expression_line": 7,
+      "payload_expression_text": null,
+      "payload_expression_line": null,
+      "primary_type_symbol": null,
+      "type_import_source": null
+    },
+    {
+      "candidate_id": "@line:12",
+      "line_number": 12,
+      "target": "/api/v1/pings",
+      "method": "POST",
+      "pattern_matched": "wrapFetch(",
+      "call_expression_text": null,
+      "call_expression_line": 12,
+      "payload_expression_text": null,
+      "payload_expression_line": null,
+      "primary_type_symbol": null,
+      "type_import_source": null
+    },
+    {
+      "candidate_id": "@line:17",
+      "line_number": 17,
+      "target": "/api/v1/resends",
+      "method": "POST",
+      "pattern_matched": "wrapFetch(",
+      "call_expression_text": null,
+      "call_expression_line": 17,
+      "payload_expression_text": null,
+      "payload_expression_line": null,
+      "primary_type_symbol": null,
+      "type_import_source": null
+    }
+  ]
+}

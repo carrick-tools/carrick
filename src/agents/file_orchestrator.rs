@@ -5931,6 +5931,9 @@ impl FileOrchestrator {
             // a file-route row (carrick#5494).
             let mut built_handlers: Option<HashMap<u32, crate::swc_scanner::BuilderCallback>> =
                 None;
+            // The body each call's options bag writes, by the call's span, read
+            // once and only when a call row asks (carrick#5495).
+            let mut options_bodies: Option<HashMap<(u32, u32), (u32, u32)>> = None;
 
             // Process endpoints
             for endpoint in &result.endpoints {
@@ -6587,16 +6590,52 @@ impl FileOrchestrator {
                                 },
                             )
                         }
-                        None => push_infer(
-                            &file_path_absolute,
-                            line_number,
-                            InferKind::RequestBody,
-                            request_alias.clone(),
-                            InferLocator::Text {
-                                expression_text: data_call.payload_expression_text.as_deref(),
-                                expression_line: data_call.payload_expression_line,
-                            },
-                        ),
+                        // The model's located payload first. With none, the
+                        // body the call's options bag writes, asked at that
+                        // value (carrick#5495): the type layer reads a
+                        // serialised body as the value serialised.
+                        None => {
+                            push_infer(
+                                &file_path_absolute,
+                                line_number,
+                                InferKind::RequestBody,
+                                request_alias.clone(),
+                                InferLocator::Text {
+                                    expression_text: data_call.payload_expression_text.as_deref(),
+                                    expression_line: data_call.payload_expression_line,
+                                },
+                            ) || data_call
+                                .call_expression_span_start
+                                .zip(data_call.call_expression_span_end)
+                                .and_then(|call| {
+                                    options_bodies
+                                        .get_or_insert_with(|| {
+                                            std::fs::read_to_string(&file_path_absolute)
+                                            .map(|content| {
+                                                crate::wrapper_request_shape::options_body_spans(
+                                                    Path::new(&file_path_absolute),
+                                                    &content,
+                                                )
+                                            })
+                                            .unwrap_or_default()
+                                        })
+                                        .get(&call)
+                                        .copied()
+                                })
+                                .is_some_and(|(start, end)| {
+                                    push_infer(
+                                        &file_path_absolute,
+                                        line_number,
+                                        InferKind::RequestBody,
+                                        request_alias.clone(),
+                                        InferLocator::Span {
+                                            span_start: Some(start),
+                                            span_end: Some(end),
+                                            at_registration: false,
+                                        },
+                                    )
+                                })
+                        }
                         Some(CallBody::Param(param)) => push_infer(
                             &Self::to_absolute_path(&param.file, &repo_root_absolute),
                             param.line,

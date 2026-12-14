@@ -123,31 +123,32 @@ pub(crate) fn prop_value<'a>(obj: &'a ObjectLit, name: &str) -> Option<Option<&'
     None
 }
 
-/// What a request-options bag says about its `method`, read the way the
-/// runtime builds the object: each entry overwrites the ones before it.
+/// What a request-options bag says about one of its keys (`method`, `body`),
+/// read the way the runtime builds the object: each entry overwrites the ones
+/// before it.
 #[derive(Debug, Clone, Copy)]
-enum BagMethod<'a> {
-    /// No entry in the bag can put a `method` in it.
+enum BagEntry<'a> {
+    /// No entry in the bag can put the key in it.
     Absent,
-    /// A `method` key is the last entry that can: its value, or `None` when the
-    /// key is not a plain `key: value` pair (`{ method }`, a getter).
+    /// The key is the last entry that can: its value, or `None` when the key
+    /// is not a plain `key: value` pair (`{ method }`, a getter).
     Written(Option<&'a Expr>),
-    /// A spread, or a computed key, comes after every `method` key, so the bag
-    /// may carry a method the source does not state: `{ ...init, headers }`
+    /// A spread, or a computed key, comes after every entry of the key, so the
+    /// bag may carry a value the source does not state: `{ ...init, headers }`
     /// sends whatever `init` holds (carrick#1603).
     Open,
 }
 
-/// Read a bag's `method` as the last entry that can write one.
-fn bag_method(obj: &ObjectLit) -> BagMethod<'_> {
-    let mut stated = BagMethod::Absent;
+/// Read a bag's `key` as the last entry that can write one.
+fn bag_entry<'a>(obj: &'a ObjectLit, key_name: &str) -> BagEntry<'a> {
+    let mut stated = BagEntry::Absent;
     for entry in &obj.props {
         let PropOrSpread::Prop(prop) = entry else {
-            stated = BagMethod::Open;
+            stated = BagEntry::Open;
             continue;
         };
-        if prop_key_name(entry).as_deref() == Some("method") {
-            stated = BagMethod::Written(match &**prop {
+        if prop_key_name(entry).as_deref() == Some(key_name) {
+            stated = BagEntry::Written(match &**prop {
                 Prop::KeyValue(kv) => Some(&*kv.value),
                 _ => None,
             });
@@ -161,7 +162,7 @@ fn bag_method(obj: &ObjectLit) -> BagMethod<'_> {
             Prop::Shorthand(_) | Prop::Assign(_) => None,
         };
         if matches!(key, Some(PropName::Computed(_))) {
-            stated = BagMethod::Open;
+            stated = BagEntry::Open;
         }
     }
     stated
@@ -178,16 +179,62 @@ fn bag_verb(
     verb: Option<String>,
     absent: impl FnOnce(Option<String>) -> Option<String>,
 ) -> Option<String> {
-    match bag_method(obj) {
+    match bag_entry(obj, "method") {
         // A `method` key whose value is not a string literal is the
         // parameterized wrapper: only the delegating site knows the method.
-        BagMethod::Written(value) => {
+        BagEntry::Written(value) => {
             let normalized = normalize_manifest_method(&literal_string(value?)?);
             is_http_method(&normalized).then_some(normalized)
         }
-        BagMethod::Open => verb,
-        BagMethod::Absent => absent(verb),
+        BagEntry::Open => verb,
+        BagEntry::Absent => absent(verb),
     }
+}
+
+/// The body each call's request-options bag writes, by the call's span, in
+/// `content` parsed on its own source map: the numbering a call row's span is
+/// recorded in (carrick#5495).
+///
+/// A call that hands a helper its options (`wrapFetch(schema, url, { method:
+/// "POST", body: JSON.stringify(task) })`) writes its request body there, as
+/// the `body` the Fetch standard's request init names. A call is read when
+/// exactly one of its arguments is an object literal shaped as a request
+/// options bag ([`is_request_options`]) and that bag's last entry able to
+/// write `body` is a plain `body: value` pair; the value's span is the
+/// answer. A spread or computed key after it (`{ body, ...init }`), a
+/// shorthand `{ body }`, two bags, or no `body` at all state none. `data`
+/// (the body key of some clients' configs) is not read here.
+pub(crate) fn options_body_spans(
+    path: &std::path::Path,
+    content: &str,
+) -> std::collections::HashMap<(u32, u32), (u32, u32)> {
+    use swc_ecma_visit::{Visit, VisitWith};
+
+    struct Bodies(std::collections::HashMap<(u32, u32), (u32, u32)>);
+    impl Visit for Bodies {
+        fn visit_call_expr(&mut self, call: &CallExpr) {
+            let mut bags = call.args.iter().filter_map(|arg| match &*arg.expr {
+                Expr::Object(obj) if arg.spread.is_none() && is_request_options(obj) => Some(obj),
+                _ => None,
+            });
+            if let (Some(bag), None) = (bags.next(), bags.next())
+                && let BagEntry::Written(Some(value)) = bag_entry(bag, "body")
+            {
+                use swc_common::Spanned;
+                let span = value.span();
+                self.0
+                    .insert((call.span.lo.0, call.span.hi.0), (span.lo.0, span.hi.0));
+            }
+            call.visit_children_with(self);
+        }
+    }
+
+    let Some((_, module)) = crate::swc_scanner::parse_standalone_module(path, content) else {
+        return std::collections::HashMap::new();
+    };
+    let mut bodies = Bodies(std::collections::HashMap::new());
+    module.visit_with(&mut bodies);
+    bodies.0
 }
 
 /// The method a request a function builds and returns states
@@ -458,6 +505,40 @@ mod tests {
                 RequestShapeSignal::Known(shape) => Some(Some(shape.clone())),
             })
             .flatten()
+    }
+
+    /// carrick#5495: the body a call's options bag writes is the value of its
+    /// last `body` entry, and only when nothing after it can overwrite it.
+    #[test]
+    fn the_body_an_options_bag_writes_is_its_last_body_value() {
+        let content = "send(s, u, { method: \"POST\", body: JSON.stringify({ id }) });\n\
+                       send(s, u, { method: \"POST\", headers: {} });\n\
+                       send(s, u, { body: JSON.stringify(a), ...init });\n\
+                       send(s, u, { method: \"POST\", body });\n\
+                       send(s, { method: \"POST\" }, { body: b });\n\
+                       send(s, u, { ...init, body: JSON.stringify(c) });\n";
+        let bodies = options_body_spans(&PathBuf::from("client.ts"), content);
+        let text = |(start, end): (u32, u32)| {
+            content[(start - 1) as usize..(end - 1) as usize].to_string()
+        };
+        let mut read: Vec<(String, String)> = bodies
+            .into_iter()
+            .map(|(call, body)| (text(call), text(body)))
+            .collect();
+        read.sort();
+        assert_eq!(
+            read,
+            vec![
+                (
+                    "send(s, u, { ...init, body: JSON.stringify(c) })".to_string(),
+                    "JSON.stringify(c)".to_string()
+                ),
+                (
+                    "send(s, u, { method: \"POST\", body: JSON.stringify({ id }) })".to_string(),
+                    "JSON.stringify({ id })".to_string()
+                ),
+            ]
+        );
     }
 
     #[test]
