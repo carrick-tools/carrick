@@ -3198,12 +3198,11 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         )
     };
     info!("{}", type_compat_v2::type_queue::summary_line(&type_queues));
-    if let Some(out) = std::env::var_os(type_compat_v2::type_queue::QUEUE_OUT_ENV) {
-        if let Err(e) =
+    if let Some(out) = std::env::var_os(type_compat_v2::type_queue::QUEUE_OUT_ENV)
+        && let Err(e) =
             type_compat_v2::type_queue::write_queue_out(std::path::Path::new(&out), &type_queues)
-        {
-            warn!("could not write the type queue to the question-queue file: {e}");
-        }
+    {
+        warn!("could not write the type queue to the question-queue file: {e}");
     }
     let mut unconfirmed_uploads: Vec<UnconfirmedUpload> = Vec::new();
     // The services left pending, the same set `incomplete` reads, and whether

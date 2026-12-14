@@ -237,6 +237,9 @@ fn holder_span(repo: &CloudRepoData, file: &str, line: u32, root: &str) -> Optio
         .min_by_key(|(start, end)| (end - start, std::cmp::Reverse(*start)))
 }
 
+/// The distinct consumer call sites (`file`, `line`) waiting on one side.
+type WaitingSites<'a> = std::collections::BTreeSet<(&'a str, u32)>;
+
 fn sha256_hex(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
@@ -262,9 +265,7 @@ pub(crate) fn build(
         .collect();
     let entry_of = |service: &str, alias: &str| entries.get(&(service, alias)).map(|(_, e)| *e);
 
-    // (service, alias) -> (reason, distinct waiting call sites)
-    let mut waiting: BTreeMap<(&str, &str), (String, std::collections::BTreeSet<(&str, u32)>)> =
-        BTreeMap::new();
+    let mut waiting: BTreeMap<(&str, &str), (String, WaitingSites<'_>)> = BTreeMap::new();
     for outcome in outcomes {
         for (service, alias, reason) in waiting_sides(outcome, &entry_of) {
             waiting
