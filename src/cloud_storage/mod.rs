@@ -861,7 +861,11 @@ pub struct CloudRepoData {
     /// [`crate::engine::type_compat_v2::type_queue::MAX_PER_SERVICE`].
     /// Never an input to a verdict, a row or a finding. Additive and
     /// optional: absent on a service with none and on older blobs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::engine::type_compat_v2::type_queue::read_leniently"
+    )]
     pub type_queue: Option<Vec<crate::engine::type_compat_v2::type_queue::TypeQueueEntry>>,
     /// How many queued sides the cap left out of `type_queue`. Absent when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]

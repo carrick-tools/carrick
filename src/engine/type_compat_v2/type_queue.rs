@@ -139,6 +139,22 @@ pub(crate) struct TypeQueues {
     pub by_service: BTreeMap<String, ServiceTypeQueue>,
     /// Waiting sides whose anchor file could not be read.
     pub unreadable: usize,
+    /// Waiting sides of an analysed service that its manifest does not hold
+    /// (a retype outcome names its consumer by alias alone).
+    pub no_entry: usize,
+}
+
+/// Read a blob's `type_queue` leniently: a shape this build does not know
+/// (a later release's) reads as no queue, never as an unreadable blob. The
+/// queue is never an input to this scanner, which writes its own.
+pub(crate) fn read_leniently<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<TypeQueueEntry>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 fn service_id(repo: &CloudRepoData) -> &str {
@@ -282,14 +298,17 @@ pub(crate) fn build(
     let mut listed: BTreeMap<String, Vec<TypeQueueEntry>> = BTreeMap::new();
     for ((service, alias), (reason, sites)) in waiting {
         let Some((repo, entry)) = entries.get(&(service, alias)) else {
+            if analysed.iter().any(|repo| service_id(repo) == service) {
+                queues.no_entry += 1;
+            }
             continue;
         };
-        let file = crate::utils::repo_relative_source_path(&entry.file_path, &root).to_string();
-        let line = entry
-            .evidence
-            .expression_line
-            .filter(|l| *l > 0)
-            .unwrap_or(entry.line_number);
+        // The expression's line is the evidence's, in the evidence's file.
+        let (file, line) = match entry.evidence.expression_line.filter(|l| *l > 0) {
+            Some(line) => (entry.evidence.file_path.as_str(), line),
+            None => (entry.file_path.as_str(), entry.line_number),
+        };
+        let file = crate::utils::repo_relative_source_path(file, &root).to_string();
         let lines = files
             .entry(file.clone())
             .or_insert_with(|| {
@@ -364,15 +383,16 @@ impl PartOrder for ManifestTypeKind {
     }
 }
 
-/// Put each payload's queue on it. A payload with no queued side carries no
-/// key, so its blob is what it was.
+/// Put each payload's queue on it, replacing whatever it carried: a carried
+/// payload is its stored blob, whose queue this run's outcomes supersede. A
+/// payload with no queued side carries no key.
 pub(crate) fn attach(payloads: &mut [CloudRepoData], queues: &TypeQueues) {
     for payload in payloads {
-        let Some(queue) = queues.by_service.get(service_id(payload)) else {
-            continue;
-        };
-        payload.type_queue = Some(queue.entries.clone());
-        payload.type_queue_not_listed = (queue.not_listed > 0).then_some(queue.not_listed);
+        let queue = queues.by_service.get(service_id(payload));
+        payload.type_queue = queue.map(|queue| queue.entries.clone());
+        payload.type_queue_not_listed = queue
+            .map(|queue| queue.not_listed)
+            .filter(|not_listed| *not_listed > 0);
     }
 }
 
@@ -388,9 +408,10 @@ pub(crate) fn summary_line(queues: &TypeQueues) -> String {
         .sum();
     format!(
         "type queue: {sides} side(s) listed in {} service(s), {waiting} waiting call(s), \
-         {not_listed} past the cap, {} with an unreadable anchor",
+         {not_listed} past the cap, {} with an unreadable anchor, {} with no manifest entry",
         queues.by_service.len(),
-        queues.unreadable
+        queues.unreadable,
+        queues.no_entry
     )
 }
 
@@ -807,6 +828,47 @@ export function postAudit(req: Request, res: Response) {\n\
                 .is_none()
         );
         assert_eq!(web.type_queue, None);
+    }
+
+    #[test]
+    fn a_carried_blobs_old_queue_is_replaced() {
+        let (dir, audit, web, outcomes) = fixture();
+        let queues = build(&outcomes, &[&audit, &web], dir.path());
+        let mut stale = web.clone();
+        stale.type_queue = queues.by_service["audit"].entries.clone().into();
+        stale.type_queue_not_listed = Some(4);
+        let mut payloads = vec![stale];
+        attach(&mut payloads, &queues);
+        assert_eq!(payloads[0].type_queue, None);
+        assert_eq!(payloads[0].type_queue_not_listed, None);
+    }
+
+    #[test]
+    fn a_queue_in_a_shape_this_build_does_not_know_still_reads_the_blob() {
+        let (_dir, audit, _web, _outcomes) = fixture();
+        let mut wire = serde_json::to_value(&audit).unwrap();
+        wire["type_queue"] =
+            serde_json::json!([{ "side": { "role": "a_later_role" }, "waiting": "many" }]);
+        let back = crate::cloud_storage::read_peer_blob_value(wire).expect("the blob still reads");
+        assert_eq!(back.type_queue, None);
+        assert_eq!(back.service_name.as_deref(), Some("audit"));
+    }
+
+    #[test]
+    fn an_expression_line_is_read_in_the_evidence_file() {
+        let (dir, mut audit, web, outcomes) = fixture();
+        std::fs::write(
+            dir.path().join("audit/src/schema.ts"),
+            "x\nexport const Body = z.object({});\n",
+        )
+        .unwrap();
+        let entry = &mut audit.type_manifest.as_mut().unwrap()[0];
+        entry.evidence.file_path = "audit/src/schema.ts".to_string();
+        entry.evidence.expression_line = Some(2);
+        let queues = build(&outcomes, &[&audit, &web], dir.path());
+        let anchor = &queues.by_service["audit"].entries[0].side.anchor;
+        assert_eq!(anchor.file, "audit/src/schema.ts");
+        assert_eq!(anchor.quote, "export const Body = z.object({});");
     }
 
     #[test]
