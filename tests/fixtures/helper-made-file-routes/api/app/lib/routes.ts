@@ -25,6 +25,18 @@ export function makeLoader<R>(
   };
 }
 
+// A helper that hands its callback the platform request itself: the body is
+// what the callback reads off it.
+export function makeRaw<R>(
+  options: { cache?: boolean },
+  callback: (args: RouteArgs) => Promise<R>
+): (args: RouteArgs) => Promise<Response> {
+  return async (args) => {
+    void options;
+    return (await callback(args)) as unknown as Response;
+  };
+}
+
 export function makeBoth<R>(
   options: { cache?: boolean },
   callback: (args: { params: RouteArgs["params"] }) => Promise<R>

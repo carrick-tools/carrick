@@ -369,6 +369,9 @@ pub struct BuilderCallback {
     pub call_start: u32,
     /// End byte offset of the helper call.
     pub call_end: u32,
+    /// 1-based line the helper call opens on: a registration the type layer
+    /// finds by line, as it finds one on an export's own line.
+    pub call_line: u32,
     /// Start byte offset of the callback function.
     pub callback_start: u32,
     /// End byte offset of the callback function.
@@ -942,7 +945,7 @@ impl SwcScanner {
                 for (binding, methods) in declared_route_methods(&d.name, init) {
                     declared_by_binding.insert(binding, methods);
                 }
-                if let Some((binding, built_by)) = builder_callback(&d.name, init) {
+                if let Some((binding, built_by)) = builder_callback(sm, &d.name, init) {
                     built_by_binding.insert(binding, built_by);
                 }
                 if let (Pat::Ident(ident), Some(root)) = (&d.name, member_root_binding(init)) {
@@ -1515,7 +1518,7 @@ fn declared_route_methods(pat: &Pat, init: &Expr) -> Vec<(String, Vec<String>)> 
 /// argument is a function written at the call, and the pattern binds exactly
 /// one name: `const { action, loader } = helper(opts, cb)` cannot say which
 /// handler `cb` is.
-fn builder_callback(pat: &Pat, init: &Expr) -> Option<(String, BuilderCallback)> {
+fn builder_callback(sm: &SourceMap, pat: &Pat, init: &Expr) -> Option<(String, BuilderCallback)> {
     let mut init = init;
     while let Expr::Paren(inner) = init {
         init = &inner.expr;
@@ -1534,6 +1537,7 @@ fn builder_callback(pat: &Pat, init: &Expr) -> Option<(String, BuilderCallback)>
         BuilderCallback {
             call_start: call.span.lo.0,
             call_end: call.span.hi.0,
+            call_line: sm.lookup_char_pos(call.span.lo).line as u32,
             callback_start: callback.lo.0,
             callback_end: callback.hi.0,
         },

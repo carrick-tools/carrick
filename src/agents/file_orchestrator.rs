@@ -6068,9 +6068,12 @@ impl FileOrchestrator {
                     // type layer abstains on, carrick#1785). The handler is
                     // the callback the call hands in last (carrick#5494): the
                     // response is what that function returns, asked at the
-                    // function itself, and the request is asked at the call,
-                    // a registration whose handler the type layer reads the
-                    // body off.
+                    // function itself, and the request is asked at the line
+                    // the call opens on: a registration on that line is read
+                    // exactly as one on the export's own line is (its
+                    // declared contract, else the body the handler reads off
+                    // the platform request), so `export const x = helper(…)`
+                    // asks what it asked before.
                     let built_by = endpoint.call_expression_span_start.and_then(|start| {
                         built_handlers
                             .get_or_insert_with(|| {
@@ -6145,21 +6148,9 @@ impl FileOrchestrator {
                                 expression_text: endpoint.payload_expression_text.as_deref(),
                                 expression_line: endpoint.payload_expression_line,
                             },
-                        ) || built_by.is_some_and(|built_by| {
-                            push_infer(
-                                &file_path_absolute,
-                                line_number,
-                                InferKind::RequestBody,
-                                request_alias.clone(),
-                                InferLocator::Span {
-                                    span_start: Some(built_by.call_start),
-                                    span_end: Some(built_by.call_end),
-                                    at_registration: true,
-                                },
-                            )
-                        }) || push_infer(
+                        ) || push_infer(
                             &file_path_absolute,
-                            line_number,
+                            built_by.map_or(line_number, |built_by| built_by.call_line),
                             InferKind::RequestBody,
                             request_alias.clone(),
                             InferLocator::Line,

@@ -289,3 +289,20 @@ fn a_helper_made_route_reads_its_request_from_the_body_schema() {
         );
     }
 }
+
+/// A callback handed the platform request states its body where it reads it,
+/// whether the helper call opens on the export's line or on the line of a
+/// binding exported by name.
+#[test]
+fn a_helper_made_route_reads_the_body_its_callback_reads() {
+    for (path, members) in [
+        ("/api/v1/notes", &["note: string", "pinned: boolean"][..]),
+        ("/api/v1/pins", &["pinId: string", "order: number"][..]),
+    ] {
+        let (state, text) = producer_type("POST", path, "request");
+        assert!(
+            members.iter().all(|member| text.contains(member)),
+            "POST {path} request: {state} {text}"
+        );
+    }
+}
