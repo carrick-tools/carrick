@@ -4868,11 +4868,11 @@ fn a_kept_answer_about_a_wrapper_in_another_package_states_rows_at_the_apps_site
     let app = blob_of(&blobs, "app");
     assert_eq!(
         claim_rows_at(&app, "apps/web/src/custom.ts"),
-        vec!["apps/web/src/custom.ts:6 GET ${target.url} model unresolved"]
+        vec!["apps/web/src/custom.ts:6 GET ${target.url} model injected"]
     );
     assert_eq!(
         claim_rows_at(&app, "apps/web/src/hook.ts"),
-        vec!["apps/web/src/hook.ts:6 GET ${settings.hook} model unresolved"]
+        vec!["apps/web/src/hook.ts:6 GET ${settings.hook} model injected"]
     );
     let marked: Vec<&serde_json::Value> = app["calls"]
         .as_array()
