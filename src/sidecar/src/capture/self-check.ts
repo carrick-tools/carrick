@@ -41,11 +41,11 @@ import { sidecarCompilerOptions } from './compiler-options.js';
 import type { CaptureAliasRecord, CaptureAnchorRequest, SelfCheckOutcome } from './api.js';
 import type { ResolvedAnchor } from './anchors.js';
 import {
-  collectSpecifiers,
   declarationCandidates,
   declarationFilesUnder,
   isRelative,
   packageNameOf,
+  stubFileReferences,
 } from './specifiers.js';
 import { repairDanglingImports, type RepairedFile } from './repair-dangling.js';
 import { RESOLUTION_FILE } from './resolution-edges.js';
@@ -308,7 +308,8 @@ function runSelfCheck(
     const text = fs.readFileSync(abs, 'utf8');
     textOf.set(abs, text);
     const neighbors: string[] = [];
-    for (const spec of collectSpecifiers(text)) {
+    const references = stubFileReferences(text);
+    for (const spec of references.specifiers) {
       const resolved = resolveTreeSpecifier(abs, spec, treeSet);
       if (resolved) neighbors.push(resolved);
     }
@@ -317,13 +318,11 @@ function runSelfCheck(
     // does not read: `import x = require("./y")` and reference paths. It
     // must hold every file the judge loads for the alias.
     const more: string[] = [];
-    for (const re of [/require\s*\(\s*["']([^"']+)["']/g, /<reference\s+path\s*=\s*["']([^"']+)["']/g]) {
-      for (const m of text.matchAll(re)) {
-        const resolved =
-          resolveTreeSpecifier(abs, m[1], treeSet) ??
-          (treeSet.has(path.resolve(path.dirname(abs), m[1])) ? path.resolve(path.dirname(abs), m[1]) : undefined);
-        if (resolved) more.push(resolved);
-      }
+    for (const spec of [...references.requires, ...references.referencePaths]) {
+      const resolved =
+        resolveTreeSpecifier(abs, spec, treeSet) ??
+        (treeSet.has(path.resolve(path.dirname(abs), spec)) ? path.resolve(path.dirname(abs), spec) : undefined);
+      if (resolved) more.push(resolved);
     }
     hashAdjacency.set(abs, [...neighbors, ...more]);
   }

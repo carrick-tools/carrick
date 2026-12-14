@@ -302,7 +302,9 @@ describe('capture v2: the literal backfill runs inside the first capture (#2041)
 
     it('writes both stubs and both record sets exactly as two requests did', () => {
       assertSameAsTwoRequests(arms, root);
-      assert.ok(arms.first.emitted_files.includes('types/src/http/shape.d.ts'));
+      // Only the skipped `routes.ts` imports it: under the closure emit
+      // (capture-scales T1) neither stub holds it.
+      assert.ok(!arms.first.emitted_files.includes('types/src/http/shape.d.ts'));
       assert.ok(!arms.second.emitted_files.includes('types/src/http/shape.d.ts'));
     });
 

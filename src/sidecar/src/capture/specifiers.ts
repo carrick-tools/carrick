@@ -70,6 +70,27 @@ export function collectSpecifiers(text: string): Set<string> {
 }
 
 /**
+ * Everything a stub file's text names that another stub file can satisfy: the
+ * specifiers `collectSpecifiers` reads, the `require("...")` of an
+ * `import x = require("...")`, and the `<reference path="...">` directives.
+ * The surface hash's walk and the closure emit both read a stub's edges
+ * through this one function, so the emit never leaves out a file the hash
+ * reads.
+ */
+export function stubFileReferences(text: string): {
+  specifiers: string[];
+  requires: string[];
+  referencePaths: string[];
+} {
+  const capture = (re: RegExp): string[] => [...text.matchAll(re)].map((m) => m[1]);
+  return {
+    specifiers: [...collectSpecifiers(text)],
+    requires: capture(/require\s*\(\s*["']([^"']+)["']/g),
+    referencePaths: capture(/<reference\s+path\s*=\s*["']([^"']+)["']/g),
+  };
+}
+
+/**
  * One parsed tsconfig `paths` mapping: pattern "prefix*suffix" (or exact) to
  * substitution targets resolved against the config's path base.
  */

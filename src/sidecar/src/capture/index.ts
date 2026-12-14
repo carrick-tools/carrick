@@ -53,9 +53,9 @@ import { rewriteEmittedSpecifiers } from './paths-rewrite.js';
 import { substituteMachinePathImports } from './machine-paths.js';
 import { forgetStubResolutions, rememberStubResolution } from './stub-resolution.js';
 import { installedPackageSpecifier, typesPackageOf, withInstalledPackages } from './installed-package.js';
-import { JOINT_SURFACE, selfCheckStub, type SelfCheckArgs, type SurfaceReach } from './self-check.js';
+import { isGlobalScopeFile, JOINT_SURFACE, selfCheckStub, type SelfCheckArgs, type SurfaceReach } from './self-check.js';
 import { backfillRerun, sharingHost, type BackfillPlan } from './backfill.js';
-import { collectSpecifiers, isRelative, packageNameOf } from './specifiers.js';
+import { collectSpecifiers, isRelative, packageNameOf, stubFileReferences } from './specifiers.js';
 import { DenoProject, findDenoConfig } from './deno-project.js';
 import { emitsAlike, ProjectGraph, type ServiceProject } from './project-references.js';
 import { redirectingCompilerHost, referenceRedirect, type ReferenceRedirect } from './reference-redirect.js';
@@ -1209,6 +1209,124 @@ interface DeclarationEmit {
   diagnostics: string[];
 }
 
+/** The compiler's per-usage module resolution, which its public typings omit. */
+interface ResolvingProgram {
+  getResolvedModule(
+    sf: ts.SourceFile,
+    name: string,
+    mode: ts.ResolutionMode
+  ): { resolvedModule?: { resolvedFileName: string } } | undefined;
+}
+
+/**
+ * Emit the declarations of the files the surface reaches, and no others: one
+ * `program.emit` per file of a closure that starts at the roots and the files
+ * the surface hash counts as global, and follows the edges the hash walk follows (see
+ * `stubFileReferences`) through the emit program's own resolution. A file
+ * no emitted declaration names is neither emitted nor copied, so its pins,
+ * resolution edges and bytes never reach the stub. There is no whole-emit
+ * fall-back: a file the closure missed dangles in the self-check exactly as a
+ * partially skipped emit does, and that demotes its aliases to `unknown`.
+ */
+function emitClosure(
+  program: ts.Program,
+  args: { host: ts.CompilerHost | undefined; staging: string; entryDir: string },
+  emitted: Map<string, string>,
+  sourceByEmitted: Map<string, string>
+): { emitSkipped: boolean; diagnostics: readonly ts.Diagnostic[]; reached: Set<ts.SourceFile> } {
+  const options = program.getCompilerOptions();
+  // `noEmitOnError` blocks a whole-program emit on any program-wide error; a
+  // one-file emit checks only its own file. Keep the whole-program block for
+  // the errors that need no check (syntax, options, globals): nothing emits.
+  if (options.noEmitOnError) {
+    const blocking = [...program.getOptionsDiagnostics(), ...program.getSyntacticDiagnostics(), ...program.getGlobalDiagnostics()];
+    if (blocking.some((d) => d.category === ts.DiagnosticCategory.Error)) {
+      return { emitSkipped: true, diagnostics: blocking, reached: new Set() };
+    }
+  }
+  // A candidate is a file the whole emit would have written or copied.
+  const candidate = (sf: ts.SourceFile): boolean => {
+    if (program.isSourceFileDefaultLibrary(sf) || program.isSourceFileFromExternalLibrary(sf)) return false;
+    if (!sf.isDeclarationFile) return true;
+    const rel = path.relative(args.entryDir, path.resolve(sf.fileName)).split(path.sep).join('/');
+    return !rel.startsWith('..') && !rel.includes('node_modules/');
+  };
+  const reached = new Set<ts.SourceFile>();
+  const queue: ts.SourceFile[] = [];
+  const reach = (sf: ts.SourceFile | undefined): void => {
+    if (sf && candidate(sf) && !reached.has(sf)) {
+      reached.add(sf);
+      queue.push(sf);
+    }
+  };
+  for (const name of program.getRootFileNames()) reach(program.getSourceFile(name));
+  // The hash counts a file as global from the stub text it will read: a
+  // script, an augmentation, or a reference directive. An in-repo declaration
+  // file is copied verbatim, so any directive counts; an emitted source keeps
+  // only a directive marked `preserve="true"` (TypeScript 6 drops the others).
+  for (const sf of program.getSourceFiles()) {
+    if (!candidate(sf) || sf.fileName.endsWith('.json')) continue;
+    const preserved = [...sf.referencedFiles, ...sf.typeReferenceDirectives, ...sf.libReferenceDirectives].some(
+      (ref) => ref.preserve === true
+    );
+    const directive = sf.isDeclarationFile ? /^\s*\/\/\/\s*<reference\b/m.test(sf.text) : preserved;
+    if (isGlobalScopeFile(sf) || directive) reach(sf);
+  }
+
+  const resolving = program as unknown as ResolvingProgram;
+  const resolveModule = (from: ts.SourceFile, spec: string): ts.SourceFile | undefined => {
+    let file: string | undefined;
+    try {
+      file = resolving.getResolvedModule(from, spec, undefined)?.resolvedModule?.resolvedFileName;
+      if (!file && args.host?.resolveModuleNames) {
+        file = args.host.resolveModuleNames([spec], from.fileName, undefined, undefined, options)?.[0]?.resolvedFileName;
+      }
+      file ??= ts.resolveModuleName(spec, from.fileName, options, args.host ?? ts.sys).resolvedModule?.resolvedFileName;
+    } catch {
+      file = undefined;
+    }
+    return file ? program.getSourceFile(file) : undefined;
+  };
+  /** A reference path, from the file whose text holds it: an emitted file's staging path, or a declaration file's own. */
+  const resolveReference = (written: string, ref: string): ts.SourceFile | undefined => {
+    const target = path.resolve(path.dirname(written), ref);
+    const own = program.getSourceFile(target);
+    if (own) return own;
+    // A source's emitted declaration is named by its staging path.
+    const source = sourceByEmitted.get(path.relative(args.staging, target).split(path.sep).join('/'));
+    return source ? program.getSourceFile(source) : undefined;
+  };
+  const follow = (from: ts.SourceFile, written: string, text: string): void => {
+    const references = stubFileReferences(text);
+    for (const spec of [...references.specifiers, ...references.requires]) reach(resolveModule(from, spec));
+    for (const ref of references.referencePaths) reach(resolveReference(written, ref));
+  };
+
+  let emitSkipped = false;
+  const diagnostics: ts.Diagnostic[] = [];
+  for (let sf = queue.shift(); sf; sf = queue.shift()) {
+    if (sf.isDeclarationFile) {
+      follow(sf, path.resolve(sf.fileName), sf.getFullText());
+      continue;
+    }
+    const writes: Array<[string, string]> = [];
+    const result = program.emit(
+      sf,
+      (fileName, text, _bom, _error, sources) => {
+        emitted.set(fileName, text);
+        if (sources?.[0]) sourceByEmitted.set(path.relative(args.staging, fileName).split(path.sep).join('/'), sources[0].fileName);
+        writes.push([fileName, text]);
+      },
+      undefined,
+      /* emitOnlyDtsFiles */ true
+    );
+    emitSkipped ||= result.emitSkipped;
+    diagnostics.push(...result.diagnostics);
+    for (const [fileName, text] of writes) follow(sf, fileName, text);
+  }
+  return { emitSkipped, diagnostics, reached };
+}
+
 /**
  * Phase B: build the program of the final entry and emit its declarations.
  *
@@ -1237,15 +1355,7 @@ function emitDeclarations(args: {
   const declarationSources = new Map<string, string>();
   const sourceByEmitted = new Map<string, string>();
   const program = ts.createProgram(args.rootNames, sidecarCompilerOptions(args.options), args.host);
-  const emitResult = program.emit(
-    undefined,
-    (fileName, text, _bom, _error, sources) => {
-      emitted.set(fileName, text);
-      if (sources?.[0]) sourceByEmitted.set(path.relative(args.staging, fileName).split(path.sep).join('/'), sources[0].fileName);
-    },
-    undefined,
-    /* emitOnlyDtsFiles */ true
-  );
+  const emitResult = emitClosure(program, args, emitted, sourceByEmitted);
   // emitSkipped is PER-PROGRAM even when only one file's declaration emit
   // failed (e.g. TS4023 from a hand-rolled ambient stub shadowing a real
   // package): every other file's .d.ts was still written to the callback.
@@ -1254,11 +1364,10 @@ function emitDeclarations(args: {
   if (emitResult.emitSkipped && emitted.size === 0) {
     throw new Error('declaration emit was skipped');
   }
-  for (const sourceFile of program.getSourceFiles()) {
+  for (const sourceFile of emitResult.reached) {
     if (!sourceFile.isDeclarationFile) continue;
     const abs = path.resolve(sourceFile.fileName);
     const rel = path.relative(args.entryDir, abs).split(path.sep).join('/');
-    if (rel.startsWith('..') || rel.includes('node_modules/')) continue;
     declarationSources.set(rel, sourceFile.getFullText());
     sourceByEmitted.set(rel, abs);
   }
