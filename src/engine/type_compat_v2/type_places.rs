@@ -364,6 +364,42 @@ fn answer_for(
         .map(|(i, _)| (*i, true))
 }
 
+/// The pattern a place's quote matches by. Whitespace in the quote matches
+/// any run of whitespace in the source, as the runner's quote check squashes
+/// both; matches do not overlap. A quote that starts or ends with a word
+/// character matches only on a token boundary: `user` never matches inside
+/// `users`.
+fn quote_pattern(place: &ModelPlace) -> Option<regex::Regex> {
+    let pieces: Vec<String> = place.quote.split_whitespace().map(regex::escape).collect();
+    if pieces.is_empty() {
+        return None;
+    }
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let trimmed = place.quote.trim();
+    let pattern = format!(
+        "{}{}{}",
+        if word(trimmed.chars().next()) {
+            r"\b"
+        } else {
+            ""
+        },
+        pieces.join(r"\s+"),
+        if word(trimmed.chars().last()) {
+            r"\b"
+        } else {
+            ""
+        }
+    );
+    regex::Regex::new(&pattern).ok()
+}
+
+/// How many times the quote occurs in the whole file, by the finder
+/// [`locate`] uses.
+fn occurrences(text: &str, place: &ModelPlace) -> usize {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    quote_pattern(place).map_or(0, |pattern| pattern.find_iter(text).count())
+}
+
 /// Where a place's quote sits: its span in the compiler engine's numbering
 /// and its 1-based line. `None` when the occurrence is not in the file.
 fn locate(text: &str, place: &ModelPlace, holder: Option<(u32, u32)>) -> Option<(u32, u32, u32)> {
@@ -385,31 +421,7 @@ fn locate(text: &str, place: &ModelPlace, holder: Option<(u32, u32)>) -> Option<
         }
         None => (0, text.len()),
     };
-    // Whitespace in the quote matches any run of whitespace in the source, as
-    // the runner's quote check squashes both; matches do not overlap. A quote
-    // that starts or ends with a word character matches only on a token
-    // boundary: `user` never matches inside `users`.
-    let pieces: Vec<String> = place.quote.split_whitespace().map(regex::escape).collect();
-    if pieces.is_empty() {
-        return None;
-    }
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    let trimmed = place.quote.trim();
-    let pattern = format!(
-        "{}{}{}",
-        if word(trimmed.chars().next()) {
-            r"\b"
-        } else {
-            ""
-        },
-        pieces.join(r"\s+"),
-        if word(trimmed.chars().last()) {
-            r"\b"
-        } else {
-            ""
-        }
-    );
-    let pattern = regex::Regex::new(&pattern).ok()?;
+    let pattern = quote_pattern(place)?;
     let found = pattern
         .find_iter(text.get(from..to)?)
         .nth((place.occurrence.max(1) - 1) as usize)?;
@@ -422,63 +434,68 @@ fn locate(text: &str, place: &ModelPlace, holder: Option<(u32, u32)>) -> Option<
     ))
 }
 
-/// The lines of the one function named `name` in the repo-relative `file`
-/// (its own name, or the last segment of a qualified one). `None` when the
-/// file declares no such function or more than one: the answer does not say
-/// which, so it is not read.
+/// What a place's `in_function` names in its file.
+#[derive(Debug, PartialEq, Eq)]
+enum Holder {
+    /// Exactly one function: its lines.
+    One(u32, u32),
+    /// More than one: the answer does not say which.
+    Several,
+    /// None: the name is a disambiguator that found nothing to disambiguate.
+    Nothing,
+}
+
+/// The function named `name` (its own name, or the last segment of a
+/// qualified one) in the repo-relative `file`.
 fn function_lines(
     definitions: &Definitions,
     reader: &SideReader<'_>,
     file: &str,
     name: &str,
-) -> Option<(u32, u32)> {
+) -> Holder {
     let mut found = definitions.values().filter(|def| {
         reader.relative(&def.file_path.to_string_lossy()) == file
             && (def.name == name || def.name.rsplit('.').next() == Some(name))
     });
-    let one = found.next()?;
-    found
-        .next()
-        .is_none()
-        .then_some((one.line_number, one.end_line))
+    match (found.next(), found.next()) {
+        (None, _) => Holder::Nothing,
+        (Some(one), None) => Holder::One(one.line_number, one.end_line),
+        _ => Holder::Several,
+    }
 }
 
 /// Why a place's read was not built.
 #[derive(Debug, PartialEq, Eq)]
 enum Miss {
-    /// The answer cannot be read as given: a file outside the service, an
-    /// `in_function` naming no function or several. Never the code moving.
+    /// The answer cannot be read as given: a file outside the repository, an
+    /// `in_function` naming several functions, or naming none over a quote
+    /// the file holds more than once. Never the code moving.
     Invalid,
     /// The quote is not where the answer says, in a file the scan reads.
     NotFound,
 }
 
-/// `file` as a path inside the service's directory `service_dir` (repo
-/// relative, empty for the repository root): relative, with no `..`, `.` or
-/// root part. `None` otherwise.
-fn inside_service(file: &str, service_dir: &str) -> Option<String> {
+/// `file` as a path inside the repository: relative, with no `..`, `.` or
+/// root part. `None` otherwise. A file of another package of the repository
+/// is the engine's to judge: it reads one only when the side's program holds
+/// it.
+fn inside_repo(file: &str) -> Option<String> {
     let path = Path::new(file);
-    if file.is_empty()
-        || !path
+    (!file.is_empty()
+        && path
             .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)))
-    {
-        return None;
-    }
-    let dir = service_dir.trim_matches('/');
-    (dir.is_empty() || path.starts_with(dir)).then(|| file.to_string())
+            .all(|part| matches!(part, std::path::Component::Normal(_))))
+    .then(|| file.to_string())
 }
 
 /// What `places` make of one service's manifest. `definitions` are the
 /// service's functions, as the queue read them; `repo_root` is the root the
-/// manifest's paths are under; `service_dir` is the service's directory under
-/// it (empty for the root), which every place must be inside.
+/// manifest's paths are under, which every place must be inside.
 pub(crate) fn plan(
     places: &[StoredTypePlace],
     manifest: &[TypeManifestEntry],
     definitions: &Definitions,
     repo_root: &Path,
-    service_dir: &str,
 ) -> PlacePlan {
     let mut out = PlacePlan::default();
     if places.is_empty() {
@@ -550,7 +567,7 @@ pub(crate) fn plan(
                     }
                     _ => PlaceGap::RootReason,
                 };
-                match read_request(&mut reader, definitions, entry, place, service_dir, gap) {
+                match read_request(&mut reader, definitions, entry, place, gap) {
                     Ok((request, place_sha)) => {
                         if answer
                             .place_sha256
@@ -623,14 +640,20 @@ fn read_request(
     definitions: &Definitions,
     entry: &TypeManifestEntry,
     place: &ModelPlace,
-    service_dir: &str,
     gap: PlaceGap,
 ) -> Result<(InferRequestItem, String), Miss> {
-    let file = inside_service(&place.file, service_dir).ok_or(Miss::Invalid)?;
+    let file = inside_repo(&place.file).ok_or(Miss::Invalid)?;
     let absolute = reader.root().join(&file);
     let text = std::fs::read_to_string(&absolute).map_err(|_| Miss::NotFound)?;
+    // `in_function` disambiguates. A name no definition of the file answers
+    // to does not refuse a quote the whole file holds once.
     let holder = match place.in_function.as_deref() {
-        Some(name) => Some(function_lines(definitions, reader, &file, name).ok_or(Miss::Invalid)?),
+        Some(name) => match function_lines(definitions, reader, &file, name) {
+            Holder::One(start, end) => Some((start, end)),
+            Holder::Several => return Err(Miss::Invalid),
+            Holder::Nothing if occurrences(&text, place) == 1 => None,
+            Holder::Nothing => return Err(Miss::Invalid),
+        },
         None => None,
     };
     let (span_start, span_end, line) = locate(&text, place, holder).ok_or(Miss::NotFound)?;
@@ -746,12 +769,25 @@ pub(crate) fn adopt(
     if place_reads.is_empty() {
         return PlaceReads::default();
     }
-    let refused: BTreeSet<String> = resolution
+    let mut refused: BTreeSet<String> = BTreeSet::new();
+    for inf in resolution
         .inferred_types
         .iter()
         .filter(|inf| root_reason(inf) == Some(QUESTION_FAILED_CHECK))
-        .filter_map(|inf| placed_side(&inf.alias).map(str::to_string))
-        .collect();
+    {
+        if let Some(side) = placed_side(&inf.alias) {
+            // The engine's own sentence, so the next diagnosis reads it here
+            // and not in the engine's code.
+            let detail = inf
+                .any_provenance
+                .iter()
+                .find(|finding| finding.path.is_empty())
+                .and_then(|finding| finding.detail.as_deref())
+                .unwrap_or("no detail stated");
+            debug!("type place refused by the engine for {side}: {detail}");
+            refused.insert(side.to_string());
+        }
+    }
     let typed_by_explicit: BTreeSet<&str> = resolution
         .explicit_manifest
         .iter()

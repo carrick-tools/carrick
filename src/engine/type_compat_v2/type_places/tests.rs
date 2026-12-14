@@ -149,7 +149,7 @@ impl Fixture {
     }
 
     fn plan(&self, places: &[StoredTypePlace]) -> PlacePlan {
-        plan(places, &self.manifest, &self.defs, self.root(), "")
+        plan(places, &self.manifest, &self.defs, self.root())
     }
 }
 
@@ -724,7 +724,7 @@ fn the_cap_counts_what_it_leaves_out() {
         });
         manifest.push(entry);
     }
-    let plan = plan(&places, &manifest, &fx.defs, fx.root(), "");
+    let plan = plan(&places, &manifest, &fx.defs, fx.root());
     assert_eq!(plan.kept.len(), MAX_PER_SERVICE);
     assert_eq!(plan.not_listed, 2);
 }
@@ -787,7 +787,7 @@ fn two_sides_in_one_function_each_get_their_own_answer() {
     };
     // Listed second-first, so the order of the answers decides nothing.
     let places = [answer(1, "{ second: b }"), answer(0, "{ first: a }")];
-    let plan = plan(&places, &manifest, &defs, fx.root(), "");
+    let plan = plan(&places, &manifest, &defs, fx.root());
     let read: Vec<(Option<&str>, u32)> = plan
         .requests
         .iter()
@@ -1037,26 +1037,36 @@ fn a_quote_matches_on_token_boundaries_only() {
 }
 
 #[test]
-fn an_in_function_naming_no_function_or_several_is_a_failed_check() {
+fn an_in_function_naming_several_functions_is_a_failed_check() {
     let mut fx = Fixture::new();
-    let mut place = schema_place();
-    place.in_function = Some("noSuchFunction".to_string());
-    let plan = fx.plan(&[fx.answered(0, place.clone())]);
-    assert!(plan.requests.is_empty());
-    assert_eq!(plan.words["P_audit"].reason, QUESTION_FAILED_CHECK);
     // Two functions of that name in the file: the answer does not say which.
     let mut twin = fx.defs["readBody"].clone();
     twin.line_number = 6;
     twin.end_line = 9;
     fx.defs.insert("readBody#2".to_string(), twin);
-    place.in_function = Some("readBody".to_string());
+    let plan = fx.plan(&[fx.answered(0, schema_place())]);
+    assert!(plan.requests.is_empty());
+    assert_eq!(plan.words["P_audit"].reason, QUESTION_FAILED_CHECK);
+}
+
+#[test]
+fn an_in_function_naming_nothing_does_not_refuse_a_quote_unique_in_the_file() {
+    let fx = Fixture::new();
+    let mut place = schema_place();
+    place.in_function = Some("noSuchFunction".to_string());
+    // `AuditBody.parse(raw)` occurs once in the file: the place is read.
+    let plan = fx.plan(&[fx.answered(0, place.clone())]);
+    assert_eq!(plan.requests.len(), 1);
+    assert_eq!(plan.requests[0].line_number, 4);
+    // The same name over a quote that occurs twice: refused.
+    place.quote = "AuditBody".to_string();
     let plan = fx.plan(&[fx.answered(0, place)]);
     assert!(plan.requests.is_empty());
     assert_eq!(plan.words["P_audit"].reason, QUESTION_FAILED_CHECK);
 }
 
 #[test]
-fn a_place_outside_the_service_is_a_failed_check() {
+fn a_place_outside_the_repository_is_a_failed_check() {
     let fx = Fixture::new();
     for file in [
         "../audit/src/routes.ts",
@@ -1072,18 +1082,30 @@ fn a_place_outside_the_service_is_a_failed_check() {
             "{file}"
         );
     }
-    // Inside the repository, outside the service's own directory.
-    let answer = fx.answered(0, schema_place());
-    let outside = plan(
-        std::slice::from_ref(&answer),
-        &fx.manifest,
-        &fx.defs,
-        fx.root(),
-        "web",
+}
+
+#[test]
+fn a_place_in_another_packages_file_is_left_to_the_engine() {
+    let fx = Fixture::new();
+    std::fs::create_dir_all(fx.root().join("shared/src")).unwrap();
+    std::fs::write(
+        fx.root().join("shared/src/schemas.ts"),
+        "import { z } from 'zod';\nexport const AuditBody = z.object({ actor: z.string() });\n",
+    )
+    .unwrap();
+    let mut place = schema_place();
+    place.file = "shared/src/schemas.ts".to_string();
+    place.quote = "AuditBody = z.object({ actor: z.string() })".to_string();
+    place.in_function = None;
+    place.kind = PlaceKind::Schema;
+    let plan = fx.plan(&[fx.answered(0, place)]);
+    assert_eq!(plan.requests.len(), 1);
+    assert!(
+        plan.requests[0]
+            .file_path
+            .ends_with("shared/src/schemas.ts")
     );
-    assert_eq!(outside.words["P_audit"].reason, QUESTION_FAILED_CHECK);
-    let inside = plan(&[answer], &fx.manifest, &fx.defs, fx.root(), "audit");
-    assert_eq!(inside.requests.len(), 1);
+    assert_eq!(plan.requests[0].line_number, 2);
 }
 
 #[test]

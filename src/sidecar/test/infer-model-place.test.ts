@@ -94,6 +94,25 @@ export function readNote(raw: unknown) {
 export function readTag(raw: unknown) {
   return TagBody.parse(raw);
 }
+
+const ActionBody = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('enable'), code: z.string() }),
+  z.object({ action: z.literal('disable') }),
+]);
+
+const SizeBody = z
+  .object({ name: z.string(), size: z.number() })
+  .strict();
+
+export function readAction(raw: unknown) {
+  return ActionBody.safeParse(raw);
+}
+`;
+
+/** A package of the same repository that the side's program holds. */
+const SHARED_TS = `import { z } from 'zod';
+
+export const PackedBody = z.object({ packed: z.boolean() });
 `;
 
 interface Inferred {
@@ -116,6 +135,7 @@ describe('model-built index T3: the read at a model-found place', () => {
   let routesPath: string;
   let zoddedPath: string;
   let outsidePath: string;
+  let sharedPath: string;
 
   before(async () => {
     repoDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-t3-place-')));
@@ -131,7 +151,7 @@ describe('model-built index T3: the read at a model-found place', () => {
           lib: ['es2022'],
           skipLibCheck: true,
         },
-        include: ['src'],
+        include: ['src', 'packages'],
       })
     );
     routesPath = path.join(repoDir, 'src', 'routes.ts');
@@ -139,6 +159,9 @@ describe('model-built index T3: the read at a model-found place', () => {
     fs.mkdirSync(path.join(repoDir, 'outside'), { recursive: true });
     outsidePath = path.join(repoDir, 'outside', 'stray.ts');
     fs.writeFileSync(outsidePath, OUTSIDE_TS);
+    fs.mkdirSync(path.join(repoDir, 'packages', 'shared'), { recursive: true });
+    sharedPath = path.join(repoDir, 'packages', 'shared', 'schemas.ts');
+    fs.writeFileSync(sharedPath, SHARED_TS);
     zoddedPath = path.join(repoDir, 'src', 'zodded.ts');
     fs.writeFileSync(zoddedPath, ZODDED_TS);
     // The compiler engine's own installed copy of the schema library.
@@ -163,10 +186,12 @@ describe('model-built index T3: the read at a model-found place', () => {
   async function readAt(
     quote: string,
     place?: Place,
-    source: 'routes' | 'zodded' | 'outside' = 'routes',
+    source: 'routes' | 'zodded' | 'outside' | 'shared' = 'routes',
     nth = 1
   ): Promise<Inferred> {
-    const text = { routes: ROUTES_TS, zodded: ZODDED_TS, outside: OUTSIDE_TS }[source];
+    const text = { routes: ROUTES_TS, zodded: ZODDED_TS, outside: OUTSIDE_TS, shared: SHARED_TS }[
+      source
+    ];
     let start = -1;
     for (let i = 0; i < nth; i++) start = text.indexOf(quote, start + 1);
     assert.ok(start >= 0, `${quote} must be in the fixture`);
@@ -177,7 +202,12 @@ describe('model-built index T3: the read at a model-found place', () => {
       request_id: alias,
       requests: [
         {
-          file_path: { routes: routesPath, zodded: zoddedPath, outside: outsidePath }[source],
+          file_path: {
+            routes: routesPath,
+            zodded: zoddedPath,
+            outside: outsidePath,
+            shared: sharedPath,
+          }[source],
           line_number: line,
           span_start: start,
           span_end: start + quote.length,
@@ -208,6 +238,35 @@ describe('model-built index T3: the read at a model-found place', () => {
     assert.match(text, /label: string/, text);
     assert.match(text, /weight: number/, text);
     assert.doesNotMatch(text, /Zod/, text);
+  });
+
+  it("reads a schema built by a quoted call as that call's own value", async () => {
+    const read = await readAt("z.discriminatedUnion('action', [", serving('request'), 'zodded');
+    const text = collapse(read.type_string);
+    assert.match(text, /action: "enable"/, text);
+    assert.match(text, /action: "disable"/, text);
+    assert.doesNotMatch(text, /Zod/, text);
+  });
+
+  it('still reads the object of a safeParse call', async () => {
+    const read = await readAt('ActionBody.safeParse(raw)', serving('request'), 'zodded');
+    assert.match(collapse(read.type_string), /action: "enable"/);
+  });
+
+  it("reads the initializer's schema for a quote on a declaration's first line", async () => {
+    const read = await readAt('const SizeBody = z', serving('request'), 'zodded');
+    const text = collapse(read.type_string);
+    assert.match(text, /name: string/, text);
+    assert.match(text, /size: number/, text);
+  });
+
+  it("reads a schema in another package's file that the program holds", async () => {
+    const read = await readAt(
+      'PackedBody = z.object({ packed: z.boolean() })',
+      serving('request'),
+      'shared'
+    );
+    assert.match(collapse(read.type_string), /packed: boolean/);
   });
 
   it('reads an installed schema with no place as the schema itself', async () => {
