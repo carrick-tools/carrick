@@ -626,9 +626,9 @@ fn the_blob_keeps_answers_without_type_text_and_reads_unknown_ones_leniently() {
     assert_eq!(stored["status"], "answered");
     assert_eq!(stored["place"]["kind"], "schema");
     assert!(stored.get("steps").is_none());
-    // The bytes one stored place adds to a blob, on this fixture.
+    // The bytes one stored place adds to a blob, on this fixture (492 when
+    // written).
     let bytes = serde_json::to_vec(stored).unwrap().len();
-    eprintln!("type_places: {bytes} bytes per stored place");
     assert!(bytes < 700, "{bytes}");
     let back: CloudRepoData = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(back.type_places, payload.type_places);

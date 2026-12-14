@@ -1524,7 +1524,7 @@ export class TypeInferrer {
     // Model-built index T3: a place is read only in a file of the side's own
     // program, never one added to it for the read.
     if (request.place && !this.project.getSourceFile(request.file_path)) {
-      return this.placeRefused(request, "the quoted file is not in the side's program");
+      return this.placeRefused(request, "The file of the place found is not part of this service's program.");
     }
     const sourceFile = this.getSourceFile(request.file_path);
     if (!sourceFile) {
@@ -4793,7 +4793,7 @@ export class TypeInferrer {
 
     if (!node) {
       return place
-        ? this.placeRefused(request, 'the quote is not one node of the code, or the first line of one')
+        ? this.placeRefused(request, 'The place found does not line up with one expression or declaration in the code.')
         : null;
     }
 

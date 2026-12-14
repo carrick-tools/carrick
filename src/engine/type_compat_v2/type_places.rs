@@ -136,19 +136,17 @@ impl NoTypeReason {
     /// The sentence a reader of the side's reason sees.
     fn detail(self) -> &'static str {
         match self {
-            NoTypeReason::DeclaredAnyOrUnknown => "the code declares this value as any or unknown",
-            NoTypeReason::OnlyMembersRead => {
-                "the code reads only some fields of this value and states no type for it"
-            }
+            NoTypeReason::DeclaredAnyOrUnknown => "The code declares this value as any or unknown.",
+            NoTypeReason::OnlyMembersRead => "The code reads only some fields of this value.",
             NoTypeReason::BuiltAcrossStatements => {
-                "the code builds this value over several statements and states no type for it"
+                "The code builds this value over several statements."
             }
-            NoTypeReason::SentAsText => "the code sends this value as text",
+            NoTypeReason::SentAsText => "The code sends this value as text.",
             NoTypeReason::ComesFromOutsideCode => {
-                "this value comes from code outside the repository"
+                "This value comes from code outside the repository."
             }
             NoTypeReason::CannotFollow => {
-                "the path from this side to a stated type could not be followed"
+                "The code between this value and any stated type could not be followed."
             }
         }
     }
