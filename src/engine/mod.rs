@@ -10293,7 +10293,10 @@ struct SiteRecordsOf {
     /// Each labelled call discovery reached, by repo-relative file and SWC
     /// span start, with its export: the sinks a house claim's method default
     /// is read from ([`crate::request_summary::house_apply`]).
-    labelled_calls: Vec<((String, u32), (String, String, Option<String>))>,
+    labelled_calls: Vec<(
+        (String, u32),
+        crate::request_summary::house_apply::LabelledExport,
+    )>,
     /// With the receiver trace on: the handler records (carrick#2474 R4b)
     /// and how long building them took.
     handlers: Option<(

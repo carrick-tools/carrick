@@ -118,6 +118,9 @@ pub struct Waiting<'w> {
 /// start, with its label: the sink a method default is read from (rule (b)).
 pub type LabelledCalls<'l> = HashMap<(String, u32), &'l SiteLabel>;
 
+/// A labelled export as the store keys it: package, export and member.
+pub type LabelledExport = (String, String, Option<String>);
+
 /// What the answered claims of `claims` state at each of `sites`.
 pub fn evaluate<'w>(
     inputs: &RequestSummaryInputs,
@@ -212,7 +215,7 @@ enum Read {
     /// object states the key absent.
     Absent,
     Retyped,
-    NotRead,
+    Unread,
 }
 
 impl<'r> Reader<'r> {
@@ -251,13 +254,13 @@ impl<'r> Reader<'r> {
         let name = match op.name.as_ref().map(|slot| self.slot(scope, slot)) {
             Some(Read::Pieces(pieces)) => pieces,
             Some(Read::Retyped) => return Err(Refused::RetypedSlot),
-            Some(Read::NotRead | Read::Absent) | None => return Err(Refused::NameNotWire),
+            Some(Read::Unread | Read::Absent) | None => return Err(Refused::NameNotWire),
         };
         let base = match op.base.as_ref().map(|slot| self.slot(scope, slot)) {
             Some(Read::Pieces(pieces)) => Some(pieces),
             Some(Read::Retyped) => return Err(Refused::RetypedSlot),
             // A base nothing reads is an unresolved value before the name.
-            Some(Read::NotRead) => Some(vec![Piece::Unknown]),
+            Some(Read::Unread) => Some(vec![Piece::Unknown]),
             Some(Read::Absent) | None => None,
         };
         let mut pieces = joined(base, name);
@@ -333,7 +336,7 @@ impl<'r> Reader<'r> {
                         self.sink_default(scope, op.sink.as_ref(), false)
                     }
                     Read::Retyped => return Err(Refused::RetypedSlot),
-                    Read::Absent | Read::NotRead => None,
+                    Read::Absent | Read::Unread => None,
                 }
             }
             Some(Slot::Other(_)) => return Err(Refused::RetypedSlot),
@@ -430,7 +433,7 @@ impl<'r> Reader<'r> {
             Slot::Param(param) => self.param(scope, param),
             Slot::Quote(quote) => self.quote(scope, quote),
             // A type argument names a type, never a wire value.
-            Slot::TypeArgument { .. } | Slot::Default { .. } => Read::NotRead,
+            Slot::TypeArgument { .. } | Slot::Default { .. } => Read::Unread,
             Slot::Other(_) => Read::Retyped,
         }
     }
@@ -444,31 +447,31 @@ impl<'r> Reader<'r> {
             .iter()
             .find(|name| name.key.0 == slot.param)
         else {
-            return Read::NotRead;
+            return Read::Unread;
         };
         let Some(caller) = scope.caller else {
             return Read::Pieces(vec![Piece::Param(name.index, slot.param.clone())]);
         };
         // A spread argument may fill any position after it.
         if caller.spread_from.is_some_and(|from| from <= name.index) {
-            return Read::NotRead;
+            return Read::Unread;
         }
         let Some(mut value) = caller.args.get(name.index) else {
             return Read::Absent;
         };
         for key in name.keys.iter().chain(slot.key.iter()) {
             let Value::Obj(object) = value else {
-                return Read::NotRead;
+                return Read::Unread;
             };
             match object.key(key) {
                 super::KeyState::Known(inner) => value = inner,
                 super::KeyState::Absent => return Read::Absent,
-                _ => return Read::NotRead,
+                _ => return Read::Unread,
             }
         }
         match value {
             Value::Str(pieces) if !pieces.is_empty() => Read::Pieces(pieces.clone()),
-            _ => Read::NotRead,
+            _ => Read::Unread,
         }
     }
 
@@ -479,14 +482,14 @@ impl<'r> Reader<'r> {
             .clone()
             .unwrap_or_else(|| scope.claim.definition.file.clone());
         let Some((start, end)) = self.find(&file, quote) else {
-            return Read::NotRead;
+            return Read::Unread;
         };
         let text = quote.quote.trim();
         if let Some(literal) = string_literal(text) {
             return Read::Pieces(vec![Piece::Lit(literal)]);
         }
         let Some(ir) = self.file(&file) else {
-            return Read::NotRead;
+            return Read::Unread;
         };
         let at = (ir.source_start + start, ir.source_start + end);
         if let Some(pieces) = ir.arg_pieces.get(&at) {
@@ -516,7 +519,7 @@ impl<'r> Reader<'r> {
         {
             return Read::Pieces(vec![Piece::Lit(literal)]);
         }
-        Read::NotRead
+        Read::Unread
     }
 
     /// `pieces`, read in `file`, with the definition's own parameters filled
