@@ -3910,15 +3910,14 @@ export class TypeInferrer {
     if (atCaller && 'abstain' in atCaller) return atCaller.abstain;
     // A client method whose callback adds members to the body it parsed: the
     // call result is the parsed body, read only where the terminal holds the
-    // call's own value unchanged, never a member read out of it.
+    // call's own value unchanged, never a member read out of it. The terminal
+    // may hold the value awaited or still pending (a promise kept, handed on or
+    // returned), so both sides are compared awaited.
     const parsedBody =
       !atCaller &&
       !use.handedUnreadBody &&
-      typeText(terminalNode.getType(), terminalNode) ===
-        typeText(
-          this.awaitedBeyondPromise(callExpr.getType()) ?? this.unwrapPromiseType(callExpr.getType()),
-          terminalNode
-        )
+      this.awaitedTypeText(terminalNode.getType(), terminalNode) ===
+        this.awaitedTypeText(callExpr.getType(), terminalNode)
         ? this.parsedBodyBelowAddedMembers(callExpr)
         : undefined;
     const returnType = parsedBody ?? atCaller?.type ?? terminalNode.getType();
@@ -10713,6 +10712,11 @@ export class TypeInferrer {
     return read.kind === 'passes' ? { kind: 'none' } : read;
   }
 
+  /** `type` printed at `at` as the value it settles with, past any promise. */
+  private awaitedTypeText(type: Type, at: Node): string {
+    return typeText(this.awaitedBeyondPromise(type) ?? this.unwrapPromiseType(type), at);
+  }
+
   /**
    * The value a client method's callback spreads into the result it adds
    * members to, one level only. The method is a function the program holds
@@ -10771,9 +10775,12 @@ export class TypeInferrer {
 
     // The callback is the result only when what it hands back is what the
     // method hands back: a side hook (a retry or progress callback) is not.
-    const awaitedOf = (type: Type): string =>
-      typeText(this.awaitedBeyondPromise(type) ?? this.unwrapPromiseType(type), call);
-    if (awaitedOf(callback.getReturnType()) !== awaitedOf(callee.getReturnType())) return undefined;
+    if (
+      this.awaitedTypeText(callback.getReturnType(), call) !==
+      this.awaitedTypeText(callee.getReturnType(), call)
+    ) {
+      return undefined;
+    }
 
     const returns = this.returnedExpressions(callback);
     if (returns.length === 0) return undefined;

@@ -61,7 +61,7 @@ describe('a client method result without the members the client adds', () => {
   });
 
   const callResult = async (alias: string, expression: string): Promise<string | undefined> => {
-    const index = source.split('\n').findIndex((line) => line.includes(`await ${expression}`));
+    const index = source.split('\n').findIndex((line) => line.includes(expression));
     assert.ok(index >= 0, `fixture has no consumer of ${expression}`);
     const response = await client.send<InferShape>({
       action: 'infer',
@@ -89,7 +89,34 @@ describe('a client method result without the members the client adds', () => {
     assert.strictEqual(await callResult('Item', "client.addItem('1')"), '{ itemId: string; qty: number; }');
   });
 
+  it('reads the call the same way when the caller keeps the promise and hands it on', async () => {
+    assert.strictEqual(await callResult('PendingCart', "client.openCart('2')"), '{ cartId: string; lines: number; }');
+  });
+
+  it('reads the call the same way when an arrow function returns it', async () => {
+    assert.strictEqual(await callResult('ArrowItem', "client.addItem('2')"), '{ itemId: string; qty: number; }');
+  });
+
+  it('reads a cast promise whose async options callback spreads in two returns', async () => {
+    assert.strictEqual(
+      await callResult('Signed', "client.addSignedItem('2')"),
+      '{ itemId: string; qty: number; }'
+    );
+  });
+
+  it('reads the call the same way when a chained callback reads one member of the promise', async () => {
+    assert.strictEqual(await callResult('ThenMember', "client.openCart('3')"), '{ cartId: string; lines: number; }');
+  });
+
+  it('reads the call the same way when one member is read off the awaited call in place', async () => {
+    assert.strictEqual(await callResult('AwaitMember', "client.openCart('4')"), '{ cartId: string; lines: number; }');
+  });
+
   // Controls: each keeps today's read.
+
+  it('keeps a returned promise of one member read out of the result', async () => {
+    assert.strictEqual(await callResult('Trace', "client.openCart('5')"), 'string');
+  });
 
   it('keeps a method that returns the transport call unchanged', async () => {
     assert.strictEqual(await callResult('Passed', "client.passThrough('1')"), '{ cartId: string; lines: number; }');
