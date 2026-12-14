@@ -3908,7 +3908,20 @@ export class TypeInferrer {
     const terminalNode = use.terminal;
     const atCaller = this.callResultAtThroughCall(terminalNode, request);
     if (atCaller && 'abstain' in atCaller) return atCaller.abstain;
-    const returnType = atCaller?.type ?? terminalNode.getType();
+    // A client method whose callback adds members to the body it parsed: the
+    // call result is the parsed body, read only where the terminal holds the
+    // call's own value unchanged, never a member read out of it.
+    const parsedBody =
+      !atCaller &&
+      !use.handedUnreadBody &&
+      typeText(terminalNode.getType(), terminalNode) ===
+        typeText(
+          this.awaitedBeyondPromise(callExpr.getType()) ?? this.unwrapPromiseType(callExpr.getType()),
+          terminalNode
+        )
+        ? this.parsedBodyBelowAddedMembers(callExpr)
+        : undefined;
+    const returnType = parsedBody ?? atCaller?.type ?? terminalNode.getType();
     let typeString = typeText(returnType, terminalNode);
     // Blueprint row N8: the type `typeString` prints, while it prints one.
     let printedType: Type | undefined = this.unwrapPromiseType(returnType);
@@ -10698,6 +10711,93 @@ export class TypeInferrer {
     | { kind: 'body_type'; type: Type; at: Node; from: string } {
     const read = this.calleeBodyRead(node, 0);
     return read.kind === 'passes' ? { kind: 'none' } : read;
+  }
+
+  /**
+   * The value a client method's callback spreads into the result it adds
+   * members to, one level only. The method is a function the program holds
+   * and returns one call it makes; that call is handed one callback, a chained
+   * `.then(cb)` or a function member of an options argument; every return of
+   * the callback is an object literal that spreads one value (the callback's
+   * first parameter or a member destructured from it) and adds members. The
+   * members it adds are the client's own, so the body the call parsed is the
+   * spread value's type. Anything else reads as it did: undefined.
+   */
+  private parsedBodyBelowAddedMembers(call: CallExpression): Type | undefined {
+    const callee = this.project.getTypeChecker().getResolvedSignature(call)?.getDeclaration();
+    if (!callee || !(Node.isMethodDeclaration(callee) || Node.isFunctionDeclaration(callee))) return undefined;
+    if (!callee.getBody()) return undefined;
+    if (
+      isExternalOrigin(
+        this.originProgram(),
+        callee.getSourceFile().compilerNode,
+        this.repoRoot,
+        externalImportsOf(this.project)
+      )
+    ) {
+      return undefined;
+    }
+    const returned = this.returnedExpressions(callee);
+    if (returned.length !== 1) return undefined;
+    let made: Node = peelValueWrappers(returned[0]);
+    if (Node.isAwaitExpression(made)) made = peelValueWrappers(made.getExpression());
+    if (!Node.isCallExpression(made)) return undefined;
+
+    const callee2 = made.getExpression();
+    const callbacks: Node[] = [];
+    if (Node.isPropertyAccessExpression(callee2) && callee2.getName() === 'then') {
+      if (made.getArguments().length >= 1) callbacks.push(peelValueWrappers(made.getArguments()[0]));
+    } else {
+      for (const arg of made.getArguments()) {
+        const options = peelValueWrappers(arg);
+        if (!Node.isObjectLiteralExpression(options)) continue;
+        for (const member of options.getProperties()) {
+          if (Node.isMethodDeclaration(member)) callbacks.push(member);
+          else if (Node.isPropertyAssignment(member) && member.getInitializer()) {
+            const value = peelValueWrappers(member.getInitializer()!);
+            if (Node.isArrowFunction(value) || Node.isFunctionExpression(value)) callbacks.push(value);
+          }
+        }
+      }
+    }
+    const functions = callbacks.filter(
+      (c): c is ArrowFunction | FunctionExpression | MethodDeclaration =>
+        Node.isArrowFunction(c) || Node.isFunctionExpression(c) || Node.isMethodDeclaration(c)
+    );
+    if (functions.length !== 1) return undefined;
+    const callback = functions[0];
+    const first = callback.getParameters()[0];
+    if (!first) return undefined;
+
+    const returns = this.returnedExpressions(callback);
+    if (returns.length === 0) return undefined;
+    let spreadType: Type | undefined;
+    let spreadText: string | undefined;
+    for (const expression of returns) {
+      const literal = peelValueWrappers(expression);
+      if (!Node.isObjectLiteralExpression(literal)) return undefined;
+      const properties = literal.getProperties();
+      const spreads = properties.filter((p) => Node.isSpreadAssignment(p));
+      if (spreads.length !== 1 || properties.length < 2) return undefined;
+      const spread = spreads[0];
+      if (!Node.isSpreadAssignment(spread)) return undefined;
+      const value = peelValueWrappers(spread.getExpression());
+      if (!Node.isIdentifier(value)) return undefined;
+      const fromFirst = (value.getSymbol()?.getDeclarations() ?? []).some((declaration) => {
+        if (declaration === first) return true;
+        if (!Node.isBindingElement(declaration)) return false;
+        const pattern = declaration.getParent();
+        return Node.isObjectBindingPattern(pattern) && pattern.getParent() === first;
+      });
+      if (!fromFirst) return undefined;
+      const type = value.getType();
+      if (type.isAny() || type.isUnknown() || !type.isObject()) return undefined;
+      const text = typeText(type, call);
+      if (spreadText !== undefined && spreadText !== text) return undefined;
+      spreadType = type;
+      spreadText = text;
+    }
+    return spreadType;
   }
 
   /**
