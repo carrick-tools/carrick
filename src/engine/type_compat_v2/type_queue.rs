@@ -52,8 +52,10 @@ const MAX_QUOTE_CHARS: usize = 200;
 
 /// Root reasons (the manifest's `any_provenance` finding at path `""`) that
 /// mean the scan found no place for the type. The last four are the reasons a
-/// queued side states when its question was not answered here (T3): the side
-/// stays queued, and the runner decides from its kept answer whether to ask.
+/// queued side states when its question was not answered here (T3), so the
+/// side stays queued. `question_stale` is the runner's only sign that a kept
+/// answer's place changed: an edit to the code holding the place leaves the
+/// side's own hash as it was.
 const ASKED_ROOT_REASONS: [&str; 8] = [
     "not_located",
     "unplaced_top_type",

@@ -715,3 +715,171 @@ fn the_cap_counts_what_it_leaves_out() {
     assert_eq!(plan.kept.len(), MAX_PER_SERVICE);
     assert_eq!(plan.not_listed, 2);
 }
+
+/// Two calls of one operation in one function: same operation, role, part,
+/// file and holder hash. Each side gets its own answer, and both are kept.
+#[test]
+fn two_sides_in_one_function_each_get_their_own_answer() {
+    let fx = Fixture::new();
+    let twice = "export async function sendBoth(a: string, b: string) {\n  \
+                 await fetch('/audit', { method: 'POST', body: JSON.stringify({ first: a }) });\n  \
+                 await fetch('/audit', { method: 'POST', body: JSON.stringify({ second: b }) });\n\
+                 }\n";
+    std::fs::write(fx.root().join("web/src/both.ts"), twice).unwrap();
+    let file = fx.root().join("web/src/both.ts");
+    let manifest = vec![
+        manifest_entry(
+            "consumer",
+            "C_one",
+            &file.to_string_lossy(),
+            2,
+            Some("not_located"),
+        ),
+        manifest_entry(
+            "consumer",
+            "C_two",
+            &file.to_string_lossy(),
+            3,
+            Some("not_located"),
+        ),
+    ];
+    let mut defs = fx.defs.clone();
+    defs.insert(
+        "sendBoth".to_string(),
+        serde_json::from_value(serde_json::json!({
+            "name": "sendBoth", "file_path": file, "node_type": "FunctionDeclaration",
+            "arguments": [], "is_exported": true, "line_number": 1, "end_line": 4
+        }))
+        .unwrap(),
+    );
+    let side = |i: usize| {
+        SideReader::new(fx.root())
+            .side_of(&defs, &manifest[i])
+            .unwrap()
+    };
+    assert_eq!(side(0).sha256, side(1).sha256, "one holder");
+    let answer = |i: usize, quote: &str| StoredTypePlace {
+        side: side(i),
+        status: PlaceStatus::Answered,
+        place: Some(ModelPlace {
+            file: "web/src/both.ts".to_string(),
+            quote: quote.to_string(),
+            occurrence: 1,
+            in_function: Some("sendBoth".to_string()),
+            kind: PlaceKind::Expression,
+        }),
+        no_type_reason: None,
+        place_sha256: None,
+    };
+    // Listed second-first, so the order of the answers decides nothing.
+    let places = [answer(1, "{ second: b }"), answer(0, "{ first: a }")];
+    let plan = plan(&places, &manifest, &defs, fx.root());
+    let read: Vec<(Option<&str>, u32)> = plan
+        .requests
+        .iter()
+        .map(|r| (r.alias.as_deref(), r.span_start.unwrap()))
+        .collect();
+    assert_eq!(
+        read,
+        vec![
+            (
+                Some("C_one_Place"),
+                twice.find("{ first: a }").unwrap() as u32
+            ),
+            (
+                Some("C_two_Place"),
+                twice.find("{ second: b }").unwrap() as u32
+            ),
+        ]
+    );
+    assert_eq!(plan.kept.len(), 2);
+}
+
+/// Whitespace in the quote matches any run of whitespace in the source, as
+/// the runner's quote check squashes both.
+#[test]
+fn a_quote_matches_across_whitespace_runs() {
+    let spaced = HANDLER.replace(
+        "return AuditBody.parse(raw);",
+        "return AuditBody\n    .parse(raw);",
+    );
+    let mut place = schema_place();
+    place.quote = "AuditBody .parse(".to_string();
+    // The fixture over the spaced file: its sides are read from it.
+    let mut fx = Fixture::new();
+    std::fs::write(fx.root().join("audit/src/routes.ts"), &spaced).unwrap();
+    for def in fx.defs.values_mut() {
+        if def.name == "readBody" {
+            def.end_line += 1;
+        } else {
+            def.line_number += 1;
+            def.end_line += 1;
+        }
+    }
+    fx.manifest[0].line_number = 7;
+    fx.manifest[0].evidence.line_number = 7;
+    let plan = fx.plan(&[fx.answered(0, place)]);
+    assert_eq!(plan.requests.len(), 1, "{:?}", plan.words);
+    let start = spaced.find("AuditBody\n").unwrap() as u32;
+    assert_eq!(plan.requests[0].span_start, Some(start));
+    assert_eq!(
+        plan.requests[0].span_end,
+        Some(start + "AuditBody\n    .parse(".len() as u32)
+    );
+}
+
+/// A place whose quote is not in the code on its first read never matched:
+/// the answer failed the check, it did not go stale.
+#[test]
+fn a_place_not_found_on_its_first_read_failed_the_check() {
+    let fx = Fixture::new();
+    let mut place = schema_place();
+    place.quote = "NoSuchSchema.parse(".to_string();
+    let plan = fx.plan(&[fx.answered(0, place.clone())]);
+    assert!(plan.requests.is_empty());
+    assert_eq!(plan.words["P_audit"].reason, QUESTION_FAILED_CHECK);
+    // Read once and kept, a later miss is the code moving under it.
+    let mut kept = fx.answered(0, place);
+    kept.place_sha256 = Some("0".repeat(64));
+    assert_eq!(fx.plan(&[kept]).words["P_audit"].reason, QUESTION_STALE);
+}
+
+/// The queue names a calling side by its expression line, which the
+/// capture stores on the entry after the plan reads it. The answer still
+/// joins: the line only breaks ties.
+#[test]
+fn an_answer_joins_a_side_whose_expression_line_is_stored_later() {
+    let fx = Fixture::new();
+    let mut later = fx.manifest[1].clone();
+    later.evidence.expression_line = Some(2);
+    let queued = SideReader::new(fx.root())
+        .side_of(&fx.defs, &later)
+        .unwrap();
+    assert_ne!(queued.anchor.line, fx.side(1).anchor.line);
+    let answer = StoredTypePlace {
+        side: queued,
+        status: PlaceStatus::Answered,
+        place: Some(argument_place()),
+        no_type_reason: None,
+        place_sha256: None,
+    };
+    let plan = fx.plan(&[answer]);
+    assert_eq!(plan.requests.len(), 1, "{:?}", plan.words);
+    assert_eq!(plan.requests[0].alias.as_deref(), Some("C_audit_Place"));
+}
+
+#[test]
+fn new_answers_in_the_file_make_a_carried_service_analysed() {
+    let fx = Fixture::new();
+    let answer = fx.answered(0, schema_place());
+    let mut kept = answer.clone();
+    kept.place_sha256 = Some("1".repeat(64));
+    // The scanner's own hash is not an answer.
+    assert!(!answers_differ(
+        std::slice::from_ref(&answer),
+        Some(std::slice::from_ref(&kept))
+    ));
+    assert!(answers_differ(std::slice::from_ref(&answer), None));
+    assert!(answers_differ(&[], Some(std::slice::from_ref(&answer))));
+    assert!(!answers_differ(&[], None));
+}

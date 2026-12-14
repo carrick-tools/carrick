@@ -166,12 +166,13 @@ pub(crate) fn read_leniently<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let value = Option::<Vec<serde_json::Value>>::deserialize(deserializer).unwrap_or(None);
-    Ok(value.map(|items| {
-        items
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.map(|value| match value {
+        serde_json::Value::Array(items) => items
             .into_iter()
             .filter_map(|item| serde_json::from_value(item).ok())
-            .collect()
+            .collect(),
+        _ => Vec::new(),
     }))
 }
 
@@ -205,6 +206,38 @@ pub(crate) fn input(service_id: &str, stored: Option<&CloudRepoData>) -> Vec<Sto
             kept()
         }
     }
+}
+
+/// True when `CARRICK_TYPE_PLACES` names a readable answers file whose
+/// answers for `stored`'s service differ from the ones `stored` kept: the
+/// service must be analysed, not carried, or the new answers are dropped
+/// (R23). False with no file, so every other run carries as before.
+pub(crate) fn file_answers_differ(stored: &CloudRepoData) -> bool {
+    let Some(path) = std::env::var_os(PLACES_ENV) else {
+        return false;
+    };
+    let service_id = stored
+        .service_name
+        .as_deref()
+        .unwrap_or(stored.repo_name.as_str());
+    read_file(Path::new(&path), service_id)
+        .is_ok_and(|answers| answers_differ(&answers, stored.type_places.as_deref()))
+}
+
+/// Whether `answers` say anything `kept` does not, or the other way round:
+/// compared without the scanner's own place hash, in no order.
+pub(crate) fn answers_differ(
+    answers: &[StoredTypePlace],
+    kept: Option<&[StoredTypePlace]>,
+) -> bool {
+    let key = |place: &StoredTypePlace| {
+        let mut place = place.clone();
+        place.place_sha256 = None;
+        serde_json::to_string(&place).unwrap_or_default()
+    };
+    let given: BTreeSet<String> = answers.iter().map(key).collect();
+    let stored: BTreeSet<String> = kept.unwrap_or_default().iter().map(key).collect();
+    given != stored
 }
 
 fn read_file(path: &Path, service_id: &str) -> Result<Vec<StoredTypePlace>, String> {
@@ -275,31 +308,48 @@ fn word(reason: &str, detail: Option<&str>) -> TypeProvenance {
     }
 }
 
-/// The answer for `side` among `places`: the one given for this side as it
-/// stands (same operation, role, part, anchor file and holder hash), else an
-/// answer for the same side whose code has changed since (same anchor line),
-/// returned as stale. A side matching neither keeps its own reason and stays
-/// queued, so the runner asks it as a new side.
-fn answer_for<'p>(
-    places: &'p [StoredTypePlace],
+/// The index of the answer for `side` among `places` that no other side took
+/// (`used`), and whether it is stale.
+///
+/// The answer given for this side as it stands has the same operation, role,
+/// part, anchor file and holder hash. Several sides of one operation in one
+/// function share all of those, so among them the one at the same anchor
+/// line wins, then the one quoting the same anchor text, then the first.
+/// Failing that, an answer for the same anchor line whose holder hash differs
+/// is this side's, stale: its code changed since. A side matching neither
+/// keeps its own reason and stays queued, so the runner asks it as new.
+fn answer_for(
+    places: &[StoredTypePlace],
     side: &QueuedSide,
-) -> Option<(&'p StoredTypePlace, bool)> {
-    let same: Vec<&StoredTypePlace> = places
+    used: &BTreeSet<usize>,
+) -> Option<(usize, bool)> {
+    let same: Vec<(usize, &StoredTypePlace)> = places
         .iter()
-        .filter(|place| {
-            place.side.operation == side.operation
+        .enumerate()
+        .filter(|(i, place)| {
+            !used.contains(i)
+                && place.side.operation == side.operation
                 && place.side.role == side.role
                 && place.side.part == side.part
                 && place.side.anchor.file == side.anchor.file
         })
         .collect();
-    if let Some(fresh) = same.iter().find(|place| place.side.sha256 == side.sha256) {
-        return Some((fresh, false));
-    }
-    let stale = same
+    let fresh = same
         .iter()
-        .find(|place| place.side.anchor.line == side.anchor.line)?;
-    Some((stale, true))
+        .filter(|(_, place)| place.side.sha256 == side.sha256)
+        .min_by_key(|(i, place)| {
+            (
+                place.side.anchor.line != side.anchor.line,
+                place.side.anchor.quote != side.anchor.quote,
+                *i,
+            )
+        });
+    if let Some((i, _)) = fresh {
+        return Some((*i, false));
+    }
+    same.iter()
+        .find(|(_, place)| place.side.anchor.line == side.anchor.line)
+        .map(|(i, _)| (*i, true))
 }
 
 /// Where a place's quote sits: its span in the compiler engine's numbering
@@ -323,13 +373,17 @@ fn locate(text: &str, place: &ModelPlace, holder: Option<(u32, u32)>) -> Option<
         }
         None => (0, text.len()),
     };
-    let start = text
-        .get(from..to)?
-        .match_indices(place.quote.as_str())
-        .nth((place.occurrence.max(1) - 1) as usize)?
-        .0
-        + from;
-    let end = start + place.quote.len();
+    // Whitespace in the quote matches any run of whitespace in the source, as
+    // the runner's quote check squashes both; matches do not overlap.
+    let pieces: Vec<String> = place.quote.split_whitespace().map(regex::escape).collect();
+    if pieces.is_empty() {
+        return None;
+    }
+    let pattern = regex::Regex::new(&pieces.join(r"\s+")).ok()?;
+    let found = pattern
+        .find_iter(text.get(from..to)?)
+        .nth((place.occurrence.max(1) - 1) as usize)?;
+    let (start, end) = (found.start() + from, found.end() + from);
     let line = text[..start].matches('\n').count() as u32 + 1;
     Some((
         crate::utils::utf16_offset(text, start),
@@ -369,14 +423,35 @@ pub(crate) fn plan(
         return out;
     }
     let mut reader = SideReader::new(repo_root);
+    let sides: Vec<(&TypeManifestEntry, QueuedSide)> = manifest
+        .iter()
+        .filter_map(|entry| Some((entry, reader.side_of(definitions, entry)?)))
+        .collect();
+    // Each answer goes to one side. Sides whose answer matches exactly (holder
+    // hash and anchor line) take theirs first, so a side whose line moved
+    // never takes a neighbour's.
+    let mut used: BTreeSet<usize> = BTreeSet::new();
+    let mut matched: Vec<Option<(usize, bool)>> = sides
+        .iter()
+        .map(|(_, side)| {
+            let exact = places.iter().position(|place| place.side == *side)?;
+            used.insert(exact).then_some((exact, false))
+        })
+        .collect();
+    for ((_, side), slot) in sides.iter().zip(matched.iter_mut()) {
+        if slot.is_none()
+            && let Some(found) = answer_for(places, side, &used)
+        {
+            used.insert(found.0);
+            *slot = Some(found);
+        }
+    }
     let mut kept: Vec<StoredTypePlace> = Vec::new();
-    for entry in manifest {
-        let Some(side) = reader.side_of(definitions, entry) else {
+    for ((entry, _), slot) in sides.iter().zip(matched) {
+        let Some((at, stale)) = slot else {
             continue;
         };
-        let Some((answer, stale)) = answer_for(places, &side) else {
-            continue;
-        };
+        let answer = &places[at];
         let alias = entry.type_alias.clone();
         let mut keep = answer.clone();
         if stale {
@@ -403,6 +478,12 @@ pub(crate) fn plan(
                             keep.place_sha256 = Some(place_sha);
                             out.requests.push(request);
                         }
+                    }
+                    // The quote is not where the answer says. On the first
+                    // read the answer never matched the code; after that,
+                    // the code moved under it.
+                    None if answer.place_sha256.is_none() => {
+                        out.words.insert(alias, word(QUESTION_FAILED_CHECK, None));
                     }
                     None => {
                         out.words.insert(alias, word(QUESTION_STALE, None));

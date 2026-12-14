@@ -922,6 +922,14 @@ pub fn stored_gate<'a>(
             "its carrick.json entry differs from the stored one",
         ));
     }
+    // A questions run's answers are an input the stored index did not read
+    // (model-built index T3, R23): carried, the service would drop them.
+    if crate::engine::type_compat_v2::type_places::file_answers_differ(stored) {
+        return Err(Scope::analysed(
+            Reason::ConfigChanged,
+            "the type-place answers it reads differ from the stored ones",
+        ));
+    }
     Ok(stored)
 }
 

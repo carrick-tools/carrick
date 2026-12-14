@@ -17,6 +17,7 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SidecarClient } from './helpers.js';
 
 const ROUTES_TS = `class Schema<Out> {
@@ -60,6 +61,22 @@ export async function loadReport() {
 }
 `;
 
+/** The same shapes through the installed schema library, both its APIs. */
+const ZODDED_TS = `import { z } from 'zod';
+import { z as z4 } from 'zod/v4';
+
+const NoteBody = z.object({ author: z.string(), pinned: z.boolean().optional() });
+const TagBody = z4.object({ label: z4.string(), weight: z4.number() });
+
+export function readNote(raw: unknown) {
+  return NoteBody.parse(raw);
+}
+
+export function readTag(raw: unknown) {
+  return TagBody.parse(raw);
+}
+`;
+
 interface Inferred {
   alias: string;
   type_string: string;
@@ -77,6 +94,7 @@ describe('model-built index T3: the read at a model-found place', () => {
   let client: SidecarClient;
   let repoDir: string;
   let routesPath: string;
+  let zoddedPath: string;
 
   before(async () => {
     repoDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-t3-place-')));
@@ -97,6 +115,16 @@ describe('model-built index T3: the read at a model-found place', () => {
     );
     routesPath = path.join(repoDir, 'src', 'routes.ts');
     fs.writeFileSync(routesPath, ROUTES_TS);
+    zoddedPath = path.join(repoDir, 'src', 'zodded.ts');
+    fs.writeFileSync(zoddedPath, ZODDED_TS);
+    // The compiler engine's own installed copy of the schema library.
+    const sidecar = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    fs.mkdirSync(path.join(repoDir, 'node_modules'), { recursive: true });
+    fs.symlinkSync(
+      path.join(sidecar, 'node_modules', 'zod'),
+      path.join(repoDir, 'node_modules', 'zod'),
+      'dir'
+    );
     client = new SidecarClient();
     await client.start();
     await client.send({ action: 'init', request_id: 'init', repo_root: repoDir });
@@ -108,17 +136,22 @@ describe('model-built index T3: the read at a model-found place', () => {
   });
 
   /** The `expression` read at the first occurrence of `quote`, as a place. */
-  async function readAt(quote: string, place?: Place): Promise<Inferred> {
-    const start = ROUTES_TS.indexOf(quote);
+  async function readAt(
+    quote: string,
+    place?: Place,
+    source: 'routes' | 'zodded' = 'routes'
+  ): Promise<Inferred> {
+    const text = source === 'routes' ? ROUTES_TS : ZODDED_TS;
+    const start = text.indexOf(quote);
     assert.ok(start >= 0, `${quote} must be in the fixture`);
-    const line = ROUTES_TS.slice(0, start).split('\n').length;
-    const alias = `${quote}@${line}:${place ? place.kind : 'none'}`;
+    const line = text.slice(0, start).split('\n').length;
+    const alias = `${source}:${quote}@${line}:${place ? place.kind : 'none'}`;
     const res = await client.send<{ inferred_types?: Inferred[] }>({
       action: 'infer',
       request_id: alias,
       requests: [
         {
-          file_path: routesPath,
+          file_path: source === 'routes' ? routesPath : zoddedPath,
           line_number: line,
           span_start: start,
           span_end: start + quote.length,
@@ -134,6 +167,27 @@ describe('model-built index T3: the read at a model-found place', () => {
   }
 
   const serving = (part: Place['part']): Place => ({ kind: 'schema', role: 'producer', part });
+
+  it("reads an installed schema library's object schema as its output type", async () => {
+    const read = await readAt('NoteBody = z.object', serving('request'), 'zodded');
+    const text = collapse(read.type_string);
+    assert.match(text, /author: string/, text);
+    assert.match(text, /pinned\?: boolean \| undefined/, text);
+    assert.doesNotMatch(text, /Zod/, text);
+  });
+
+  it("reads the same library's newer API schema as its output type", async () => {
+    const read = await readAt('TagBody.parse(', serving('request'), 'zodded');
+    const text = collapse(read.type_string);
+    assert.match(text, /label: string/, text);
+    assert.match(text, /weight: number/, text);
+    assert.doesNotMatch(text, /Zod/, text);
+  });
+
+  it('reads an installed schema with no place as the schema itself', async () => {
+    const read = await readAt('NoteBody = z.object', undefined, 'zodded');
+    assert.match(collapse(read.type_string), /Zod/);
+  });
 
   it('reads a schema parse call quoted by its first line as the output type', async () => {
     const read = await readAt('AuditBody.parse(', serving('request'));

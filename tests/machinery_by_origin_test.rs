@@ -80,6 +80,7 @@ fn variable_item(file: &str, declaration: &str, alias: &str) -> InferRequestItem
         result_unanswered: false,
         through_call: None,
         handler_lines: None,
+        place: None,
     }
 }
 
