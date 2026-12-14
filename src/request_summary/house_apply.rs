@@ -364,16 +364,32 @@ impl<'r> Reader<'r> {
             None => None,
         };
         let mut pieces = merged(joined(base, name));
-        // A piece still a parameter is a value no caller filled here (inside
-        // the wrapper, or a caller's own enclosing parameter): no row.
-        if pieces.iter().any(Piece::is_parameter) {
-            return Err(Refused::ParameterUnfilled);
+        // A piece still a parameter is a value no caller filled. Inside the
+        // wrapper that is no row. At a caller it is the caller's own
+        // enclosing parameter, an ordinary path parameter where it fills a
+        // whole segment: the target is rendered as the walk renders any
+        // other, and withheld only when that path holds no literal text.
+        let has_parameter = pieces.iter().any(Piece::is_parameter);
+        if has_parameter {
+            if scope.caller.is_none() || kind != "http" {
+                return Err(Refused::ParameterUnfilled);
+            }
+            // A parameter that opens the name is the base, an injected value.
+            if pieces.len() > 1
+                && let Some(first) = pieces.first_mut()
+                && let Some(name) = first.parameter_name().map(str::to_string)
+            {
+                *first = Piece::Opaque {
+                    text: name,
+                    end: Root::Hole(super::HoleReason::UnreadExpression),
+                    link: None,
+                };
+            }
         }
-        let base_read = base_read(&pieces);
-        if base_read == BaseRead::Unresolved
-            && let Some(first) = pieces.first_mut()
-            && matches!(first, Piece::Unknown)
-        {
+        // A base slot nothing read (the placeholder above) states no origin:
+        // it is the one opening `stated_base` is not asked about.
+        let unread_first = matches!(pieces.first(), Some(Piece::Unknown));
+        if unread_first && let Some(first) = pieces.first_mut() {
             // Written as the one value nothing reads, as a row keyed on an
             // opaque base is.
             *first = Piece::Opaque {
@@ -382,10 +398,6 @@ impl<'r> Reader<'r> {
                 link: None,
             };
         }
-        let mark = ClaimMark {
-            definition: scope.claim.definition.clone(),
-            base: base_read,
-        };
         if kind != "http" {
             let Some(text) = literal_text(&pieces) else {
                 return Err(Refused::NameNotWire);
@@ -409,8 +421,8 @@ impl<'r> Reader<'r> {
                 name_scope,
                 base: None,
                 mark: ClaimMark {
+                    definition: scope.claim.definition.clone(),
                     base: BaseRead::Literal,
-                    ..mark
                 },
             });
         }
@@ -424,10 +436,14 @@ impl<'r> Reader<'r> {
             // A URL that is one value nothing reads, written as every other
             // row writes one: it pairs with nothing.
             .or_else(|| match pieces.as_slice() {
-                [Piece::Opaque { text, .. }] => Some(format!("${{{text}}}")),
+                [Piece::Opaque { text, .. }] if !has_parameter => Some(format!("${{{text}}}")),
                 _ => None,
             })
-            .ok_or(Refused::NameNotWire)?;
+            .ok_or(if has_parameter {
+                Refused::ParameterUnfilled
+            } else {
+                Refused::NameNotWire
+            })?;
         // Rule (b): a method the code proves, or no row. The sink's default
         // only where the code writes no method: the caller leaves the
         // argument out (and the wrapper writes no default), or its object
@@ -466,6 +482,11 @@ impl<'r> Reader<'r> {
             &Default::default(),
             &Default::default(),
         );
+        // The mark reads what `row.base` reads, so the two cannot disagree.
+        let mark = ClaimMark {
+            definition: scope.claim.definition.clone(),
+            base: base_read(&pieces, base.as_ref().filter(|_| !unread_first)),
+        };
         Ok(ClaimRow {
             key: crate::operation::OperationKey::http(&method, target),
             side,
@@ -536,18 +557,22 @@ impl<'r> Reader<'r> {
             None => None,
         };
         let occurrence = quote.occurrence.unwrap_or(1).max(1) as usize;
-        let (at, _) = text
-            .match_indices(wanted)
-            .filter(|(at, _)| {
+        // Whitespace-tolerant, by the matcher the type track reads quotes with.
+        let pattern = crate::engine::type_compat_v2::type_places::quote_pattern(wanted)?;
+        let found = pattern
+            .find_iter(&text)
+            .filter(|found| {
                 within.as_ref().is_none_or(|spans| {
                     spans
                         .iter()
-                        .any(|(lo, hi)| *lo <= *at && at + wanted.len() <= *hi)
+                        .any(|(lo, hi)| *lo <= found.start() && found.end() <= *hi)
                 })
             })
             .nth(occurrence - 1)?;
-        let start = u32::try_from(at).ok()?;
-        Some((start, start + u32::try_from(wanted.len()).ok()?))
+        Some((
+            u32::try_from(found.start()).ok()?,
+            u32::try_from(found.end()).ok()?,
+        ))
     }
 
     fn slot(&self, scope: &Scope<'_>, slot: &Slot) -> Read {
@@ -773,18 +798,24 @@ fn merged(pieces: Vec<Piece>) -> Vec<Piece> {
     out
 }
 
-/// How the name's base reads (rule (a)).
-fn base_read(pieces: &[Piece]) -> BaseRead {
+/// How the name's base reads (rule (a)): the literal cases from the pieces,
+/// and a value the resolver read as an expression from `stated`, the one
+/// reading `row.base` carries ([`crate::call_base::stated_base`]): an
+/// environment read is `env`, any other is `injected`. `stated` is `None`
+/// for a base nothing read.
+fn base_read(pieces: &[Piece], stated: Option<&crate::call_base::CallBaseResolution>) -> BaseRead {
+    use crate::call_base::CallBaseKind;
     match pieces.first() {
         Some(Piece::Lit(text)) if text.contains("://") || text.starts_with("//") => {
             BaseRead::Literal
         }
         Some(Piece::Lit(text)) if text.starts_with('/') => BaseRead::Relative,
-        Some(Piece::Opaque {
-            end: Root::Env { .. },
-            ..
-        }) => BaseRead::Env,
-        // Text with no scheme and no host states no origin.
+        Some(Piece::Opaque { .. }) => match stated.map(|base| base.kind) {
+            Some(CallBaseKind::Env) => BaseRead::Env,
+            Some(CallBaseKind::Injected) => BaseRead::Injected,
+            Some(CallBaseKind::Relative) | None => BaseRead::Unresolved,
+        },
+        // Text with no scheme and no host states no origin; nothing read.
         _ => BaseRead::Unresolved,
     }
 }
@@ -1029,8 +1060,8 @@ mod tests {
         let lit = |text: &str| Piece::Lit(text.to_string());
         let joined_pieces = joined(Some(vec![lit("https://a.test/")]), vec![lit("/v1/x")]);
         assert_eq!(joined_pieces, vec![lit("https://a.test/v1/x")]);
-        assert_eq!(base_read(&joined_pieces), BaseRead::Literal);
-        assert_eq!(base_read(&[lit("/v1/x")]), BaseRead::Relative);
+        assert_eq!(base_read(&joined_pieces, None), BaseRead::Literal);
+        assert_eq!(base_read(&[lit("/v1/x")], None), BaseRead::Relative);
         let env = Piece::Opaque {
             text: "process.env.API".to_string(),
             end: Root::Env {
@@ -1040,15 +1071,53 @@ mod tests {
             },
             link: None,
         };
-        assert_eq!(base_read(&[env.clone(), lit("/x")]), BaseRead::Env);
+        let stated = |piece: &Piece, target: &str| {
+            let end = match piece {
+                Piece::Opaque { end, .. } => Some(end),
+                _ => None,
+            };
+            crate::call_base::stated_base(target, end, &Default::default(), &Default::default())
+        };
+        assert_eq!(
+            base_read(
+                &[env.clone(), lit("/x")],
+                stated(&env, "${process.env.API}/x").as_ref()
+            ),
+            BaseRead::Env
+        );
+        // A value read as an expression and not as a value is injected;
+        // the same pieces with nothing stated read unresolved.
+        let field = Piece::Opaque {
+            text: "this.baseUrl".to_string(),
+            end: Root::Hole(crate::request_summary::HoleReason::UnreadExpression),
+            link: None,
+        };
+        let pieces = [field.clone(), lit("/x")];
+        assert_eq!(
+            base_read(&pieces, stated(&field, "${this.baseUrl}/x").as_ref()),
+            BaseRead::Injected
+        );
+        assert_eq!(base_read(&pieces, None), BaseRead::Unresolved);
         // A name that already opens with a value keeps it.
         assert_eq!(
             joined(Some(vec![lit("https://b.test")]), vec![env.clone()]),
             vec![env]
         );
-        assert_eq!(base_read(&[Piece::Unknown]), BaseRead::Unresolved);
+        assert_eq!(base_read(&[Piece::Unknown], None), BaseRead::Unresolved);
         // Text with no scheme and no host is no literal origin.
-        assert_eq!(base_read(&[lit("orders/1")]), BaseRead::Unresolved);
-        assert_eq!(base_read(&[lit("//cdn.test/a")]), BaseRead::Literal);
+        assert_eq!(base_read(&[lit("orders/1")], None), BaseRead::Unresolved);
+        assert_eq!(base_read(&[lit("//cdn.test/a")], None), BaseRead::Literal);
+    }
+
+    /// A quote reads any run of whitespace as one, by the type track's
+    /// matcher; one that occurs twice under that tolerance is told apart by
+    /// its occurrence.
+    #[test]
+    fn a_quote_is_found_across_whitespace_and_counted_by_occurrence() {
+        let source = "f(\n    a,\n  b)\nf(\n a,\n b)\n";
+        let pattern =
+            crate::engine::type_compat_v2::type_places::quote_pattern("f(\n a,\n  b)").unwrap();
+        let found: Vec<_> = pattern.find_iter(source).map(|m| m.start()).collect();
+        assert_eq!(found, vec![0, source.rfind("f(").unwrap()]);
     }
 }

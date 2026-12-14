@@ -5550,6 +5550,59 @@ mod tests {
         assert_eq!(pairs_for(BaseRead::Env), 1);
     }
 
+    /// A claim row whose base the code injects at run time pairs like any
+    /// other row with an injected base (R11a).
+    #[test]
+    fn an_injected_claim_row_gets_a_type_pair() {
+        use crate::claim_queue::Definition;
+        use crate::house_claims::{BaseRead, ClaimMark};
+        let key = OperationKey::http("GET", "/health");
+        let producer = repo(
+            "api",
+            None,
+            vec![entry(
+                key.clone(),
+                ManifestRole::Producer,
+                ManifestTypeKind::Response,
+                "P",
+                "src/routes.ts",
+                3,
+                ManifestTypeState::Explicit,
+            )],
+            Some(fake_artifact()),
+        );
+        let mut consumer = repo(
+            "web",
+            None,
+            vec![entry(
+                key.clone(),
+                ManifestRole::Consumer,
+                ManifestTypeKind::Response,
+                "C",
+                "src/client.ts",
+                8,
+                ManifestTypeState::Explicit,
+            )],
+            Some(fake_artifact()),
+        );
+        consumer.calls.push(crate::analyzer::ApiEndpointDetails {
+            key,
+            file_path: std::path::PathBuf::from("src/client.ts:8"),
+            claim: Some(ClaimMark {
+                definition: Definition {
+                    file: "src/net.ts".to_string(),
+                    name: "Client.get".to_string(),
+                    occurrence: 1,
+                    line: 1,
+                    sha256: String::new(),
+                },
+                base: BaseRead::Injected,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(build_check_pairs(&[producer, consumer]).len(), 1);
+    }
+
     fn fake_artifact() -> CaptureStubArtifact {
         CaptureStubArtifact {
             artifact_version: CAPTURE_ARTIFACT_VERSION,

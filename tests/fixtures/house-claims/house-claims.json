@@ -203,6 +203,76 @@
     {
       "service": "workspace",
       "definition": {
+        "file": "src/net/wrapped.ts",
+        "name": "Wrapped.a",
+        "occurrence": 1,
+        "line": 6,
+        "sha256": "93ee99f5b63db306938091f9a0c5a79fee9f2bcfb07ee2acdc35a76e77fed327"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "this.transport.send(\n  `https://wrapped.example.test${path}`,\n      undefined,\n )", "in_function": "a" },
+            "name": { "pieces": [{ "quote": "https://wrapped.example.test" }, { "param": "path" }] },
+            "method": { "file": "src/net/transport.ts", "quote": "\"POST\"" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/net/wrapped.ts",
+        "name": "Wrapped.b",
+        "occurrence": 1,
+        "line": 13,
+        "sha256": "88e55947bbc64b09d7b8aef20603db5c3fd6f9552134e31052ac6b207f0ed8a8"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "this.transport.send(\n  `https://wrapped.example.test${path}`,\n      undefined,\n )", "occurrence": 2 },
+            "name": { "pieces": [{ "quote": "https://wrapped.example.test" }, { "param": "path" }] },
+            "method": { "file": "src/net/transport.ts", "quote": "\"POST\"" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/net/field.ts",
+        "name": "FieldClient.get",
+        "occurrence": 1,
+        "line": 13,
+        "sha256": "7e4d75de8f42ba5d9b5e17dea93344dc0c6d44709fd89e986d9c6f9e8ae3404a"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "this.transport.send(`${this.baseUrl}${path}`", "in_function": "get" },
+            "name": { "param": "path" },
+            "base": { "quote": "this.baseUrl", "occurrence": 2 },
+            "method": { "file": "src/net/transport.ts", "quote": "\"POST\"" }
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
         "file": "src/health/ping.ts",
         "name": "StatusProbe.pingStatus",
         "occurrence": 1,
