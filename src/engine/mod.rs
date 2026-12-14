@@ -314,7 +314,7 @@ const NO_UPLOAD_REASON: &str = "no_upload";
 /// (`type_queue.rs`) and carrick#5525 (`claim_queue.rs`); whichever merges
 /// first can point this at its constant.
 fn question_queue_requested() -> bool {
-    std::env::var("CARRICK_QUESTION_QUEUE_OUT").is_ok_and(|value| !value.is_empty())
+    std::env::var(crate::claim_queue::QUEUE_OUT_ENV).is_ok_and(|value| !value.is_empty())
 }
 
 /// The `owner/name` the cloud is told this run is: `--repo` when it was
