@@ -259,6 +259,10 @@ pub(crate) mod dispatch;
 // Design: carrick-cloud docs/internal/decisions/2026-11-07-one-value-resolver.md
 mod resolve;
 pub(crate) use resolve::{DocumentEnd, DocumentLookup, document_calls};
+
+// What a kept house claim states at each site that waits on its definition
+// ([`crate::house_claims`], the model-built index plan's W2).
+pub(crate) mod house_apply;
 use resolve::{Holds, ValueAt};
 
 // What each construction of a class passes, across the service, for the

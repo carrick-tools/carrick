@@ -1,0 +1,11 @@
+# house-claims
+
+Kept answers about the service's own wrappers, applied where the walk stopped (`src/house_claims.rs`, `src/request_summary/house_apply.rs`). `house-claims.json` is the `carrick.house-claims/1` file a questions run writes and `CARRICK_HOUSE_CLAIMS` names; its `sha256` values are the fixture's own definitions.
+
+- `src/net/audit.ts`: `AuditClient.post` sends through the `Transport` interface, whose two bodies disagree, so its three callers wait on it. Its claim names the request in pieces: the constant `API_BASE` it imports from `src/net/config.ts`, the text `/v1/audit/` inside its template, and the `path` parameter. Each caller gets a row with the constant's origin.
+- `src/health/ping.ts`: `StatusProbe.pingStatus` fetches a URL held in a field that `src/config/status.ts` sets from a parsed file. Its claim's name and base read nothing, so its row is one opaque value with an `unresolved` base, and the platform `fetch` gives it GET.
+- `src/tunnel/client.ts`: `TunnelClient.forward` sends through the `Wire` interface. Its method is "default, not written" over that in-house wire, so its row at `src/tunnel/use.ts` has no method. Its second op is named by a member, not wire text, and states nothing. `FetchWire.request`'s claim types a path piece, and states nothing.
+- `src/net/send.ts`: `sendTo` is read at `src/reports/daily.ts` (a literal path) and waits at `src/reports/custom.ts` (a URL from a parsed file): only the second gains a row.
+- `src/net/transport.ts`: `DirectTransport.send`'s claim is stale (its hash is not the definition's), so its site still waits.
+
+The tests are in `tests/receiver_trace_test.rs`.

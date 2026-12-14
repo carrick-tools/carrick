@@ -137,6 +137,23 @@ pub struct Inference {
     pub answer: Option<SiteInference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alternative: Option<Alternative>,
+    /// On a row a kept house claim stated ([`crate::house_claims`]): the
+    /// wrapper it was read from and how its base was read. Such a row is
+    /// the model's, never the per-file reader's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<crate::house_claims::ClaimMark>,
+}
+
+impl Inference {
+    /// Whether `row` was stated from a kept house claim: a `model` row that
+    /// is not the per-file reader's, so no path built for the reader's rows
+    /// (call-through re-keying, the reader-row folds, the withdraw guards,
+    /// the line carry) reads it.
+    pub fn is_claim(row: &ApiEndpointDetails) -> bool {
+        row.inference
+            .as_ref()
+            .is_some_and(|inference| inference.claim.is_some())
+    }
 }
 
 /// One row a site states.
@@ -240,6 +257,10 @@ pub struct SiteRows {
     pub unread: Vec<crate::unread_sites::UnreadSite>,
     /// What each call discovery recorded reaches ([`crate::claim_queue`]).
     pub callees: crate::claim_queue::Callees,
+    /// What the service's kept house claims state at each site that waits
+    /// on a claimed definition ([`crate::house_claims`]); applied once the
+    /// fold says which sites still wait.
+    pub house: crate::request_summary::house_apply::SiteClaims,
     /// Calls above a decided site on its chain (carrick#2614), whose reader
     /// rows fold onto the row the site holds.
     pub through: Vec<Through>,
@@ -808,7 +829,7 @@ fn socket_side(label: Option<&SiteLabel>, site: &DecidedSite) -> Option<String> 
 /// writer asks (carrick#3498): `claimed` is the scope the label's claim
 /// states, `in_process` whether the labelled end is an in-process bus.
 #[allow(clippy::too_many_arguments)]
-fn key_of(
+pub(crate) fn key_of(
     kind: &str,
     name: String,
     method: Option<&str>,
@@ -1276,6 +1297,7 @@ pub fn of(
         routes: Vec::new(),
         unread: Vec::new(),
         callees: Default::default(),
+        house: Default::default(),
         through: decided.through.clone(),
         traced: TracedRoutes::default(),
         boundaries: Default::default(),
@@ -1508,6 +1530,9 @@ pub struct SiteFold {
     /// The site rows the index now holds, which the type manifest anchors
     /// at their records' anchors.
     pub stated: Vec<SiteRow>,
+    /// Rows a kept house claim stated where a row of the same operation
+    /// already stood, and that were dropped ([`crate::house_claims::apply`]).
+    pub claim_rows_shadowed: usize,
     /// The reader rows the fold replaced, as `(file, line, key, side)`:
     /// their manifest entries would anchor an operation no row holds.
     pub withdrawn: Vec<(String, u32, OperationKey, RowSide)>,
@@ -1615,7 +1640,7 @@ fn unstate_relative_where_path_unread(
 }
 
 /// A row's `file:line`, relative to `root`.
-fn place(root: &Path, row: &ApiEndpointDetails) -> Option<(String, u32)> {
+pub(crate) fn place(root: &Path, row: &ApiEndpointDetails) -> Option<(String, u32)> {
     let text = row.file_path.to_string_lossy();
     let (file, line) = text.rsplit_once(':')?;
     Some((relative(root, file), line.parse().ok()?))
@@ -2012,6 +2037,7 @@ pub fn fold_rows(
                         side: row.side,
                         key: row.key.clone(),
                     }),
+                    claim: None,
                 });
             }
             continue;
@@ -2064,6 +2090,7 @@ pub fn fold_rows(
         stated.inference = row.inference.clone().map(|answer| Inference {
             answer: Some(answer),
             alternative: None,
+            claim: None,
         });
         rows.push(stated);
         out.stated.push(row.clone());

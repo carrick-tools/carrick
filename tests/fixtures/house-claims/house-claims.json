@@ -1,0 +1,153 @@
+{
+  "version": "carrick.house-claims/1",
+  "claims": [
+    {
+      "definition": {
+        "file": "src/net/send.ts",
+        "name": "sendTo",
+        "occurrence": 1,
+        "line": 1,
+        "sha256": "940ad6ed08965275ab565bef35c82823f11e767f41513e2fad4b753101d2694a"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(url)", "in_function": "sendTo" },
+            "name": { "param": "url" },
+            "method": { "default": "default, not written" }
+          }
+        ]
+      }
+    },
+    {
+      "definition": {
+        "file": "src/net/audit.ts",
+        "name": "AuditClient.post",
+        "occurrence": 1,
+        "line": 7,
+        "sha256": "3cb76baeb418b70df54f29a11807f2479b27dc51a2a31f323654ce749451a84a"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "file": "src/net/transport.ts", "quote": "fetch(url, {", "occurrence": 1, "in_function": "send" },
+            "name": {
+              "pieces": [
+                { "file": "src/net/audit.ts", "quote": "API_BASE", "occurrence": 2 },
+                { "file": "src/net/audit.ts", "quote": "/v1/audit/" },
+                { "param": "path" }
+              ]
+            },
+            "method": { "file": "src/net/transport.ts", "quote": "\"POST\"" },
+            "base": null,
+            "payload": { "param": "body" }
+          }
+        ]
+      }
+    },
+    {
+      "definition": {
+        "file": "src/health/ping.ts",
+        "name": "StatusProbe.pingStatus",
+        "occurrence": 1,
+        "line": 4,
+        "sha256": "be7d83c9b0570a91dfdb82d0d74be09e292d0dcc40b9c9223993355e0ab4ded4"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(this.statusUrl)", "in_function": "pingStatus" },
+            "name": { "quote": "this.statusUrl" },
+            "method": { "default": "default, not written" },
+            "base": { "file": "src/config/status.ts", "quote": "settings.url" }
+          }
+        ]
+      }
+    },
+    {
+      "definition": {
+        "file": "src/tunnel/client.ts",
+        "name": "TunnelClient.forward",
+        "occurrence": 1,
+        "line": 22,
+        "sha256": "d6b7ab920deadc8909cf875fb91b29fef3887f1b8eab9009cac32c95599ab5b2"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "this.wire.request(\"/tunnel\", body)", "in_function": "forward" },
+            "name": { "quote": "\"/tunnel\"" },
+            "method": { "default": "default, not written" },
+            "payload": { "param": "body" }
+          },
+          {
+            "op": "send",
+            "protocol": "message",
+            "sink": { "quote": "this.wire.request(\"/tunnel\", body)", "in_function": "forward" },
+            "name": { "quote": "this.wire.request" }
+          }
+        ]
+      }
+    },
+    {
+      "definition": {
+        "file": "src/tunnel/client.ts",
+        "name": "FetchWire.request",
+        "occurrence": 1,
+        "line": 6,
+        "sha256": "c7615fb7bb75b349183fe9ef19dfa3404bf96af1204ab26d8483f87dfc971e8b"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(path, {", "in_function": "request" },
+            "name": { "pieces": ["/wire/", { "literal": "inbox" }] },
+            "method": { "quote": "\"POST\"" }
+          }
+        ]
+      }
+    },
+    {
+      "definition": {
+        "file": "src/net/transport.ts",
+        "name": "DirectTransport.send",
+        "occurrence": 1,
+        "line": 6,
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": { "quote": "fetch(url, {", "in_function": "send" },
+            "name": { "pieces": [{ "quote": "https://audit.example.test" }, { "param": "url" }] },
+            "method": { "quote": "\"POST\"" }
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,573 @@
+//! House claims: kept answers about the service's own wrappers, applied
+//! where the walk stopped (the model-built index plan, ticket W2).
+//!
+//! A later step asks one question per definition of the helper queue
+//! ([`crate::claim_queue`]) and writes the answers to the file
+//! `CARRICK_HOUSE_CLAIMS` names (`carrick.house-claims/1`). A scan that reads
+//! it states rows from each answer at the call sites that wait on that
+//! definition, and nowhere else.
+//!
+//! - **Fallback only.** A claim is read only at a waiting site: a call the
+//!   walk saved as unread, with a labelled end, that the queue groups under
+//!   the claimed definition ([`crate::claim_queue::waiting_sites`]). Every
+//!   site the walk read keeps its rows byte for byte, and a scan without
+//!   claims is the scan it was.
+//! - **Valid.** A claim applies only when its definition's identity (file,
+//!   name, occurrence and the sha256 of its lines) is the one this scan
+//!   reads; else it is stale and applies nothing.
+//! - **Stated, never a fact.** A row from a claim has source `model` and an
+//!   `inference.claim` mark naming the definition and how its base was read
+//!   ([`ClaimMark`]). Every reader of candidate-ness reads `model`; every
+//!   path built for the per-file reader's rows skips a row with the mark
+//!   ([`crate::site_rows::Inference::is_claim`]).
+//! - **The four apply rules** ([`crate::request_summary::house_apply`]): a
+//!   quoted base is evaluated by the value resolver, never read as text; a
+//!   method the code does not write is the sink's own label's default, else
+//!   none; a name must evaluate to wire text; a slot that is not a
+//!   parameter, a key, a type argument or a quote found in source refuses
+//!   its op.
+//! - **Shadowed.** A row at a place and side where a row of the same
+//!   operation already stands is dropped and counted
+//!   (`claim_rows_shadowed`); another operation there stands beside it.
+//!
+//! The kept answers go on the blob as `house_claims` (no `path`, no `steps`,
+//! at most [`MAX_PER_SERVICE`]), so a later run reads what it applied.
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+
+use crate::claim_queue::Definition;
+
+/// The file a scan reads every service's kept answers from.
+pub const HOUSE_CLAIMS_ENV: &str = "CARRICK_HOUSE_CLAIMS";
+
+/// The version that file states.
+pub const VERSION: &str = "carrick.house-claims/1";
+
+/// The most kept answers one service's blob carries.
+pub const MAX_PER_SERVICE: usize = 1000;
+
+/// The method answer the question asks for a default the code does not
+/// write.
+pub const DEFAULT_NOT_WRITTEN: &str = "default, not written";
+
+/// The file `CARRICK_HOUSE_CLAIMS` names.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaimsFile {
+    pub version: String,
+    #[serde(default)]
+    pub claims: Vec<HouseClaim>,
+}
+
+/// One kept answer, or the status of a definition no answer is kept for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HouseClaim {
+    /// The service id the queue entry carried (its service name, else the
+    /// repository's). In the file only; a blob's claims are its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub definition: Definition,
+    pub status: Status,
+    /// With `failed_check`, the check; with `cannot_tell` or `none`, the
+    /// answer's reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The answer, with `answered`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Answer>,
+}
+
+/// Where a queue entry stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// The answer passed the runner's checks and states ops.
+    Answered,
+    /// The answer says a call sends and serves nothing.
+    None,
+    CannotTell,
+    FailedCheck,
+    OverBudget,
+    Pending,
+    /// The definition changed since the answer was kept.
+    Stale,
+}
+
+/// The helper question's answer, as the runner keeps it: no `path`, no
+/// `steps`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Answer {
+    pub wire: String,
+    #[serde(default)]
+    pub ops: Vec<Op>,
+}
+
+/// One op the answer states.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Op {
+    /// `request`, `send`, `receive` or `execute`.
+    pub op: String,
+    /// `http`, `graphql`, `rpc`, `socket` or `message`.
+    pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink: Option<Quote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<Slot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<Slot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<Slot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Slot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returns: Option<Slot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler: Option<Slot>,
+}
+
+/// Source text the answer points at: the text, the file it is in (the
+/// definition's when absent), which occurrence there (1-based), and the
+/// function that holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quote {
+    pub quote: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_function: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+/// A slot: a parameter (or one key of it), a type argument, a quote of
+/// source, or a list of pieces of those. Anything else (a typed value, a
+/// bare string piece) is kept as written and refused when applied.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Slot {
+    Pieces {
+        pieces: Vec<Slot>,
+    },
+    Param(ParamSlot),
+    Quote(Quote),
+    TypeArgument {
+        type_argument: u32,
+    },
+    /// Only a default: the method the code does not write.
+    Default {
+        default: String,
+    },
+    Other(serde_json::Value),
+}
+
+/// A parameter slot, by the name the definition gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamSlot {
+    pub param: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+}
+
+impl Slot {
+    /// The default the slot states, when it states one.
+    pub fn default_text(&self) -> Option<&str> {
+        match self {
+            Slot::Param(param) => param.default.as_deref(),
+            Slot::Quote(quote) => quote.default.as_deref(),
+            Slot::Default { default } => Some(default),
+            _ => None,
+        }
+    }
+}
+
+/// How a claim row's base was read (rule (a), R11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseRead {
+    /// The name opens with text the source writes (a literal origin, or
+    /// one a constant holds).
+    Literal,
+    /// The name opens with an environment read.
+    Env,
+    /// The name is a path: no base is stated.
+    Relative,
+    /// The name opens with a value the resolver cannot evaluate: the row
+    /// pairs with nothing.
+    Unresolved,
+}
+
+/// The mark on a row a claim states (`inference.claim`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ClaimMark {
+    /// The claimed definition's repo-relative file.
+    pub file: String,
+    /// Its qualified name.
+    pub name: String,
+    pub base: BaseRead,
+}
+
+/// Every service's kept answers from the file `CARRICK_HOUSE_CLAIMS` names,
+/// read once. Absent, unreadable or of another version: none, and the scan
+/// is the scan it was without them (the reason is logged once).
+pub fn loaded() -> &'static [HouseClaim] {
+    static LOADED: OnceLock<Vec<HouseClaim>> = OnceLock::new();
+    LOADED.get_or_init(|| {
+        let Ok(path) = std::env::var(HOUSE_CLAIMS_ENV) else {
+            return Vec::new();
+        };
+        match read(std::path::Path::new(&path)) {
+            Ok(claims) => claims,
+            Err(error) => {
+                tracing::warn!(%error, "house claims: the claims file was not read");
+                Vec::new()
+            }
+        }
+    })
+}
+
+/// The claims of `path`, a `carrick.house-claims/1` file.
+pub fn read(path: &std::path::Path) -> Result<Vec<HouseClaim>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file: ClaimsFile = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if file.version != VERSION {
+        return Err(format!("version {} is not {VERSION}", file.version));
+    }
+    Ok(file.claims)
+}
+
+/// The claims of the service `id` (a claim with no service is every
+/// service's), by definition file and name.
+pub fn of_service<'a>(
+    claims: &'a [HouseClaim],
+    id: &str,
+) -> BTreeMap<(String, String), &'a HouseClaim> {
+    claims
+        .iter()
+        .filter(|claim| claim.service.as_deref().is_none_or(|service| service == id))
+        .map(|claim| {
+            (
+                (claim.definition.file.clone(), claim.definition.name.clone()),
+                claim,
+            )
+        })
+        .collect()
+}
+
+/// What applying a service's claims did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// The waiting sites a claim stated a row at (or whose every row was
+    /// already stated there): no longer unread.
+    pub sites: std::collections::BTreeSet<crate::claim_queue::At>,
+    pub rows: usize,
+    /// Rows dropped because a row of the same operation already stood at
+    /// their place and side.
+    pub shadowed: usize,
+    /// Waiting sites whose claim's definition changed since it was kept.
+    pub stale: usize,
+    /// Ops that applied no row, by check.
+    pub refused: BTreeMap<&'static str, usize>,
+}
+
+/// State the rows `house` holds at each site of `waiting` (each waiting
+/// site and the definition it waits on, [`crate::claim_queue::waiting_sites`])
+/// whose claim in `claims` is valid: its definition reads as this scan
+/// reads it (file, name, occurrence and the sha256 of its lines). `make`
+/// builds a row as the index builds a protocol row of that side.
+pub fn apply(
+    data: &mut crate::cloud_storage::CloudRepoData,
+    waiting: &BTreeMap<crate::claim_queue::At, Definition>,
+    house: &crate::request_summary::house_apply::SiteClaims,
+    claims: &BTreeMap<(String, String), &HouseClaim>,
+    root: &std::path::Path,
+    make: impl Fn(
+        crate::operation::OperationKey,
+        &std::path::Path,
+        u32,
+        crate::site_rows::RowSide,
+    ) -> crate::analyzer::ApiEndpointDetails,
+) -> Applied {
+    use crate::agents::file_analyzer_agent::ResolutionSource;
+    use crate::operation::OperationKey;
+    use crate::site_rows::RowSide;
+    let mut out = Applied::default();
+    for (at, definition) in waiting {
+        let Some(site) = house.get(at) else {
+            continue;
+        };
+        if site.definition != (definition.file.clone(), definition.name.clone()) {
+            continue;
+        }
+        let Some(claim) = claims.get(&site.definition) else {
+            continue;
+        };
+        if claim.definition.sha256 != definition.sha256
+            || claim.definition.occurrence != definition.occurrence
+        {
+            out.stale += 1;
+            continue;
+        }
+        let mut stated_here = false;
+        for outcome in &site.outcomes {
+            let row = match outcome {
+                Ok(row) => row,
+                Err(refused) => {
+                    *out.refused.entry(refused.as_str()).or_default() += 1;
+                    continue;
+                }
+            };
+            stated_here = true;
+            let rows = match row.side {
+                RowSide::Call => &mut data.calls,
+                RowSide::Endpoint => &mut data.endpoints,
+            };
+            let held = rows.iter().any(|existing| {
+                existing.key == row.key
+                    && crate::site_rows::place(root, existing)
+                        .is_some_and(|(file, line)| file == at.0 && line == site.line)
+            });
+            if held {
+                out.shadowed += 1;
+                continue;
+            }
+            let mut stated = make(
+                row.key.clone(),
+                std::path::Path::new(&at.0),
+                site.line,
+                row.side,
+            );
+            stated.resolution_source = Some(ResolutionSource::Model);
+            stated.name_scope = row.name_scope.clone();
+            stated.inference = Some(crate::site_rows::Inference {
+                answer: None,
+                alternative: None,
+                claim: Some(row.mark.clone()),
+            });
+            rows.push(stated);
+            out.rows += 1;
+            // An HTTP call joins the graph too: the cross-service pass and
+            // the cloud read the graph's HTTP rows.
+            if let (RowSide::Call, OperationKey::Http { method, path }) = (row.side, &row.key)
+                && let Some(graph) = data.mount_graph.as_mut()
+            {
+                let normalizer = crate::url_normalizer::UrlNormalizer::default();
+                let host = normalizer.absolute_host(path);
+                graph.data_calls.push(crate::mount_graph::DataFetchingCall {
+                    method: method.clone(),
+                    target_url: path.clone(),
+                    canonical_path: path.clone(),
+                    client: String::new(),
+                    file_location: format!("{}:{}", at.0, site.line),
+                    call_kind: None,
+                    repo_name: None,
+                    service_name: None,
+                    base: if host.is_some() {
+                        None
+                    } else {
+                        row.base.clone()
+                    },
+                    host,
+                    line: Some(site.line),
+                    consumers_not_resolved: None,
+                    resolution_source: Some(ResolutionSource::Model),
+                    dispatch: None,
+                    role: None,
+                    reaches_request: None,
+                    library_semantics: Vec::new(),
+                    own_route: crate::call_through::serves_own_route(graph, method, path),
+                    static_asset: None,
+                    procedure: None,
+                });
+            }
+        }
+        if stated_here {
+            out.sites.insert(at.clone());
+        }
+    }
+    out
+}
+
+/// The rows a claim stated in one service, taken out of its blob while a
+/// pass built for the per-file reader's rows runs ([`set_aside`]).
+#[derive(Debug, Default)]
+pub struct SetAside {
+    calls: Vec<crate::analyzer::ApiEndpointDetails>,
+    endpoints: Vec<crate::analyzer::ApiEndpointDetails>,
+    graph: Vec<crate::mount_graph::DataFetchingCall>,
+}
+
+/// Take every row a claim stated out of `data`, with its graph row, so a
+/// pass that reads `model` rows as the per-file reader's (the call-through
+/// pass) never reads one; [`restore`] puts them back as they were.
+pub fn set_aside(data: &mut crate::cloud_storage::CloudRepoData) -> SetAside {
+    use crate::site_rows::Inference;
+    let mut out = SetAside::default();
+    if data.house_claims.is_none() {
+        return out;
+    }
+    let (claimed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut data.calls)
+        .into_iter()
+        .partition(Inference::is_claim);
+    data.calls = kept;
+    out.calls = claimed;
+    let (claimed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut data.endpoints)
+        .into_iter()
+        .partition(Inference::is_claim);
+    data.endpoints = kept;
+    out.endpoints = claimed;
+    let places: std::collections::BTreeSet<(String, String, String)> = out
+        .calls
+        .iter()
+        .filter_map(|row| {
+            let (method, path) = row.key.as_http()?;
+            Some((
+                row.file_path.to_string_lossy().into_owned(),
+                method.to_string(),
+                path.to_string(),
+            ))
+        })
+        .collect();
+    if let Some(graph) = data.mount_graph.as_mut() {
+        let (claimed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut graph.data_calls)
+            .into_iter()
+            .partition(|call| {
+                call.resolution_source
+                    == Some(crate::agents::file_analyzer_agent::ResolutionSource::Model)
+                    && places.contains(&(
+                        call.file_location.clone(),
+                        call.method.clone(),
+                        call.canonical_path.clone(),
+                    ))
+            });
+        graph.data_calls = kept;
+        out.graph = claimed;
+    }
+    out
+}
+
+/// Put back what [`set_aside`] took out of `data`.
+pub fn restore(data: &mut crate::cloud_storage::CloudRepoData, aside: SetAside) {
+    data.calls.extend(aside.calls);
+    data.endpoints.extend(aside.endpoints);
+    if let Some(graph) = data.mount_graph.as_mut() {
+        graph.data_calls.extend(aside.graph);
+    }
+}
+
+/// The claims a service read, as its blob keeps them: no service id, at
+/// most [`MAX_PER_SERVICE`], by definition. `None` when it read none.
+pub fn kept(claims: &BTreeMap<(String, String), &HouseClaim>) -> Option<Vec<HouseClaim>> {
+    let kept: Vec<HouseClaim> = claims
+        .values()
+        .take(MAX_PER_SERVICE)
+        .map(|claim| HouseClaim {
+            service: None,
+            ..(*claim).clone()
+        })
+        .collect();
+    (!kept.is_empty()).then_some(kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The file shape a questions run writes: a slot is a parameter (or a
+    /// key of one), a quote, a type argument, pieces, or a bare default;
+    /// anything else (a typed value, a bare text piece) is kept as written,
+    /// for the apply step to refuse. `path` and `steps` are not kept.
+    #[test]
+    fn a_claims_file_reads_each_slot_form_and_keeps_no_path() {
+        let file: ClaimsFile = serde_json::from_value(serde_json::json!({
+            "version": VERSION,
+            "claims": [{
+                "service": "api",
+                "definition": {"file": "src/a.ts", "name": "A.post", "occurrence": 1, "line": 3, "sha256": "ab"},
+                "status": "answered",
+                "answer": {
+                    "wire": "sends",
+                    "ops": [{
+                        "op": "request",
+                        "protocol": "http",
+                        "sink": {"quote": "fetch(url, init)", "occurrence": 1, "in_function": "post"},
+                        "name": {"pieces": [{"quote": "BASE", "file": "src/c.ts"}, {"param": "path"}, "/x", {"literal": "y"}]},
+                        "method": {"param": "init", "key": "method", "default": "default, not written"},
+                        "base": null,
+                        "payload": {"type_argument": 0},
+                        "returns": {"quote": "schema", "literal": "z"},
+                        "path": [{"from": "param url", "move": "argument_of"}]
+                    }],
+                    "steps": []
+                }
+            }]
+        }))
+        .unwrap();
+        let op = &file.claims[0].answer.as_ref().unwrap().ops[0];
+        let Some(Slot::Pieces { pieces }) = &op.name else {
+            panic!("{op:?}")
+        };
+        assert!(matches!(pieces[0], Slot::Quote(_)));
+        assert!(matches!(pieces[1], Slot::Param(_)));
+        assert!(matches!(pieces[2], Slot::Other(_)));
+        assert!(matches!(pieces[3], Slot::Other(_)));
+        assert_eq!(
+            op.method.as_ref().and_then(Slot::default_text),
+            Some(DEFAULT_NOT_WRITTEN)
+        );
+        assert!(matches!(
+            op.payload,
+            Some(Slot::TypeArgument { type_argument: 0 })
+        ));
+        assert!(matches!(op.returns, Some(Slot::Other(_))));
+        let written = serde_json::to_value(&file).unwrap();
+        assert!(
+            written["claims"][0]["answer"]["ops"][0]
+                .get("path")
+                .is_none()
+        );
+        assert!(written["claims"][0]["answer"].get("steps").is_none());
+        let by = of_service(&file.claims, "api");
+        assert_eq!(by.len(), 1);
+        assert!(of_service(&file.claims, "web").is_empty());
+        let kept = kept(&by).unwrap();
+        assert_eq!(kept[0].service, None);
+        assert!(digest(&by).is_some());
+        assert_eq!(digest(&BTreeMap::new()), None);
+    }
+
+    /// A file of another version is not read.
+    #[test]
+    fn a_claims_file_of_another_version_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claims.json");
+        std::fs::write(
+            &path,
+            r#"{"version": "carrick.house-claims/0", "claims": []}"#,
+        )
+        .unwrap();
+        assert!(read(&path).unwrap_err().contains("is not"));
+    }
+}
+
+/// The sha256 of every claim a service read, for its cache key (R23):
+/// `None` when it read none, so a scan without claims keys as before.
+pub fn digest(claims: &BTreeMap<(String, String), &HouseClaim>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if claims.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    for claim in claims.values() {
+        hasher.update(serde_json::to_vec(claim).unwrap_or_default());
+        hasher.update(b"\n");
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}

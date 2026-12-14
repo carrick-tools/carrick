@@ -1041,6 +1041,14 @@ pub struct CloudRepoData {
     /// Absent when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim_queue_unresolved: Option<u32>,
+    /// The kept answers about the service's own wrappers this scan read,
+    /// with every queue entry's status, at most
+    /// [`crate::house_claims::MAX_PER_SERVICE`] ([`crate::house_claims`]):
+    /// what its rows with an `inference.claim` mark were stated from. Never
+    /// an input to matching. Additive and optional: absent when the scan
+    /// read none, and on blobs written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub house_claims: Option<Vec<crate::house_claims::HouseClaim>>,
     /// What the call-through pass reads of this service from another one
     /// (carrick#2378): its model rows at calls through its own code, its
     /// definitions that hand back a request's parsed body, and its calls
@@ -1367,6 +1375,7 @@ impl CloudRepoData {
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -3124,6 +3133,7 @@ mod tests {
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,

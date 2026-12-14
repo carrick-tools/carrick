@@ -2382,6 +2382,7 @@ fn inference_on_the_wire() {
     stated.inference = Some(Inference {
         answer: Some(answer.clone()),
         alternative: None,
+        claim: None,
     });
     let value = serde_json::to_value(&stated).unwrap();
     assert_eq!(
@@ -2399,6 +2400,7 @@ fn inference_on_the_wire() {
             side: RowSide::Call,
             key: OperationKey::pubsub("b"),
         }),
+        claim: None,
     });
     let value = serde_json::to_value(&reader).unwrap();
     assert_eq!(

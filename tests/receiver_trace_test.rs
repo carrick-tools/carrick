@@ -4087,3 +4087,174 @@ fn the_queue_file_is_written_on_a_run_that_does_not_upload() {
     );
     assert!(names.iter().all(|(service, _, _)| !service.is_empty()));
 }
+
+/// One offline scan of the fixture `name`, reading the kept house claims in
+/// `claims` (`CARRICK_HOUSE_CLAIMS`) when given.
+fn scan_with_claims(name: &str, claims: Option<&Path>) -> Blobs {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let repo = tmp.path().join("workspace");
+    copy_dir(&fixture_dir(name).join("repo"), &repo);
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+    let storage = tmp.path().join("storage");
+    std::fs::create_dir_all(&storage).unwrap();
+    let mut cmd = scan_cmd(name, tmp.path(), &repo, &storage, &tmp.path().join("home"));
+    cmd.env("CARRICK_LOCAL_STORAGE_ISOLATE", "1")
+        .env_remove("CARRICK_PROGRESS");
+    match claims {
+        Some(path) => cmd.env("CARRICK_HOUSE_CLAIMS", path),
+        None => cmd.env_remove("CARRICK_HOUSE_CLAIMS"),
+    };
+    run_scan(&mut cmd, &storage).0
+}
+
+/// The fixture `house-claims`, scanned with its kept claims and without.
+fn house_claims_scans() -> (serde_json::Value, serde_json::Value) {
+    let claims = fixture_dir("house-claims").join("house-claims.json");
+    let one = |blobs: Blobs| -> serde_json::Value {
+        assert_eq!(blobs.len(), 1, "{blobs:?}");
+        serde_json::from_str(blobs.values().next().unwrap()).unwrap()
+    };
+    (
+        one(scan_with_claims("house-claims", Some(&claims))),
+        one(scan_with_claims("house-claims", None)),
+    )
+}
+
+/// Every call row of `blob` as `file:line METHOD path source claim-base`,
+/// sorted; `claim-base` is `-` on a row no claim stated.
+fn house_call_rows(blob: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = blob["calls"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|row| {
+            format!(
+                "{} {} {} {} {}",
+                row["file_path"].as_str().unwrap_or_default(),
+                row["key"]["method"].as_str().unwrap_or("-"),
+                row["key"]["path"]
+                    .as_str()
+                    .or(row["key"]["name"].as_str())
+                    .unwrap_or_default(),
+                row["resolution_source"].as_str().unwrap_or("-"),
+                row["inference"]["claim"]["base"].as_str().unwrap_or("-"),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// W2 (the model-built index plan): a kept house claim states rows only at
+/// the call sites that wait on its definition, each `model` with an
+/// `inference.claim` mark, under the four apply rules:
+///
+/// - (1, a) a name in pieces, a constant the wrapper imports, text inside
+///   its template and the caller's argument, is the constant's origin and
+///   the caller's path at each of the three callers;
+/// - (2, a) a name and base nothing reads (a field set from a parsed file)
+///   is one opaque value with an `unresolved` base;
+/// - (3, b) a method "default, not written" is the platform `fetch`'s GET
+///   where the sink is that call, and no method over an in-house wire (at
+///   its caller, and at the wrapper's own call, whose name needs no
+///   parameter);
+/// - a name that needs the wrapper's parameter states nothing at the
+///   wrapper's own call, where no caller fills it;
+/// - (4, c, d) an op named by a member (no wire text) and one with a typed
+///   piece state nothing;
+/// - (6) a claim whose definition changed states nothing.
+#[test]
+fn kept_house_claims_state_rows_at_the_sites_that_wait_on_their_wrapper() {
+    let (with, _) = house_claims_scans();
+    let claimed: Vec<String> = house_call_rows(&with)
+        .into_iter()
+        .filter(|row| !row.ends_with(" -"))
+        .collect();
+    assert_eq!(
+        claimed,
+        vec![
+            "src/billing/charge.ts:4 POST https://audit.example.test/v1/audit/billing model literal",
+            "src/health/ping.ts:5 GET ${this.statusUrl} model unresolved",
+            "src/orders/place.ts:4 POST https://audit.example.test/v1/audit/orders model literal",
+            "src/reports/custom.ts:6 GET ${target.url} model unresolved",
+            "src/tunnel/client.ts:23 UNKNOWN /tunnel model relative",
+            "src/tunnel/use.ts:8 UNKNOWN /tunnel model relative",
+            "src/users/signup.ts:4 POST https://audit.example.test/v1/audit/users model literal",
+        ],
+        "{:#?}",
+        house_call_rows(&with)
+    );
+    let mark = with["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["file_path"] == "src/orders/place.ts:4")
+        .map(|row| row["inference"]["claim"].clone())
+        .unwrap();
+    assert_eq!(
+        mark,
+        serde_json::json!({ "file": "src/net/audit.ts", "name": "AuditClient.post", "base": "literal" })
+    );
+    // The applied sites are read; the stale claim's site still waits.
+    let unread: Vec<String> = with["unread_sites"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|site| format!("{}:{}", site["file"].as_str().unwrap(), site["line"]))
+        .collect();
+    for read in ["src/orders/place.ts:4", "src/health/ping.ts:5"] {
+        assert!(!unread.iter().any(|at| at == read), "{read}: {unread:?}");
+    }
+    assert!(
+        unread
+            .iter()
+            .any(|at| at.starts_with("src/net/transport.ts:")),
+        "{unread:?}"
+    );
+    // The blob keeps what it read: every claim, without its service.
+    let kept = with["house_claims"].as_array().unwrap();
+    assert_eq!(kept.len(), 6);
+    assert!(kept.iter().all(|claim| claim.get("service").is_none()));
+}
+
+/// W2 fallback: a call the walk reads keeps its row byte for byte with the
+/// claims loaded; only the caller it stopped at gains a stated row. A scan
+/// without claims writes no claim row, no `house_claims` and no shadowed
+/// count.
+#[test]
+fn a_claim_never_touches_a_site_the_walk_read() {
+    let (with, without) = house_claims_scans();
+    let at = |blob: &serde_json::Value, file: &str| -> Vec<serde_json::Value> {
+        blob["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                row["file_path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with(file))
+            })
+            .cloned()
+            .collect()
+    };
+    let read = at(&without, "src/reports/daily.ts");
+    assert!(!read.is_empty(), "{:#?}", house_call_rows(&without));
+    assert_eq!(at(&with, "src/reports/daily.ts"), read);
+    assert!(at(&without, "src/reports/custom.ts").is_empty());
+    assert!(
+        house_call_rows(&without)
+            .iter()
+            .all(|row| row.ends_with(" -"))
+    );
+    assert!(without.get("house_claims").is_none());
+    assert!(without["boundary"].get("claim_rows_shadowed").is_none());
+    // Every row the scan without claims holds, the scan with them holds too.
+    let rows_with = house_call_rows(&with);
+    for row in house_call_rows(&without) {
+        assert!(rows_with.contains(&row), "{row} lost: {rows_with:#?}");
+    }
+}

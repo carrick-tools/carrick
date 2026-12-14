@@ -1,0 +1,633 @@
+//! What a kept house claim states at each call site that waits on its
+//! definition ([`crate::house_claims`]): the slots evaluated by the
+//! summaries' own reading of the source, under the four apply rules.
+//!
+//! - **Where.** A waiting site is a call the walk saved, with a labelled
+//!   end. Its definition is what [`crate::claim_queue`] groups it under: the
+//!   definition the call reaches (a caller of the wrapper), or the one whose
+//!   body holds it (a call inside the wrapper). Only a caller fills the
+//!   definition's parameters; inside the wrapper a name that needs one is
+//!   not read.
+//! - **Slots.** A parameter slot is the caller's argument at the
+//!   parameter's position (down a destructured parameter's keys, then the
+//!   slot's key). A quote is found in its file (the definition's when the
+//!   answer names none), and read as the summaries read that expression
+//!   ([`super::FileIr::arg_pieces`], links to constants resolved); a quoted
+//!   string literal is its text, and a quoted name is the constant the file
+//!   declares or imports. Pieces are joined. A quote nothing reads is not
+//!   read; its text is never taken as the value.
+//! - **(a) Base.** A base slot, or a name that opens with a value, is
+//!   evaluated, never read as text: text the source writes (followed through
+//!   constants) is the origin; an environment read is an env base; a value
+//!   nothing reads leaves the base `unresolved` ([`BaseRead`]).
+//! - **(b) Method.** A method a slot reads is that text. A method the answer
+//!   calls "default, not written" is the sink's own label's `method_default`
+//!   when the sink is a labelled call that states one (the platform `fetch`);
+//!   any other sink states no method.
+//! - **(c) Wire names.** An HTTP name must read as a path or a URL; a
+//!   message or socket name as text the source writes. Anything else (an
+//!   SDK member, an import line) applies no row: `name_not_wire`.
+//! - **(d) Quotes only.** A slot that is none of the forms above (a typed
+//!   value, a bare piece of text) refuses its op: `retyped_slot`.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use super::decided_sites::SiteLabel;
+use super::{CallIr, FileIr, FnIr, Piece, RequestSummaryInputs, Root, Value};
+use crate::claim_queue::{At, Callees, Reached};
+use crate::house_claims::{
+    BaseRead, ClaimMark, DEFAULT_NOT_WRITTEN, HouseClaim, Op, ParamSlot, Quote, Slot, Status,
+};
+use crate::site_rows::RowSide;
+use crate::swc_scanner::SWC_SPAN_BASE;
+
+/// One row a claim states at a waiting site.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimRow {
+    pub key: crate::operation::OperationKey,
+    pub side: RowSide,
+    pub name_scope: Option<carrick_match::NameScope>,
+    /// An HTTP call's base, read as [`crate::call_base::stated_base`] reads
+    /// every other row's.
+    pub base: Option<crate::call_base::CallBaseResolution>,
+    pub mark: ClaimMark,
+}
+
+/// Why an op applied no row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Refused {
+    /// Rule (c): the name does not read as a wire name.
+    NameNotWire,
+    /// Rule (d): a slot is not a parameter, a key, a type argument or a
+    /// quote found in source.
+    RetypedSlot,
+    /// The name needs a parameter no caller fills here.
+    ParameterUnfilled,
+    /// An RPC or GraphQL op: its name comes from library claims.
+    ProtocolNotAsked,
+    /// A serving op (a route factory): not applied in this slice.
+    ServingHelperLater,
+}
+
+impl Refused {
+    /// The check's name, as statuses spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Refused::NameNotWire => "name_not_wire",
+            Refused::RetypedSlot => "retyped_slot",
+            Refused::ParameterUnfilled => "parameter_unfilled",
+            Refused::ProtocolNotAsked => "protocol_not_asked",
+            Refused::ServingHelperLater => "serving_helper_later",
+        }
+    }
+}
+
+/// What one op of a claim states at one site.
+pub type OpOutcome = Result<ClaimRow, Refused>;
+
+/// What the claims state at each waiting site, by site.
+pub type SiteClaims = BTreeMap<At, SiteClaim>;
+
+/// What one claim states at one waiting site.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SiteClaim {
+    /// The definition (repo-relative file, key) the site waits on.
+    pub definition: (String, String),
+    /// The site's 1-based line, where its rows stand.
+    pub line: u32,
+    /// One outcome per op of the answer, in its order.
+    pub outcomes: Vec<OpOutcome>,
+}
+
+/// A site the walk saved with a labelled end: where it is, and the protocol
+/// its label says.
+pub struct Waiting<'w> {
+    pub at: At,
+    pub line: u32,
+    /// The label's protocol (`http`, `pubsub`, `socket`).
+    pub kind: Option<&'w str>,
+    /// The labelled export it reached, for a socket's side.
+    pub label: Option<&'w SiteLabel>,
+}
+
+/// Every labelled call the walk found, by repo-relative file and SWC span
+/// start, with its label: the sink a method default is read from (rule (b)).
+pub type LabelledCalls<'l> = HashMap<(String, u32), &'l SiteLabel>;
+
+/// What the answered claims of `claims` state at each of `sites`.
+pub fn evaluate<'w>(
+    inputs: &RequestSummaryInputs,
+    root: &Path,
+    claims: &BTreeMap<(String, String), &HouseClaim>,
+    sites: impl IntoIterator<Item = Waiting<'w>>,
+    callees: &Callees,
+    labelled: &LabelledCalls<'_>,
+) -> SiteClaims {
+    let mut out = SiteClaims::new();
+    if claims.is_empty() {
+        return out;
+    }
+    let reader = Reader {
+        inputs,
+        root,
+        labelled,
+    };
+    for site in sites {
+        let Some(call) = callees.get(&site.at) else {
+            continue;
+        };
+        if call.library_named {
+            continue;
+        }
+        let (definition, caller) = match &call.reached {
+            Reached::Definition { file, key } => ((file.clone(), key.clone()), true),
+            Reached::NoFunction => match &call.holder {
+                Some(holder) => ((site.at.0.clone(), holder.clone()), false),
+                None => continue,
+            },
+            Reached::Unknown => continue,
+        };
+        let Some(claim) = claims.get(&definition) else {
+            continue;
+        };
+        let Some(answer) = claim
+            .answer
+            .as_ref()
+            .filter(|_| claim.status == Status::Answered)
+        else {
+            continue;
+        };
+        if !matches!(answer.wire.as_str(), "sends" | "both") {
+            continue;
+        }
+        let Some(fn_ir) = reader.function(&definition.0, &definition.1) else {
+            continue;
+        };
+        let at_call = caller.then(|| reader.call_at(&site.at)).flatten();
+        let scope = Scope {
+            claim,
+            function: fn_ir,
+            caller: at_call,
+        };
+        let outcomes = answer
+            .ops
+            .iter()
+            .map(|op| reader.op(&scope, op, &site))
+            .collect();
+        out.insert(
+            site.at.clone(),
+            SiteClaim {
+                definition,
+                line: site.line,
+                outcomes,
+            },
+        );
+    }
+    out
+}
+
+/// The claim, its definition's body, and the call that fills its
+/// parameters (none inside the wrapper).
+struct Scope<'s> {
+    claim: &'s HouseClaim,
+    function: &'s FnIr,
+    caller: Option<&'s CallIr>,
+}
+
+struct Reader<'r> {
+    inputs: &'r RequestSummaryInputs,
+    root: &'r Path,
+    labelled: &'r LabelledCalls<'r>,
+}
+
+/// A slot read: its pieces, or why it is not read.
+enum Read {
+    Pieces(Vec<Piece>),
+    Retyped,
+    NotRead,
+}
+
+impl<'r> Reader<'r> {
+    fn path(&self, file: &str) -> PathBuf {
+        file.split('/')
+            .fold(self.root.to_path_buf(), |path, part| path.join(part))
+    }
+
+    fn file(&self, file: &str) -> Option<&'r FileIr> {
+        self.inputs.files.get(&self.path(file))
+    }
+
+    fn function(&self, file: &str, key: &str) -> Option<&'r FnIr> {
+        self.file(file)?.functions.get(key)
+    }
+
+    /// The call written at `at` (repo-relative file, SWC span).
+    fn call_at(&self, at: &At) -> Option<&'r CallIr> {
+        let ir = self.file(&at.0)?;
+        calls_of(ir)
+            .into_iter()
+            .find(|call| call.site.span_start == at.1 && call.site.span_end == at.2)
+    }
+
+    fn op(&self, scope: &Scope<'_>, op: &Op, site: &Waiting<'_>) -> OpOutcome {
+        let kind = match op.protocol.as_str() {
+            "http" => "http",
+            "socket" => "socket_event",
+            "message" => "topic",
+            _ => return Err(Refused::ProtocolNotAsked),
+        };
+        let side = match op.op.as_str() {
+            "request" | "send" | "execute" => RowSide::Call,
+            _ => return Err(Refused::ServingHelperLater),
+        };
+        let name = match op.name.as_ref().map(|slot| self.slot(scope, slot)) {
+            Some(Read::Pieces(pieces)) => pieces,
+            Some(Read::Retyped) => return Err(Refused::RetypedSlot),
+            Some(Read::NotRead) | None => return Err(Refused::NameNotWire),
+        };
+        let base = match op.base.as_ref().map(|slot| self.slot(scope, slot)) {
+            Some(Read::Pieces(pieces)) => Some(pieces),
+            Some(Read::Retyped) => return Err(Refused::RetypedSlot),
+            // A base nothing reads is an unresolved value before the name.
+            Some(Read::NotRead) => Some(vec![Piece::Unknown]),
+            None => None,
+        };
+        let mut pieces = joined(base, name);
+        if pieces.iter().any(Piece::is_parameter) && scope.caller.is_none() {
+            return Err(Refused::ParameterUnfilled);
+        }
+        let base_read = base_read(&pieces);
+        if base_read == BaseRead::Unresolved
+            && let Some(first) = pieces.first_mut()
+            && matches!(first, Piece::Unknown)
+        {
+            // Written as the one value nothing reads, as a row keyed on an
+            // opaque base is.
+            *first = Piece::Opaque {
+                text: "base".to_string(),
+                end: Root::Hole(super::HoleReason::UnreadExpression),
+                link: None,
+            };
+        }
+        let mark = ClaimMark {
+            file: scope.claim.definition.file.clone(),
+            name: scope.claim.definition.name.clone(),
+            base: base_read,
+        };
+        if kind != "http" {
+            let Some(text) = literal_text(&pieces) else {
+                return Err(Refused::NameNotWire);
+            };
+            let (key, name_scope) = crate::site_rows::key_of(
+                kind,
+                text,
+                None,
+                None,
+                site.label.and_then(|label| label.side.as_deref()),
+                side,
+                None,
+                false,
+            )
+            .ok_or(Refused::NameNotWire)?;
+            return Ok(ClaimRow {
+                key,
+                side,
+                name_scope,
+                base: None,
+                mark,
+            });
+        }
+        if site.kind.is_some_and(|kind| kind != "http") {
+            return Err(Refused::NameNotWire);
+        }
+        let target = literal_text(&pieces)
+            .filter(|text| text.starts_with('/') || text.contains("://"))
+            .or_else(|| super::render_target(&pieces))
+            // A URL that is one value nothing reads, written as every other
+            // row writes one: it pairs with nothing.
+            .or_else(|| match pieces.as_slice() {
+                [Piece::Opaque { text, .. }] => Some(format!("${{{text}}}")),
+                _ => None,
+            })
+            .ok_or(Refused::NameNotWire)?;
+        let method = match op.method.as_ref() {
+            Some(slot) => match self.slot(scope, slot) {
+                Read::Pieces(pieces) => {
+                    literal_text(&pieces).filter(|text| crate::type_manifest::is_http_method(text))
+                }
+                Read::Retyped => return Err(Refused::RetypedSlot),
+                Read::NotRead => None,
+            }
+            .or_else(|| {
+                (slot.default_text() == Some(DEFAULT_NOT_WRITTEN))
+                    .then(|| self.sink_default(scope, op.sink.as_ref()))
+                    .flatten()
+            }),
+            None => self.sink_default(scope, op.sink.as_ref()),
+        };
+        let leading = match pieces.first() {
+            Some(Piece::Opaque { end, .. }) => Some(end),
+            _ => None,
+        };
+        let base = crate::call_base::stated_base(
+            &target,
+            leading,
+            &Default::default(),
+            &Default::default(),
+        );
+        Ok(ClaimRow {
+            key: crate::operation::OperationKey::http(
+                method.as_deref().unwrap_or_default(),
+                target,
+            ),
+            side,
+            name_scope: None,
+            base,
+            mark,
+        })
+    }
+
+    /// The method the sink's own label states as its default (rule (b)):
+    /// only where the sink quote is a labelled call whose label states one.
+    fn sink_default(&self, scope: &Scope<'_>, sink: Option<&Quote>) -> Option<String> {
+        let sink = sink?;
+        let file = sink
+            .file
+            .clone()
+            .unwrap_or_else(|| scope.claim.definition.file.clone());
+        let (start, _) = self.find(&file, sink)?;
+        let label = self.labelled.get(&(file, start + SWC_SPAN_BASE))?;
+        label.method.as_ref()?.default.clone()
+    }
+
+    /// Where `quote` is in `file`: its byte offsets, from the occurrence the
+    /// answer names (the first when none).
+    fn find(&self, file: &str, quote: &Quote) -> Option<(u32, u32)> {
+        let text = std::fs::read_to_string(self.path(file)).ok()?;
+        let wanted = quote.quote.trim();
+        if wanted.is_empty() {
+            return None;
+        }
+        let occurrence = quote.occurrence.unwrap_or(1).max(1) as usize;
+        let (at, _) = text.match_indices(wanted).nth(occurrence - 1)?;
+        let start = u32::try_from(at).ok()?;
+        Some((start, start + u32::try_from(wanted.len()).ok()?))
+    }
+
+    fn slot(&self, scope: &Scope<'_>, slot: &Slot) -> Read {
+        match slot {
+            Slot::Pieces { pieces } => {
+                let mut out = Vec::new();
+                for piece in pieces {
+                    match self.slot(scope, piece) {
+                        Read::Pieces(read) => out.extend(read),
+                        other => return other,
+                    }
+                }
+                Read::Pieces(out)
+            }
+            Slot::Param(param) => self.param(scope, param),
+            Slot::Quote(quote) => self.quote(scope, quote),
+            // A type argument names a type, never a wire value.
+            Slot::TypeArgument { .. } | Slot::Default { .. } => Read::NotRead,
+            Slot::Other(_) => Read::Retyped,
+        }
+    }
+
+    /// The caller's argument a parameter slot names; inside the wrapper, the
+    /// parameter itself.
+    fn param(&self, scope: &Scope<'_>, slot: &ParamSlot) -> Read {
+        let Some(name) = scope
+            .function
+            .param_names
+            .iter()
+            .find(|name| name.key.0 == slot.param)
+        else {
+            return Read::NotRead;
+        };
+        let Some(caller) = scope.caller else {
+            return Read::Pieces(vec![Piece::Param(name.index, slot.param.clone())]);
+        };
+        let Some(mut value) = caller.args.get(name.index) else {
+            return Read::NotRead;
+        };
+        for key in name.keys.iter().chain(slot.key.iter()) {
+            let Value::Obj(object) = value else {
+                return Read::NotRead;
+            };
+            let Some(inner) = object.fields.get(key) else {
+                return Read::NotRead;
+            };
+            value = inner;
+        }
+        match value {
+            Value::Str(pieces) if !pieces.is_empty() => Read::Pieces(pieces.clone()),
+            _ => Read::NotRead,
+        }
+    }
+
+    /// A quote, read as the summaries read the expression it is.
+    fn quote(&self, scope: &Scope<'_>, quote: &Quote) -> Read {
+        let file = quote
+            .file
+            .clone()
+            .unwrap_or_else(|| scope.claim.definition.file.clone());
+        let Some((start, end)) = self.find(&file, quote) else {
+            return Read::NotRead;
+        };
+        let text = quote.quote.trim();
+        if let Some(literal) = string_literal(text) {
+            return Read::Pieces(vec![Piece::Lit(literal)]);
+        }
+        let Some(ir) = self.file(&file) else {
+            return Read::NotRead;
+        };
+        let at = (ir.source_start + start, ir.source_start + end);
+        if let Some(pieces) = ir.arg_pieces.get(&at) {
+            return Read::Pieces(self.filled(scope, &file, pieces));
+        }
+        // Text inside a string or template the summaries read: the quote is
+        // that text where the narrowest expression around it reads it as
+        // written.
+        if let Some((_, pieces)) = ir
+            .arg_pieces
+            .iter()
+            .filter(|((lo, hi), _)| *lo <= at.0 && at.1 <= *hi)
+            .min_by_key(|((lo, hi), _)| hi - lo)
+            && pieces
+                .iter()
+                .any(|piece| matches!(piece, Piece::Lit(written) if written.contains(text)))
+        {
+            return Read::Pieces(vec![Piece::Lit(text.to_string())]);
+        }
+        if is_identifier(text)
+            && let Some(literal) = self.constant(&file, text)
+        {
+            return Read::Pieces(vec![Piece::Lit(literal)]);
+        }
+        Read::NotRead
+    }
+
+    /// `pieces`, read in `file`, with the definition's own parameters filled
+    /// from the caller where the pieces are read inside the definition.
+    fn filled(&self, scope: &Scope<'_>, file: &str, pieces: &[Piece]) -> Vec<Piece> {
+        let inside = file == scope.claim.definition.file;
+        let mut out = Vec::new();
+        for piece in pieces {
+            match piece {
+                Piece::Param(index, name)
+                    if inside
+                        && scope.function.param_names.iter().any(|param| {
+                            param.index == *index && param.keys.is_empty() && param.key.0 == *name
+                        }) =>
+                {
+                    match self.param(
+                        scope,
+                        &ParamSlot {
+                            param: name.clone(),
+                            key: None,
+                            default: None,
+                        },
+                    ) {
+                        Read::Pieces(read) => out.extend(read),
+                        _ => out.push(Piece::Unknown),
+                    }
+                }
+                other => out.push(other.clone()),
+            }
+        }
+        out
+    }
+
+    /// The text the constant `name`, read in `file`, holds: the file's own,
+    /// or the one an import of it names.
+    fn constant(&self, file: &str, name: &str) -> Option<String> {
+        let importer = self.path(file);
+        let (declared_in, declared) = match self.inputs.bindings.declaration(&importer, name) {
+            Some((path, declared)) => (path.to_path_buf(), declared.to_string()),
+            None => (importer, name.to_string()),
+        };
+        let ir = self.inputs.files.get(&declared_in)?;
+        match ir.names.get(&declared)? {
+            super::library_sites::NameValue::Text(pieces) => pieces
+                .iter()
+                .map(|piece| match piece {
+                    super::library_sites::TextPiece::Lit(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        }
+    }
+}
+
+/// The base before the name, unless the name already opens with an origin
+/// or a value.
+fn joined(base: Option<Vec<Piece>>, name: Vec<Piece>) -> Vec<Piece> {
+    let Some(base) = base else {
+        return name;
+    };
+    let opens_with_origin = match name.first() {
+        Some(Piece::Lit(text)) => text.contains("://") || text.starts_with("//"),
+        Some(Piece::Opaque { .. }) => true,
+        _ => false,
+    };
+    if opens_with_origin || base.is_empty() {
+        return name;
+    }
+    let mut out = base;
+    let base_slash = matches!(out.last(), Some(Piece::Lit(text)) if text.ends_with('/'));
+    let name_slash = matches!(name.first(), Some(Piece::Lit(text)) if text.starts_with('/'));
+    let mut name = name;
+    match (base_slash, name_slash) {
+        (true, true) => {
+            if let Some(Piece::Lit(text)) = name.first_mut() {
+                text.remove(0);
+            }
+        }
+        (false, false) => out.push(Piece::Lit("/".to_string())),
+        _ => {}
+    }
+    out.extend(name);
+    merged(out)
+}
+
+/// Adjacent literal pieces joined.
+fn merged(pieces: Vec<Piece>) -> Vec<Piece> {
+    let mut out: Vec<Piece> = Vec::new();
+    for piece in pieces {
+        match (out.last_mut(), piece) {
+            (Some(Piece::Lit(last)), Piece::Lit(text)) => last.push_str(&text),
+            (_, piece) => out.push(piece),
+        }
+    }
+    out
+}
+
+/// How the name's base reads (rule (a)).
+fn base_read(pieces: &[Piece]) -> BaseRead {
+    match pieces.first() {
+        Some(Piece::Lit(text)) if text.contains("://") || text.starts_with("//") => {
+            BaseRead::Literal
+        }
+        Some(Piece::Lit(text)) if text.starts_with('/') => BaseRead::Relative,
+        Some(Piece::Opaque {
+            end: Root::Env { .. },
+            ..
+        }) => BaseRead::Env,
+        Some(Piece::Lit(_)) => BaseRead::Literal,
+        _ => BaseRead::Unresolved,
+    }
+}
+
+/// The text, when every piece is text the source writes.
+fn literal_text(pieces: &[Piece]) -> Option<String> {
+    let text: String = pieces
+        .iter()
+        .map(|piece| match piece {
+            Piece::Lit(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Option<String>>()?;
+    (!text.is_empty()).then_some(text)
+}
+
+/// The text a quoted string literal (`"…"`, `'…'`, or a template with no
+/// value in it) writes.
+fn string_literal(quote: &str) -> Option<String> {
+    let mut chars = quote.chars();
+    let open = chars.next()?;
+    if !matches!(open, '"' | '\'' | '`') || quote.len() < 2 || !quote.ends_with(open) {
+        return None;
+    }
+    let inner = &quote[1..quote.len() - 1];
+    if inner.contains(open) || inner.contains('\\') || (open == '`' && inner.contains("${")) {
+        return None;
+    }
+    Some(inner.to_string())
+}
+
+fn is_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Every call written in `ir`, at any depth.
+fn calls_of(ir: &FileIr) -> Vec<&CallIr> {
+    fn walk<'f>(body: &'f FnIr, out: &mut Vec<&'f CallIr>) {
+        out.extend(body.read_calls().map(|(call, _)| call));
+        for inner in body.nested.iter().chain(&body.detached) {
+            walk(inner, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&ir.module_level, &mut out);
+    for body in ir.functions.values() {
+        walk(body, &mut out);
+    }
+    out
+}

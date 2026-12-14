@@ -164,6 +164,57 @@ pub fn of(
     definitions: &HashMap<String, FunctionDefinition>,
     root: &Path,
 ) -> Queue {
+    let (groups, unresolved) = grouped(stops, listed, callees, definitions, root);
+    let mut entries: Vec<ClaimQueueEntry> = groups
+        .into_iter()
+        .map(|(definition, sites)| entry(definition, sites))
+        .collect();
+    entries.sort_by(|a, b| {
+        b.waiting
+            .cmp(&a.waiting)
+            .then_with(|| a.definition.file.cmp(&b.definition.file))
+            .then_with(|| a.definition.name.cmp(&b.definition.name))
+            .then_with(|| a.definition.occurrence.cmp(&b.definition.occurrence))
+    });
+    let not_listed = entries.len().saturating_sub(MAX_PER_SERVICE) as u32;
+    entries.truncate(MAX_PER_SERVICE);
+    Queue {
+        entries,
+        not_listed,
+        unresolved,
+    }
+}
+
+/// Each waiting site of [`of`]'s list with the definition it waits on, by
+/// site: the one grouping the queue and the house claims read
+/// ([`crate::house_claims`]).
+pub fn waiting_sites(
+    stops: &[UnreadSite],
+    listed: &[PossibleCall],
+    callees: &Callees,
+    definitions: &HashMap<String, FunctionDefinition>,
+    root: &Path,
+) -> BTreeMap<At, Definition> {
+    grouped(stops, listed, callees, definitions, root)
+        .0
+        .into_iter()
+        .flat_map(|(definition, sites)| {
+            sites
+                .into_iter()
+                .map(move |(at, _)| (at, definition.clone()))
+        })
+        .collect()
+}
+
+/// The waiting sites of [`of`]'s list grouped by definition, and how many
+/// have none to ask about.
+fn grouped(
+    stops: &[UnreadSite],
+    listed: &[PossibleCall],
+    callees: &Callees,
+    definitions: &HashMap<String, FunctionDefinition>,
+    root: &Path,
+) -> (BTreeMap<Definition, Vec<(At, Waiting)>>, u32) {
     let mut sites: BTreeMap<At, Waiting> = BTreeMap::new();
     let mut note =
         |file: &str, line: u32, span: (u32, u32), kind: Option<&str>, role: Option<&str>| {
@@ -232,24 +283,7 @@ pub fn of(
             None => unresolved += 1,
         }
     }
-    let mut entries: Vec<ClaimQueueEntry> = groups
-        .into_iter()
-        .map(|(definition, sites)| entry(definition, sites))
-        .collect();
-    entries.sort_by(|a, b| {
-        b.waiting
-            .cmp(&a.waiting)
-            .then_with(|| a.definition.file.cmp(&b.definition.file))
-            .then_with(|| a.definition.name.cmp(&b.definition.name))
-            .then_with(|| a.definition.occurrence.cmp(&b.definition.occurrence))
-    });
-    let not_listed = entries.len().saturating_sub(MAX_PER_SERVICE) as u32;
-    entries.truncate(MAX_PER_SERVICE);
-    Queue {
-        entries,
-        not_listed,
-        unresolved,
-    }
+    (groups, unresolved)
 }
 
 fn entry(definition: Definition, sites: Vec<(At, Waiting)>) -> ClaimQueueEntry {

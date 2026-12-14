@@ -2510,6 +2510,12 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     // the payloads and the cross-service check are built from them. A
     // carried or held-back service is read and never written: the generation
     // the index serves stands in for it.
+    // Rows a kept house claim stated are no per-file reader's rows: the pass
+    // never reads them ([`crate::house_claims::set_aside`]).
+    let claim_rows: Vec<crate::house_claims::SetAside> = runs
+        .iter_mut()
+        .map(|run| crate::house_claims::set_aside(&mut run.data))
+        .collect();
     {
         let mut services: Vec<crate::call_through::ServiceRows<'_>> = runs
             .iter_mut()
@@ -2520,6 +2526,9 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             })
             .collect();
         crate::call_through::settle(&mut services);
+    }
+    for (run, aside) in runs.iter_mut().zip(claim_rows) {
+        crate::house_claims::restore(&mut run.data, aside);
     }
     // The call edges each service's discovery walk entered, written now that
     // the call-through above has read the edges resolution and the rows
@@ -8089,12 +8098,16 @@ async fn analyze_current_repo_incremental(
 
             // Same last step as the full branch: the boundary is read off the
             // finished payload once its paths are repo-relative (carrick#705).
-            cloud_data.boundary = Some(crate::boundary::ServiceBoundary::collect(
-                &cloud_data,
-                &analysis.stats,
-                &merged_results,
-                repo_path,
-            ));
+            cloud_data.boundary = Some(crate::boundary::ServiceBoundary {
+                claim_rows_shadowed: (site_fold.claim_rows_shadowed > 0)
+                    .then_some(site_fold.claim_rows_shadowed),
+                ..crate::boundary::ServiceBoundary::collect(
+                    &cloud_data,
+                    &analysis.stats,
+                    &merged_results,
+                    repo_path,
+                )
+            });
             if crate::local_mode::no_model() {
                 cloud_data
                     .boundary
@@ -9696,6 +9709,7 @@ async fn site_rows_of(
         labels: site_labels,
         unread,
         callees,
+        labelled_calls,
         handlers,
     } = site_records_of(inputs, root, claims, context);
     let answers = crate::site_questions::ask_service(
@@ -9812,6 +9826,61 @@ async fn site_rows_of(
         );
     }
     crate::site_rows::key_requests_canonically(&mut rows, &UrlNormalizer::new(service));
+    // What the service's kept house claims state at each saved site with a
+    // labelled end, read while the summaries' inputs are in hand; applied
+    // once the fold says which sites still wait.
+    let house = crate::house_claims::of_service(
+        crate::house_claims::loaded(),
+        &service
+            .service_name
+            .clone()
+            .unwrap_or_else(|| get_repository_name(repo_path)),
+    );
+    if !house.is_empty() {
+        let label_of = |package: &str, export: &str, member: Option<&str>| {
+            site_labels.iter().find(|label| {
+                label.package == package
+                    && label.export == export
+                    && label.member.as_deref() == member
+            })
+        };
+        let labelled: crate::request_summary::house_apply::LabelledCalls<'_> = labelled_calls
+            .iter()
+            .filter_map(|(at, (package, export, member))| {
+                Some((at.clone(), label_of(package, export, member.as_deref())?))
+            })
+            .collect();
+        let waiting = rows
+            .unread
+            .iter()
+            .filter_map(|site| {
+                let end = site.labelled_end.as_ref()?;
+                Some(crate::request_summary::house_apply::Waiting {
+                    at: (site.file.clone(), site.span_start, site.span_end),
+                    line: site.line,
+                    kind: site.kind.as_deref(),
+                    label: label_of(&end.package, &end.export, end.member.as_deref()),
+                })
+            })
+            .chain(rows.leads.iter().filter_map(|lead| {
+                let end = lead.labelled_end.as_ref()?;
+                Some(crate::request_summary::house_apply::Waiting {
+                    at: (lead.file_path.clone(), lead.span_start, lead.span_end),
+                    line: lead.line_number,
+                    kind: lead.kind.as_deref(),
+                    label: label_of(&end.package, &end.export, end.member.as_deref()),
+                })
+            }))
+            .collect::<Vec<_>>();
+        rows.house = crate::request_summary::house_apply::evaluate(
+            inputs,
+            root,
+            &house,
+            waiting,
+            &rows.callees,
+            &labelled,
+        );
+    }
     let mut leads_by_reason: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
     for lead in &rows.leads {
@@ -10210,6 +10279,10 @@ struct SiteRecordsOf {
     /// What each call discovery recorded reaches, for the helper queue
     /// ([`crate::claim_queue`]).
     callees: crate::claim_queue::Callees,
+    /// Each labelled call discovery reached, by repo-relative file and SWC
+    /// span start, with its export: the sinks a house claim's method default
+    /// is read from ([`crate::request_summary::house_apply`]).
+    labelled_calls: Vec<((String, u32), (String, String, Option<String>))>,
     /// With the receiver trace on: the handler records (carrick#2474 R4b)
     /// and how long building them took.
     handlers: Option<(
@@ -10456,6 +10529,17 @@ fn site_records_of(
             context.library_leads,
             root,
         ),
+        labelled_calls: discovery
+            .sites
+            .iter()
+            .filter_map(|site| site.end.as_ref())
+            .map(|end| {
+                (
+                    (end.file.clone(), end.span_start),
+                    (end.package.clone(), end.export.clone(), end.member.clone()),
+                )
+            })
+            .collect(),
         callees: discovery.callees,
         decided,
         records,
@@ -11861,7 +11945,7 @@ fn append_deterministic_protocol_operations(
 
     // Site answers fold last, against every row a reader stated
     // (carrick#2439), and the sites that state no row are possible calls.
-    let site = crate::site_rows::fold(
+    let mut site = crate::site_rows::fold(
         cloud_data,
         &extractions.site,
         Path::new(repo_path),
@@ -11897,10 +11981,60 @@ fn append_deterministic_protocol_operations(
             Path::new(repo_path),
         )
         .attach(cloud_data);
+        // The kept house claims state rows at the sites that still wait on
+        // a claimed definition; a site a claim stated is read.
+        let house = crate::house_claims::of_service(
+            crate::house_claims::loaded(),
+            &cloud_data
+                .service_name
+                .clone()
+                .unwrap_or_else(|| cloud_data.repo_name.clone()),
+        );
+        let mut leads = site.leads.clone();
+        if !house.is_empty() {
+            let waiting = crate::claim_queue::waiting_sites(
+                &unread,
+                &site.leads,
+                &extractions.site.callees,
+                &cloud_data.function_definitions,
+                Path::new(repo_path),
+            );
+            let applied = crate::house_claims::apply(
+                cloud_data,
+                &waiting,
+                &extractions.site.house,
+                &house,
+                Path::new(repo_path),
+                |key, file, line, side| match side {
+                    crate::site_rows::RowSide::Call => to_call(key, file, line),
+                    crate::site_rows::RowSide::Endpoint => to_producer(key, file, line),
+                },
+            );
+            unread.retain(|stop| {
+                !applied
+                    .sites
+                    .contains(&(stop.file.clone(), stop.span_start, stop.span_end))
+            });
+            leads.retain(|lead| {
+                !applied
+                    .sites
+                    .contains(&(lead.file_path.clone(), lead.span_start, lead.span_end))
+            });
+            cloud_data.house_claims = crate::house_claims::kept(&house);
+            debug!(
+                rows = applied.rows,
+                sites = applied.sites.len(),
+                shadowed = applied.shadowed,
+                stale = applied.stale,
+                refused = ?applied.refused,
+                "house claims: applied"
+            );
+            site.claim_rows_shadowed = applied.shadowed;
+        }
         crate::unread_sites::attach(
             cloud_data,
             unread,
-            &site.leads,
+            &leads,
             &extractions.site.scopes_unanswered,
         );
         debug!(
@@ -14040,6 +14174,7 @@ fn build_cloud_data_from_mount_graph(
         claim_queue: None,
         claim_queue_not_listed: None,
         claim_queue_unresolved: None,
+        house_claims: None,
         unread_sites_by_reason: None,
         call_through: None,
         route_boundaries: None,
@@ -18446,12 +18581,16 @@ async fn analyze_current_repo(
     // the scan that filled it, so the reason lists quote the repo-relative
     // paths the index carries. The SDK half is folded in after the cross-repo
     // join, which is the only place a peer's surface is known.
-    cloud_data.boundary = Some(crate::boundary::ServiceBoundary::collect(
-        &cloud_data,
-        &analysis_result.stats,
-        &analysis_result.file_results,
-        repo_path,
-    ));
+    cloud_data.boundary = Some(crate::boundary::ServiceBoundary {
+        claim_rows_shadowed: (site_fold.claim_rows_shadowed > 0)
+            .then_some(site_fold.claim_rows_shadowed),
+        ..crate::boundary::ServiceBoundary::collect(
+            &cloud_data,
+            &analysis_result.stats,
+            &analysis_result.file_results,
+            repo_path,
+        )
+    });
     crate::phase_timing::mark(crate::phase_timing::Phase::Other);
 
     Ok(ServiceAnalysis {
@@ -21299,6 +21438,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -22709,6 +22849,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
 claim_queue: None,
 claim_queue_not_listed: None,
 claim_queue_unresolved: None,
+house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -22934,6 +23075,7 @@ unfollowed_member_calls_total: 0,
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -23008,6 +23150,7 @@ unfollowed_member_calls_total: 0,
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -23114,6 +23257,7 @@ unfollowed_member_calls_total: 0,
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24041,6 +24185,7 @@ unfollowed_member_calls_total: 0,
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24120,6 +24265,7 @@ unfollowed_member_calls_total: 0,
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24212,6 +24358,7 @@ unfollowed_member_calls_total: 0,
                 claim_queue: None,
                 claim_queue_not_listed: None,
                 claim_queue_unresolved: None,
+                house_claims: None,
                 unread_sites_by_reason: None,
                 call_through: None,
                 route_boundaries: None,
@@ -24313,6 +24460,7 @@ unfollowed_member_calls_total: 0,
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24562,6 +24710,7 @@ unfollowed_member_calls_total: 0,
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24810,6 +24959,7 @@ unfollowed_member_calls_total: 0,
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -24968,6 +25118,7 @@ unfollowed_member_calls_total: 0,
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -25109,6 +25260,7 @@ unfollowed_member_calls_total: 0,
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
@@ -42375,6 +42527,7 @@ io.on("bare:in", (event) => {});
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,

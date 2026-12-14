@@ -1658,6 +1658,7 @@ mod tests {
             claim_queue: None,
             claim_queue_not_listed: None,
             claim_queue_unresolved: None,
+            house_claims: None,
             unread_sites_by_reason: None,
             call_through: None,
             route_boundaries: None,
