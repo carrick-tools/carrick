@@ -7854,7 +7854,7 @@ async fn analyze_current_repo_incremental(
             // index T3): the runner's file on a writing scan, else what main's
             // stored blob kept. Read before the reach decision, which compares
             // them with main's.
-            let mut place_plan = plan_type_places(&mut cloud_data, Some(prev), repo_path, config);
+            let mut place_plan = plan_type_places(&mut cloud_data, Some(prev), repo_path);
             protocol_infer.extend(place_plan.requests.iter().cloned());
 
             crate::phase_timing::mark(crate::phase_timing::Phase::Manifest);
@@ -14479,7 +14479,6 @@ fn plan_type_places(
     cloud_data: &mut CloudRepoData,
     stored: Option<&CloudRepoData>,
     repo_path: &str,
-    config: &Config,
 ) -> type_compat_v2::type_places::PlacePlan {
     let service_id = cloud_data
         .service_name
@@ -14494,7 +14493,6 @@ fn plan_type_places(
         cloud_data.type_manifest.as_deref().unwrap_or_default(),
         &cloud_data.function_definitions,
         Path::new(repo_path),
-        config.directory.as_deref().unwrap_or(""),
     );
     plan.attach(cloud_data);
     if !plan.is_empty() {
@@ -18604,7 +18602,7 @@ async fn analyze_current_repo(
     // The answers to this service's type-place questions (model-built index
     // T3): the runner's file on a writing scan, else what the stored blob
     // kept.
-    let mut place_plan = plan_type_places(&mut cloud_data, stored_places, repo_path, config);
+    let mut place_plan = plan_type_places(&mut cloud_data, stored_places, repo_path);
     protocol_infer.extend(place_plan.requests.iter().cloned());
 
     crate::phase_timing::mark(crate::phase_timing::Phase::Manifest);

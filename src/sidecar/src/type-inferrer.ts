@@ -239,6 +239,9 @@ const RESPONSE_BRANCH_MAX_DEPTH = 2;
  * the body whose properties are all from this set is telling the platform how
  * to send the response, not what to send (carrick#1017).
  */
+/** The members of a schema value whose call is its parse: the call's object is the schema. */
+const PARSE_MEMBERS = new Set<string>(['parse', 'safeParse', 'parseAsync', 'safeParseAsync']);
+
 const RESPONSE_INIT_MEMBER_NAMES = new Set<string>([
   'status',
   'statusText',
@@ -4788,7 +4791,7 @@ export class TypeInferrer {
     const place = request.place;
     const node =
       place && request.span_start !== undefined && request.span_end !== undefined
-        ? this.placeNode(sourceFile, request.span_start, request.span_end)
+        ? this.placeNode(sourceFile, request.span_start, request.span_end, place?.kind)
         : this.resolveTargetNode(sourceFile, request);
 
     if (!node) {
@@ -12985,11 +12988,15 @@ export class TypeInferrer {
         return undefined;
       }
       case 'schema': {
-        // The schema value: the node itself, the object of a quoted member
-        // (`Body.parse`), or the object of a quoted call's member
-        // (`Body.parse(raw)`).
+        // The schema value: the node itself, or the object of a quoted parse
+        // member (`Body.parse`) or parse call (`Body.parse(raw)`). Any other
+        // quoted call that builds a schema (`z.object({...})`, a chained
+        // `.extend(...)`) is itself the schema, never the object of its callee.
         const callee = Node.isCallExpression(node) ? node.getExpression() : node;
-        const schema = Node.isPropertyAccessExpression(callee) ? callee.getExpression() : node;
+        const schema =
+          Node.isPropertyAccessExpression(callee) && PARSE_MEMBERS.has(callee.getName())
+            ? callee.getExpression()
+            : node;
         return this.schemaOutputType(schema.getType(), schema);
       }
       case 'expression':
@@ -13005,7 +13012,29 @@ export class TypeInferrer {
    * innermost. No containing node stands in: a quote that is not one node
    * names no place.
    */
-  private placeNode(sourceFile: SourceFile, start: number, end: number): Node | undefined {
+  private placeNode(
+    sourceFile: SourceFile,
+    start: number,
+    end: number,
+    kind?: PlaceRead['kind']
+  ): Node | undefined {
+    const found = this.placeNodeAt(sourceFile, start, end);
+    // A schema quoted at its declaration is the declaration's initializer:
+    // `const Body = z` + newline + `.object({...})` quotes only its first line.
+    if (found && kind === 'schema') {
+      const declaration = Node.isVariableDeclarationList(found)
+        ? found.getDeclarations().length === 1
+          ? found.getDeclarations()[0]
+          : undefined
+        : found;
+      if (declaration && Node.isVariableDeclaration(declaration)) {
+        return declaration.getInitializer();
+      }
+    }
+    return found;
+  }
+
+  private placeNodeAt(sourceFile: SourceFile, start: number, end: number): Node | undefined {
     const starting = descendantsOf(sourceFile).filter(
       (entry) => entry.kind !== SyntaxKind.SyntaxList && entry.start === start
     );
