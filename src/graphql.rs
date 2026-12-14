@@ -5463,6 +5463,7 @@ export const typeDefs = gql`
             stated_values: Default::default(),
             graphql_root: None,
             v1_before_demotion: None,
+            anchor_origin: None,
         };
         let mut calls = vec![row.clone(), row];
         let mut manifest = Some(vec![entry.clone(), entry]);

@@ -463,6 +463,7 @@ impl SitePayloads {
                 result_unanswered,
                 through_call,
                 handler_lines: None,
+                place: None,
             });
         }
         requests

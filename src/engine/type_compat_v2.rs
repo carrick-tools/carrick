@@ -14,6 +14,7 @@
 //! the analyzer joins to `CrossRepoMatch` edges by structured identity.
 //! No verdict travels as a parsed human label anywhere on this path.
 
+pub(crate) mod type_places;
 pub(crate) mod type_queue;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -5242,6 +5243,7 @@ mod tests {
             stated_values: Default::default(),
             graphql_root: None,
             v1_before_demotion: None,
+            anchor_origin: None,
         }
     }
 
@@ -5286,6 +5288,8 @@ mod tests {
             compat_verdicts: None,
             type_queue: None,
             type_queue_not_listed: None,
+            type_places: None,
+            type_places_not_listed: None,
             capture_stub,
             external_call_candidates: None,
             sdk_surface: None,
@@ -6635,6 +6639,7 @@ mod tests {
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         };
         let with = |unwidened: Option<&str>| {
             let mut inf = inferred("Endpoint_a_Response", "{ scope: string; }", None, None);
@@ -6732,6 +6737,7 @@ mod tests {
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         };
         let mut text_read = inferred("Endpoint_a_Response_Call1", "string", None, None);
         text_read.infer_kind = InferKind::CallResult;
@@ -6800,6 +6806,7 @@ mod tests {
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         };
         let mut tolerant = inferred("Endpoint_a_Request", "{ limit?: number }", None, None);
         tolerant.infer_kind = InferKind::RequestBody;
@@ -7333,6 +7340,7 @@ mod tests {
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         };
         let calls = consumer_call_locators(&[
             item(InferKind::RequestBody, "Req", 3),
@@ -7388,6 +7396,7 @@ mod tests {
                 result_unanswered: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             },
             crate::services::type_sidecar::InferRequestItem {
                 member: None,
@@ -7406,6 +7415,7 @@ mod tests {
                 result_unanswered: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             },
         ];
         let inline = vec![
@@ -7525,6 +7535,7 @@ mod tests {
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         }
     }
 
@@ -8806,6 +8817,7 @@ mod tests {
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         }];
         let text = "{ members: { id: string; name: string; email: string; }[]; }";
         let mut inf = inferred(alias, text, None, None);
@@ -9044,6 +9056,7 @@ mod tests {
             handler_lines: None,
             result: None,
             result_unanswered: false,
+            place: None,
         };
         let items = vec![
             request("src/items.routes.ts", 6, "Route_imported_Response"),
@@ -9389,7 +9402,7 @@ mod tests {
     #[test]
     fn every_listed_reason_decides_as_the_list_says() {
         let list: BTreeMap<String, serde_json::Value> = serde_json::from_str(TYPE_REASONS).unwrap();
-        assert_eq!(list.len(), 24, "{:?}", list.keys());
+        assert_eq!(list.len(), 30, "{:?}", list.keys());
         for (reason, row) in &list {
             let decided = row["decided"].as_str().unwrap();
             for kind in [InferKind::CallResult, InferKind::ResponseBody] {
@@ -9771,6 +9784,7 @@ mod tests {
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         };
         let inferred_type = |alias: &str, text: &str| crate::services::type_sidecar::InferredType {
             body_member: None,
@@ -9870,6 +9884,7 @@ mod tests {
                 result_unanswered: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             }
         };
 
@@ -9941,6 +9956,7 @@ mod tests {
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         };
         let inferred_type = |alias: &str, text: &str| crate::services::type_sidecar::InferredType {
             body_member: None,
@@ -13508,6 +13524,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         };
         let infer = vec![
             call(6, "api.post<{ x: number }>(\"/checkout\")", &typed_alias),
@@ -13755,6 +13772,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         }];
         let inferred = sidecar
             .infer_types(&producer_infer, None)
@@ -13861,6 +13879,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         }];
         let consumer_inferred = sidecar
             .infer_types(&consumer_infer, None)
@@ -14018,6 +14037,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         }];
         let inferred = sidecar
             .infer_types(&infer, None)
@@ -14233,6 +14253,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         }];
         let inferred = sidecar
             .infer_types(&infer, None)
@@ -14466,6 +14487,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 result_unanswered: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             })
             .collect();
         let api_inferred = api_sidecar
@@ -14593,6 +14615,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 result_unanswered: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             })
             .collect();
         let web_inferred = web_sidecar
@@ -14782,6 +14805,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         };
         let infer = vec![request(named, "message"), request(unnamed, "message.data")];
         let anchors = derive_capture_anchors(

@@ -277,6 +277,54 @@ pub struct InferRequestItem {
     /// another file, or not placed, and the locator is then unchecked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handler_lines: Option<crate::mount_graph::HandlerSpan>,
+    /// Model-built index T3: this `expression` request reads a type at a
+    /// place a model found for one operation side, so the sidecar reads the
+    /// place by its kind and prints a serving side's reply in its JSON wire
+    /// form, as the reply read does. Absent from every other request, so
+    /// those serialise as they did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<PlaceRead>,
+}
+
+/// How a model-found place is read (model-built index T3): what the quoted
+/// node is, and which side of which part of the operation it types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceRead {
+    pub kind: PlaceKind,
+    pub role: crate::cloud_storage::ManifestRole,
+    pub part: crate::cloud_storage::ManifestTypeKind,
+    /// Which own reads of the side leave the gap the place fills. Scanner
+    /// only: never sent to the compiler engine.
+    #[serde(skip)]
+    pub gap: PlaceGap,
+}
+
+/// Which of a side's own reads leave the gap a model place fills
+/// (model-built index T3): the queue's own rule for why the side was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaceGap {
+    /// Queued for a root reason: an own read with a root reason is a gap only
+    /// when the queue asks for that reason.
+    #[default]
+    RootReason,
+    /// Queued for a consumer retype class: the judge found the call's own
+    /// declared result states no body, so a root reason of `declared` is the
+    /// gap too.
+    RetypeClass,
+}
+
+/// What a model-found place quotes (TYPES-FLOW's `place.kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceKind {
+    /// An expression: its type, `Promise` read through.
+    Expression,
+    /// A type annotation: the type it states.
+    Annotation,
+    /// A type argument: the type it names.
+    TypeArgument,
+    /// A schema value or its parse call: the schema's output type.
+    Schema,
 }
 
 impl InferRequestItem {
@@ -355,6 +403,10 @@ pub enum AnchorOrigin {
     /// scanned tree (carrick#5500).
     #[serde(rename = "graphql-schema")]
     GraphqlSchema,
+    /// The type read at a place a model found for the side (model-built
+    /// index T3): a stated type, never the ground for a failed check.
+    #[serde(rename = "model-place")]
+    ModelPlace,
 }
 
 /// One anchor for the `capture_v2` action. Mirrors the sidecar's
@@ -7078,6 +7130,7 @@ mod tests {
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         };
         let json = serde_json::to_string(&request).unwrap();
         assert!(json.contains(r#""file_path":"src/routes.ts""#));
@@ -7352,6 +7405,7 @@ mod tests {
                             span_end: 60,
                         }),
                         handler_lines: None,
+                        place: None,
                     })
                     .collect(),
                 extraction_config: Some(ExtractionConfig {
@@ -7835,6 +7889,7 @@ mod tests {
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         };
         let others = [item(InferKind::CallResult), item(InferKind::FunctionReturn)];
         assert_eq!(claims_for_route_rows(&others, Some(&claims)), None);
@@ -8844,6 +8899,7 @@ mod tests {
             through_call: None,
             handler_lines: None,
             at_registration: false,
+            place: None,
         };
         let finding = |reason: &str| TypeProvenance {
             path: String::new(),
@@ -9858,6 +9914,7 @@ mod tests {
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         };
         let explicit = vec![
             symbol_request("ItemDto", "Returned", None),
@@ -10088,6 +10145,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 result_unanswered: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             })
             .collect();
         crate::scan_health::forget_service_losses(Some(SERVICE));
@@ -10141,6 +10199,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             member: None,
             result,
             result_unanswered: false,
+            place: None,
         };
         let json = |r| serde_json::to_string(&item(r)).unwrap();
         assert!(!json(None).contains(r#""result":"#), "{}", json(None));
@@ -10283,6 +10342,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             result_unanswered: false,
             through_call: None,
             handler_lines: None,
+            place: None,
         }];
         assert!(
             sidecar.infer_types(&infer, None).is_err(),

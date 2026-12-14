@@ -1244,6 +1244,24 @@ export interface InferRequestItem {
    * request is answered `unknown`.
    */
   handler_lines?: { start_line: number; end_line: number };
+  /**
+   * Model-built index T3: an `expression` request at a place a model found
+   * for one operation side. The place is read by its kind, and a serving
+   * side's reply is printed in its JSON wire form, as the reply read prints
+   * it. Absent from every other request.
+   */
+  place?: PlaceRead;
+}
+
+/** How a model-found place is read (model-built index T3). */
+export interface PlaceRead {
+  /** What the quoted node is: an expression, a type annotation, a type
+   * argument, or a schema value (or its parse call). */
+  kind: 'expression' | 'annotation' | 'type_argument' | 'schema';
+  /** Which side of the operation the place types. */
+  role: 'producer' | 'consumer';
+  /** Which part of the operation the place types. */
+  part: 'request' | 'response';
 }
 
 // ============================================================================

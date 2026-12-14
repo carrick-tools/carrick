@@ -51,12 +51,20 @@ const QUEUE_OUT_VERSION: &str = "carrick.question-queue/1";
 const MAX_QUOTE_CHARS: usize = 200;
 
 /// Root reasons (the manifest's `any_provenance` finding at path `""`) that
-/// mean the scan found no place for the type.
-const ASKED_ROOT_REASONS: [&str; 4] = [
+/// mean the scan found no place for the type. The last four are the reasons a
+/// queued side states when its question was not answered here (T3), so the
+/// side stays queued. `question_stale` is the runner's only sign that a kept
+/// answer's place changed: an edit to the code holding the place leaves the
+/// side's own hash as it was.
+const ASKED_ROOT_REASONS: [&str; 8] = [
     "not_located",
     "unplaced_top_type",
     "machinery_envelope",
     "serialised_body_unread",
+    super::type_places::QUESTION_STALE,
+    super::type_places::QUESTION_OVER_BUDGET,
+    super::type_places::QUESTION_PENDING,
+    super::type_places::QUESTION_FAILED_CHECK,
 ];
 
 /// A finding that excludes the side: a module the checkout did not resolve.
@@ -178,6 +186,19 @@ fn retype_class(reason: &str) -> Option<Option<&'static str>> {
     )
 }
 
+/// True when `reason` is a root reason the queue asks for (the one list both
+/// the queue and the places applied to it read, T3).
+pub(crate) fn is_asked_root_reason(reason: &str) -> bool {
+    ASKED_ROOT_REASONS.contains(&reason)
+}
+
+/// True when `reason` is a retype class the queue asks for.
+pub(crate) fn is_asked_retype_class(reason: &str) -> bool {
+    ASKED_RETYPE_CLASSES
+        .iter()
+        .any(|(_, class)| *class == reason)
+}
+
 /// The asked root reason of an entry, if its stored type is unknown at its
 /// root for want of a place and nothing on it is an unresolved import.
 fn asked_root_reason(entry: &TypeManifestEntry) -> Option<&str> {
@@ -239,9 +260,108 @@ fn waiting_sides<'o, 'e>(
     .collect()
 }
 
-/// The innermost function definition of `repo` in `file` holding `line`.
-fn holder_span(repo: &CloudRepoData, file: &str, line: u32, root: &str) -> Option<(u32, u32)> {
-    repo.function_definitions
+/// A service's function definitions, by name, as its blob carries them.
+pub(crate) type Definitions = HashMap<String, crate::visitor::FunctionDefinition>;
+
+/// Reads a manifest entry's side as the queue names it, from the source under
+/// one repository root: the anchor and the hash of what holds it. The one
+/// reader of a side's identity, for the queue (T2) and for the places a scan
+/// applies to it (T3), so the two always agree.
+pub(crate) struct SideReader<'a> {
+    repo_root: &'a Path,
+    root: String,
+    files: HashMap<String, Option<Vec<String>>>,
+}
+
+impl<'a> SideReader<'a> {
+    pub(crate) fn new(repo_root: &'a Path) -> Self {
+        Self {
+            repo_root,
+            root: repo_root.to_string_lossy().to_string(),
+            files: HashMap::new(),
+        }
+    }
+
+    /// `file` (as the scan states it) relative to the repository root.
+    pub(crate) fn relative(&self, file: &str) -> String {
+        crate::utils::repo_relative_source_path(file, &self.root).to_string()
+    }
+
+    /// The repository root this reader reads under.
+    pub(crate) fn root(&self) -> &Path {
+        self.repo_root
+    }
+
+    /// The lines of a repo-relative file, read once; `None` when unreadable.
+    pub(crate) fn lines(&mut self, file: &str) -> Option<&[String]> {
+        let repo_root = self.repo_root;
+        self.files
+            .entry(file.to_string())
+            .or_insert_with(|| {
+                std::fs::read_to_string(repo_root.join(file))
+                    .ok()
+                    .map(|text| text.lines().map(str::to_string).collect())
+            })
+            .as_deref()
+    }
+
+    /// Lowercase hex SHA-256 of the innermost function holding `line` of the
+    /// repo-relative `file`, or of that line when no function holds it (R12:
+    /// a moved line or an edit elsewhere in the file changes nothing). `None`
+    /// when the line cannot be read.
+    pub(crate) fn holder_sha(
+        &mut self,
+        definitions: &Definitions,
+        file: &str,
+        line: u32,
+    ) -> Option<String> {
+        let span = holder_span(definitions, file, line, &self.root.clone());
+        let lines = self.lines(file)?;
+        let anchor_text = lines.get((line as usize).checked_sub(1)?)?;
+        let held = match span {
+            Some((start, end)) => lines
+                .get((start as usize).saturating_sub(1)..(end as usize).min(lines.len()))
+                .map(|span| span.join("\n"))
+                .unwrap_or_else(|| anchor_text.trim().to_string()),
+            None => anchor_text.trim().to_string(),
+        };
+        Some(sha256_hex(&held))
+    }
+
+    /// The side `entry` types, anchored where the scan read it: the
+    /// expression's line in the evidence's file, else the entry's own line.
+    /// `None` when the anchor line cannot be read.
+    pub(crate) fn side_of(
+        &mut self,
+        definitions: &Definitions,
+        entry: &TypeManifestEntry,
+    ) -> Option<QueuedSide> {
+        let (file, line) = match entry.evidence.expression_line.filter(|l| *l > 0) {
+            Some(line) => (entry.evidence.file_path.as_str(), line),
+            None => (entry.file_path.as_str(), entry.line_number),
+        };
+        let file = self.relative(file);
+        let quote: String = self
+            .lines(&file)?
+            .get((line as usize).checked_sub(1)?)?
+            .trim()
+            .chars()
+            .take(MAX_QUOTE_CHARS)
+            .collect();
+        let sha256 = self.holder_sha(definitions, &file, line)?;
+        Some(QueuedSide {
+            operation: entry.key.canonical(),
+            role: entry.role,
+            part: entry.type_kind,
+            anchor: QueueAnchor { file, line, quote },
+            sha256,
+        })
+    }
+}
+
+/// The innermost function definition in `file` holding `line`.
+fn holder_span(definitions: &Definitions, file: &str, line: u32, root: &str) -> Option<(u32, u32)> {
+    definitions
         .values()
         .filter(|def| {
             let path = def.file_path.to_string_lossy();
@@ -292,8 +412,7 @@ pub(crate) fn build(
         }
     }
 
-    let root = repo_root.to_string_lossy().to_string();
-    let mut files: HashMap<String, Option<Vec<String>>> = HashMap::new();
+    let mut reader = SideReader::new(repo_root);
     let mut queues = TypeQueues::default();
     let mut listed: BTreeMap<String, Vec<TypeQueueEntry>> = BTreeMap::new();
     for ((service, alias), (reason, sites)) in waiting {
@@ -303,47 +422,15 @@ pub(crate) fn build(
             }
             continue;
         };
-        // The expression's line is the evidence's, in the evidence's file.
-        let (file, line) = match entry.evidence.expression_line.filter(|l| *l > 0) {
-            Some(line) => (entry.evidence.file_path.as_str(), line),
-            None => (entry.file_path.as_str(), entry.line_number),
-        };
-        let file = crate::utils::repo_relative_source_path(file, &root).to_string();
-        let lines = files
-            .entry(file.clone())
-            .or_insert_with(|| {
-                std::fs::read_to_string(repo_root.join(&file))
-                    .ok()
-                    .map(|text| text.lines().map(str::to_string).collect())
-            })
-            .as_ref();
-        let Some(anchor_text) = lines.and_then(|l| l.get((line as usize).checked_sub(1)?)) else {
+        let Some(side) = reader.side_of(&repo.function_definitions, entry) else {
             queues.unreadable += 1;
             continue;
-        };
-        let lines = lines.expect("read above");
-        let held = match holder_span(repo, &file, line, &root) {
-            Some((start, end)) => lines
-                .get((start as usize).saturating_sub(1)..(end as usize).min(lines.len()))
-                .map(|span| span.join("\n"))
-                .unwrap_or_else(|| anchor_text.trim().to_string()),
-            None => anchor_text.trim().to_string(),
         };
         listed
             .entry(service.to_string())
             .or_default()
             .push(TypeQueueEntry {
-                side: QueuedSide {
-                    operation: entry.key.canonical(),
-                    role: entry.role,
-                    part: entry.type_kind,
-                    anchor: QueueAnchor {
-                        file,
-                        line,
-                        quote: anchor_text.trim().chars().take(MAX_QUOTE_CHARS).collect(),
-                    },
-                    sha256: sha256_hex(&held),
-                },
+                side,
                 reason,
                 waiting: sites.len() as u32,
             });

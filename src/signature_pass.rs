@@ -572,6 +572,7 @@ fn build_infer_requests(
                 result_unanswered: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             });
             targets.insert(
                 alias,
@@ -606,6 +607,7 @@ fn build_infer_requests(
                 result_unanswered: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             });
             targets.insert(
                 alias,

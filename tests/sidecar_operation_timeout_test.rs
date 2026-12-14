@@ -186,6 +186,7 @@ fn infer(
                 result_unanswered: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             }],
             None,
         )

@@ -102,6 +102,7 @@ fn ask(sidecar: &TypeSidecar, root: &Path, modules: &[(&str, &str)]) -> Vec<Stri
                 result_unanswered: false,
                 through_call: None,
                 handler_lines: None,
+                place: None,
             };
             let response = sidecar.infer_types(&[item], None).expect("infer");
             response

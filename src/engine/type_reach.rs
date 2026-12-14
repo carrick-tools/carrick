@@ -301,6 +301,12 @@ pub(crate) fn setup_difference(
             "cached_extraction_config",
             json(&stored.cached_extraction_config) != json(&this_run.cached_extraction_config),
         ),
+        // The type-place answers the service read (model-built index T3,
+        // R23): a type read at another place is another type.
+        (
+            "type_places",
+            json(&stored.type_places) != json(&this_run.type_places),
+        ),
     ]
     .into_iter()
     .filter_map(|(field, differs)| differs.then_some(field))
@@ -445,6 +451,11 @@ fn importers_closure(
 /// `<alias>_Mode<16 hex>` and `<alias>_ModeOther` are captured beside their
 /// base (`type_compat_v2::unwidened_alias`, `type_compat_v2::mode_alias`).
 pub(crate) fn base_alias(alias: &str) -> &str {
+    // A model place's read is asked under its side's alias plus a suffix
+    // (model-built index T3): it is sent and carried with its side.
+    if let Some(base) = crate::engine::type_compat_v2::type_places::placed_side(alias) {
+        return base;
+    }
     if let Some(base) = alias.strip_suffix("_Unwidened") {
         return base;
     }
@@ -2191,6 +2202,7 @@ mod tests {
             stated_values: Default::default(),
             graphql_root: None,
             v1_before_demotion: None,
+            anchor_origin: None,
         }
     }
 
@@ -3475,6 +3487,8 @@ mod tests {
         assert_eq!(base_alias("X_ModeOther"), "X");
         assert_eq!(base_alias("X_Mode0123456789abcdef"), "X");
         assert_eq!(base_alias("X_ModeShort"), "X_ModeShort");
+        // A model place's read is sent and carried with its side (T3).
+        assert_eq!(base_alias("X_Place"), "X");
         assert_eq!(base_alias("X"), "X");
     }
 

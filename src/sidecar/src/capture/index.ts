@@ -291,7 +291,8 @@ function computeFidelity(records: CaptureAliasRecord[]): CaptureFidelity {
   for (const record of records) {
     fidelity.by_serialization[record.serialization as SerializationTier]++;
     fidelity.by_self_check[record.self_check as SelfCheckOutcome]++;
-    fidelity.by_anchor_origin[record.anchor_origin as AnchorOrigin]++;
+    const origin = record.anchor_origin as AnchorOrigin;
+    fidelity.by_anchor_origin[origin] = (fidelity.by_anchor_origin[origin] ?? 0) + 1;
   }
   const usable =
     fidelity.by_self_check.ok + fidelity.by_self_check.allowlisted_external;

@@ -325,6 +325,11 @@ pub struct IndexedTypeOperation {
     pub path: String,
     pub file: String,
     pub line: u32,
+    /// The side's type was read at a place a model found (model-built index
+    /// T3): a stated type, which a reader shows as such and never treats as
+    /// a fact. Absent on every other operation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stated: bool,
 }
 
 impl IndexedRepo {
