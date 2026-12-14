@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.3.208](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.207...carrick-v0.3.208) (2026-12-14)
+
+
+### Features
+
+* **sidecar:** capture emits, writes and self-checks only what the surface reaches ([#5499](https://github.com/carrick-tools/carrick/issues/5499)) ([768a1d7](https://github.com/carrick-tools/carrick/commit/768a1d7edbb65f8009708a58d89b4f93def9503e))
+* **sidecar:** carrick __tsq compiler tools from the engine's loader ([#5522](https://github.com/carrick-tools/carrick/issues/5522)) ([f99c002](https://github.com/carrick-tools/carrick/commit/f99c002b3750209e740d3bbd9e9cc57ae32a95f6))
+* type a GraphQL call from the served schema when its generated module is absent ([#5500](https://github.com/carrick-tools/carrick/issues/5500)) ([#5508](https://github.com/carrick-tools/carrick/issues/5508)) ([0cfc510](https://github.com/carrick-tools/carrick/commit/0cfc51060d79670d0bba446c05ffd62c53203752))
+* **walk:** say in one info line why a pull request run walks a service whole ([#5489](https://github.com/carrick-tools/carrick/issues/5489)) ([499551a](https://github.com/carrick-tools/carrick/commit/499551a07bb6a0178a215d65c272ae242471b19a))
+
+
+### Bug Fixes
+
+* **sidecar:** a status read off an Error object is an error status ([#5511](https://github.com/carrick-tools/carrick/issues/5511)) ([#5514](https://github.com/carrick-tools/carrick/issues/5514)) ([e69971b](https://github.com/carrick-tools/carrick/commit/e69971bb538c28cd7e546de1e63196a32fe04100))
+* **sidecar:** read a client method's result as the body it parsed, without members its callback adds ([#5515](https://github.com/carrick-tools/carrick/issues/5515)) ([41a6406](https://github.com/carrick-tools/carrick/commit/41a64069f9877dc139f99c7bdbd2c817e5be6605))
+* **sidecar:** read a kept or returned client promise as the body it parsed ([#5518](https://github.com/carrick-tools/carrick/issues/5518)) ([66ad6f6](https://github.com/carrick-tools/carrick/commit/66ad6f6996147f06fa23507183727108f01fd473))
+
+
+### Refactoring
+
+* **npm:** one readTextOrNull in fs-util instead of two private copies ([#5492](https://github.com/carrick-tools/carrick/issues/5492)) ([0e2ae78](https://github.com/carrick-tools/carrick/commit/0e2ae780c6b0ac84ae2bd1b63fcd9d00d9aefc63))
+* **sidecar:** one declaration-walk helper; package-name copies held to one case table ([#5491](https://github.com/carrick-tools/carrick/issues/5491)) ([8b0b903](https://github.com/carrick-tools/carrick/commit/8b0b903da763cc94fd5f0c71785a3bc9076b200c))
+
 ## [0.3.207](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.206...carrick-v0.3.207) (2026-12-13)
 
 
