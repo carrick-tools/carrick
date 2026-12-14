@@ -18,7 +18,10 @@ export declare function transport<S, T = Out<S>>(
   schema: S,
   url: string,
   init?: { method?: string },
-  opts?: { prepare?: (data: Out<S>, meta: Meta) => Promise<T> }
+  opts?: {
+    prepare?: (data: Out<S>, meta: Meta) => Promise<T>;
+    onRetry?: (info: { reason: string }) => { reason: string; attempt: number };
+  }
 ): Pending<T>;
 
 export const CartBody: Schema<{ cartId: string; lines: number }> = {};
@@ -49,6 +52,12 @@ export class ShopClient {
       .withMeta()
       .then(({ data }) => ({ ...data, ...extra }));
   }
+  // The one function member is not the result: it is a side hook.
+  withRetryHook(id: string) {
+    return transport(CartBody, `/carts/${id}`, undefined, {
+      onRetry: (info) => ({ ...info, attempt: 1 }),
+    });
+  }
   noSpread(id: string) {
     return transport(CartBody, `/carts/${id}`)
       .withMeta()
@@ -67,6 +76,7 @@ export async function consumers(client: ShopClient, lib: LibClient) {
   const passed = await client.passThrough('1');
   const two = await client.twoSpreads('1');
   const none = await client.noSpread('1');
+  const hooked = await client.withRetryHook('1');
   const fromLib = await lib.open('1');
-  return { cart, item, passed, two, none, fromLib };
+  return { cart, item, passed, two, none, hooked, fromLib };
 }

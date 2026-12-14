@@ -105,6 +105,10 @@ describe('a client method result without the members the client adds', () => {
     assert.ok(read && read.includes('total'), `expected the added member, got ${read}`);
   });
 
+  it('keeps a method whose one function member in the options is not the result', async () => {
+    assert.strictEqual(await callResult('Hooked', "client.withRetryHook('1')"), '{ cartId: string; lines: number; }');
+  });
+
   it('keeps a library client read as its declaration', async () => {
     assert.strictEqual(await callResult('Lib', "lib.open('1')"), '{ id: string; headers: string; }');
   });

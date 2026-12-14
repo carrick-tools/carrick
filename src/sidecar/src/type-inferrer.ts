@@ -10769,6 +10769,12 @@ export class TypeInferrer {
     const first = callback.getParameters()[0];
     if (!first) return undefined;
 
+    // The callback is the result only when what it hands back is what the
+    // method hands back: a side hook (a retry or progress callback) is not.
+    const awaitedOf = (type: Type): string =>
+      typeText(this.awaitedBeyondPromise(type) ?? this.unwrapPromiseType(type), call);
+    if (awaitedOf(callback.getReturnType()) !== awaitedOf(callee.getReturnType())) return undefined;
+
     const returns = this.returnedExpressions(callback);
     if (returns.length === 0) return undefined;
     let spreadType: Type | undefined;
