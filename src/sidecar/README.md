@@ -17,6 +17,7 @@ The TypeSidecar is a warm-standby Node.js process that gives the Carrick analysi
 - **Judge**: typecheck generated probes over those stubs in a scratch workspace, one verdict per matched pair (`check_v2`)
 - **Inference**: resolve the type at a file/line locator, unwrapping framework machinery by the caller's rules (`infer`)
 - **Definition resolution**: the as-written and fully-inlined structural form of a captured alias (`resolve_definitions`)
+- **Compiler tools** (`carrick __tsq <repo root>`, `src/tsq-main.ts`): go to definition, references and the type at a quoted expression, one JSON line in and one out, answered through this engine's own project loader. A name whose import the project's configuration cannot resolve answers `not_resolved` (never a guess); an alias declared only in a bundler config is such a case (carrick#5521).
 
 ### The compiler and the options every program carries
 

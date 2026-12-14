@@ -107,6 +107,7 @@ pub mod swc_scanner;
 pub mod test_only_files;
 pub mod time_limits;
 pub(crate) mod tsconfig_program;
+pub mod tsq;
 pub mod type_home;
 pub mod type_manifest;
 pub mod unfollowed_calls;

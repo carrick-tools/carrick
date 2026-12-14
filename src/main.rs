@@ -166,6 +166,12 @@ async fn main() {
         let sidecar = discover_sidecar_path().map(|(path, _)| path);
         std::process::exit(carrick::matched_pass::run(&argv[1..], sidecar.as_deref()));
     }
+    // Internal: the compiler tools a model reads source with, served by the
+    // engine's own project loader.
+    if argv.first().map(String::as_str) == Some(carrick::tsq::COMMAND) {
+        let sidecar = discover_sidecar_path().map(|(path, _)| path);
+        std::process::exit(carrick::tsq::run(&argv[1..], sidecar.as_deref()));
+    }
     if let Some(parsed) = local_mode::cli::parse(&argv) {
         match parsed {
             Ok(command) => {
