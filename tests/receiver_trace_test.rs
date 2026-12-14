@@ -4525,7 +4525,7 @@ fn the_blob_keeps_the_claims_it_read_for_its_own_service() {
         .map(|claim| claim["definition"]["name"].as_str().unwrap())
         .collect();
     // Sixteen valid claims: the pending one is kept with the answered.
-    assert_eq!(kept.len(), 16, \"{names:?}\");
+    assert_eq!(kept.len(), 16, "{names:?}");
     assert!(names.contains(&"BusPublisher.publish"));
     assert!(!names.contains(&"Pulse.pulse") && !names.contains(&"DirectTransport.send"));
     assert!(kept.iter().all(|claim| claim.get("service").is_none()));
