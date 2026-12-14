@@ -51,6 +51,26 @@ export interface Segment {
 }
 export declare function loadSegment(): Promise<Segment>;
 
+/** An emitter whose constraint is an alias of Record, as a platform's own emitter declares it. */
+export type ListenerLists<T> = Record<keyof T, any[]> | [never];
+export class Channel<T extends ListenerLists<T>> {
+  send<K extends keyof T>(name: K, ...args: T[K]): void {}
+}
+export interface ChannelEvents {
+  closed: [ { code: number } ];
+}
+export const channel = new Channel<ChannelEvents>();
+
+/** A body of one-item tuples handed to generics constrained to objects, not to lists. */
+export interface Polyline {
+  head: [ { y: number } ];
+  tail: [ { y: number } ];
+}
+export class Store<T extends object> {}
+export class Table<T extends Record<string, unknown>> {}
+export const lines = new Store<Polyline>();
+export const rows = new Table<Polyline>();
+
 /** A map with one member that is no tuple. */
 export interface Mixed {
   opened: [ { id: string } ];
@@ -138,6 +158,16 @@ describe('carrick#5519 read 2: a one-item tuple at an event-map entry reads as i
   it('reads an entry of a type-literal map handed to a base class', async () => {
     const read = await readAt('drained: [ { queue: string; at: number } ]');
     assert.strictEqual(collapse(read.type_string), '{ queue: string; at: number; }');
+  });
+
+  it('reads an entry of a map whose constraint is an alias of a record of lists', async () => {
+    const read = await readAt('closed: [ { code: number } ]');
+    assert.strictEqual(collapse(read.type_string), '{ code: number; }');
+  });
+
+  it('keeps a one-item tuple a body declares, handed to generics constrained to objects', async () => {
+    const read = await readAt('head: [ { y: number } ]');
+    assert.strictEqual(collapse(read.type_string), '[{ y: number; }]');
   });
 
   it('keeps an entry of two arguments as the list', async () => {

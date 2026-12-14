@@ -77,6 +77,7 @@ import {
 import { reachedOnlyOnFailure } from './failure-path.js';
 import { readResponseModes, type JoinedBody, type MessageSource, type ResponseModes } from './response-modes.js';
 import { callInto, calledFunction, narrowByArguments } from './argument-modes.js';
+import { constraintDemandsArgumentLists } from './argument-list-map.js';
 import { functionAtLine } from './function-line-index.js';
 import { attributedDeclaration, installedPackageOf } from './declaration-attribution.js';
 import { endLineOf, startLineOf } from './line-index.js';
@@ -4840,10 +4841,11 @@ export class TypeInferrer {
    * the entry (a property signature) or its tuple type node. The map is a map
    * of argument lists only by what the compiler says about it, never by a
    * name: every member of it is a tuple, and it is handed as a type argument
-   * to a type parameter that states a constraint, which is how a library
-   * declares it takes such a map. A tuple a body declares, in a map no
-   * constrained parameter takes or beside a member that is no tuple, is left
-   * as it is, and so is an entry of more than one argument.
+   * to a type parameter whose constraint demands array values
+   * (`constraintDemandsArgumentLists`), which is how a library declares it
+   * takes such a map. A tuple a body declares, in a map no such parameter
+   * takes or beside a member that is no tuple, is left as it is, and so is an
+   * entry of more than one argument.
    */
   private argumentListEntryItem(node: Node): Type | undefined {
     const entry = Node.isPropertySignature(node)
@@ -4911,7 +4913,14 @@ export class TypeInferrer {
         const parameters = Node.isTypeParametered(declaration)
           ? declaration.getTypeParameters()
           : [];
-        return parameters[index]?.getConstraint() !== undefined;
+        const constraint = parameters[index]?.getConstraint();
+        return (
+          constraint !== undefined &&
+          constraintDemandsArgumentLists(
+            this.project.getTypeChecker().compilerObject,
+            constraint.compilerNode
+          )
+        );
       });
     });
     if (!takenAsArgumentList) return undefined;
@@ -6027,31 +6036,58 @@ export class TypeInferrer {
     const parameterSymbol = parameter?.getNameNode().getSymbol();
     if (!parameterSymbol) return undefined;
 
-    // Members read off the receiver's own calls of the handler, awaited.
+    // Members the receiver hands on as they are (an argument of a call, or
+    // its own return) off its calls of the handler, awaited. A member built
+    // into a value of the receiver's own (`{ data: result.value }`) is not
+    // handed on as it is, and a result handed on whole is sent whole: the
+    // carrier is then the body, and the return is left as written.
     const read = new Set<string>();
-    const membersOf = (value: Node): void => {
-      let outer: Node = value;
+    let sentWhole = false;
+    const outermost = (start: Node): Node => {
+      let outer = start;
       while (Node.isAwaitExpression(outer.getParent()) || Node.isParenthesizedExpression(outer.getParent())) {
         outer = outer.getParentOrThrow();
       }
+      return outer;
+    };
+    const handedOn = (value: Node): boolean => {
+      const outer = outermost(value);
+      const parent = outer.getParent();
+      return (
+        (Node.isCallExpression(parent) && parent.getArguments().includes(outer)) ||
+        (Node.isReturnStatement(parent) && parent.getExpression() === outer) ||
+        (Node.isArrowFunction(parent) && parent.getBody() === outer)
+      );
+    };
+    const membersOf = (value: Node): void => {
+      const outer = outermost(value);
+      if (handedOn(outer)) {
+        sentWhole = true;
+        return;
+      }
       const parent = outer.getParent();
       if (Node.isPropertyAccessExpression(parent) && parent.getExpression() === outer) {
-        read.add(parent.getName());
+        if (handedOn(parent)) read.add(parent.getName());
         return;
       }
       if (!Node.isVariableDeclaration(parent) || !Node.isIdentifier(parent.getNameNode())) return;
       const binding = parent.getNameNode().getSymbol();
       if (!binding) return;
-      for (const access of receiver.getDescendantsOfKind(SyntaxKind.PropertyAccessExpression)) {
-        const target = access.getExpression();
-        if (Node.isIdentifier(target) && target.getSymbol() === binding) read.add(access.getName());
+      for (const use of receiver.getDescendantsOfKind(SyntaxKind.Identifier)) {
+        if (use === parent.getNameNode() || use.getSymbol() !== binding) continue;
+        const access = use.getParent();
+        if (Node.isPropertyAccessExpression(access) && access.getExpression() === use) {
+          if (handedOn(access)) read.add(access.getName());
+        } else if (handedOn(use)) {
+          sentWhole = true;
+        }
       }
     };
     for (const inner of receiver.getDescendantsOfKind(SyntaxKind.CallExpression)) {
       const callee = inner.getExpression();
       if (Node.isIdentifier(callee) && callee.getSymbol() === parameterSymbol) membersOf(inner);
     }
-    if (read.size === 0) return undefined;
+    if (sentWhole || read.size === 0) return undefined;
 
     const succeeded = carried.filter((arg) => !this.isErrorShaped(arg, func));
     if (succeeded.length !== 1 || succeeded.length === carried.length) return undefined;

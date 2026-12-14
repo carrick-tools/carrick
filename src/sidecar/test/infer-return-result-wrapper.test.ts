@@ -90,7 +90,27 @@ export function whole<T>(handler: (req: Req) => PromiseLike<T>) {
   return async (req: Req, res: Res) => res.json(await handler(req));
 }
 
+/** Reads the success member, then sends the result whole. */
+export function logged<T, E>(handler: (req: Req) => PromiseLike<ResultLike<T, E>>) {
+  return async (req: Req, res: Res) => {
+    const result = await handler(req);
+    if (result.isOk()) console.log(result.value);
+    return res.json(result);
+  };
+}
+
+/** Builds its own body around the success member. */
+export function enveloped<T, E>(handler: (req: Req) => PromiseLike<ResultLike<T, E>>) {
+  return async (req: Req, res: Res) => {
+    const result = await handler(req);
+    if (result.isOk()) return res.json({ data: result.value });
+    return res.status(500).json({ failed: true });
+  };
+}
+
 export const getTask = route((req) => loadTask(req.params.id));
+export const getLogged = logged((req) => loadTask(req.params.id));
+export const getEnveloped = enveloped((req) => loadTask(req.params.id));
 export const getPromised = route(async (req) => loadPromised(req.params.id));
 export const getPlain = route((req) => loadPlain(req.params.id));
 export const getWhole = whole((req) => loadTask(req.params.id));
@@ -179,6 +199,16 @@ describe('carrick#5519 read 3: a result wrapper a helper unwraps answers its suc
 
   it('leaves a result the helper sends whole as written', async () => {
     const read = await returnOf('export const getWhole');
+    assert.match(collapse(read.type_string), /value: \{ id: string; total: number; \}/);
+  });
+
+  it('leaves a result the helper reads but then sends whole as written', async () => {
+    const read = await returnOf('export const getLogged');
+    assert.match(collapse(read.type_string), /value: \{ id: string; total: number; \}/);
+  });
+
+  it('leaves a result whose success member the helper builds its own body around as written', async () => {
+    const read = await returnOf('export const getEnveloped');
     assert.match(collapse(read.type_string), /value: \{ id: string; total: number; \}/);
   });
 
