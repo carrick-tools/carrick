@@ -1257,6 +1257,12 @@ fn a_place_whose_open_positions_its_findings_do_not_all_name_is_dropped() {
             "{ get: () => any }",
             vec![finding("get()", "any", "declared")],
         ),
+        // A typed response object: its body is a callable's return, so an
+        // `unknown` there is no open member the judge reads either.
+        (
+            "{ status: number; json(): Promise<{ id: string; meta: unknown }> }",
+            vec![finding("json()<0>.meta", "unknown", "declared")],
+        ),
     ] {
         let mut res = open_place(text, findings);
         assert!(adopt(&mut res, &[]).adopted.is_empty(), "{text}");

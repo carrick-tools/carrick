@@ -710,10 +710,19 @@ fn place_text(inf: &InferredType) -> &str {
 /// ([`super::top_types_are_declared_open_members`]): a member an import that
 /// did not resolve left open, a position the walk could not finish, an open
 /// root, or an `any` no finding accounts for keeps the read dropped.
+///
+/// A finding under a callable's return is refused whatever its kind: the
+/// judge's open-member rule (`onlyDeclaredOpenMembers`) never reads one as an
+/// open member, so such a side could not reach it as one. A place that reads
+/// a typed response object (`json(): Promise<T>`) is the commonest.
 fn open_only_at_declared_members(inf: &InferredType) -> bool {
     let text = place_text(inf);
     !text.is_empty()
         && !super::text_is_bare_top_type(text)
+        && inf
+            .any_provenance
+            .iter()
+            .all(|finding| !finding.path.contains("()"))
         && super::top_types_are_declared_open_members(text, &inf.any_provenance, &[])
 }
 
@@ -731,6 +740,16 @@ fn why_open_place_dropped(inf: &InferredType) -> String {
         return format!(
             "its type is open at its root ({} {})",
             finding.kind, finding.reason
+        );
+    }
+    if let Some(finding) = inf
+        .any_provenance
+        .iter()
+        .find(|finding| finding.path.contains("()"))
+    {
+        return format!(
+            "its {} at '{}' is under a callable's return, which is no open member",
+            finding.kind, finding.path
         );
     }
     if let Some(finding) = inf
