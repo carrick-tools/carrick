@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.211](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.210...carrick-v0.3.211) (2026-12-15)
+
+
+### Bug Fixes
+
+* **sidecar:** compiler engine reads an unbuilt bundled workspace package from its source ([#5554](https://github.com/carrick-tools/carrick/issues/5554)) ([#5562](https://github.com/carrick-tools/carrick/issues/5562)) ([753fc65](https://github.com/carrick-tools/carrick/commit/753fc65e618c555038738e7a46859d204d3c9bbf))
+* **sidecar:** type places read the node a quote means, and the body of a reply ([#5550](https://github.com/carrick-tools/carrick/issues/5550), [#5551](https://github.com/carrick-tools/carrick/issues/5551)) ([#5553](https://github.com/carrick-tools/carrick/issues/5553)) ([5c72531](https://github.com/carrick-tools/carrick/commit/5c72531f7d493b2450207ed95a16d9998290a9b2))
+* **type-queue:** ask the side a failing stub waits on ([#5534](https://github.com/carrick-tools/carrick/issues/5534) item 2) ([#5561](https://github.com/carrick-tools/carrick/issues/5561)) ([f75e608](https://github.com/carrick-tools/carrick/commit/f75e60807d1854e098b02e68275935d6721b1c11))
+
 ## [0.3.210](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.209...carrick-v0.3.210) (2026-12-15)
 
 
