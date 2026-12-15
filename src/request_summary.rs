@@ -7419,8 +7419,12 @@ impl Reader<'_> {
             Expr::Await(e) => self.eval(&e.arg, scope),
             // A query a conditional adds or leaves out (`flag ? "?a=1" :
             // ""`), as a query builder's call reads (carrick#5563): it
-            // states no part of the path.
-            Expr::Cond(_) if is_query_text(expr) => Value::Str(vec![Piece::Query]),
+            // states no part of the path. Not in a builder's return: whether
+            // a call yields a query is the query-builder rule's to say
+            // ([`Self::is_query_call`]), which refuses an `async` one.
+            Expr::Cond(_) if self.builder_depth.get() == 0 && is_query_text(expr) => {
+                Value::Str(vec![Piece::Query])
+            }
             // The branches read as a builder's returns do (carrick#2541).
             Expr::Cond(cond) => {
                 let (cons, alt) = (self.eval(&cond.cons, scope), self.eval(&cond.alt, scope));
