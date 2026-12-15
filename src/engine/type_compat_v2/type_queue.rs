@@ -93,9 +93,14 @@ const ASKED_RETYPE_CLASSES: [(&str, &str); 4] = [
 const UNASKED_RETYPE_PHRASES: [&str; 2] =
     ["never reads the response", "declares it returns no body"];
 
+/// The judge's sentence when a stub failed to typecheck; the sidecar names the
+/// failing side before it (`the producer stub ...`, `the consumer stub ...`,
+/// `src/sidecar/src/capture/check-classify.ts`).
+const STUB_DOES_NOT_TYPECHECK: &str = "stub does not typecheck";
+
 /// Reasons on a pair that was not judged on its types.
 const NOT_JUDGED_ON_TYPES: [&str; 5] = [
-    "stub does not typecheck",
+    STUB_DOES_NOT_TYPECHECK,
     "form-encoded",
     "raw text",
     "union of bodies",
@@ -228,7 +233,20 @@ fn waiting_sides<'o, 'e>(
         return Vec::new();
     }
     let reason = outcome.unresolved_reason.as_deref().unwrap_or("");
-    if NOT_JUDGED_ON_TYPES.iter().any(|p| reason.contains(p)) {
+    // A stub that does not typecheck waits on the other side's type: the side
+    // whose own stub failed stays out, and the other is asked as any
+    // unplaced side is.
+    let failed_side = reason
+        .contains(STUB_DOES_NOT_TYPECHECK)
+        .then(|| {
+            ["producer", "consumer"]
+                .into_iter()
+                .find(|side| reason.contains(&format!("the {side} {STUB_DOES_NOT_TYPECHECK}")))
+        })
+        .flatten();
+    if NOT_JUDGED_ON_TYPES.iter().any(|p| reason.contains(p))
+        && !(reason.contains(STUB_DOES_NOT_TYPECHECK) && failed_side.is_some())
+    {
         return Vec::new();
     }
     if let Some(class) = retype_class(reason) {
@@ -244,16 +262,19 @@ fn waiting_sides<'o, 'e>(
     }
     [
         (
+            "producer",
             outcome.producer_service.as_str(),
             outcome.producer_alias.as_str(),
         ),
         (
+            "consumer",
             outcome.consumer_service.as_str(),
             outcome.consumer_alias.as_str(),
         ),
     ]
     .into_iter()
-    .filter_map(|(service, alias)| {
+    .filter(|(side, _, _)| failed_side != Some(*side))
+    .filter_map(|(_, service, alias)| {
         let entry = entry_of(service, alias)?;
         asked_root_reason(entry).map(|reason| (service, alias, reason.to_string()))
     })
@@ -804,6 +825,44 @@ export function postAudit(req: Request, res: Response) {\n\
         outcomes[0].unresolved_reason = Some("the consumer sends raw text".to_string());
         assert!(
             build(&outcomes[..1], &[&audit, &web], dir.path())
+                .by_service
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_stub_that_does_not_typecheck_queues_the_other_sides_unplaced_type() {
+        let (dir, audit, web, outcomes) = fixture();
+        let mut pair = outcomes[0].clone();
+        pair.unresolved_reason = Some("the consumer stub does not typecheck".to_string());
+        let queues = build(&[pair.clone()], &[&audit, &web], dir.path());
+        let entries = &queues.by_service["audit"].entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].side.operation, "http|POST|/audit");
+        assert_eq!(entries[0].reason, "not_located");
+        // The side whose own stub failed is not asked.
+        pair.unresolved_reason = Some("the producer stub does not typecheck".to_string());
+        assert!(
+            build(&[pair], &[&audit, &web], dir.path())
+                .by_service
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn form_encoded_and_resolved_pairs_still_queue_nothing_beside_a_stub_failure() {
+        let (dir, audit, web, outcomes) = fixture();
+        let mut pair = outcomes[0].clone();
+        pair.unresolved_reason = Some("the consumer sends form-encoded data".to_string());
+        assert!(
+            build(&[pair.clone()], &[&audit, &web], dir.path())
+                .by_service
+                .is_empty()
+        );
+        pair.unresolved_reason = Some("the consumer stub does not typecheck".to_string());
+        pair.resolved = true;
+        assert!(
+            build(&[pair], &[&audit, &web], dir.path())
                 .by_service
                 .is_empty()
         );
