@@ -13097,7 +13097,7 @@ export class TypeInferrer {
     while (trimmed > start && /[\s,;]/.test(text[trimmed - 1])) trimmed -= 1;
     if (trimmed < end && trimmed > start) {
       const bare = this.placeNodeAt(sourceFile, start, trimmed, kind);
-      if (bare) return this.placeNodeMeant(bare, kind, true);
+      if (bare) return this.placeNodeMeant(bare, kind);
     }
     if (kind === 'annotation') return this.typeNodeInside(sourceFile, start, end);
     if (kind === 'type_argument') return this.typeArgumentNamed(sourceFile, start, end);
@@ -13109,16 +13109,12 @@ export class TypeInferrer {
    * (carrick#5550). A statement stands for what it holds: a `return` for its
    * expression, a variable statement or declaration list of one declaration
    * for that declaration (its initializer under `expression` and `schema`).
-   * A quote that ended in a comma (`bare`) and landed on a property
-   * assignment reads as its initializer under `schema`, and names no place
-   * under any other kind: `id: user.id,` is a member of a value, never the
-   * value. Two declarations name no place.
+   * A quote that landed on a property assignment, with or without its comma,
+   * reads as its initializer under `schema`, and names no place under
+   * `expression`: `id: user.id` is a member of a value, never the value.
+   * Two declarations name no place.
    */
-  private placeNodeMeant(
-    found: Node,
-    kind: PlaceRead['kind'] | undefined,
-    bare = false
-  ): Node | undefined {
+  private placeNodeMeant(found: Node, kind: PlaceRead['kind'] | undefined): Node | undefined {
     if (Node.isReturnStatement(found)) return found.getExpression();
     // A declaration quoted by itself keeps the read it has always had: its
     // initializer under `schema`, the declaration otherwise.
@@ -13136,7 +13132,8 @@ export class TypeInferrer {
       // other kinds read its value.
       return kind === 'annotation' ? declarations[0] : declarations[0].getInitializer();
     }
-    if (bare && Node.isPropertyAssignment(found)) {
+    // With or without its comma, a property assignment is a member of a value.
+    if (Node.isPropertyAssignment(found)) {
       if (kind === 'schema') return found.getInitializer();
       if (kind === 'expression') return undefined;
     }

@@ -548,6 +548,15 @@ describe('model-built index T3: the read at a model-found place', () => {
       refused(await places('id: user.id,', { kind: 'expression', role: 'producer', part: 'response' }));
     });
 
+    it('no comma: a property assignment under the expression kind is refused, never read as the whole value', async () => {
+      refused(await places('id: user.id', { kind: 'expression', role: 'producer', part: 'response' }));
+    });
+
+    it('no comma: a property holding a schema reads the schema', async () => {
+      const read = await places('body: InputSchema', serving('request'));
+      assert.strictEqual(collapse(read.type_string), 'Input');
+    });
+
     it('trailing comma: a number property under the expression kind stays refused', async () => {
       refused(await places('limit: 1,', { kind: 'expression', role: 'consumer', part: 'request' }));
     });
