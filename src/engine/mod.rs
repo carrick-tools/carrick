@@ -9829,6 +9829,7 @@ async fn site_rows_of(
     );
     unread.extend(own_decorators);
     rows.callees = callees;
+    rows.labels = site_labels.clone();
     rows.unread = unread
         .into_iter()
         .filter(|site| {
@@ -12029,6 +12030,7 @@ fn append_deterministic_protocol_operations(
             &unread,
             &site.leads,
             &extractions.site.callees,
+            &extractions.site.labels,
             &cloud_data.function_definitions,
             Path::new(repo_path),
         )
@@ -12044,6 +12046,7 @@ fn append_deterministic_protocol_operations(
                 &unread,
                 &site.leads,
                 &extractions.site.callees,
+                &extractions.site.labels,
                 &cloud_data.function_definitions,
                 Path::new(repo_path),
             );
