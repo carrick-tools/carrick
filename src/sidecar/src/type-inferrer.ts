@@ -13049,8 +13049,12 @@ export class TypeInferrer {
    * whose text is exactly the quoted span, or the node the span is the first
    * line of (it starts at the span, runs onto a later line, and nothing but
    * whitespace follows the span on its line). Of several such nodes, the
-   * innermost. No containing node stands in: a quote that is not one node
-   * names no place.
+   * innermost, and for a type kind the type node over the name inside it. No
+   * containing node stands in: a quote that is not one node names no place.
+   *
+   * Only when no node matches, or the match is a statement (which is neither
+   * a value nor a type), the quote is read as the one node it means, and only
+   * when exactly one candidate remains (carrick#5550): `placeNodeMeant`.
    */
   private placeNode(
     sourceFile: SourceFile,
@@ -13058,33 +13062,120 @@ export class TypeInferrer {
     end: number,
     kind?: PlaceRead['kind']
   ): Node | undefined {
-    const found = this.placeNodeAt(sourceFile, start, end);
-    // A schema quoted at its declaration is the declaration's initializer:
-    // `const Body = z` + newline + `.object({...})` quotes only its first line.
-    if (found && kind === 'schema') {
-      const declaration = Node.isVariableDeclarationList(found)
-        ? found.getDeclarations().length === 1
-          ? found.getDeclarations()[0]
-          : undefined
-        : found;
-      if (declaration && Node.isVariableDeclaration(declaration)) {
-        return declaration.getInitializer();
-      }
+    const found = this.placeNodeAt(sourceFile, start, end, kind);
+    if (found) return this.placeNodeMeant(found, kind);
+    // A trailing `,` or `;` and the whitespace around it is not part of a
+    // node's text (`body: Input,`).
+    const text = sourceFile.getFullText();
+    let trimmed = end;
+    while (trimmed > start && /[\s,;]/.test(text[trimmed - 1])) trimmed -= 1;
+    if (trimmed < end && trimmed > start) {
+      const bare = this.placeNodeAt(sourceFile, start, trimmed, kind);
+      if (bare) return this.placeNodeMeant(bare, kind, true);
+    }
+    if (kind === 'annotation') return this.typeNodeInside(sourceFile, start, end);
+    if (kind === 'type_argument') return this.typeArgumentNamed(sourceFile, start, end);
+    return undefined;
+  }
+
+  /**
+   * The node a place of `kind` reads, given the node its quote landed on
+   * (carrick#5550). A statement stands for what it holds: a `return` for its
+   * expression, a variable statement or declaration list of one declaration
+   * for that declaration (its initializer under `expression` and `schema`).
+   * A quote that ended in a comma (`bare`) and landed on a property
+   * assignment reads as its initializer under `schema`, and names no place
+   * under any other kind: `id: user.id,` is a member of a value, never the
+   * value. Two declarations name no place.
+   */
+  private placeNodeMeant(
+    found: Node,
+    kind: PlaceRead['kind'] | undefined,
+    bare = false
+  ): Node | undefined {
+    if (Node.isReturnStatement(found)) return found.getExpression();
+    // A declaration quoted by itself keeps the read it has always had: its
+    // initializer under `schema`, the declaration otherwise.
+    if (Node.isVariableDeclaration(found)) {
+      return kind === 'schema' ? found.getInitializer() : found;
+    }
+    const declarations = Node.isVariableStatement(found)
+      ? found.getDeclarationList().getDeclarations()
+      : Node.isVariableDeclarationList(found)
+        ? found.getDeclarations()
+        : undefined;
+    if (declarations) {
+      if (declarations.length !== 1) return undefined;
+      // Quoted for its annotation, the declaration holds the type node; the
+      // other kinds read its value.
+      return kind === 'annotation' ? declarations[0] : declarations[0].getInitializer();
+    }
+    if (bare && Node.isPropertyAssignment(found)) {
+      if (kind === 'schema') return found.getInitializer();
+      if (kind === 'expression') return undefined;
     }
     return found;
   }
 
-  private placeNodeAt(sourceFile: SourceFile, start: number, end: number): Node | undefined {
+  private placeNodeAt(
+    sourceFile: SourceFile,
+    start: number,
+    end: number,
+    kind?: PlaceRead['kind']
+  ): Node | undefined {
     const starting = descendantsOf(sourceFile).filter(
       (entry) => entry.kind !== SyntaxKind.SyntaxList && entry.start === start
     );
     const exact = starting.filter((entry) => entry.end === end);
-    if (exact.length > 0) return wrap(sourceFile, exact[exact.length - 1]);
+    if (exact.length > 0) {
+      // A bare type name is the type reference holding the name, and the name
+      // inside it ends where the reference does: read the type node.
+      const typeKind = kind === 'annotation' || kind === 'type_argument';
+      const typeNodes = typeKind ? exact.filter((entry) => ts.isTypeNode(entry.node)) : [];
+      const chosen = typeNodes.length > 0 ? typeNodes : exact;
+      return wrap(sourceFile, chosen[chosen.length - 1]);
+    }
     const text = sourceFile.getFullText();
     const lineEnd = text.indexOf('\n', end);
     if (lineEnd < 0 || text.slice(end, lineEnd).trim() !== '') return undefined;
     const firstLineOf = starting.filter((entry) => entry.end > lineEnd);
     return firstLineOf.length > 0 ? wrap(sourceFile, firstLineOf[firstLineOf.length - 1]) : undefined;
+  }
+
+  /**
+   * An `annotation` quote that is a signature's tail (`): Promise<Reply> {`):
+   * the one return or declaration type node wholly inside it. Two such nodes
+   * (a parameter's and a return type's) name no place.
+   */
+  private typeNodeInside(sourceFile: SourceFile, start: number, end: number): Node | undefined {
+    const stated = descendantsOf(sourceFile).filter((entry) => {
+      if (entry.start < start || entry.end > end || !ts.isTypeNode(entry.node)) return false;
+      const parent = entry.node.parent as { type?: ts.Node } | undefined;
+      return parent !== undefined && parent.type === entry.node;
+    });
+    return stated.length === 1 ? wrap(sourceFile, stated[0]) : undefined;
+  }
+
+  /**
+   * A `type_argument` quote that is a callee and its one type argument with
+   * no call (`send<Reply>`): that type argument.
+   */
+  private typeArgumentNamed(sourceFile: SourceFile, start: number, end: number): Node | undefined {
+    const text = sourceFile.getFullText();
+    const named = descendantsOf(sourceFile).filter((entry) => {
+      if (entry.start !== start || entry.end <= end) return false;
+      const node = entry.node;
+      if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return false;
+      const args = node.typeArguments;
+      return (
+        args !== undefined &&
+        args.length === 1 &&
+        text.slice(args[0].getEnd(), end).trim() === '>'
+      );
+    });
+    if (named.length !== 1) return undefined;
+    const node = named[0].node as ts.CallExpression | ts.NewExpression;
+    return wrapCompilerNode(sourceFile, node.typeArguments![0]);
   }
 
   /**
