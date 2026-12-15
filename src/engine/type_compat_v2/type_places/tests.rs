@@ -1050,7 +1050,7 @@ fn an_in_function_naming_several_functions_is_a_failed_check() {
 }
 
 #[test]
-fn an_in_function_naming_nothing_does_not_refuse_a_quote_unique_in_the_file() {
+fn an_in_function_naming_nothing_counts_the_occurrence_over_the_whole_file() {
     let fx = Fixture::new();
     let mut place = schema_place();
     place.in_function = Some("noSuchFunction".to_string());
@@ -1058,8 +1058,20 @@ fn an_in_function_naming_nothing_does_not_refuse_a_quote_unique_in_the_file() {
     let plan = fx.plan(&[fx.answered(0, place.clone())]);
     assert_eq!(plan.requests.len(), 1);
     assert_eq!(plan.requests[0].line_number, 4);
-    // The same name over a quote that occurs twice: refused.
+    // `AuditBody` is on its declaration and at its use: the second
+    // occurrence of the whole file is the use.
     place.quote = "AuditBody".to_string();
+    place.occurrence = 2;
+    let plan = fx.plan(&[fx.answered(0, place.clone())]);
+    assert_eq!(plan.requests.len(), 1);
+    assert_eq!(plan.requests[0].line_number, 4);
+    // The first is the declaration.
+    place.occurrence = 1;
+    let plan = fx.plan(&[fx.answered(0, place.clone())]);
+    assert_eq!(plan.requests.len(), 1);
+    assert_ne!(plan.requests[0].line_number, 4);
+    // A third occurrence of a quote the file holds twice: refused.
+    place.occurrence = 3;
     let plan = fx.plan(&[fx.answered(0, place)]);
     assert!(plan.requests.is_empty());
     assert_eq!(plan.words["P_audit"].reason, QUESTION_FAILED_CHECK);

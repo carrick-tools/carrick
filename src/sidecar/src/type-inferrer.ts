@@ -4800,6 +4800,11 @@ export class TypeInferrer {
         : null;
     }
 
+    if (place?.kind === 'schema' && place.part === 'request') {
+      const contract = this.requestSchemaPlaceRead(request, node);
+      if (contract) return contract;
+    }
+
     const atCaller = this.typeAtThroughCall(node, request);
     if (atCaller.kind === 'open') return atCaller.abstain;
     // carrick#5519: an entry of a map of argument lists is the one argument
@@ -12968,8 +12973,8 @@ export class TypeInferrer {
    *   variable, a property), else the node's own type.
    * - `type_argument`: the type node's type; at a call or `new` with exactly
    *   one type argument, that argument's type.
-   * - `schema`: the schema value's output type (`schemaOutputType`); a parse
-   *   call is already its output.
+   * - `schema`: the schema value's output type (`schemaOutputType`), for a
+   *   response; a request reads the input (`requestSchemaPlaceRead`).
    * - `expression`: `read` as it is.
    */
   private typeAtPlace(node: Node, read: Type, place: PlaceRead): Type | undefined {
@@ -12988,20 +12993,55 @@ export class TypeInferrer {
         return undefined;
       }
       case 'schema': {
-        // The schema value: the node itself, or the object of a quoted parse
-        // member (`Body.parse`) or parse call (`Body.parse(raw)`). Any other
-        // quoted call that builds a schema (`z.object({...})`, a chained
-        // `.extend(...)`) is itself the schema, never the object of its callee.
-        const callee = Node.isCallExpression(node) ? node.getExpression() : node;
-        const schema =
-          Node.isPropertyAccessExpression(callee) && PARSE_MEMBERS.has(callee.getName())
-            ? callee.getExpression()
-            : node;
+        const schema = this.placeSchemaValue(node);
         return this.schemaOutputType(schema.getType(), schema);
       }
       case 'expression':
         return read;
     }
+  }
+
+  /**
+   * The schema value a `schema` place quotes: the node itself, or the object
+   * of a quoted parse member (`Body.parse`) or parse call (`Body.parse(raw)`).
+   * Any other quoted call that builds a schema (`z.object({...})`, a chained
+   * `.extend(...)`) is itself the schema, never the object of its callee.
+   */
+  private placeSchemaValue(node: Node): Node {
+    const callee = Node.isCallExpression(node) ? node.getExpression() : node;
+    return Node.isPropertyAccessExpression(callee) && PARSE_MEMBERS.has(callee.getName())
+      ? callee.getExpression()
+      : node;
+  }
+
+  /**
+   * A `schema` place on a request side, read through the engine's own schema
+   * read in the direction that read uses for a request: `input`, what a
+   * caller sends (`routeSchemaContract` 'body', `validatedBodyContract`,
+   * `schemaHandedArgument`), member by member with the coerced-member rule.
+   * A response side reads `output` (`routeSchemaContract` 'response'), which
+   * is `typeAtPlace`. Null when the schema declares no type either way.
+   */
+  private requestSchemaPlaceRead(
+    request: InferRequestItem,
+    node: Node,
+  ): InferredType | null {
+    const schema = this.placeSchemaValue(node);
+    // A schema that declares no input has only its output to state, and the
+    // output read prints it as the compiler names it.
+    if (!this.schemaInputType(schema.getType(), schema)) return null;
+    const contract = this.schemaContractText(schema, 'input');
+    if (!contract) return null;
+    const inferred = this.createInferredType(
+      request,
+      contract.text,
+      false,
+      this.getNodeLocation(node)
+    );
+    if (contract.provenance && contract.provenance.length > 0) {
+      inferred.any_provenance = contract.provenance;
+    }
+    return inferred;
   }
 
   /**
