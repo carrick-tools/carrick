@@ -139,7 +139,7 @@ export function withoutExtension(subpath: string): string {
 }
 
 /** Every string target an exports value names, whatever its conditions. */
-function exportTargets(value: unknown): string[] {
+export function exportTargets(value: unknown): string[] {
   if (typeof value === 'string') return [value];
   if (Array.isArray(value)) return value.flatMap(exportTargets);
   if (value && typeof value === 'object') return Object.values(value).flatMap(exportTargets);

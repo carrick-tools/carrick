@@ -34,8 +34,11 @@
  *     `node_modules` is not an external-library import, so the origin gates
  *     read it as the user's code.
  *
- * A package the owner does not reference stays unresolved, as in the editor.
- * Nothing here writes, and every read goes through the host it wraps.
+ * A package the owner does not reference stays unresolved, as in the editor,
+ * except in the position rows' process (`workspaceSourceRedirectOf`,
+ * carrick#1910), which also reads each linked workspace package's manifest
+ * for an entry no tsconfig writes (`manifestSource`, carrick#5554).
+ * Nothing here writes; the host it wraps does the resolver's reads.
  */
 
 import * as fs from 'node:fs';
@@ -43,6 +46,7 @@ import * as path from 'node:path';
 import ts from 'typescript';
 import { boundedSys, checkoutRootOf, isInsideCheckout, realOf, untrustedReadBound } from './checkout.js';
 import { sidecarCompilerOptions } from './compiler-options.js';
+import { exportTargets } from './installed-package.js';
 import { ProjectGraph, type ServiceProject } from './project-references.js';
 
 /** The part of a resolved module this module reads and rewrites. */
@@ -124,19 +128,188 @@ function declarationLayout(parsed: ts.ParsedCommandLine, ignoreCase: boolean): t
   return { ...parsed, options };
 }
 
+/** A TypeScript source file, not a declaration. */
+const TS_SOURCE = /\.(?:[cm]?ts|tsx)$/;
+
+/** The declaration a manifest target stands for: itself, or the one its compiled JavaScript has. */
+function declarationOfTarget(target: string): string | undefined {
+  if (DECLARATION.test(target)) return target;
+  const js = /\.([cm]?)js$/.exec(target);
+  return js ? `${target.slice(0, js.index)}.d.${js[1]}ts` : undefined;
+}
+
+/** Each `exports` entry's leaf targets: one list per subpath (or one for a bare condition map). */
+function exportEntries(exportsField: unknown): string[][] {
+  if (typeof exportsField === 'string' || Array.isArray(exportsField)) return [exportTargets(exportsField)];
+  if (!exportsField || typeof exportsField !== 'object') return [];
+  const keys = Object.keys(exportsField);
+  const record = exportsField as Record<string, unknown>;
+  return keys.every((key) => key.startsWith('.'))
+    ? keys.map((key) => exportTargets(record[key]))
+    : [exportTargets(exportsField)];
+}
+
+/** A manifest target as a path relative to its package, or `undefined` when it leaves the package. */
+function insidePackage(target: string): string | undefined {
+  const rel = path.normalize(target);
+  return rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? undefined : rel;
+}
+
+/** The declaration `target` stands for, relative to its package. */
+function declarationRel(target: string): string | undefined {
+  const declaration = declarationOfTarget(target);
+  return declaration === undefined ? undefined : insidePackage(declaration);
+}
+
+/** What a workspace package's manifest names (`manifestSource`). */
+interface Manifest {
+  /** Each `exports` entry's leaf targets. */
+  entries: string[][];
+  /** The declarations its entry fields and `exports` leaves stand for, relative to the package. */
+  named: Set<string>;
+  /** The directories those sit in, relative to the package, up to it. */
+  namedDirs: Set<string>;
+}
+
+function readEntryManifest(dir: string): Manifest {
+  const manifest: Manifest = { entries: [], named: new Set(), namedDirs: new Set() };
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+  } catch {
+    return manifest;
+  }
+  manifest.entries = exportEntries(raw.exports);
+  const fields = ['types', 'typings', 'main', 'module'].map((field) => raw[field]);
+  for (const target of [...fields, ...manifest.entries.flat()]) {
+    if (typeof target !== 'string') continue;
+    const rel = declarationRel(target);
+    if (rel === undefined) continue;
+    manifest.named.add(rel);
+    for (let parent = path.dirname(rel); parent !== '.'; parent = path.dirname(parent)) manifest.namedDirs.add(parent);
+  }
+  return manifest;
+}
+
+/** The source files `src/<rest>` can be, for a missing declaration `<build>/<rest>`, in the order tried. */
+function sourceCandidates(rest: string): string[] {
+  const kind = /\.d\.([cm]?)ts$/.exec(rest);
+  if (!kind) return [];
+  const base = rest.slice(0, kind.index);
+  return kind[1] ? [`${base}.${kind[1]}ts`, `${base}.ts`] : [`${base}.ts`, `${base}.tsx`];
+}
+
+interface ManifestSource {
+  /**
+   * The source behind `real`, a declaration a workspace package names that
+   * does not exist: an `exports` condition's source file, else `mapped()`
+   * (the projects' output map), else `src/` beside its build folder. A
+   * declaration outside the packages, or one that exists, gets `mapped()`.
+   */
+  sourceOf(real: string, mapped: () => string | undefined): string | undefined;
+  /** Whether `real` is a missing directory inside a workspace package (its build folder). */
+  isMissingDir(real: string): boolean;
+}
+
+/**
+ * How a workspace package's manifest names its source when its build output
+ * is absent (carrick#5554). A bundler writes the entry the manifest names
+ * (`dist/index.d.ts`) where no tsconfig of the package writes it, so the
+ * projects' output map misses it; the manifest and the tree say where the
+ * source is. Only `packageDirs` are read (the workspace packages an install
+ * links into the checkout), only for a declaration that does not exist, and
+ * only to a source file that does: a built package and a package with no
+ * source read as before.
+ */
+function manifestSource(packageDirs: readonly string[]): ManifestSource | undefined {
+  if (packageDirs.length === 0) return undefined;
+  const dirs = [...packageDirs].sort((a, b) => b.length - a.length);
+  const manifests = new Map<string, Manifest>();
+  const answers = new Map<string, string | undefined>();
+  const isFile = (file: string): boolean => {
+    try {
+      return fs.statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const packageOf = (real: string): string | undefined =>
+    dirs.find((dir) => real.startsWith(dir + path.sep) && !path.relative(dir, real).split(path.sep).includes('node_modules'));
+  const manifestOf = (dir: string): Manifest => {
+    let manifest = manifests.get(dir);
+    if (!manifest) {
+      manifest = readEntryManifest(dir);
+      manifests.set(dir, manifest);
+    }
+    return manifest;
+  };
+  /** Rule 1: an `exports` entry naming `rel` that also names a source file inside the package. */
+  const conditionSource = (dir: string, rel: string): string | undefined => {
+    for (const targets of manifestOf(dir).entries) {
+      if (!targets.some((target) => declarationRel(target) === rel)) continue;
+      for (const target of targets) {
+        if (!TS_SOURCE.test(target) || DECLARATION.test(target)) continue;
+        const source = insidePackage(target);
+        if (source !== undefined && isFile(path.join(dir, source))) return path.join(dir, source);
+      }
+    }
+    return undefined;
+  };
+  /** Rule 3: `src/<rest>` for `<build>/<rest>`. */
+  const besideSource = (dir: string, rel: string): string | undefined => {
+    const [build, ...rest] = rel.split(path.sep);
+    if (rest.length === 0 || build === 'src') return undefined;
+    return sourceCandidates(rest.join(path.sep))
+      .map((candidate) => path.join(dir, 'src', candidate))
+      .find(isFile);
+  };
+  return {
+    sourceOf: (real, mapped) => {
+      const dir = packageOf(real);
+      if (!dir || isFile(real)) return mapped();
+      const rel = path.relative(dir, real);
+      // Only an entry the manifest names: any other missing file of the
+      // package (an import of generated code) reads as before.
+      if (!manifestOf(dir).named.has(rel)) return mapped();
+      if (answers.has(real)) return answers.get(real);
+      const source = conditionSource(dir, rel) ?? mapped() ?? besideSource(dir, rel);
+      answers.set(real, source);
+      return source;
+    },
+    isMissingDir: (real) => {
+      const dir = packageOf(real);
+      if (dir === undefined || !manifestOf(dir).namedDirs.has(path.relative(dir, real))) return false;
+      try {
+        fs.statSync(real);
+        return false;
+      } catch {
+        return true;
+      }
+    },
+  };
+}
+
 /**
  * The redirect for a program whose owner reaches `references` (its reference
  * closure, from `ProjectGraph.closureOf`), or `undefined` when there are none.
  * An output two of the projects write from different sources goes to the
  * first one, or, with `ambiguousUnresolved`, to neither: nothing says which
  * the entry is, so the import stays unresolved (carrick#1910).
+ *
+ * `workspacePackages` (real package directories) are also read through their
+ * manifests (`manifestSource`, carrick#5554): a declaration one of them names
+ * that does not exist maps to the source its `exports` condition names, else
+ * to the projects' output map, else to `src/` beside its missing build folder.
  */
 export function referenceRedirect(
   references: readonly ServiceProject[],
   repoRoot: string,
-  { ambiguousUnresolved = false }: { ambiguousUnresolved?: boolean } = {}
+  {
+    ambiguousUnresolved = false,
+    workspacePackages = [],
+  }: { ambiguousUnresolved?: boolean; workspacePackages?: readonly string[] } = {}
 ): ReferenceRedirect | undefined {
-  if (references.length === 0) return undefined;
+  if (references.length === 0 && workspacePackages.length === 0) return undefined;
   const realOf = realPaths();
   const ignoreCase = !ts.sys.useCaseSensitiveFileNames;
   /** Real path of an output -> its source. */
@@ -178,9 +351,18 @@ export function referenceRedirect(
     }
   }
   for (const output of ambiguous) outputs.delete(output);
-  const sourceOf = (file: string): string | undefined =>
-    DECLARATION.test(file) && names.has(path.basename(file)) ? outputs.get(realOf(file)) : undefined;
-  const isOutputDir = (dir: string): boolean => names.has(path.basename(dir)) && outputDirs.has(realOf(dir));
+  const manifest = manifestSource(workspacePackages);
+  const sourceOf = (file: string): string | undefined => {
+    if (!DECLARATION.test(file)) return undefined;
+    const mapped = (): string | undefined => (names.has(path.basename(file)) ? outputs.get(realOf(file)) : undefined);
+    if (!manifest) return mapped();
+    // Two projects writing this output from different sources say nothing
+    // about which is the entry; the manifest's guess does not settle it.
+    const real = realOf(file);
+    return ambiguous.has(real) ? undefined : manifest.sourceOf(real, mapped);
+  };
+  const isOutputDir = (dir: string): boolean =>
+    (names.has(path.basename(dir)) && outputDirs.has(realOf(dir))) || (manifest?.isMissingDir(realOf(dir)) ?? false);
   return {
     referenceFor: (containingFile) => byFile.get(path.resolve(containingFile)),
     resolutionHost: <H extends ResolutionHostLike>(host: H): H => {
@@ -322,7 +504,8 @@ function readPackageProjects(packageDir: string): ServiceProject[] {
  * checkout added to the reference closure, whether or not the config
  * references them. A package's projects are every `tsconfig*.json` in its
  * root. An output two of them write from different sources is followed to
- * neither. Every other program keeps `referenceRedirectOf`: infer's text is
+ * neither. The same packages' manifests name the source of an entry no
+ * tsconfig writes (`manifestSource`, carrick#5554). Every other program keeps `referenceRedirectOf`: infer's text is
  * the compat judge's anchor, so widening it would move verdicts.
  */
 export function workspaceSourceRedirectOf(configPath: string, repoRoot: string): ReferenceRedirect | undefined {
@@ -335,7 +518,8 @@ export function workspaceSourceRedirectOf(configPath: string, repoRoot: string):
   }
   const seen = new Set<string>([path.resolve(configPath), ...references.map((p) => path.resolve(p.configPath))]);
   const projects = [...references];
-  for (const packageDir of linkedWorkspacePackages(path.dirname(configPath), checkoutRootOf(repoRoot))) {
+  const workspacePackages = linkedWorkspacePackages(path.dirname(configPath), checkoutRootOf(repoRoot));
+  for (const packageDir of workspacePackages) {
     for (const project of packageProjects(packageDir)) {
       const key = path.resolve(project.configPath);
       if (seen.has(key)) continue;
@@ -343,7 +527,7 @@ export function workspaceSourceRedirectOf(configPath: string, repoRoot: string):
       projects.push(project);
     }
   }
-  return referenceRedirect(projects, repoRoot, { ambiguousUnresolved: true });
+  return referenceRedirect(projects, repoRoot, { ambiguousUnresolved: true, workspacePackages });
 }
 
 /**

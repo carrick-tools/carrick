@@ -1,0 +1,6 @@
+{
+  "name": "@acme/worker",
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": { "@acme/queue": "workspace:*", "@acme/conditioned": "workspace:*", "@acme/built": "workspace:*", "@acme/nosource": "workspace:*" }
+}
