@@ -611,6 +611,20 @@ impl SiteLabel {
             .find(|label| label.op.is_some() && label.is_on(end))
     }
 
+    /// Whether the member `end` names holds at least one operation claim
+    /// (a label with an `op`, send or receive) in `labels`, whatever form or
+    /// scope step it is claimed for. A claim the store marks `reserved`
+    /// rides on its member's label, so it is not one by itself: the member
+    /// holds an operation claim only through its own op (carrick#5583).
+    pub fn holds_op(labels: &[SiteLabel], end: &crate::possible_calls::LabelledEndRef) -> bool {
+        labels.iter().any(|label| {
+            label.op.is_some()
+                && label.package == end.package
+                && label.export == end.export
+                && label.member == end.member
+        })
+    }
+
     /// Whether the label is claimed on the receiver `end` is made on: the
     /// same package, export and member, the same form (a call, or a
     /// construction of the export, carrick#3439 T1), and the same scope step

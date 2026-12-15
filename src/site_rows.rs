@@ -240,6 +240,10 @@ pub struct SiteRows {
     pub unread: Vec<crate::unread_sites::UnreadSite>,
     /// What each call discovery recorded reaches ([`crate::claim_queue`]).
     pub callees: crate::claim_queue::Callees,
+    /// The library claims' labels the site pass read, for the helper queue's
+    /// question of whether a labelled end holds an operation claim
+    /// ([`crate::claim_queue`]).
+    pub labels: Vec<crate::request_summary::decided_sites::SiteLabel>,
     /// What the service's kept house claims state at each site that waits
     /// on a claimed definition ([`crate::house_claims`]); applied once the
     /// fold says which sites still wait.
@@ -1283,6 +1287,7 @@ pub fn of(
         routes: Vec::new(),
         unread: Vec::new(),
         callees: Default::default(),
+        labels: Vec::new(),
         house: Default::default(),
         house_claims_read: Vec::new(),
         through: decided.through.clone(),

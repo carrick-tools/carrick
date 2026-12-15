@@ -5,8 +5,9 @@
 //! never an input to matching, findings or the PR result.
 //!
 //! - **Which sites wait.** Every unread site ([`crate::unread_sites`]) that
-//!   reached a labelled library call, whose reason is not `no_op_claim` (a
-//!   library question, not a helper one), and that is no GraphQL call and no
+//!   reached a labelled library call whose member holds an operation claim
+//!   in the library claims the scan loaded, whatever word the walk stopped
+//!   on (a member with none is a library question, not a helper one), and that is no GraphQL call and no
 //!   procedure (RPC) call (by its kind, a `procedure_*` stop, a procedure
 //!   end, or its label op's protocol): their names come from library
 //!   claims. One site is one call, by file and span, however many rows
@@ -33,8 +34,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::possible_calls::PossibleCall;
+use crate::possible_calls::{LabelledEndRef, PossibleCall};
 use crate::request_summary::Stop;
+use crate::request_summary::decided_sites::SiteLabel;
 use crate::unread_sites::UnreadSite;
 use crate::visitor::{FunctionDefinition, MODULE_SCOPE_KEY};
 
@@ -148,9 +150,17 @@ struct Waiting {
     roles: BTreeSet<String>,
 }
 
-/// Whether a row with these fields waits on a helper.
-fn waits(labelled: bool, reason: Stop, also: &[Stop], kind: Option<&str>) -> bool {
-    labelled
+/// Whether a row with these fields waits on a helper: its labelled end
+/// holds an operation claim in `labels` (the one lookup that decides
+/// `no_op_claim`), whatever word the walk stopped on.
+fn waits(
+    end: Option<&LabelledEndRef>,
+    labels: &[SiteLabel],
+    reason: Stop,
+    also: &[Stop],
+    kind: Option<&str>,
+) -> bool {
+    end.is_some_and(|end| SiteLabel::holds_op(labels, end))
         && reason != Stop::NoOpClaim
         && !reason.is_procedure()
         && !also.iter().any(|stop| stop.is_procedure())
@@ -165,10 +175,11 @@ pub fn of(
     stops: &[UnreadSite],
     listed: &[PossibleCall],
     callees: &Callees,
+    labels: &[SiteLabel],
     definitions: &HashMap<String, FunctionDefinition>,
     root: &Path,
 ) -> Queue {
-    let (groups, unresolved_by_cause) = grouped(stops, listed, callees, definitions, root);
+    let (groups, unresolved_by_cause) = grouped(stops, listed, callees, labels, definitions, root);
     let unresolved = unresolved_by_cause.values().sum();
     let mut entries: Vec<ClaimQueueEntry> = groups
         .into_iter()
@@ -198,10 +209,11 @@ pub fn waiting_sites(
     stops: &[UnreadSite],
     listed: &[PossibleCall],
     callees: &Callees,
+    labels: &[SiteLabel],
     definitions: &HashMap<String, FunctionDefinition>,
     root: &Path,
 ) -> BTreeMap<At, Definition> {
-    grouped(stops, listed, callees, definitions, root)
+    grouped(stops, listed, callees, labels, definitions, root)
         .0
         .into_iter()
         .flat_map(|(definition, sites)| {
@@ -237,6 +249,7 @@ fn grouped(
     stops: &[UnreadSite],
     listed: &[PossibleCall],
     callees: &Callees,
+    labels: &[SiteLabel],
     definitions: &HashMap<String, FunctionDefinition>,
     root: &Path,
 ) -> (Groups, BTreeMap<String, u32>) {
@@ -254,7 +267,8 @@ fn grouped(
         };
     for row in stops {
         if waits(
-            row.labelled_end.is_some(),
+            row.labelled_end.as_ref(),
+            labels,
             row.reason,
             &row.also,
             row.kind.as_deref(),
@@ -270,7 +284,8 @@ fn grouped(
     }
     for call in listed {
         if waits(
-            call.labelled_end.is_some(),
+            call.labelled_end.as_ref(),
+            labels,
             call.unread.reason,
             &[],
             call.kind.as_deref(),
@@ -646,6 +661,20 @@ mod tests {
         serde_json::from_value(row).unwrap()
     }
 
+    /// The library claims the fixture sites' ends are read against: the
+    /// `fetch` the sites reach holds a send claim.
+    fn fetch_labels() -> Vec<SiteLabel> {
+        vec![label("lib:lib.dom.d.ts", "fetch", None, Some("send"))]
+    }
+
+    fn label(package: &str, export: &str, member: Option<&str>, op: Option<&str>) -> SiteLabel {
+        serde_json::from_value(serde_json::json!({
+            "package": package, "export": export, "member": member,
+            "role": "http_client", "op": op,
+        }))
+        .unwrap()
+    }
+
     fn call(holder: Option<&str>, reached: Reached) -> CallAt {
         CallAt {
             holder: holder.map(str::to_string),
@@ -694,7 +723,14 @@ mod tests {
                 call(Some("load"), Reached::Unknown("unread_expression")),
             ),
         ]);
-        let queue = of(&stops, &[], &callees, &definitions, dir.path());
+        let queue = of(
+            &stops,
+            &[],
+            &callees,
+            &fetch_labels(),
+            &definitions,
+            dir.path(),
+        );
         let names: Vec<(&str, u32)> = queue
             .entries
             .iter()
@@ -746,7 +782,14 @@ mod tests {
             (at("src/a.ts", 40), call(Some("x"), post())),
             (at("src/a.ts", 50), procedure),
         ]);
-        let queue = of(&stops, &[], &callees, &definitions, dir.path());
+        let queue = of(
+            &stops,
+            &[],
+            &callees,
+            &fetch_labels(),
+            &definitions,
+            dir.path(),
+        );
         assert_eq!(queue, Queue::default());
     }
 
@@ -768,7 +811,14 @@ mod tests {
             (at("src/a.ts", 10), call(Some("x"), post())),
             (at("src/b.ts", 70), call(Some("y"), post())),
         ]);
-        let queue = of(&[producer], &[listed], &callees, &definitions, dir.path());
+        let queue = of(
+            &[producer],
+            &[listed],
+            &callees,
+            &fetch_labels(),
+            &definitions,
+            dir.path(),
+        );
         assert_eq!(queue.entries.len(), 1);
         let entry = &queue.entries[0];
         assert_eq!(entry.waiting, 2);
@@ -814,7 +864,14 @@ mod tests {
                 call(Some("x"), Reached::Unknown("unread_expression")),
             ),
         ]);
-        let queue = of(&stops, &[], &callees, &definitions, dir.path());
+        let queue = of(
+            &stops,
+            &[],
+            &callees,
+            &fetch_labels(),
+            &definitions,
+            dir.path(),
+        );
         assert!(queue.entries.is_empty());
         assert_eq!(queue.unresolved, 5);
         assert_eq!(
@@ -861,7 +918,14 @@ mod tests {
                 call(Some("x"), reaches("AuditClient.gone")),
             ),
         ]);
-        let queue = of(&stops, &[], &callees, &definitions, dir.path());
+        let queue = of(
+            &stops,
+            &[],
+            &callees,
+            &fetch_labels(),
+            &definitions,
+            dir.path(),
+        );
         assert_eq!(queue.entries.len(), 1);
         let entry = &queue.entries[0].definition;
         assert_eq!(entry.file, "packages/shared/src/audit.ts");
@@ -929,7 +993,14 @@ mod tests {
                 },
             ),
         )]);
-        let queue = of(&stops, &[], &callees, &definitions, dir.path());
+        let queue = of(
+            &stops,
+            &[],
+            &callees,
+            &fetch_labels(),
+            &definitions,
+            dir.path(),
+        );
         assert!(queue.entries.is_empty());
         assert_eq!(
             queue.unresolved_by_cause,
@@ -985,7 +1056,14 @@ mod tests {
                 },
             ),
         );
-        let queue = of(&stops, &[], &callees, &definitions, dir.path());
+        let queue = of(
+            &stops,
+            &[],
+            &callees,
+            &fetch_labels(),
+            &definitions,
+            dir.path(),
+        );
         assert_eq!(queue.entries.len(), MAX_PER_SERVICE);
         assert_eq!(queue.not_listed, 2);
         assert_eq!(queue.entries[0].definition.name, "f9");
@@ -1109,5 +1187,43 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&fresh).unwrap()).unwrap();
         assert_eq!(written["claim_queue"].as_array().unwrap().len(), 1);
         assert!(written.get("type_queue").is_none());
+    }
+
+    /// carrick#5583: a site waits only when the member it reached holds an
+    /// operation claim, whatever word the walk stopped on. A member with no
+    /// claim is a library question even when the walk stopped on
+    /// `several_implementations`; a `no_op_claim` site stays out.
+    #[test]
+    fn a_site_waits_only_where_its_member_holds_an_operation_claim() {
+        let (dir, definitions) = repo();
+        let labelled = |start: u32, member: &str, reason: &str| {
+            let mut row = site("src/a.ts", 1, start, reason, Some("http"));
+            row.labelled_end = serde_json::from_value(serde_json::json!({
+                "package": "redis-lib", "export": "Redis", "member": member,
+            }))
+            .unwrap();
+            row
+        };
+        let stops = vec![
+            labelled(10, "hget", "several_implementations"),
+            labelled(20, "send", "several_implementations"),
+            labelled(30, "hget", "no_op_claim"),
+            labelled(40, "send", "no_op_claim"),
+            labelled(50, "get", "below_band"),
+        ];
+        let labels = vec![
+            label("redis-lib", "Redis", Some("send"), Some("send")),
+            label("redis-lib", "Redis", Some("get"), None),
+        ];
+        let callees = Callees::from(
+            [10, 20, 30, 40, 50].map(|start| (at("src/a.ts", start), call(Some("x"), post()))),
+        );
+        let before = serde_json::to_value(&stops).unwrap();
+        let queue = of(&stops, &[], &callees, &labels, &definitions, dir.path());
+        assert_eq!(serde_json::to_value(&stops).unwrap(), before);
+        assert_eq!(queue.entries.len(), 1, "{queue:?}");
+        assert_eq!(queue.entries[0].waiting, 1);
+        assert_eq!(queue.entries[0].sample, vec!["src/a.ts:1"]);
+        assert_eq!(queue.unresolved, 0);
     }
 }
