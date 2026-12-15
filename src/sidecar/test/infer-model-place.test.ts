@@ -619,4 +619,55 @@ describe('model-built index T3: the read at a model-found place', () => {
       assert.strictEqual(collapse(sent.type_string), '{ ok: boolean; at: string; }');
     });
   });
+
+  describe("a route's reply reads the body, never the response object", () => {
+    const replying = (kind: Place['kind'] = 'expression'): Place => ({
+      kind,
+      role: 'producer',
+      part: 'response',
+    });
+    const places = (quote: string, place: Place, nth = 1): Promise<Inferred> =>
+      readAt(quote, place, 'places', nth);
+
+    it('reads the body a reply call states', async () => {
+      const read = await places('respond({ url: link })', replying());
+      const text = collapse(read.type_string);
+      assert.match(text, /url: string/, text);
+      assert.doesNotMatch(text, /headers|Response/, text);
+    });
+
+    it('reads the body of a quoted return statement', async () => {
+      const read = await places('return respond({ url: link });', replying());
+      const text = collapse(read.type_string);
+      assert.match(text, /url: string/, text);
+      assert.doesNotMatch(text, /headers|Response/, text);
+    });
+
+    it('reads the body of a reply quoted by its first line', async () => {
+      const read = await places('return respond({', replying(), 2);
+      assert.match(collapse(read.type_string), /url: string/);
+    });
+
+    it('reads the body of a reply that sits beside an error branch', async () => {
+      const read = await places('respond({ url: link })', replying(), 2);
+      assert.match(collapse(read.type_string), /url: string/);
+    });
+
+    it('refuses a reply whose only branch states an error status', async () => {
+      refused(await places("respond({ error: 'always' }, { status: 400 })", replying()));
+    });
+
+    it('refuses a reply that hands back a response it did not build', async () => {
+      refused(await places('pass()', replying(), 2));
+    });
+
+    it('reads a consuming side as before: the response object, not a body', async () => {
+      const read = await places('respond({ url: link })', {
+        kind: 'expression',
+        role: 'consumer',
+        part: 'response',
+      });
+      assert.doesNotMatch(collapse(read.type_string), /url: string/);
+    });
+  });
 });

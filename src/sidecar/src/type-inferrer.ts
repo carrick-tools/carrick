@@ -2458,31 +2458,15 @@ export class TypeInferrer {
     // branch whose sibling options object states a >= 400 status, and joins
     // what survives. When it recovers nothing the row stays unresolved below:
     // no contract is published off the wrapper either way.
-    const locatedType = node.getType();
-    const locatedUnwrap = this.unwrapTypeWithConfig(
-      locatedType,
-      node,
-      extractionConfig
-    );
-    const machineryAnchor =
-      locatedUnwrap.verifiedMachinery === true ||
-      (!locatedUnwrap.wasUnwrapped &&
-        this.typeIsOrContainsResponseMachinery(
-          this.unwrapPromiseType(locatedType)
-        ));
-    if (machineryAnchor) {
-      const recovered = this.recoverPayloadFromResponseExpressions(
-        [node],
-        false,
-        this.wireFormatFor(request)
+    const reply = this.bodyOfReply(node, extractionConfig, this.wireFormatFor(request));
+    if (reply) {
+      this.log(
+        `Response payload at ${request.file_path}:${request.line_number} is the ` +
+          "transport wrapper; recovered the body from the response call's argument"
       );
-      if (recovered) {
-        this.log(
-          `Response payload at ${request.file_path}:${request.line_number} is the ` +
-            "transport wrapper; recovered the body from the response call's argument"
-        );
-        return this.inferredFromRecoveredPayload(request, recovered);
-      }
+      return this.inferredFromRecoveredPayload(request, reply);
+    }
+    if (reply === null) {
       this.log(
         `Response payload at ${request.file_path}:${request.line_number} is the ` +
           'transport wrapper and no branch states a body; leaving it unresolved'
@@ -3050,6 +3034,34 @@ export class TypeInferrer {
       request.infer_kind === 'function_return'
       ? 'json'
       : 'declared';
+  }
+
+  /**
+   * The body of a reply (carrick#1017, carrick#5551): when `node` evaluates to
+   * the transport wrapper itself (`Response.json(entry)`, `ctx.json(entry)`,
+   * a conditional over two of them), the body is in the ARGUMENT of the
+   * response call, so it is read there, through the same payload rule the
+   * function-return path uses: it splits the conditional, drops the branch
+   * whose options object states a >= 400 status, and joins what survives.
+   *
+   * `undefined` when `node` is not the wrapper (nothing to lift). `null` when
+   * it is and no branch states a body: no contract is published off the
+   * wrapper either way. The one answerer for "the body of a reply", read by
+   * the response locator and by a model-found place.
+   */
+  private bodyOfReply(
+    node: Node,
+    extractionConfig: ExtractionConfig | undefined,
+    wire: WireFormat
+  ): RecoveredPayload | null | undefined {
+    const locatedType = node.getType();
+    const locatedUnwrap = this.unwrapTypeWithConfig(locatedType, node, extractionConfig);
+    const machineryAnchor =
+      locatedUnwrap.verifiedMachinery === true ||
+      (!locatedUnwrap.wasUnwrapped &&
+        this.typeIsOrContainsResponseMachinery(this.unwrapPromiseType(locatedType)));
+    if (!machineryAnchor) return undefined;
+    return this.recoverPayloadFromResponseExpressions([node], false, wire);
   }
 
   /** An inferred type for a payload read out of response sends. */
@@ -4798,6 +4810,20 @@ export class TypeInferrer {
       return place
         ? this.placeRefused(request, 'The place found does not line up with one expression or declaration in the code.')
         : null;
+    }
+
+    // carrick#5551: a serving side's reply that is the framework's response
+    // object has its body in the reply call's argument. The body is read as
+    // the located reply's is, never the response object.
+    if (place?.kind === 'expression' && place.role === 'producer' && place.part === 'response') {
+      const reply = this.bodyOfReply(node, extractionConfig, 'json');
+      if (reply) return this.inferredFromRecoveredPayload(request, reply);
+      if (reply === null) {
+        return this.placeRefused(
+          request,
+          'the quoted reply sends the framework response object and no branch of it states a body'
+        );
+      }
     }
 
     if (place?.kind === 'schema' && place.part === 'request') {
