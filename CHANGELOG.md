@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.213](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.212...carrick-v0.3.213) (2026-12-15)
+
+
+### Bug Fixes
+
+* **claim_queue:** queue a site only where its labelled member holds an operation claim ([#5585](https://github.com/carrick-tools/carrick/issues/5585)) ([5f894d5](https://github.com/carrick-tools/carrick/commit/5f894d5b00401d36f819d344e1e77cf09ffb9196)), closes [#5583](https://github.com/carrick-tools/carrick/issues/5583)
+* **scanner:** read a conditional query tail as a query ([#5563](https://github.com/carrick-tools/carrick/issues/5563)) ([#5582](https://github.com/carrick-tools/carrick/issues/5582)) ([060faa8](https://github.com/carrick-tools/carrick/commit/060faa806a2ff99e441523f6491b3de3fb6b9fca))
+
 ## [0.3.212](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.211...carrick-v0.3.212) (2026-12-15)
 
 
