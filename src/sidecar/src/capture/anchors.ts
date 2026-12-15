@@ -716,9 +716,12 @@ function mergeUnresolved(
 ): UnresolvedAtAnchor | undefined {
   if (!substitutedPaths || substitutedPaths.length === 0) return atAnchor;
   const paths = new Set([...(atAnchor?.paths ?? []), ...substitutedPaths]);
+  const cut = (atAnchor?.cut ?? []).filter((path) => !paths.has(path));
   return {
     paths: [...paths],
-    specifiers: atAnchor?.specifiers ?? specifiers(),
+    // An anchor whose only finding was a cut trace walked no specifiers.
+    specifiers: atAnchor && atAnchor.paths.length > 0 ? atAnchor.specifiers : specifiers(),
+    ...(cut.length > 0 ? { cut } : {}),
   };
 }
 

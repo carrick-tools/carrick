@@ -86,31 +86,46 @@ export function findDisqualifyingTopTypes(
  *
  * A member whose `any` the placeholder left without carrying it (carrick#5557:
  * a callback parameter of an unresolved call, a spread of an unresolved value;
- * see `valueFromUnresolved`) is found too, and so is every `any` in the type of
+ * see `traceValueOrigin`) is found too, and so is every `any` in the type of
  * a destructuring parameter `location` that such a call hands its value.
+ *
+ * `cut` lists the member paths of a plain `any` whose trace stopped at its
+ * cap before it reached an origin (`traceValueOrigin`): the author did not
+ * necessarily write those either.
  */
 export function findUnresolvedPlaceholders(
   root: ts.Type,
   program: ts.Program,
   checker: ts.TypeChecker,
   location: ts.Node
-): string[] {
+): { paths: string[]; cut: string[] } {
   // A parameter that destructures what an unresolved call hands it has the
   // type its pattern spells, `{ id: any }`, whose members name no declaration:
   // every `any` in it is the call's.
-  const patternFromUnresolved =
+  const pattern: ValueOrigin =
     ts.isParameter(location) &&
-    (ts.isObjectBindingPattern(location.name) || ts.isArrayBindingPattern(location.name)) &&
-    valueFromUnresolved(location, checker);
-  return walkTopTypes(root, program, checker, location, (t, member) =>
-    isErrorPlaceholder(t) ||
-    ((t.flags & ts.TypeFlags.Any) !== 0 &&
-      (patternFromUnresolved || (member !== undefined && memberFromUnresolved(member, checker))))
-      ? 'any'
-      : undefined
-  )
-    .filter((finding) => finding.kind !== 'budget_exhausted')
-    .map((finding) => finding.path);
+    (ts.isObjectBindingPattern(location.name) || ts.isArrayBindingPattern(location.name))
+      ? traceValueOrigin(location, checker)
+      : 'stated';
+  const origins = new Map<ts.Symbol, ValueOrigin>();
+  const originOf = (t: ts.Type, member: ts.Symbol | undefined): ValueOrigin => {
+    if (isErrorPlaceholder(t)) return 'unresolved';
+    if (!(t.flags & ts.TypeFlags.Any)) return 'stated';
+    if (pattern === 'unresolved' || member === undefined) return pattern;
+    let origin = origins.get(member);
+    if (origin === undefined) {
+      origin = memberOrigin(member, checker);
+      origins.set(member, origin);
+    }
+    return strongerOrigin(pattern, origin);
+  };
+  const pathsWhere = (wanted: ValueOrigin): string[] =>
+    walkTopTypes(root, program, checker, location, (t, member) =>
+      originOf(t, member) === wanted ? 'any' : undefined
+    )
+      .filter((finding) => finding.kind !== 'budget_exhausted')
+      .map((finding) => finding.path);
+  return { paths: pathsWhere('unresolved'), cut: pathsWhere('cut') };
 }
 
 /**
@@ -200,13 +215,28 @@ export function isErrorPlaceholder(t: ts.Type): boolean {
   );
 }
 
-/** How many declarations `valueFromUnresolved` follows before it stops. */
+/** How many nodes `traceValueOrigin` follows before it stops. */
 const MAX_VALUE_TRACE = 16;
 
 /**
- * True when the value `node` names is TypeScript's unresolved-reference
- * placeholder, or a plain `any` the placeholder left behind without carrying
- * it (carrick#5557). The compiler gives the placeholder to a value read
+ * Where the trace from a plain `any` back to its origin ended
+ * (`traceValueOrigin`): at a value an unresolved import gave (`unresolved`),
+ * at the author's own statement or a typed name (`stated`), or `cut`, when
+ * the trace stopped at its cap before reaching either, which says nothing
+ * about the author's intent.
+ */
+export type ValueOrigin = 'unresolved' | 'stated' | 'cut';
+
+/** The strongest of two ends: an unresolved origin, then a cut trace. */
+function strongerOrigin(a: ValueOrigin, b: ValueOrigin): ValueOrigin {
+  if (a === 'unresolved' || b === 'unresolved') return 'unresolved';
+  return a === 'cut' || b === 'cut' ? 'cut' : 'stated';
+}
+
+/**
+ * Where the value `node` names comes from (carrick#5557): `unresolved` when it
+ * is TypeScript's unresolved-reference placeholder, or a plain `any` the
+ * placeholder left behind without carrying it. The compiler gives the placeholder to a value read
  * through an import that did not resolve, but two reads of such a value come
  * out as a plain `any`, the type an author's `any` has:
  *  - a parameter, with no annotation, of a function handed to a call whose
@@ -222,60 +252,85 @@ const MAX_VALUE_TRACE = 16;
  * no return annotation every `return` of it. An annotation (a return
  * annotation included) or a type assertion is the author's own statement and
  * ends it, as does any name the compiler types as something other than
- * `any`. The trace follows at most `MAX_VALUE_TRACE` nodes and reads
- * "not traced" past them.
+ * `any`. A member read whose object is typed reaches the member's own
+ * declaration: a literal's `owner: item.owner` is followed like any
+ * initializer, and a member the source annotates is the author's statement.
+ * Where the trace ends there it is `stated`. It follows at most
+ * `MAX_VALUE_TRACE` nodes; a trace stopped there before it reached either end
+ * is `cut`, and a reader must not take it as the author's `any`.
  */
-export function valueFromUnresolved(node: ts.Node, checker: ts.TypeChecker): boolean {
+export function traceValueOrigin(node: ts.Node, checker: ts.TypeChecker): ValueOrigin {
   const followed = new Set<ts.Node>();
-  const trace = (at: ts.Node): boolean => {
-    if (followed.has(at) || followed.size >= MAX_VALUE_TRACE) return false;
+  // The strongest end any of `nodes` reaches, stopping at the first
+  // unresolved one.
+  const traceAll = (nodes: readonly ts.Node[]): ValueOrigin => {
+    let origin: ValueOrigin = 'stated';
+    for (const at of nodes) {
+      origin = strongerOrigin(origin, trace(at));
+      if (origin === 'unresolved') return origin;
+    }
+    return origin;
+  };
+  const placeholderOr = (at: ts.Node, next: () => ValueOrigin): ValueOrigin =>
+    isErrorPlaceholder(checker.getTypeAtLocation(at)) ? 'unresolved' : next();
+  const trace = (at: ts.Node): ValueOrigin => {
+    // A node met again on this trace adds nothing to what its first meeting
+    // found.
+    if (followed.has(at)) return 'stated';
+    // A name or member read the compiler types as something other than `any`
+    // is no `any`'s origin, however far the trace has come. Every other form
+    // is read on: a call, `await`, parentheses or a choice may hold a
+    // `Promise<any>` whose function returns what the trace follows.
+    if (
+      (ts.isIdentifier(at) || ts.isPropertyAccessExpression(at) || ts.isElementAccessExpression(at)) &&
+      !(checker.getTypeAtLocation(at).flags & ts.TypeFlags.Any)
+    ) {
+      return 'stated';
+    }
+    if (followed.size >= MAX_VALUE_TRACE) return 'cut';
     followed.add(at);
     if (ts.isCallExpression(at)) {
-      return (
-        isErrorPlaceholder(checker.getTypeAtLocation(at)) ||
-        trace(at.expression) ||
-        returnsOfCallee(at, checker).some(trace)
-      );
+      return placeholderOr(at, () => traceAll([at.expression, ...returnsOfCallee(at, checker)]));
     }
-    if (
-      ts.isParenthesizedExpression(at) ||
-      ts.isAwaitExpression(at) ||
-      ts.isNonNullExpression(at) ||
-      ts.isPropertyAccessExpression(at) ||
-      ts.isElementAccessExpression(at)
-    ) {
-      return isErrorPlaceholder(checker.getTypeAtLocation(at)) || trace(at.expression);
+    if (ts.isPropertyAccessExpression(at) || ts.isElementAccessExpression(at)) {
+      return placeholderOr(at, () => traceAll([at.expression, ...memberDeclarationsRead(at, checker)]));
+    }
+    if (ts.isParenthesizedExpression(at) || ts.isAwaitExpression(at) || ts.isNonNullExpression(at)) {
+      return placeholderOr(at, () => trace(at.expression));
     }
     if (
       ts.isBinaryExpression(at) &&
       (at.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
         at.operatorToken.kind === ts.SyntaxKind.BarBarToken)
     ) {
-      return trace(at.left) || trace(at.right);
+      return traceAll([at.left, at.right]);
     }
     if (ts.isConditionalExpression(at)) {
-      return trace(at.whenTrue) || trace(at.whenFalse);
+      return traceAll([at.whenTrue, at.whenFalse]);
     }
     if (ts.isArrayLiteralExpression(at)) {
-      return at.elements.some((element) =>
-        trace(ts.isSpreadElement(element) ? element.expression : element)
-      );
+      return traceAll(at.elements.map((element) => (ts.isSpreadElement(element) ? element.expression : element)));
     }
     if (ts.isIdentifier(at)) {
       const type = checker.getTypeAtLocation(at);
-      if (isErrorPlaceholder(type)) return true;
-      if (!(type.flags & ts.TypeFlags.Any)) return false;
+      if (isErrorPlaceholder(type)) return 'unresolved';
+      if (!(type.flags & ts.TypeFlags.Any)) return 'stated';
       const symbol = ts.isShorthandPropertyAssignment(at.parent)
         ? checker.getShorthandAssignmentValueSymbol(at.parent)
         : checker.getSymbolAtLocation(at);
       const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
-      return declaration !== undefined && trace(declaration);
+      return declaration === undefined ? 'stated' : trace(declaration);
     }
     if (ts.isObjectLiteralExpression(at)) {
-      return at.properties.some((p) => ts.isSpreadAssignment(p) && trace(p.expression));
+      return traceAll(at.properties.filter(ts.isSpreadAssignment).map((p) => p.expression));
     }
-    if (ts.isVariableDeclaration(at)) {
-      return at.type === undefined && at.initializer !== undefined && trace(at.initializer);
+    if (ts.isShorthandPropertyAssignment(at)) {
+      return trace(at.name);
+    }
+    if (ts.isVariableDeclaration(at) || ts.isPropertyAssignment(at) || ts.isPropertyDeclaration(at)) {
+      // An annotation is the author's statement of the value's type.
+      if ((ts.isVariableDeclaration(at) || ts.isPropertyDeclaration(at)) && at.type !== undefined) return 'stated';
+      return at.initializer === undefined ? 'stated' : trace(at.initializer);
     }
     if (ts.isBindingElement(at)) {
       // The pattern's owner: a variable or a parameter, through nested patterns.
@@ -284,28 +339,56 @@ export function valueFromUnresolved(node: ts.Node, checker: ts.TypeChecker): boo
       return trace(owner);
     }
     if (ts.isParameter(at)) {
-      if (at.type !== undefined) return false;
+      if (at.type !== undefined) return 'stated';
       // The argument the function is, or sits in as a member of an object
       // literal argument (`new Worker({ jobs: { send: ({ payload }) => ... } })`).
       let arg: ts.Node = at.parent;
       if (!ts.isArrowFunction(arg) && !ts.isFunctionExpression(arg) && !ts.isMethodDeclaration(arg)) {
-        return false;
+        return 'stated';
       }
       for (let hops = 0; hops < MAX_VALUE_TRACE; hops++) {
         while (ts.isParenthesizedExpression(arg.parent)) arg = arg.parent;
         const holder = arg.parent;
         if (ts.isCallExpression(holder) || ts.isNewExpression(holder)) {
-          return holder.arguments?.includes(arg as ts.Expression) === true && trace(holder.expression);
+          return holder.arguments?.includes(arg as ts.Expression) === true ? trace(holder.expression) : 'stated';
         }
         if (ts.isPropertyAssignment(holder) && holder.initializer === arg) arg = holder.parent;
         else if (ts.isMethodDeclaration(arg) && ts.isObjectLiteralExpression(holder)) arg = holder;
-        else return false;
+        else return 'stated';
       }
-      return false;
+      return 'cut';
     }
-    return false;
+    return 'stated';
   };
   return trace(node);
+}
+
+/**
+ * True when `traceValueOrigin` ends at a value an unresolved import gave.
+ * The readers of a type's ROOT ask only this, so a root whose trace was cut
+ * still reads `declared`: a cut root is left for a follow-up of carrick#5557.
+ */
+export function valueFromUnresolved(node: ts.Node, checker: ts.TypeChecker): boolean {
+  return traceValueOrigin(node, checker) === 'unresolved';
+}
+
+/**
+ * The declarations of the member `read` reads, when the value it reads is a
+ * plain `any` and its object is not: the member's own declaration is where
+ * that `any` comes from (a returned literal's `owner: item.owner`), not the
+ * object, which the compiler types. An `any` object hands its `any` to every
+ * member read, so the object is where the trace goes then.
+ */
+function memberDeclarationsRead(
+  read: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  checker: ts.TypeChecker
+): ts.Declaration[] {
+  if (!(checker.getTypeAtLocation(read).flags & ts.TypeFlags.Any)) return [];
+  if (checker.getTypeAtLocation(read.expression).flags & ts.TypeFlags.Any) return [];
+  const symbol = checker.getSymbolAtLocation(
+    ts.isPropertyAccessExpression(read) ? read.name : read.argumentExpression
+  );
+  return symbol?.declarations ?? [];
 }
 
 /**
@@ -321,14 +404,16 @@ function returnsOfCallee(call: ts.CallExpression, checker: ts.TypeChecker): ts.E
   return returnedExpressions(callee);
 }
 
-/** `valueFromUnresolved` for the value a literal's member holds. */
-function memberFromUnresolved(member: ts.Symbol, checker: ts.TypeChecker): boolean {
+/** `traceValueOrigin` for the value a literal's member holds. */
+function memberOrigin(member: ts.Symbol, checker: ts.TypeChecker): ValueOrigin {
   const declaration = member.valueDeclaration;
-  if (declaration === undefined) return false;
+  if (declaration === undefined) return 'stated';
   if (ts.isShorthandPropertyAssignment(declaration)) {
-    return valueFromUnresolved(declaration.name, checker);
+    return traceValueOrigin(declaration.name, checker);
   }
-  return ts.isPropertyAssignment(declaration) && valueFromUnresolved(declaration.initializer, checker);
+  return ts.isPropertyAssignment(declaration)
+    ? traceValueOrigin(declaration.initializer, checker)
+    : 'stated';
 }
 
 function walkTopTypes(
@@ -624,6 +709,12 @@ export interface UnresolvedAtAnchor {
    * empty: a name the program never declared leaves the same placeholder.
    */
   specifiers: readonly string[];
+  /**
+   * Member paths (`''` for the root) holding a plain `any` whose trace back
+   * to its origin was cut at its cap (`traceValueOrigin`): neither an
+   * unresolved import nor the author's statement is known there.
+   */
+  cut?: readonly string[];
 }
 
 /** How many specifiers or names a detail lists before it counts the rest. */
@@ -638,8 +729,10 @@ const MAX_NAMED_IN_DETAIL = 3;
  * (`findUnresolvedPlaceholders`), and when it recorded the finding's path as a
  * placeholder the cause is `unresolved_import`: a dependency or a generated
  * module was missing on the scanned checkout, which installing or generating
- * it fixes (carrick#1164). Anything else at that position is `declared`. The
- * one other cause the walk itself can distinguish is its own budget.
+ * it fixes (carrick#1164). Where the trace back to the value's origin was cut
+ * (`cut`), the cause is not known and reads `budget_exhausted` (carrick#5557).
+ * Anything else at that position is `declared`. The one other cause the walk
+ * itself can distinguish is its own budget.
  */
 export function provenanceOf(
   finding: DeepTopType,
@@ -665,6 +758,14 @@ export function provenanceOf(
       detail: unresolvedDetail(unresolved.specifiers),
     };
   }
+  if (unresolved?.cut?.includes(finding.path)) {
+    return {
+      path: finding.path,
+      kind: finding.kind,
+      reason: 'budget_exhausted',
+      detail: TRACE_CUT_DETAIL,
+    };
+  }
   return {
     path: finding.path,
     kind: finding.kind,
@@ -672,6 +773,10 @@ export function provenanceOf(
     detail: `the captured declaration states '${finding.kind}' at this position, so no counterparty shape can disagree with it`,
   };
 }
+
+/** The detail of a position whose trace back to its origin was cut. */
+const TRACE_CUT_DETAIL =
+  "the value at this position is 'any' and was traced through more steps than the capture follows, so whether the code states it or an unresolved import left it is not known";
 
 function unresolvedDetail(specifiers: readonly string[]): string {
   const lead =
