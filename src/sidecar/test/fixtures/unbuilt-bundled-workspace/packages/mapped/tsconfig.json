@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "rootDir": "lib", "outDir": "dist", "declaration": true, "module": "esnext", "moduleResolution": "bundler", "strict": true },
+  "include": ["lib"]
+}

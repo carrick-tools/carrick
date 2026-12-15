@@ -11,12 +11,15 @@
  *
  *  1. an `exports` entry's condition that names a TypeScript source file
  *     the package holds (`@acme/conditioned`);
- *  2. else the tsconfig mapping (carrick#1910's test covers it);
+ *  2. else the tsconfig mapping (`@acme/mapped`, which also has a decoy
+ *     `src/`);
  *  3. else `src/<the same relative path>` beside the missing build folder
  *     (`@acme/queue`, its root entry and its `./client` subpath).
  *
- * A package whose build output exists reads it as before (`@acme/built`), and
- * a package with no source stays unresolved (`@acme/nosource`).
+ * Only a file the manifest names is read this way: a package's import of
+ * generated code that is absent stays unresolved. A package whose build
+ * output exists reads it as before (`@acme/built`), and a package with no
+ * source stays unresolved (`@acme/nosource`).
  *
  * The fixture (`test/fixtures/unbuilt-bundled-workspace/`) is materialised in
  * a temp dir with the links a workspace install writes; `@acme/built`'s
@@ -35,7 +38,7 @@ import { SidecarClient } from './helpers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE = path.join(__dirname, '..', '..', 'test', 'fixtures', 'unbuilt-bundled-workspace');
-const PACKAGES = ['queue', 'conditioned', 'built', 'nosource'];
+const PACKAGES = ['queue', 'conditioned', 'built', 'nosource', 'mapped'];
 const JOBS = 'services/worker/src/jobs.ts';
 const SOURCE = fs.readFileSync(path.join(FIXTURE, JOBS), 'utf8');
 const BUILT_DECLARATION = 'export declare function stockOf(sku: string): { sku: string; fromBuild: true };\n';
@@ -163,5 +166,18 @@ describe('carrick#5554: the rows process reads a bundled workspace package from 
 
   it('a package with no source stays unresolved', () => {
     assert.ok(hasError(rowAt(rows, 'missing()', 'call')));
+  });
+
+  it('a missing file the manifest does not name stays unresolved', () => {
+    // `../generated/client` would map to `src/client.ts` if any missing file
+    // of a package were taken for a build output.
+    assert.ok(hasError(rowAt(rows, 'generatedClient()', 'call')));
+  });
+
+  it("the package's tsconfig mapping wins over src/ beside the build folder", () => {
+    const call = rowAt(rows, "rateOf('eur')", 'call');
+    assert.ok(!hasError(call), JSON.stringify(call));
+    assert.strictEqual(call[4], 'packages/mapped/lib/index.ts', JSON.stringify(call));
+    assert.match(String(call[7]), /fromConfig: true/, JSON.stringify(call));
   });
 });

@@ -34,8 +34,11 @@
  *     `node_modules` is not an external-library import, so the origin gates
  *     read it as the user's code.
  *
- * A package the owner does not reference stays unresolved, as in the editor.
- * Nothing here writes, and every read goes through the host it wraps.
+ * A package the owner does not reference stays unresolved, as in the editor,
+ * except in the position rows' process (`workspaceSourceRedirectOf`,
+ * carrick#1910), which also reads each linked workspace package's manifest
+ * for an entry no tsconfig writes (`manifestSource`, carrick#5554).
+ * Nothing here writes; the host it wraps does the resolver's reads.
  */
 
 import * as fs from 'node:fs';
@@ -146,7 +149,47 @@ function exportEntries(exportsField: unknown): string[][] {
     : [exportTargets(exportsField)];
 }
 
-const relativeTarget = (target: string): string => path.normalize(target.replace(/^\.\//, ''));
+/** A manifest target as a path relative to its package, or `undefined` when it leaves the package. */
+function insidePackage(target: string): string | undefined {
+  const rel = path.normalize(target);
+  return rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel) ? undefined : rel;
+}
+
+/** The declaration `target` stands for, relative to its package. */
+function declarationRel(target: string): string | undefined {
+  const declaration = declarationOfTarget(target);
+  return declaration === undefined ? undefined : insidePackage(declaration);
+}
+
+/** What a workspace package's manifest names (`manifestSource`). */
+interface Manifest {
+  /** Each `exports` entry's leaf targets. */
+  entries: string[][];
+  /** The declarations its entry fields and `exports` leaves stand for, relative to the package. */
+  named: Set<string>;
+  /** The directories those sit in, relative to the package, up to it. */
+  namedDirs: Set<string>;
+}
+
+function readEntryManifest(dir: string): Manifest {
+  const manifest: Manifest = { entries: [], named: new Set(), namedDirs: new Set() };
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+  } catch {
+    return manifest;
+  }
+  manifest.entries = exportEntries(raw.exports);
+  const fields = ['types', 'typings', 'main', 'module'].map((field) => raw[field]);
+  for (const target of [...fields, ...manifest.entries.flat()]) {
+    if (typeof target !== 'string') continue;
+    const rel = declarationRel(target);
+    if (rel === undefined) continue;
+    manifest.named.add(rel);
+    for (let parent = path.dirname(rel); parent !== '.'; parent = path.dirname(parent)) manifest.namedDirs.add(parent);
+  }
+  return manifest;
+}
 
 /** The source files `src/<rest>` can be, for a missing declaration `<build>/<rest>`, in the order tried. */
 function sourceCandidates(rest: string): string[] {
@@ -181,7 +224,7 @@ interface ManifestSource {
 function manifestSource(packageDirs: readonly string[]): ManifestSource | undefined {
   if (packageDirs.length === 0) return undefined;
   const dirs = [...packageDirs].sort((a, b) => b.length - a.length);
-  const manifests = new Map<string, string[][]>();
+  const manifests = new Map<string, Manifest>();
   const answers = new Map<string, string | undefined>();
   const isFile = (file: string): boolean => {
     try {
@@ -192,31 +235,22 @@ function manifestSource(packageDirs: readonly string[]): ManifestSource | undefi
   };
   const packageOf = (real: string): string | undefined =>
     dirs.find((dir) => real.startsWith(dir + path.sep) && !path.relative(dir, real).split(path.sep).includes('node_modules'));
-  const entriesOf = (dir: string): string[][] => {
-    let entries = manifests.get(dir);
-    if (!entries) {
-      try {
-        const raw = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) as { exports?: unknown };
-        entries = exportEntries(raw.exports);
-      } catch {
-        entries = [];
-      }
-      manifests.set(dir, entries);
+  const manifestOf = (dir: string): Manifest => {
+    let manifest = manifests.get(dir);
+    if (!manifest) {
+      manifest = readEntryManifest(dir);
+      manifests.set(dir, manifest);
     }
-    return entries;
+    return manifest;
   };
-  /** Rule 1: an `exports` entry naming `rel` that also names a source file the package holds. */
+  /** Rule 1: an `exports` entry naming `rel` that also names a source file inside the package. */
   const conditionSource = (dir: string, rel: string): string | undefined => {
-    for (const targets of entriesOf(dir)) {
-      const names = targets.some((target) => {
-        const declaration = declarationOfTarget(target);
-        return declaration !== undefined && relativeTarget(declaration) === rel;
-      });
-      if (!names) continue;
+    for (const targets of manifestOf(dir).entries) {
+      if (!targets.some((target) => declarationRel(target) === rel)) continue;
       for (const target of targets) {
         if (!TS_SOURCE.test(target) || DECLARATION.test(target)) continue;
-        const source = path.join(dir, relativeTarget(target));
-        if (isFile(source)) return source;
+        const source = insidePackage(target);
+        if (source !== undefined && isFile(path.join(dir, source))) return path.join(dir, source);
       }
     }
     return undefined;
@@ -233,14 +267,18 @@ function manifestSource(packageDirs: readonly string[]): ManifestSource | undefi
     sourceOf: (real, mapped) => {
       const dir = packageOf(real);
       if (!dir || isFile(real)) return mapped();
-      if (answers.has(real)) return answers.get(real);
       const rel = path.relative(dir, real);
+      // Only an entry the manifest names: any other missing file of the
+      // package (an import of generated code) reads as before.
+      if (!manifestOf(dir).named.has(rel)) return mapped();
+      if (answers.has(real)) return answers.get(real);
       const source = conditionSource(dir, rel) ?? mapped() ?? besideSource(dir, rel);
       answers.set(real, source);
       return source;
     },
     isMissingDir: (real) => {
-      if (packageOf(real) === undefined) return false;
+      const dir = packageOf(real);
+      if (dir === undefined || !manifestOf(dir).namedDirs.has(path.relative(dir, real))) return false;
       try {
         fs.statSync(real);
         return false;
