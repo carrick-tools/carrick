@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.3.210](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.209...carrick-v0.3.210) (2026-12-15)
+
+
+### Features
+
+* **scanner:** a claim row reads injected, caller parameters render, quotes tolerate whitespace (R11a) ([#5544](https://github.com/carrick-tools/carrick/issues/5544)) ([e34a0c7](https://github.com/carrick-tools/carrick/commit/e34a0c795eb2ce89642e71bd61ab4cacd192044c))
+* **scanner:** an unresolved claim row pairs with nothing (W3) ([#5535](https://github.com/carrick-tools/carrick/issues/5535)) ([7ab0c2e](https://github.com/carrick-tools/carrick/commit/7ab0c2e6ba44a97024f018e3aa236d14b193caf7))
+* **scanner:** list the helpers waiting call sites stop on (claim_queue) ([#5525](https://github.com/carrick-tools/carrick/issues/5525)) ([dbe151f](https://github.com/carrick-tools/carrick/commit/dbe151f70a749979e5b4994243d9b87f996f1783))
+* **scanner:** question statuses as stop words on waiting sites; message and socket claim cases ([#5532](https://github.com/carrick-tools/carrick/issues/5532)) ([#5543](https://github.com/carrick-tools/carrick/issues/5543)) ([fbb7700](https://github.com/carrick-tools/carrick/commit/fbb770089de1717e0aabb68e964f763bb2acedb5))
+* **scanner:** read a wrapper of another package where it stands, so its call sites join the queue ([#5540](https://github.com/carrick-tools/carrick/issues/5540)) ([a82b814](https://github.com/carrick-tools/carrick/commit/a82b814770345d9e61019ac5bbf2ec6a7dee5e8b))
+* **scanner:** read kept wrapper answers on every run; hold back a changed wrapper's rows from the PR delta; reader-off switch ([#5541](https://github.com/carrick-tools/carrick/issues/5541)) ([8fcfd5b](https://github.com/carrick-tools/carrick/commit/8fcfd5b8adc7152f38222d686580a7b0ff0a3c51))
+* **scanner:** state rows from kept house claims at the sites that wait on their wrapper (W2, first half) ([#5533](https://github.com/carrick-tools/carrick/issues/5533)) ([eb0b5b3](https://github.com/carrick-tools/carrick/commit/eb0b5b3efb9634aa120718880169f8e1d9a895d1))
+* **sidecar:** list the type sides matched pairs wait on in the blob (type_queue) ([#5523](https://github.com/carrick-tools/carrick/issues/5523)) ([03eac02](https://github.com/carrick-tools/carrick/commit/03eac02f2f093c9aa8da14592bbecd1630bbd3bf))
+* **sidecar:** read a queued side's type at the place a model found, as a stated type (T3) ([#5528](https://github.com/carrick-tools/carrick/issues/5528)) ([5196b6b](https://github.com/carrick-tools/carrick/commit/5196b6b37216668c64985fe99228e21761faa93f))
+
+
+### Bug Fixes
+
+* **scanner:** a --no-upload run that writes a question queue leaves its scan row open ([#5529](https://github.com/carrick-tools/carrick/issues/5529)) ([64fe2e8](https://github.com/carrick-tools/carrick/commit/64fe2e8213411d7344728bf34394469a3b1c9457))
+* **sidecar:** a model-found place reads a built schema, a declaration, and another package's file ([#5542](https://github.com/carrick-tools/carrick/issues/5542)) ([444d85b](https://github.com/carrick-tools/carrick/commit/444d85b7e37a7525c1903985d31c9dfd561349d2))
+* **sidecar:** a request schema place reads the schema's input; a missing function counts occurrences over the file ([#5545](https://github.com/carrick-tools/carrick/issues/5545)) ([32af289](https://github.com/carrick-tools/carrick/commit/32af289e31df3b69a08963fbf9aea915465063ab))
+
 ## [0.3.209](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.208...carrick-v0.3.209) (2026-12-14)
 
 
