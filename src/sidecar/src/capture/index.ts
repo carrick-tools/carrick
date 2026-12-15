@@ -60,6 +60,7 @@ import { DenoProject, findDenoConfig } from './deno-project.js';
 import { emitsAlike, ProjectGraph, type ServiceProject } from './project-references.js';
 import { redirectingCompilerHost, referenceRedirect, type ReferenceRedirect } from './reference-redirect.js';
 import { markUncarried } from './unresolved.js';
+export { openPositionsAt } from './unresolved.js';
 import { findServiceTsconfig } from './service-config.js';
 import { placeEmittedTree, surfaceModuleInTree } from './outside-root.js';
 import { WriteGuard } from './guarded-fs.js';

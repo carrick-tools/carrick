@@ -215,6 +215,7 @@ export function readAction(raw: unknown) {
 
 const KindBody = z.object({ kind: z.literal('a').default('a'), size: z.number().optional() });
 const PageBody = z4.object({ page: z4.coerce.number(), label: z4.string().default('x') });
+const OpenBody = z.object({ actor: z.string(), meta: z.any() });
 `;
 
 /** A package of the same repository that the side's program holds. */
@@ -418,6 +419,15 @@ describe('model-built index T3: the read at a model-found place', () => {
     assert.deepStrictEqual(
       (read.any_provenance ?? []).map((p) => [p.path, p.reason]),
       [['page', 'coerced_input']]
+    );
+  });
+
+  it("states a request schema's member the author wrote any as declared (carrick#5566)", async () => {
+    const read = await readAt('OpenBody', serving('request'), 'zodded');
+    assert.match(collapse(read.type_string), /meta\?: any/);
+    assert.deepStrictEqual(
+      (read.any_provenance ?? []).map((p) => [p.path, p.reason]),
+      [['meta', 'declared']]
     );
   });
 

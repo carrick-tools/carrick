@@ -375,24 +375,28 @@ pub(crate) const CAPTURE_FINDINGS_CAP: usize = 32;
 ///    position under a named member. `unknown[]` or `Record<string, unknown>`
 ///    at the root has no named member, and says nothing about the payload.
 ///
-/// This decides the entry's state only. The compatibility check reads the same
-/// record and judges an open `any` member as the sidecar's `onlyDeclaredOpenAny`
-/// states: never a mismatch, the closed members judged as for a typed pair.
+/// This decides the entry's state, and whether a model place's read with an
+/// open text is kept (carrick#5566: `findings` are then the place read's own,
+/// made by the capture's walk at the place). The compatibility check reads the
+/// capture record and judges an open `any` member as the sidecar's
+/// `onlyDeclaredOpenMembers` states: never a mismatch, the closed members
+/// judged as for a typed pair.
 pub(crate) fn top_types_are_declared_open_members(
     expanded: &str,
-    record: &CaptureAliasRecord,
+    findings: &[crate::services::type_sidecar::TypeProvenance],
     published: &[crate::services::type_sidecar::TypeProvenance],
 ) -> bool {
-    let findings = || record.any_provenance.iter().chain(published);
-    let named_any = record
-        .any_provenance
+    let named_any = findings
         .iter()
         .filter(|finding| finding.kind == "any")
         .count();
     count_keyword_as_type(&strip_string_literal_contents(expanded), "any") == named_any
-        && !record.any_provenance.is_empty()
-        && record.any_provenance.len() < CAPTURE_FINDINGS_CAP
-        && findings().all(is_declared_open_member)
+        && !findings.is_empty()
+        && findings.len() < CAPTURE_FINDINGS_CAP
+        && findings
+            .iter()
+            .chain(published)
+            .all(is_declared_open_member)
 }
 
 /// An `unknown` or `any` the declaration states, under a named member.
