@@ -1156,3 +1156,145 @@ fn an_adopted_literal_resolves_its_names_in_the_places_file() {
     };
     assert_eq!(source_file.as_deref(), Some("audit/src/routes.ts"));
 }
+
+/// A finding as the place read's walk states it (carrick#5566).
+fn finding(path: &str, kind: &str, reason: &str) -> TypeProvenance {
+    TypeProvenance {
+        path: path.to_string(),
+        kind: kind.to_string(),
+        reason: reason.to_string(),
+        detail: None,
+    }
+}
+
+/// An untyped side and its place read, open where `findings` say.
+fn open_place(text: &str, findings: Vec<TypeProvenance>) -> TypeResolutionResult {
+    let mut place = inferred("P_audit_Place", text);
+    place.any_provenance = findings;
+    resolution(vec![inferred("P_audit", "unknown"), place])
+}
+
+/// The paths of a read's findings.
+fn paths(inf: &InferredType) -> Vec<&str> {
+    inf.any_provenance.iter().map(|f| f.path.as_str()).collect()
+}
+
+#[test]
+fn a_place_open_only_at_a_member_its_author_declared_is_kept() {
+    let mut res = open_place(
+        "{ actor: string; meta: any }",
+        vec![finding("meta", "any", "declared")],
+    );
+    assert_eq!(adopt(&mut res, &[]).adopted, ["P_audit".to_string()].into());
+    assert_eq!(res.inferred_types.len(), 1);
+    assert_eq!(res.inferred_types[0].alias, "P_audit");
+    assert_eq!(
+        paths(&res.inferred_types[0]),
+        ["meta"],
+        "the kept side keeps its findings for the manifest"
+    );
+    // A declared `unknown` member is open too; the judge decides by side.
+    let mut res = open_place(
+        "{ actor: string; extra: { note: unknown } }",
+        vec![finding("extra.note", "unknown", "declared")],
+    );
+    assert_eq!(adopt(&mut res, &[]).adopted, ["P_audit".to_string()].into());
+}
+
+#[test]
+fn a_place_with_a_member_an_unresolved_import_left_open_is_dropped() {
+    let mut res = open_place(
+        "{ actor: any; meta: any }",
+        vec![
+            finding("actor", "any", "unresolved_import"),
+            finding("meta", "any", "declared"),
+        ],
+    );
+    assert!(adopt(&mut res, &[]).adopted.is_empty());
+    assert_eq!(res.inferred_types.len(), 1);
+    assert_eq!(res.inferred_types[0].alias, "P_audit");
+    assert_eq!(res.inferred_types[0].type_string, "unknown");
+}
+
+#[test]
+fn a_place_open_at_its_root_is_dropped() {
+    for (text, findings) in [
+        ("any", vec![]),
+        ("unknown", vec![]),
+        ("any", vec![finding("", "any", "unresolved_import")]),
+        // An open element of a list is no member.
+        ("any[]", vec![finding("<0>", "any", "declared")]),
+        (
+            "Record<string, unknown>",
+            vec![finding("[index]", "unknown", "declared")],
+        ),
+    ] {
+        let mut res = open_place(text, findings);
+        assert!(adopt(&mut res, &[]).adopted.is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn a_place_whose_open_positions_its_findings_do_not_all_name_is_dropped() {
+    for (text, findings) in [
+        // No finding at all: an old read, or a walk that found nothing.
+        ("{ actor: string; meta: any }", vec![]),
+        // A parameter `any` the walk does not read.
+        (
+            "{ meta: any; run: (x: any) => void }",
+            vec![finding("meta", "any", "declared")],
+        ),
+        // A position the walk could not finish.
+        (
+            "{ meta: any }",
+            vec![
+                finding("meta", "any", "declared"),
+                finding("deep", "budget_exhausted", "budget_exhausted"),
+            ],
+        ),
+        // A callable's return is no data member.
+        (
+            "{ get: () => any }",
+            vec![finding("get()", "any", "declared")],
+        ),
+    ] {
+        let mut res = open_place(text, findings);
+        assert!(adopt(&mut res, &[]).adopted.is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn a_kept_open_place_is_captured_from_its_text() {
+    let mut res = open_place(
+        "{ actor: string; meta: any };",
+        vec![finding("meta", "any", "declared")],
+    );
+    let adopted = adopt(&mut res, &[]).adopted;
+    let infer_anchor = |alias: &str| CaptureAnchor::Infer {
+        alias: alias.to_string(),
+        source_file: "audit/src/routes.ts".to_string(),
+        anchor_origin: AnchorOrigin::DeterministicInfer,
+        span_start: Some(10),
+        span_end: Some(20),
+        line_number: Some(3),
+        expression_text: None,
+        param_name: None,
+        result: None,
+        infer_kind: Some(InferKind::Expression),
+        handler_lines: None,
+    };
+    let mut anchors = vec![infer_anchor("P_audit"), infer_anchor("C_audit")];
+    capture_open_places(&mut anchors, &adopted, &res.inferred_types);
+    let CaptureAnchor::Literal { type_text, .. } = &anchors[0] else {
+        panic!("the kept side is captured from its text: {:?}", anchors[0]);
+    };
+    assert_eq!(type_text, "{ actor: string; meta: any }");
+    assert!(
+        matches!(anchors[1], CaptureAnchor::Infer { .. }),
+        "a side no place was adopted for keeps its anchor"
+    );
+    // A side read at no model place is not touched.
+    let mut anchors = vec![infer_anchor("P_audit")];
+    capture_open_places(&mut anchors, &BTreeSet::new(), &res.inferred_types);
+    assert!(matches!(anchors[0], CaptureAnchor::Infer { .. }));
+}

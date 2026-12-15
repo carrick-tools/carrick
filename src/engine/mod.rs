@@ -15220,6 +15220,11 @@ fn run_capture_for_service(
         &capture_root,
     );
     type_compat_v2::state_absent_document_modules(&mut anchors, unresolved_module_aliases);
+    type_compat_v2::type_places::capture_open_places(
+        &mut anchors,
+        &placed,
+        &type_resolution.inferred_types,
+    );
     type_compat_v2::type_places::mark_anchors(
         &mut anchors,
         &placed,
@@ -16932,7 +16937,7 @@ fn apply_resolved_definitions(
             || records.get(&entry.type_alias).is_some_and(|record| {
                 type_compat_v2::top_types_are_declared_open_members(
                     &r.expanded,
-                    record,
+                    &record.any_provenance,
                     &entry.any_provenance,
                 )
             });

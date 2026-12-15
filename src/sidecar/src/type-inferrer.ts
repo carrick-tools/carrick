@@ -103,6 +103,7 @@ import {
   nodeByLocatorText,
   serialisedConditionalType,
   normalizeLocatorText,
+  openPositionsAt,
   symbolDeclaredOutside,
   typeIsOrContainsMachinery,
   valueFromUnresolved,
@@ -4834,7 +4835,13 @@ export class TypeInferrer {
     // the located reply's is, never the response object.
     if (place?.kind === 'expression' && place.role === 'producer' && place.part === 'response') {
       const reply = this.bodyOfReply(node, extractionConfig, 'json');
-      if (reply) return this.inferredFromRecoveredPayload(request, reply);
+      if (reply) {
+        return this.withPlaceFindings(
+          this.inferredFromRecoveredPayload(request, reply),
+          reply.anchorType,
+          reply.node
+        );
+      }
       if (reply === null) {
         return this.placeRefused(
           request,
@@ -4902,7 +4909,8 @@ export class TypeInferrer {
         'json'
       );
     }
-    return this.unwidenedAtCaller(node, atCaller, this.createInferredType(
+    const printed = this.unwrapPromiseType(anchorSource);
+    const inferred = this.unwidenedAtCaller(node, atCaller, this.createInferredType(
       request,
       typeString,
       false,
@@ -4911,9 +4919,10 @@ export class TypeInferrer {
       this.primaryTypeSymbol(anchor.element),
       anchor.depth,
       undefined,
-      this.unwrapPromiseType(anchorSource),
+      printed,
       anchor.element
     ));
+    return place && inferred ? this.withPlaceFindings(inferred, printed, node) : inferred;
   }
 
   /**
@@ -13072,7 +13081,8 @@ export class TypeInferrer {
     const schema = this.placeSchemaValue(node);
     // A schema that declares no input has only its output to state, and the
     // output read prints it as the compiler names it.
-    if (!this.schemaInputType(schema.getType(), schema)) return null;
+    const input = this.schemaInputType(schema.getType(), schema);
+    if (!input) return null;
     const contract = this.schemaContractText(schema, 'input');
     if (!contract) return null;
     const inferred = this.createInferredType(
@@ -13084,6 +13094,27 @@ export class TypeInferrer {
     if (contract.provenance && contract.provenance.length > 0) {
       inferred.any_provenance = contract.provenance;
     }
+    return this.withPlaceFindings(inferred, input, schema);
+  }
+
+  /**
+   * carrick#5566: a place read whose text is open states why each open
+   * position is, as a captured side's record does: the capture's own walk
+   * (`openPositionsAt`) over `printed`, the type the text was printed from,
+   * read at `node`. An answer that already states a reason (a refusal, a
+   * decided abstain, a coerced schema member) keeps it, and a closed text
+   * has nothing to state.
+   */
+  private withPlaceFindings(inferred: InferredType, printed: Type | undefined, node: Node): InferredType {
+    if (!printed || (inferred.any_provenance?.length ?? 0) > 0) return inferred;
+    if (!/\b(any|unknown)\b/.test(inferred.type_string)) return inferred;
+    const findings = openPositionsAt(
+      this.project.getProgram().compilerObject,
+      node.getSourceFile().compilerNode,
+      printed.compilerType,
+      node.compilerNode
+    );
+    if (findings.length > 0) inferred.any_provenance = findings;
     return inferred;
   }
 

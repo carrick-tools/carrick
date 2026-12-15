@@ -698,6 +698,57 @@ pub(crate) struct PlaceReads {
     pub refused: BTreeSet<String>,
 }
 
+/// The text of a place read, as the capture would print it.
+fn place_text(inf: &InferredType) -> &str {
+    inf.type_string.trim().trim_end_matches(';').trim()
+}
+
+/// carrick#5566: a place read whose text is open is kept only when its root
+/// is not open and every open position is a member its author declared `any`
+/// or `unknown`, as the read's own findings state it (the capture's walk, run
+/// at the place). The rule is the one that settles a captured side
+/// ([`super::top_types_are_declared_open_members`]): a member an import that
+/// did not resolve left open, a position the walk could not finish, an open
+/// root, or an `any` no finding accounts for keeps the read dropped.
+fn open_only_at_declared_members(inf: &InferredType) -> bool {
+    let text = place_text(inf);
+    !text.is_empty()
+        && !super::text_is_bare_top_type(text)
+        && super::top_types_are_declared_open_members(text, &inf.any_provenance, &[])
+}
+
+/// Why an open place read is dropped, for the debug line.
+fn why_open_place_dropped(inf: &InferredType) -> String {
+    let text = place_text(inf);
+    if text.is_empty() || super::text_is_bare_top_type(text) {
+        return "its type is open at its root".to_string();
+    }
+    if let Some(finding) = inf
+        .any_provenance
+        .iter()
+        .find(|finding| finding.path.is_empty())
+    {
+        return format!(
+            "its type is open at its root ({} {})",
+            finding.kind, finding.reason
+        );
+    }
+    if let Some(finding) = inf
+        .any_provenance
+        .iter()
+        .find(|finding| finding.reason != "declared")
+    {
+        return format!(
+            "its member '{}' is open for the reason {} ({})",
+            finding.path, finding.reason, finding.kind
+        );
+    }
+    if inf.any_provenance.is_empty() {
+        return "its type is open and the read states no finding for any open position".to_string();
+    }
+    "its open positions are not all members the author declared any or unknown".to_string()
+}
+
 /// The root reason of one read, if it states one.
 fn root_reason(inf: &InferredType) -> Option<&str> {
     inf.any_provenance
@@ -790,13 +841,20 @@ pub(crate) fn adopt(
     let usable_place: BTreeSet<&str> = resolution
         .inferred_types
         .iter()
-        .filter(|inf| super::usable_inferred_text(&inf.type_string).is_some())
+        .filter(|inf| {
+            super::usable_inferred_text(&inf.type_string).is_some()
+                || open_only_at_declared_members(inf)
+        })
         .filter_map(|inf| placed_side(&inf.alias))
         .collect();
-    for side in &place_reads {
-        if !usable_place.contains(side.as_str()) && !refused.contains(side) {
+    for inf in &resolution.inferred_types {
+        let Some(side) = placed_side(&inf.alias) else {
+            continue;
+        };
+        if !usable_place.contains(side) && !refused.contains(side) {
             debug!(
-                "type place read for {side} dropped: its type is open (any or unknown at some depth)"
+                "type place read for {side} dropped: {}",
+                why_open_place_dropped(inf)
             );
         }
     }
@@ -901,6 +959,46 @@ pub(crate) fn for_capture(
             .as_deref()
             .is_none_or(|alias| !adopted.contains(alias))
     });
+}
+
+/// carrick#5566: an adopted side whose place read is open only at members its
+/// author declared is captured from that read's text, as an adopted side with
+/// a closed text is (`derive_capture_anchors` makes a literal of a usable
+/// text only). Without this its anchor re-reads a node: the side's own site,
+/// which left the gap, or the place's span read as a plain node, which is not
+/// the place's read. The capture then states the open member `declared`, and
+/// the judge reads it as an open member (`onlyDeclaredOpenMembers`).
+/// `inferred` holds the reads after [`adopt`], each under its side's alias.
+pub(crate) fn capture_open_places(
+    anchors: &mut Vec<CaptureAnchor>,
+    adopted: &BTreeSet<String>,
+    inferred: &[InferredType],
+) {
+    for side in adopted {
+        let Some(read) = inferred.iter().find(|inf| inf.alias == *side) else {
+            continue;
+        };
+        if super::usable_inferred_text(&read.type_string).is_some()
+            || !open_only_at_declared_members(read)
+        {
+            continue;
+        }
+        let literal = CaptureAnchor::Literal {
+            alias: side.clone(),
+            type_text: place_text(read).to_string(),
+            anchor_origin: AnchorOrigin::DeterministicInfer,
+            // [`mark_anchors`] names the place's file.
+            source_file: None,
+            printed_names: read.printed_names.clone(),
+            raw_text_read: read.raw_text_read,
+            absent_body_tolerated: read.absent_body_tolerated,
+            unread_cause: None,
+        };
+        match anchors.iter_mut().find(|anchor| anchor.alias() == side) {
+            Some(anchor) => *anchor = literal,
+            None => anchors.push(literal),
+        }
+    }
 }
 
 /// The file each adopted side's place is in, as its place request names it.

@@ -17,11 +17,15 @@
  */
 
 import ts from 'typescript';
+import type { TypeProvenance } from './api.js';
 import {
+  findDisqualifyingTopTypes,
   findUncarriedPositions,
   findUnresolvedPlaceholders,
   isErrorPlaceholder,
+  provenanceOf,
   valueFromUnresolved,
+  type DeepTopType,
   type UnresolvedAtAnchor,
 } from './deep-walk.js';
 
@@ -88,6 +92,32 @@ export function unresolvedAtAnchor(
     specifiers: paths.length > 0 ? unresolvedSpecifiersReachableFrom(program, sourceFile) : [],
     ...(cutPaths.length > 0 ? { cut: cutPaths } : {}),
   };
+}
+
+/**
+ * The open positions of `type`, read at `location` in `sourceFile`, each with
+ * its cause, as a captured side's record states them (carrick#5566): every
+ * `any` or `unknown` the deep walk finds below the root, and every position
+ * an import that did not resolve left (the root included, as `''`), which the
+ * emitted declarations print as `any`. A position the placeholder holds reads
+ * `unresolved_import`, any other `declared`, and a walk that ran out of budget
+ * says so. Empty when the type has no open position below or at its root.
+ */
+export function openPositionsAt(
+  program: ts.Program,
+  sourceFile: ts.SourceFile,
+  type: ts.Type,
+  location: ts.Node
+): TypeProvenance[] {
+  const checker = program.getTypeChecker();
+  const unresolved = unresolvedAtAnchor(program, sourceFile, type, location);
+  const found = findDisqualifyingTopTypes(type, program, checker, location);
+  const named = new Set(found.map((finding) => finding.path));
+  const left: DeepTopType[] = (unresolved?.paths ?? [])
+    .filter((path) => !named.has(path))
+    .sort()
+    .map((path) => ({ kind: 'any', path }));
+  return [...found, ...left].map((finding) => provenanceOf(finding, unresolved));
 }
 
 /** Join a walk path under a prefix in the walk's own notation. */
