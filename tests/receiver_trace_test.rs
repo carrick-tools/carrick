@@ -4968,3 +4968,121 @@ fn a_wrapper_outside_the_repository_root_stays_unresolved() {
     );
     assert!(unresolved_for(&app, "other_service").1);
 }
+
+/// The fixture `house-claims-tails`, scanned once with its kept answer for
+/// `send(schema, url, init)` (carrick#5563).
+fn tails_scan() -> &'static serde_json::Value {
+    static SCAN: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    SCAN.get_or_init(|| {
+        let claims = fixture_dir("house-claims-tails").join("house-claims.json");
+        one_blob(scan_with_claims("house-claims-tails", Some(&claims)))
+    })
+}
+
+/// Every call row of `blob` at `file` (a `file:line` prefix), as
+/// [`house_call_rows`] writes them, claim rows or not.
+fn call_rows_at(blob: &serde_json::Value, file: &str) -> Vec<String> {
+    house_call_rows(blob)
+        .into_iter()
+        .filter(|row| row.starts_with(file))
+        .collect()
+}
+
+/// carrick#5563: a URL written whole at the call, whose tail is a query that
+/// a conditional adds or leaves out, is its path with the query dropped, read
+/// by the one per-file reader every caller's argument goes through. A direct
+/// `fetch` and a caller of a wrapper the walk reads through state it from the
+/// walk; a caller of a wrapper the walk cannot read through (`Hub.get`, over
+/// an interface with two bodies) states it from the wrapper's kept answer.
+#[test]
+fn a_conditional_query_tail_is_the_path_at_a_wrapper_caller_and_a_direct_fetch() {
+    let blob = tails_scan();
+    for (file, want) in [
+        (
+            "src/direct/zones-relative.ts",
+            "src/direct/zones-relative.ts:2 GET /api/v2/timezones request_summary -",
+        ),
+        (
+            "src/api/zones-relative.ts",
+            "src/api/zones-relative.ts:4 GET /api/v2/timezones request_summary -",
+        ),
+        (
+            "src/api/zones.ts",
+            "src/api/zones.ts:6 GET ${process.env.ZONES_API_URL}/api/v1/timezones request_summary -",
+        ),
+        (
+            "src/api/hub-use.ts:4",
+            "src/api/hub-use.ts:4 GET /api/v7/timezones model relative",
+        ),
+    ] {
+        assert_eq!(
+            call_rows_at(blob, file),
+            vec![want],
+            "{:#?}",
+            house_call_rows(blob)
+        );
+        let at = want.split(' ').next().unwrap();
+        assert!(!unread_at(blob).contains(&at.to_string()), "{at}");
+    }
+}
+
+/// carrick#5563: a `const` holding a template whose tail is a conditional
+/// query, passed to a wrapper, reads as the direct `fetch` of the same local
+/// reads it: the query dropped, the caller's own parameters that fill whole
+/// segments kept as path parameters. Through `Hub.get` the kept answer
+/// states it.
+#[test]
+fn a_local_with_a_conditional_query_tail_is_read_at_a_wrapper_caller() {
+    let blob = tails_scan();
+    for (file, want) in [
+        (
+            "src/direct/records-const.ts",
+            "src/direct/records-const.ts:7 GET ${process.env.RECORDS_API_URL}/v1/archive/${encodeURIComponent(id)}/${io}/records request_summary -",
+        ),
+        (
+            "src/api/records-const.ts",
+            "src/api/records-const.ts:9 GET ${process.env.RECORDS_API_URL}/v1/archive/${encodeURIComponent(id)}/${io}/records request_summary -",
+        ),
+        (
+            "src/api/hub-use.ts:9",
+            "src/api/hub-use.ts:9 GET /api/v7/archive/:id/records model relative",
+        ),
+    ] {
+        assert_eq!(
+            call_rows_at(blob, file),
+            vec![want],
+            "{:#?}",
+            house_call_rows(blob)
+        );
+    }
+}
+
+/// carrick#5563: what is right to stop keeps stopping. A conditional tail
+/// that changes the path states nothing, through the walk or a kept answer;
+/// a caller handing on its own parameter leaves the row to its own callers.
+/// A URL read from a response stays one value nothing reads, as a kept
+/// answer writes any such value (W2): a row that pairs with nothing.
+#[test]
+fn a_conditional_path_tail_and_a_handed_on_parameter_still_stop() {
+    let blob = tails_scan();
+    for at in [
+        "src/api/stops.ts:4",
+        "src/api/stops.ts:14",
+        "src/api/hub-use.ts:13",
+    ] {
+        assert!(unread_at(blob).contains(&at.to_string()), "{at}");
+        assert!(
+            call_rows_at(blob, &format!("{at} ")).is_empty(),
+            "{:#?}",
+            house_call_rows(blob)
+        );
+    }
+    assert_eq!(
+        unread_reason(blob, "src/api/stops.ts:14").as_deref(),
+        Some("name_never_bound")
+    );
+    assert_eq!(
+        call_rows_at(blob, "src/api/stops.ts:10 "),
+        vec!["src/api/stops.ts:10 GET ${page.next} model injected"]
+    );
+}
