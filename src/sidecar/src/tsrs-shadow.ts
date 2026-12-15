@@ -1,5 +1,5 @@
 /**
- * The tsrs engine's shadow: under `CARRICK_TYPE_ENGINE=tsrs`, the first
+ * The tsrs engine's shadow: under `CARRICK_TYPE_ENGINE=tsrs` (or `tsrs-all`), the first
  * `infer` of a process writes the shadow of its program (held-shadow.ts) in
  * process, into a directory under the temp folder that the process deletes when
  * it exits, then opens the bridge on it. The scanner ends an engine process by
@@ -38,11 +38,20 @@ import { addProgramFiles } from './program-files.js';
 import { openTsrsBridge, TypeEngineFallback, type TsrsBridge } from './tsrs-bridge.js';
 import { TsrsFacade } from './tsrs/facade.js';
 
-/** The variable that selects the engine. Anything but `tsrs` is the TypeScript 6 path. */
+/**
+ * The variable that selects the engine. `tsrs` answers Deno projects; `tsrs-all`
+ * answers every project; anything else is the TypeScript 6 path.
+ */
 export const TYPE_ENGINE_ENV = 'CARRICK_TYPE_ENGINE';
 
 export function tsrsEngineSelected(): boolean {
-  return process.env[TYPE_ENGINE_ENV] === 'tsrs';
+  const value = process.env[TYPE_ENGINE_ENV];
+  return value === 'tsrs' || value === 'tsrs-all';
+}
+
+/** Whether a project that is not Deno is answered on tsrs too (`tsrs-all`). */
+function tsrsAnswersAnyProject(): boolean {
+  return process.env[TYPE_ENGINE_ENV] === 'tsrs-all';
 }
 
 const SHADOW_PREFIX = 'carrick-tsrs-shadow-';
@@ -98,7 +107,7 @@ export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void
     }
     return engine;
   }
-  if (!loader.isDenoProject()) return (engine = { signal: 'not_deno' });
+  if (!tsrsAnswersAnyProject() && !loader.isDenoProject()) return (engine = { signal: 'not_deno' });
   addProgramFiles(loader.getProject(), files, () => {});
   return (engine = startEngine(loader, log));
 }
