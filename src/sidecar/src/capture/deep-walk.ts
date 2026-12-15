@@ -82,6 +82,11 @@ export function findDisqualifyingTopTypes(
  * walk, same budget and the same path notation as the self-check's walk over
  * the emitted text, so a path found here names the member a self-check finding
  * names. A walk that runs out of budget reports what it found before it did.
+ *
+ * A member whose `any` the placeholder left without carrying it (carrick#5557:
+ * a callback parameter of an unresolved call, a spread of an unresolved value;
+ * see `valueFromUnresolved`) is found too, and so is every `any` in the type of
+ * a destructuring parameter `location` that such a call hands its value.
  */
 export function findUnresolvedPlaceholders(
   root: ts.Type,
@@ -89,8 +94,19 @@ export function findUnresolvedPlaceholders(
   checker: ts.TypeChecker,
   location: ts.Node
 ): string[] {
-  return walkTopTypes(root, program, checker, location, (t) =>
-    isErrorPlaceholder(t) ? 'any' : undefined
+  // A parameter that destructures what an unresolved call hands it has the
+  // type its pattern spells, `{ id: any }`, whose members name no declaration:
+  // every `any` in it is the call's.
+  const patternFromUnresolved =
+    ts.isParameter(location) &&
+    (ts.isObjectBindingPattern(location.name) || ts.isArrayBindingPattern(location.name)) &&
+    valueFromUnresolved(location, checker);
+  return walkTopTypes(root, program, checker, location, (t, member) =>
+    isErrorPlaceholder(t) ||
+    ((t.flags & ts.TypeFlags.Any) !== 0 &&
+      (patternFromUnresolved || (member !== undefined && memberFromUnresolved(member, checker))))
+      ? 'any'
+      : undefined
   )
     .filter((finding) => finding.kind !== 'budget_exhausted')
     .map((finding) => finding.path);
@@ -183,12 +199,104 @@ export function isErrorPlaceholder(t: ts.Type): boolean {
   );
 }
 
+/** How many declarations `valueFromUnresolved` follows before it stops. */
+const MAX_VALUE_TRACE = 16;
+
+/**
+ * True when the value `node` names is TypeScript's unresolved-reference
+ * placeholder, or a plain `any` the placeholder left behind without carrying
+ * it (carrick#5557). The compiler gives the placeholder to a value read
+ * through an import that did not resolve, but two reads of such a value come
+ * out as a plain `any`, the type an author's `any` has:
+ *  - a parameter, with no annotation, of a function handed to a call whose
+ *    callee is such a value (`bus.on('e', ({ id }) => ...)`), directly or as a
+ *    member of an object literal argument: the call has no signature to type
+ *    the callback by;
+ *  - an object literal that spreads such a value (`{ ...load() }`).
+ * The trace follows what the source writes: a member read, a call, `await`,
+ * parentheses or `!` reach their operand, a name reaches its declaration, and
+ * a declaration with no annotation reaches its initializer. An annotation or a
+ * type assertion is the author's own statement and ends it, as does any value
+ * the compiler types as something other than `any`.
+ */
+export function valueFromUnresolved(node: ts.Node, checker: ts.TypeChecker): boolean {
+  const followed = new Set<ts.Node>();
+  const trace = (at: ts.Node): boolean => {
+    if (followed.has(at) || followed.size >= MAX_VALUE_TRACE) return false;
+    followed.add(at);
+    if (
+      ts.isParenthesizedExpression(at) ||
+      ts.isAwaitExpression(at) ||
+      ts.isNonNullExpression(at) ||
+      ts.isPropertyAccessExpression(at) ||
+      ts.isElementAccessExpression(at) ||
+      ts.isCallExpression(at)
+    ) {
+      return isErrorPlaceholder(checker.getTypeAtLocation(at)) || trace(at.expression);
+    }
+    if (ts.isIdentifier(at)) {
+      const type = checker.getTypeAtLocation(at);
+      if (isErrorPlaceholder(type)) return true;
+      if (!(type.flags & ts.TypeFlags.Any)) return false;
+      const symbol = ts.isShorthandPropertyAssignment(at.parent)
+        ? checker.getShorthandAssignmentValueSymbol(at.parent)
+        : checker.getSymbolAtLocation(at);
+      const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
+      return declaration !== undefined && trace(declaration);
+    }
+    if (ts.isObjectLiteralExpression(at)) {
+      return at.properties.some((p) => ts.isSpreadAssignment(p) && trace(p.expression));
+    }
+    if (ts.isVariableDeclaration(at)) {
+      return at.type === undefined && at.initializer !== undefined && trace(at.initializer);
+    }
+    if (ts.isBindingElement(at)) {
+      // The pattern's owner: a variable or a parameter, through nested patterns.
+      let owner: ts.Node = at.parent.parent;
+      while (ts.isBindingElement(owner)) owner = owner.parent.parent;
+      return trace(owner);
+    }
+    if (ts.isParameter(at)) {
+      if (at.type !== undefined) return false;
+      // The argument the function is, or sits in as a member of an object
+      // literal argument (`new Worker({ jobs: { send: ({ payload }) => ... } })`).
+      let arg: ts.Node = at.parent;
+      if (!ts.isArrowFunction(arg) && !ts.isFunctionExpression(arg) && !ts.isMethodDeclaration(arg)) {
+        return false;
+      }
+      for (let hops = 0; hops < MAX_VALUE_TRACE; hops++) {
+        while (ts.isParenthesizedExpression(arg.parent)) arg = arg.parent;
+        const holder = arg.parent;
+        if (ts.isCallExpression(holder) || ts.isNewExpression(holder)) {
+          return holder.arguments?.includes(arg as ts.Expression) === true && trace(holder.expression);
+        }
+        if (ts.isPropertyAssignment(holder) && holder.initializer === arg) arg = holder.parent;
+        else if (ts.isMethodDeclaration(arg) && ts.isObjectLiteralExpression(holder)) arg = holder;
+        else return false;
+      }
+      return false;
+    }
+    return false;
+  };
+  return trace(node);
+}
+
+/** `valueFromUnresolved` for the value a literal's member holds. */
+function memberFromUnresolved(member: ts.Symbol, checker: ts.TypeChecker): boolean {
+  const declaration = member.valueDeclaration;
+  if (declaration === undefined) return false;
+  if (ts.isShorthandPropertyAssignment(declaration)) {
+    return valueFromUnresolved(declaration.name, checker);
+  }
+  return ts.isPropertyAssignment(declaration) && valueFromUnresolved(declaration.initializer, checker);
+}
+
 function walkTopTypes(
   root: ts.Type,
   program: ts.Program,
   checker: ts.TypeChecker,
   location: ts.Node,
-  flagOf: (t: ts.Type) => 'any' | 'unknown' | undefined
+  flagOf: (t: ts.Type, member: ts.Symbol | undefined) => 'any' | 'unknown' | undefined
 ): DeepTopType[] {
   // Cover v1's inline-expander reach with margin so this structural walk is a
   // genuine superset of v1's text-scan disqualifier AT DEPTH: anything v1 could
@@ -224,7 +332,10 @@ function walkTopTypes(
     found.push({ kind, path });
   };
 
-  const walk = (t: ts.Type, path: string, depth: number): void => {
+  // `member` is the property symbol whose type `t` is, when the position is a
+  // named member (or a union part of one), for a flag that reads where the
+  // member's value comes from.
+  const walk = (t: ts.Type, path: string, depth: number, member?: ts.Symbol): void => {
     // Genuine cycle handling — NOT fail-open. `t` is already on the walk stack
     // (or was fully explored earlier), so the owning frame completes it;
     // returning "clean" here is sound because a type reaches `seen` ONLY after a
@@ -247,7 +358,7 @@ function walkTopTypes(
       // every top type inside it, with its cause. The first finding, which
       // the check phase pre-gates on, does not move: a repeat always follows
       // the first meeting.
-      const kind = depth > 0 ? flagOf(t) : undefined;
+      const kind = depth > 0 ? flagOf(t, member) : undefined;
       if (kind) note(kind, path);
       return;
     }
@@ -281,7 +392,7 @@ function walkTopTypes(
     // Root-level top types are the caller's whole-type check (and the check
     // phase's probe gates catch them); this walk owns depth > 0.
     if (depth > 0) {
-      const kind = flagOf(t);
+      const kind = flagOf(t, member);
       if (kind) {
         note(kind, path);
         return;
@@ -290,7 +401,7 @@ function walkTopTypes(
 
     if (t.flags & (ts.TypeFlags.Union | ts.TypeFlags.Intersection)) {
       for (const part of (t as ts.UnionOrIntersectionType).types) {
-        walk(part, path, depth + 1);
+        walk(part, path, depth + 1, member);
         if (exhausted) return;
       }
       return;
@@ -344,7 +455,7 @@ function walkTopTypes(
         continue;
       }
       const propType = checker.getTypeOfSymbolAtLocation(prop, location);
-      walk(propType, memberPath(path, prop, checker), depth + 1);
+      walk(propType, memberPath(path, prop, checker), depth + 1, prop);
       if (exhausted) return;
     }
   };

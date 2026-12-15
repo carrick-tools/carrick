@@ -144,7 +144,7 @@ export {
   graphqlScalarSent,
   withoutNonNull,
 } from './graphql-leaves.js';
-export { findDisqualifyingTopTypes } from './deep-walk.js';
+export { findDisqualifyingTopTypes, valueFromUnresolved } from './deep-walk.js';
 
 const SURFACE_ENTRY_BASENAME = '__carrick_surface__';
 

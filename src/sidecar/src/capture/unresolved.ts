@@ -21,6 +21,7 @@ import {
   findUncarriedPositions,
   findUnresolvedPlaceholders,
   isErrorPlaceholder,
+  valueFromUnresolved,
   type UnresolvedAtAnchor,
 } from './deep-walk.js';
 
@@ -67,8 +68,16 @@ export function unresolvedAtAnchor(
   // `.then`, member read or binding through a value that did not resolve
   // keeps the placeholder, while the emitted stub prints it as a plain `any`
   // the self-check would read as declared. The root is the alias's own type
-  // only when no prefix maps it under a member.
-  if (pathPrefix === '' && isErrorPlaceholder(type)) found.unshift('');
+  // only when no prefix maps it under a member. A root `any` the placeholder
+  // left without carrying it (carrick#5557) is read off the value `location`
+  // names.
+  if (
+    pathPrefix === '' &&
+    (isErrorPlaceholder(type) ||
+      ((type.flags & ts.TypeFlags.Any) !== 0 && valueFromUnresolved(location, checker)))
+  ) {
+    found.unshift('');
+  }
   const paths = [...new Set(found)].map((path) => prefixPath(pathPrefix, path));
   if (paths.length === 0) return undefined;
   return { paths, specifiers: unresolvedSpecifiersReachableFrom(program, sourceFile) };
