@@ -56,15 +56,17 @@ export function markUncarried(program: ts.Program, uncarried: (fileName: string)
  * `pathPrefix` maps the anchor type's member paths onto the paths of the alias
  * the surface declares when the two differ: a symbol anchor restoring array
  * depth prints `import('./m').Row[]`, whose members sit under `<0>`.
+ * `checker` is the one that made `type`: the program's own unless the reader
+ * holds another (the inferrer's, under the tsrs engine).
  */
 export function unresolvedAtAnchor(
   program: ts.Program,
   sourceFile: ts.SourceFile,
   type: ts.Type,
   location: ts.Node,
-  pathPrefix = ''
+  pathPrefix = '',
+  checker: ts.TypeChecker = program.getTypeChecker()
 ): UnresolvedAtAnchor | undefined {
-  const checker = program.getTypeChecker();
   const uncarried = uncarriedByProgram.get(program);
   const { paths: found, cut } = findUnresolvedPlaceholders(type, program, checker, location);
   if (uncarried) found.push(...findUncarriedPositions(type, program, checker, location, uncarried));
@@ -102,15 +104,17 @@ export function unresolvedAtAnchor(
  * emitted declarations print as `any`. A position the placeholder holds reads
  * `unresolved_import`, any other `declared`, and a walk that ran out of budget
  * says so. Empty when the type has no open position below or at its root.
+ * `checker` made `type`; `program` answers which files are the default
+ * library and which imports do not resolve.
  */
 export function openPositionsAt(
   program: ts.Program,
+  checker: ts.TypeChecker,
   sourceFile: ts.SourceFile,
   type: ts.Type,
   location: ts.Node
 ): TypeProvenance[] {
-  const checker = program.getTypeChecker();
-  const unresolved = unresolvedAtAnchor(program, sourceFile, type, location);
+  const unresolved = unresolvedAtAnchor(program, sourceFile, type, location, '', checker);
   const found = findDisqualifyingTopTypes(type, program, checker, location);
   const named = new Set(found.map((finding) => finding.path));
   const left: DeepTopType[] = (unresolved?.paths ?? [])

@@ -13108,8 +13108,11 @@ export class TypeInferrer {
   private withPlaceFindings(inferred: InferredType, printed: Type | undefined, node: Node): InferredType {
     if (!printed || (inferred.any_provenance?.length ?? 0) > 0) return inferred;
     if (!/\b(any|unknown)\b/.test(inferred.type_string)) return inferred;
+    // The origin program, so a read under the tsrs engine builds no
+    // TypeScript 6 program; the checker is the one that made `printed`.
     const findings = openPositionsAt(
-      this.project.getProgram().compilerObject,
+      this.originProgram(),
+      this.checker(),
       node.getSourceFile().compilerNode,
       printed.compilerType,
       node.compilerNode
