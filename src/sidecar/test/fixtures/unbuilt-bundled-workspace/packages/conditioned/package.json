@@ -1,0 +1,8 @@
+{
+  "name": "@acme/conditioned",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": { "acme-source": "./lib/entry.ts", "types": "./out/entry.d.ts", "default": "./out/entry.js" }
+  }
+}
