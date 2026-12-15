@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.212](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.211...carrick-v0.3.212) (2026-12-15)
+
+
+### Features
+
+* **sidecar:** CARRICK_TYPE_ENGINE=tsrs-all lets the tsrs engine answer projects that are not Deno ([#5567](https://github.com/carrick-tools/carrick/issues/5567)) ([#5569](https://github.com/carrick-tools/carrick/issues/5569)) ([cecc995](https://github.com/carrick-tools/carrick/commit/cecc9954e1a01f404aff94e035b53644c63c2cc9))
+
+
+### Bug Fixes
+
+* **sidecar:** an any left by an unresolved import never reads as declared ([#5557](https://github.com/carrick-tools/carrick/issues/5557)) ([#5570](https://github.com/carrick-tools/carrick/issues/5570)) ([868afa7](https://github.com/carrick-tools/carrick/commit/868afa701ddffea089d2db5d741d1c927284989d))
+
 ## [0.3.211](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.210...carrick-v0.3.211) (2026-12-15)
 
 
