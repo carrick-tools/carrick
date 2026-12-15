@@ -105,6 +105,7 @@ import {
   normalizeLocatorText,
   symbolDeclaredOutside,
   typeIsOrContainsMachinery,
+  valueFromUnresolved,
   wrapsValueTransparently,
 } from './capture/index.js';
 import { StatedParams } from './stated-params.js';
@@ -1996,25 +1997,31 @@ export class TypeInferrer {
           return this.inferredFromRecoveredPayload(request, recovered);
         }
         if (handsBackParameter) {
-          const declaredTop = this.sentValuesDeclaredTop(func);
-          if (declaredTop) {
+          const sentTop = this.sentValuesTopType(func);
+          if (sentTop) {
+            const { kind, unresolved } = sentTop;
             this.log(
               `Return at ${request.file_path}:${request.line_number} sends a value its ` +
-                `code declares \`${declaredTop}\`; that is the body's type`
+                `code ${unresolved ? "reads through an unresolved import as" : "declares"} \`${kind}\`; ` +
+                "that is the body's type"
             );
-            const inferred = this.createInferredType(
-              request,
-              declaredTop,
-              false,
-              this.getNodeLocation(func)
-            );
+            const inferred = this.createInferredType(request, kind, false, this.getNodeLocation(func));
             inferred.any_provenance = [
-              {
-                path: '',
-                kind: declaredTop,
-                reason: 'declared',
-                detail: `the handler sends a value its code declares \`${declaredTop}\``,
-              },
+              unresolved
+                ? {
+                    path: '',
+                    kind,
+                    reason: 'unresolved_import',
+                    detail:
+                      'the handler sends a value read through an import that did not resolve on the ' +
+                      "scanned checkout, so the compiler typed it with a placeholder 'any'",
+                  }
+                : {
+                    path: '',
+                    kind,
+                    reason: 'declared',
+                    detail: `the handler sends a value its code declares \`${kind}\``,
+                  },
             ];
             return inferred;
           }
@@ -3609,10 +3616,14 @@ export class TypeInferrer {
    * `any` or `unknown` when every returned send hands over a value whose code
    * declares that top type (`reply.send(request.body)` with `body: unknown`),
    * else `undefined`. The body is read where a send reads it: the slot a
-   * label states, else the first argument.
+   * label states, else the first argument. `unresolved` when an `any` sent is
+   * a value read through an import that did not resolve (`valueFromUnresolved`).
    */
-  private sentValuesDeclaredTop(func: FunctionLike): 'any' | 'unknown' | undefined {
+  private sentValuesTopType(
+    func: FunctionLike
+  ): { kind: 'any' | 'unknown'; unresolved: boolean } | undefined {
     const kinds = new Set<'any' | 'unknown'>();
+    let unresolved = false;
     const branches = this.responseReturnedExpressions(func).flatMap((expression) =>
       this.expandResponseBranches(expression, 0)
     );
@@ -3624,14 +3635,20 @@ export class TypeInferrer {
       const slot = labelled !== undefined && labelled !== 'setter' ? labelled.arg : 0;
       const arg = call.getArguments()[slot];
       if (!arg || Node.isSpreadElement(arg)) return undefined;
-      const sent = this.unwrapPromiseType(
-        this.unwrapJsonStringifyArg(this.peelTransparentExpression(arg)).getType()
-      );
-      if (sent.isAny()) kinds.add('any');
-      else if (sent.isUnknown()) kinds.add('unknown');
+      const value = this.unwrapJsonStringifyArg(this.peelTransparentExpression(arg));
+      const sent = this.unwrapPromiseType(value.getType());
+      if (sent.isAny()) {
+        kinds.add('any');
+        // carrick#5557: the compiler's placeholder for an import that did
+        // not resolve is `any` too, and the author did not write it.
+        unresolved ||= valueFromUnresolved(
+          value.compilerNode,
+          this.project.getTypeChecker().compilerObject
+        );
+      } else if (sent.isUnknown()) kinds.add('unknown');
       else return undefined;
     }
-    return kinds.size === 1 ? [...kinds][0] : 'any';
+    return { kind: kinds.size === 1 ? [...kinds][0] : 'any', unresolved };
   }
 
   private returnsLabelledSend(func: FunctionLike): boolean {
