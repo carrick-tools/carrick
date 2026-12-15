@@ -2458,31 +2458,15 @@ export class TypeInferrer {
     // branch whose sibling options object states a >= 400 status, and joins
     // what survives. When it recovers nothing the row stays unresolved below:
     // no contract is published off the wrapper either way.
-    const locatedType = node.getType();
-    const locatedUnwrap = this.unwrapTypeWithConfig(
-      locatedType,
-      node,
-      extractionConfig
-    );
-    const machineryAnchor =
-      locatedUnwrap.verifiedMachinery === true ||
-      (!locatedUnwrap.wasUnwrapped &&
-        this.typeIsOrContainsResponseMachinery(
-          this.unwrapPromiseType(locatedType)
-        ));
-    if (machineryAnchor) {
-      const recovered = this.recoverPayloadFromResponseExpressions(
-        [node],
-        false,
-        this.wireFormatFor(request)
+    const reply = this.bodyOfReply(node, extractionConfig, this.wireFormatFor(request));
+    if (reply) {
+      this.log(
+        `Response payload at ${request.file_path}:${request.line_number} is the ` +
+          "transport wrapper; recovered the body from the response call's argument"
       );
-      if (recovered) {
-        this.log(
-          `Response payload at ${request.file_path}:${request.line_number} is the ` +
-            "transport wrapper; recovered the body from the response call's argument"
-        );
-        return this.inferredFromRecoveredPayload(request, recovered);
-      }
+      return this.inferredFromRecoveredPayload(request, reply);
+    }
+    if (reply === null) {
       this.log(
         `Response payload at ${request.file_path}:${request.line_number} is the ` +
           'transport wrapper and no branch states a body; leaving it unresolved'
@@ -3050,6 +3034,34 @@ export class TypeInferrer {
       request.infer_kind === 'function_return'
       ? 'json'
       : 'declared';
+  }
+
+  /**
+   * The body of a reply (carrick#1017, carrick#5551): when `node` evaluates to
+   * the transport wrapper itself (`Response.json(entry)`, `ctx.json(entry)`,
+   * a conditional over two of them), the body is in the ARGUMENT of the
+   * response call, so it is read there, through the same payload rule the
+   * function-return path uses: it splits the conditional, drops the branch
+   * whose options object states a >= 400 status, and joins what survives.
+   *
+   * `undefined` when `node` is not the wrapper (nothing to lift). `null` when
+   * it is and no branch states a body: no contract is published off the
+   * wrapper either way. The one answerer for "the body of a reply", read by
+   * the response locator and by a model-found place.
+   */
+  private bodyOfReply(
+    node: Node,
+    extractionConfig: ExtractionConfig | undefined,
+    wire: WireFormat
+  ): RecoveredPayload | null | undefined {
+    const locatedType = node.getType();
+    const locatedUnwrap = this.unwrapTypeWithConfig(locatedType, node, extractionConfig);
+    const machineryAnchor =
+      locatedUnwrap.verifiedMachinery === true ||
+      (!locatedUnwrap.wasUnwrapped &&
+        this.typeIsOrContainsResponseMachinery(this.unwrapPromiseType(locatedType)));
+    if (!machineryAnchor) return undefined;
+    return this.recoverPayloadFromResponseExpressions([node], false, wire);
   }
 
   /** An inferred type for a payload read out of response sends. */
@@ -4798,6 +4810,20 @@ export class TypeInferrer {
       return place
         ? this.placeRefused(request, 'The place found does not line up with one expression or declaration in the code.')
         : null;
+    }
+
+    // carrick#5551: a serving side's reply that is the framework's response
+    // object has its body in the reply call's argument. The body is read as
+    // the located reply's is, never the response object.
+    if (place?.kind === 'expression' && place.role === 'producer' && place.part === 'response') {
+      const reply = this.bodyOfReply(node, extractionConfig, 'json');
+      if (reply) return this.inferredFromRecoveredPayload(request, reply);
+      if (reply === null) {
+        return this.placeRefused(
+          request,
+          'the quoted reply sends the framework response object and no branch of it states a body'
+        );
+      }
     }
 
     if (place?.kind === 'schema' && place.part === 'request') {
@@ -13049,8 +13075,12 @@ export class TypeInferrer {
    * whose text is exactly the quoted span, or the node the span is the first
    * line of (it starts at the span, runs onto a later line, and nothing but
    * whitespace follows the span on its line). Of several such nodes, the
-   * innermost. No containing node stands in: a quote that is not one node
-   * names no place.
+   * innermost, and for a type kind the type node over the name inside it. No
+   * containing node stands in: a quote that is not one node names no place.
+   *
+   * Only when no node matches, or the match is a statement (which is neither
+   * a value nor a type), the quote is read as the one node it means, and only
+   * when exactly one candidate remains (carrick#5550): `placeNodeMeant`.
    */
   private placeNode(
     sourceFile: SourceFile,
@@ -13058,33 +13088,117 @@ export class TypeInferrer {
     end: number,
     kind?: PlaceRead['kind']
   ): Node | undefined {
-    const found = this.placeNodeAt(sourceFile, start, end);
-    // A schema quoted at its declaration is the declaration's initializer:
-    // `const Body = z` + newline + `.object({...})` quotes only its first line.
-    if (found && kind === 'schema') {
-      const declaration = Node.isVariableDeclarationList(found)
-        ? found.getDeclarations().length === 1
-          ? found.getDeclarations()[0]
-          : undefined
-        : found;
-      if (declaration && Node.isVariableDeclaration(declaration)) {
-        return declaration.getInitializer();
-      }
+    const found = this.placeNodeAt(sourceFile, start, end, kind);
+    if (found) return this.placeNodeMeant(found, kind);
+    // A trailing `,` or `;` and the whitespace around it is not part of a
+    // node's text (`body: Input,`).
+    const text = sourceFile.getFullText();
+    let trimmed = end;
+    while (trimmed > start && /[\s,;]/.test(text[trimmed - 1])) trimmed -= 1;
+    if (trimmed < end && trimmed > start) {
+      const bare = this.placeNodeAt(sourceFile, start, trimmed, kind);
+      if (bare) return this.placeNodeMeant(bare, kind);
+    }
+    if (kind === 'annotation') return this.typeNodeInside(sourceFile, start, end);
+    if (kind === 'type_argument') return this.typeArgumentNamed(sourceFile, start, end);
+    return undefined;
+  }
+
+  /**
+   * The node a place of `kind` reads, given the node its quote landed on
+   * (carrick#5550). A statement stands for what it holds: a `return` for its
+   * expression, a variable statement or declaration list of one declaration
+   * for that declaration (its initializer under `expression` and `schema`).
+   * A quote that landed on a property assignment, with or without its comma,
+   * reads as its initializer under `schema`, and names no place under
+   * `expression`: `id: user.id` is a member of a value, never the value.
+   * Two declarations name no place.
+   */
+  private placeNodeMeant(found: Node, kind: PlaceRead['kind'] | undefined): Node | undefined {
+    if (Node.isReturnStatement(found)) return found.getExpression();
+    // A declaration quoted by itself keeps the read it has always had: its
+    // initializer under `schema`, the declaration otherwise.
+    if (Node.isVariableDeclaration(found)) {
+      return kind === 'schema' ? found.getInitializer() : found;
+    }
+    const declarations = Node.isVariableStatement(found)
+      ? found.getDeclarationList().getDeclarations()
+      : Node.isVariableDeclarationList(found)
+        ? found.getDeclarations()
+        : undefined;
+    if (declarations) {
+      if (declarations.length !== 1) return undefined;
+      // Quoted for its annotation, the declaration holds the type node; the
+      // other kinds read its value.
+      return kind === 'annotation' ? declarations[0] : declarations[0].getInitializer();
+    }
+    // With or without its comma, a property assignment is a member of a value.
+    if (Node.isPropertyAssignment(found)) {
+      if (kind === 'schema') return found.getInitializer();
+      if (kind === 'expression') return undefined;
     }
     return found;
   }
 
-  private placeNodeAt(sourceFile: SourceFile, start: number, end: number): Node | undefined {
+  private placeNodeAt(
+    sourceFile: SourceFile,
+    start: number,
+    end: number,
+    kind?: PlaceRead['kind']
+  ): Node | undefined {
     const starting = descendantsOf(sourceFile).filter(
       (entry) => entry.kind !== SyntaxKind.SyntaxList && entry.start === start
     );
     const exact = starting.filter((entry) => entry.end === end);
-    if (exact.length > 0) return wrap(sourceFile, exact[exact.length - 1]);
+    if (exact.length > 0) {
+      // A bare type name is the type reference holding the name, and the name
+      // inside it ends where the reference does: read the type node.
+      const typeKind = kind === 'annotation' || kind === 'type_argument';
+      const typeNodes = typeKind ? exact.filter((entry) => ts.isTypeNode(entry.node)) : [];
+      const chosen = typeNodes.length > 0 ? typeNodes : exact;
+      return wrap(sourceFile, chosen[chosen.length - 1]);
+    }
     const text = sourceFile.getFullText();
     const lineEnd = text.indexOf('\n', end);
     if (lineEnd < 0 || text.slice(end, lineEnd).trim() !== '') return undefined;
     const firstLineOf = starting.filter((entry) => entry.end > lineEnd);
     return firstLineOf.length > 0 ? wrap(sourceFile, firstLineOf[firstLineOf.length - 1]) : undefined;
+  }
+
+  /**
+   * An `annotation` quote that is a signature's tail (`): Promise<Reply> {`):
+   * the one return or declaration type node wholly inside it. Two such nodes
+   * (a parameter's and a return type's) name no place.
+   */
+  private typeNodeInside(sourceFile: SourceFile, start: number, end: number): Node | undefined {
+    const stated = descendantsOf(sourceFile).filter((entry) => {
+      if (entry.start < start || entry.end > end || !ts.isTypeNode(entry.node)) return false;
+      const parent = entry.node.parent as { type?: ts.Node } | undefined;
+      return parent !== undefined && parent.type === entry.node;
+    });
+    return stated.length === 1 ? wrap(sourceFile, stated[0]) : undefined;
+  }
+
+  /**
+   * A `type_argument` quote that is a callee and its one type argument with
+   * no call (`send<Reply>`): that type argument.
+   */
+  private typeArgumentNamed(sourceFile: SourceFile, start: number, end: number): Node | undefined {
+    const text = sourceFile.getFullText();
+    const named = descendantsOf(sourceFile).filter((entry) => {
+      if (entry.start !== start || entry.end <= end) return false;
+      const node = entry.node;
+      if (!ts.isCallExpression(node) && !ts.isNewExpression(node)) return false;
+      const args = node.typeArguments;
+      return (
+        args !== undefined &&
+        args.length === 1 &&
+        text.slice(args[0].getEnd(), end).trim() === '>'
+      );
+    });
+    if (named.length !== 1) return undefined;
+    const node = named[0].node as ts.CallExpression | ts.NewExpression;
+    return wrapCompilerNode(sourceFile, node.typeArguments![0]);
   }
 
   /**

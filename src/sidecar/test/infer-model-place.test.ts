@@ -76,6 +76,111 @@ export function sendReport(report: ReportJobPayload) {
 }
 `;
 
+/**
+ * Quotes that are close to one node and not exactly one: a trailing comma, a
+ * statement, a signature tail, a type argument with no call. The lib's own
+ * `Response` stands for a framework's transport object.
+ */
+const PLACES_TS = `declare class Schema<Out> {
+  readonly _output: Out;
+  parse(input: unknown): Out;
+}
+
+export interface Input {
+  name: string;
+  limit: number;
+}
+
+export interface Reply {
+  ok: boolean;
+  at: Date;
+}
+
+interface StoredShape {
+  slot: string;
+}
+
+interface Sibling {
+  rank: number;
+}
+
+declare const InputSchema: Schema<Input>;
+declare const stored: StoredShape;
+declare const user: { id: string };
+declare function send<T>(url: string): Promise<T>;
+declare function load(): Reply;
+declare function respond(body: unknown, init?: { status?: number }): Response;
+declare function pass(): Response;
+declare const rawBody: unknown;
+
+export const routeOptions = {
+  body: InputSchema,
+  limit: 1,
+};
+
+export const parsed = {
+  body: InputSchema.parse(rawBody),
+  limit: 1,
+};
+
+export const reference = {
+  id: user.id,
+  name: 'x',
+};
+
+export function build(): Reply {
+  const reply: Reply = {
+    ok: true,
+    at: new Date(),
+  };
+  return reply;
+}
+
+export function parseIt(raw: unknown) {
+  return InputSchema.parse(raw);
+}
+
+export async function fetchIt(): Promise<Reply> {
+  return send<Reply>('/reply');
+}
+
+export const typed = send<Sibling>('/sibling');
+
+export function twoTypes(a: Reply, b: Input) {
+  return [a, b];
+}
+
+export function twoDecls() {
+  const a: Reply = load(), b: Reply = load();
+  return [a, b];
+}
+
+export function shorten(link: string) {
+  return respond({ url: link });
+}
+
+export function shortenStatement(link: string) {
+  return respond({
+    url: link,
+  });
+}
+
+export function rejects(ok: boolean, link: string) {
+  if (!ok) {
+    return respond({ error: 'bad link' }, { status: 400 });
+  }
+  return respond({ url: link });
+}
+
+export function onlyRejects() {
+  return respond({ error: 'always' }, { status: 400 });
+}
+
+export function forward() {
+  return pass();
+}
+`;
+
 /** A file the side's program does not hold (outside the tsconfig include). */
 const OUTSIDE_TS = `export const stray = { lost: true };
 `;
@@ -143,6 +248,7 @@ describe('model-built index T3: the read at a model-found place', () => {
   let routesPath: string;
   let zoddedPath: string;
   let outsidePath: string;
+  let placesPath: string;
   let sharedPath: string;
 
   before(async () => {
@@ -156,7 +262,7 @@ describe('model-built index T3: the read at a model-found place', () => {
           module: 'esnext',
           moduleResolution: 'bundler',
           target: 'es2022',
-          lib: ['es2022'],
+          lib: ['es2022', 'dom'],
           skipLibCheck: true,
         },
         include: ['src', 'packages'],
@@ -170,6 +276,8 @@ describe('model-built index T3: the read at a model-found place', () => {
     fs.mkdirSync(path.join(repoDir, 'packages', 'shared'), { recursive: true });
     sharedPath = path.join(repoDir, 'packages', 'shared', 'schemas.ts');
     fs.writeFileSync(sharedPath, SHARED_TS);
+    placesPath = path.join(repoDir, 'src', 'places.ts');
+    fs.writeFileSync(placesPath, PLACES_TS);
     zoddedPath = path.join(repoDir, 'src', 'zodded.ts');
     fs.writeFileSync(zoddedPath, ZODDED_TS);
     // The compiler engine's own installed copy of the schema library.
@@ -194,10 +302,10 @@ describe('model-built index T3: the read at a model-found place', () => {
   async function readAt(
     quote: string,
     place?: Place,
-    source: 'routes' | 'zodded' | 'outside' | 'shared' = 'routes',
+    source: 'routes' | 'zodded' | 'outside' | 'shared' | 'places' = 'routes',
     nth = 1
   ): Promise<Inferred> {
-    const text = { routes: ROUTES_TS, zodded: ZODDED_TS, outside: OUTSIDE_TS, shared: SHARED_TS }[
+    const text = { routes: ROUTES_TS, zodded: ZODDED_TS, outside: OUTSIDE_TS, shared: SHARED_TS, places: PLACES_TS }[
       source
     ];
     let start = -1;
@@ -215,6 +323,7 @@ describe('model-built index T3: the read at a model-found place', () => {
             zodded: zoddedPath,
             outside: outsidePath,
             shared: sharedPath,
+            places: placesPath,
           }[source],
           line_number: line,
           span_start: start,
@@ -418,5 +527,156 @@ describe('model-built index T3: the read at a model-found place', () => {
 
   it("refuses a file the side's program does not hold", async () => {
     refused(await readAt('{ lost: true }', { kind: 'expression', role: 'consumer', part: 'request' }, 'outside'));
+  });
+
+  describe('a quote that is close to one node', () => {
+    const consumes = (kind: Place['kind']): Place => ({ kind, role: 'consumer', part: 'response' });
+    const places = (quote: string, place: Place, nth = 1): Promise<Inferred> =>
+      readAt(quote, place, 'places', nth);
+
+    it('trailing comma: a property quoted with its comma reads as its schema value', async () => {
+      const read = await places('body: InputSchema,', serving('request'));
+      assert.strictEqual(collapse(read.type_string), 'Input');
+    });
+
+    it('trailing comma: a property holding a parse call reads the schema it parses', async () => {
+      const read = await places('body: InputSchema.parse(rawBody),', serving('request'));
+      assert.strictEqual(collapse(read.type_string), 'Input');
+    });
+
+    it('trailing comma: a property assignment under the expression kind stays refused', async () => {
+      refused(await places('id: user.id,', { kind: 'expression', role: 'producer', part: 'response' }));
+    });
+
+    it('no comma: a property assignment under the expression kind is refused, never read as the whole value', async () => {
+      refused(await places('id: user.id', { kind: 'expression', role: 'producer', part: 'response' }));
+    });
+
+    it('no comma: a property holding a schema reads the schema', async () => {
+      const read = await places('body: InputSchema', serving('request'));
+      assert.strictEqual(collapse(read.type_string), 'Input');
+    });
+
+    it('trailing comma: a number property under the expression kind stays refused', async () => {
+      refused(await places('limit: 1,', { kind: 'expression', role: 'consumer', part: 'request' }));
+    });
+
+    it('declaration: a variable declaration quoted for its annotation reads the type it states', async () => {
+      const read = await places('const reply: Reply = {', consumes('annotation'));
+      assert.strictEqual(collapse(read.type_string), 'Reply');
+    });
+
+    it('declaration: a variable declaration quoted as an expression reads its initializer', async () => {
+      const read = await places('const reply: Reply = {', consumes('expression'));
+      assert.match(collapse(read.type_string), /ok: true; at: Date/);
+    });
+
+    it('declaration: a statement with two declarations is refused', async () => {
+      refused(await places('const a: Reply = load(), b: Reply = load();', consumes('annotation')));
+      refused(await places('const a: Reply = load(), b: Reply = load();', consumes('expression')));
+    });
+
+    it('signature tail: the one return type node inside the quote is the annotation', async () => {
+      const read = await places('): Promise<Reply> {', consumes('annotation'));
+      assert.strictEqual(collapse(read.type_string), 'Reply');
+    });
+
+    it('signature tail: a quote holding two type nodes is refused', async () => {
+      refused(await places('(a: Reply, b: Input)', consumes('annotation')));
+    });
+
+    it('type argument with no call: callee<T> reads T', async () => {
+      const read = await places('send<Reply>', consumes('type_argument'));
+      assert.strictEqual(collapse(read.type_string), 'Reply');
+    });
+
+    it('return statement: a schema parse under a return reads the schema value', async () => {
+      const read = await places('return InputSchema.parse(raw);', serving('request'));
+      assert.strictEqual(collapse(read.type_string), 'Input');
+    });
+
+    it('return statement: an expression under a return reads the returned expression', async () => {
+      const read = await places('return InputSchema.parse(raw);', consumes('expression'));
+      assert.strictEqual(collapse(read.type_string), 'Input');
+    });
+
+    it('bare type name: an annotation quoted as a name reads the type', async () => {
+      const read = await places('StoredShape', consumes('annotation'), 2);
+      assert.strictEqual(collapse(read.type_string), 'StoredShape');
+    });
+
+    it('bare type name: a type argument quoted as a name reads the type', async () => {
+      const read = await places('Sibling', consumes('type_argument'), 2);
+      assert.strictEqual(collapse(read.type_string), 'Sibling');
+    });
+
+    it('a quote that matches one node exactly reads as before', async () => {
+      const read = await places("send<Sibling>('/sibling')", consumes('type_argument'));
+      assert.strictEqual(collapse(read.type_string), 'Sibling');
+    });
+
+    it('pins what a type-node read prints for a Date member', async () => {
+      const declared = await places('const reply: Reply = {', consumes('annotation'));
+      const sent = await places('const reply: Reply = {', {
+        kind: 'annotation',
+        role: 'producer',
+        part: 'response',
+      });
+      // A type-node read names the type on a declared side and expands it,
+      // with the member in its wire form, on a serving side's reply.
+      assert.strictEqual(collapse(declared.type_string), 'Reply');
+      assert.strictEqual(collapse(sent.type_string), '{ ok: boolean; at: string; }');
+    });
+  });
+
+  describe("a route's reply reads the body, never the response object", () => {
+    const replying = (kind: Place['kind'] = 'expression'): Place => ({
+      kind,
+      role: 'producer',
+      part: 'response',
+    });
+    const places = (quote: string, place: Place, nth = 1): Promise<Inferred> =>
+      readAt(quote, place, 'places', nth);
+
+    it('reads the body a reply call states', async () => {
+      const read = await places('respond({ url: link })', replying());
+      const text = collapse(read.type_string);
+      assert.match(text, /url: string/, text);
+      assert.doesNotMatch(text, /headers|Response/, text);
+    });
+
+    it('reads the body of a quoted return statement', async () => {
+      const read = await places('return respond({ url: link });', replying());
+      const text = collapse(read.type_string);
+      assert.match(text, /url: string/, text);
+      assert.doesNotMatch(text, /headers|Response/, text);
+    });
+
+    it('reads the body of a reply quoted by its first line', async () => {
+      const read = await places('return respond({', replying(), 2);
+      assert.match(collapse(read.type_string), /url: string/);
+    });
+
+    it('reads the body of a reply that sits beside an error branch', async () => {
+      const read = await places('respond({ url: link })', replying(), 2);
+      assert.match(collapse(read.type_string), /url: string/);
+    });
+
+    it('refuses a reply whose only branch states an error status', async () => {
+      refused(await places("respond({ error: 'always' }, { status: 400 })", replying()));
+    });
+
+    it('refuses a reply that hands back a response it did not build', async () => {
+      refused(await places('pass()', replying(), 2));
+    });
+
+    it('reads a consuming side as before: the response object, not a body', async () => {
+      const read = await places('respond({ url: link })', {
+        kind: 'expression',
+        role: 'consumer',
+        part: 'response',
+      });
+      assert.doesNotMatch(collapse(read.type_string), /url: string/);
+    });
   });
 });
