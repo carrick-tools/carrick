@@ -393,13 +393,13 @@ export interface HandlerLines {
   end_line: number;
 }
 
-type FunctionNode =
+export type FunctionNode =
   | ts.ArrowFunction
   | ts.FunctionExpression
   | ts.FunctionDeclaration
   | ts.MethodDeclaration;
 
-function isFunctionNode(node: ts.Node): node is FunctionNode {
+export function isFunctionNode(node: ts.Node): node is FunctionNode {
   return (
     ts.isArrowFunction(node) ||
     ts.isFunctionExpression(node) ||
@@ -476,7 +476,7 @@ function handlerOnLines(sourceFile: ts.SourceFile, lines: HandlerLines): Functio
 }
 
 /** The expressions `fn` returns: its expression body, or its own `return`s. */
-function returnedExpressions(fn: FunctionNode): ts.Expression[] {
+export function returnedExpressions(fn: FunctionNode): ts.Expression[] {
   const body = fn.body;
   if (!body) return [];
   if (!ts.isBlock(body)) return [body];

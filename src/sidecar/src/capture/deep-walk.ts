@@ -17,6 +17,7 @@
 import ts from 'typescript';
 import type { TypeProvenance } from './api.js';
 import { memberPath } from './member-name.js';
+import { isFunctionNode, returnedExpressions } from './site-node.js';
 
 /** A disqualifying finding below the root of a captured type: an author-baked
  * `any`/`unknown`, or `budget_exhausted` — a subtree the walk could not finish
@@ -215,24 +216,50 @@ const MAX_VALUE_TRACE = 16;
  *  - an object literal that spreads such a value (`{ ...load() }`).
  * The trace follows what the source writes: a member read, a call, `await`,
  * parentheses or `!` reach their operand, a name reaches its declaration, and
- * a declaration with no annotation reaches its initializer. An annotation or a
- * type assertion is the author's own statement and ends it, as does any value
- * the compiler types as something other than `any`.
+ * a declaration with no annotation reaches its initializer. `a ?? b` and
+ * `a || b` reach both operands, `c ? a : b` both branches, an array literal
+ * every element, and a call to a function declared in the scanned tree with
+ * no return annotation every `return` of it. An annotation (a return
+ * annotation included) or a type assertion is the author's own statement and
+ * ends it, as does any name the compiler types as something other than
+ * `any`. The trace follows at most `MAX_VALUE_TRACE` nodes and reads
+ * "not traced" past them.
  */
 export function valueFromUnresolved(node: ts.Node, checker: ts.TypeChecker): boolean {
   const followed = new Set<ts.Node>();
   const trace = (at: ts.Node): boolean => {
     if (followed.has(at) || followed.size >= MAX_VALUE_TRACE) return false;
     followed.add(at);
+    if (ts.isCallExpression(at)) {
+      return (
+        isErrorPlaceholder(checker.getTypeAtLocation(at)) ||
+        trace(at.expression) ||
+        returnsOfCallee(at, checker).some(trace)
+      );
+    }
     if (
       ts.isParenthesizedExpression(at) ||
       ts.isAwaitExpression(at) ||
       ts.isNonNullExpression(at) ||
       ts.isPropertyAccessExpression(at) ||
-      ts.isElementAccessExpression(at) ||
-      ts.isCallExpression(at)
+      ts.isElementAccessExpression(at)
     ) {
       return isErrorPlaceholder(checker.getTypeAtLocation(at)) || trace(at.expression);
+    }
+    if (
+      ts.isBinaryExpression(at) &&
+      (at.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+        at.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+    ) {
+      return trace(at.left) || trace(at.right);
+    }
+    if (ts.isConditionalExpression(at)) {
+      return trace(at.whenTrue) || trace(at.whenFalse);
+    }
+    if (ts.isArrayLiteralExpression(at)) {
+      return at.elements.some((element) =>
+        trace(ts.isSpreadElement(element) ? element.expression : element)
+      );
     }
     if (ts.isIdentifier(at)) {
       const type = checker.getTypeAtLocation(at);
@@ -279,6 +306,19 @@ export function valueFromUnresolved(node: ts.Node, checker: ts.TypeChecker): boo
     return false;
   };
   return trace(node);
+}
+
+/**
+ * The `return` expressions of the function `call` calls, when that function
+ * is declared in the scanned tree with no return annotation; else none. A
+ * return annotation is the author's statement of what the call gives.
+ */
+function returnsOfCallee(call: ts.CallExpression, checker: ts.TypeChecker): ts.Expression[] {
+  const callee = checker.getResolvedSignature(call)?.getDeclaration();
+  if (callee === undefined || !isFunctionNode(callee) || callee.type !== undefined) return [];
+  const file = callee.getSourceFile();
+  if (file.isDeclarationFile || /[\\/]node_modules[\\/]/.test(file.fileName)) return [];
+  return returnedExpressions(callee);
 }
 
 /** `valueFromUnresolved` for the value a literal's member holds. */
