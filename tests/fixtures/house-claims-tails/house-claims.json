@@ -1,0 +1,51 @@
+{
+  "version": "carrick.house-claims/1",
+  "claims": [
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/net/send.ts",
+        "name": "send",
+        "occurrence": 1,
+        "line": 1,
+        "sha256": "8d32c4f277309da1a7eb3e55363f812698d4c4a3c807a4b173b305d28d0fd47e"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": {"quote": "fetch(url, init)", "in_function": "send"},
+            "name": {"param": "url"},
+            "method": {"param": "init", "key": "method", "default": "default, not written"}
+          }
+        ]
+      }
+    },
+    {
+      "service": "workspace",
+      "definition": {
+        "file": "src/net/hub.ts",
+        "name": "Hub.get",
+        "occurrence": 1,
+        "line": 24,
+        "sha256": "debdabdafbe7ac7eea234d4e01356345f6b2384b662b99ba418686dcd66dc23a"
+      },
+      "status": "answered",
+      "answer": {
+        "wire": "sends",
+        "ops": [
+          {
+            "op": "request",
+            "protocol": "http",
+            "sink": {"quote": "fetch(url, init)", "in_function": "carry"},
+            "name": {"param": "path"},
+            "method": {"quote": "\"GET\""}
+          }
+        ]
+      }
+    }
+  ]
+}

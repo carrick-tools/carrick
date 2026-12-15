@@ -115,7 +115,10 @@
 //!   a value before it is a whole segment, and the row's target leaves it
 //!   out. The function must not be `async`, must end in a `return`, and must
 //!   not be one a subclass in the file overrides or the class assigns over.
-//!   Any other value glued after a segment still states no row.
+//!   A conditional whose every branch is the empty string or text starting
+//!   with a literal `?` (`flag ? "?a=1" : ""`) is read the same way
+//!   (carrick#5563). Any other value glued after a segment still states no
+//!   row.
 //! - **A callback counts only where it is invoked.** A function passed to a
 //!   callee this service defines contributes its requests when that callee
 //!   calls the parameter it arrives in. Passed to anything else, nothing says
@@ -7414,6 +7417,14 @@ impl Reader<'_> {
             Expr::TsSatisfies(e) => self.eval(&e.expr, scope),
             Expr::TsTypeAssertion(e) => self.eval(&e.expr, scope),
             Expr::Await(e) => self.eval(&e.arg, scope),
+            // A query a conditional adds or leaves out (`flag ? "?a=1" :
+            // ""`), as a query builder's call reads (carrick#5563): it
+            // states no part of the path. Not in a builder's return: whether
+            // a call yields a query is the query-builder rule's to say
+            // ([`Self::is_query_call`]), which refuses an `async` one.
+            Expr::Cond(_) if self.builder_depth.get() == 0 && is_query_text(expr) => {
+                Value::Str(vec![Piece::Query])
+            }
             // The branches read as a builder's returns do (carrick#2541).
             Expr::Cond(cond) => {
                 let (cons, alt) = (self.eval(&cond.cons, scope), self.eval(&cond.alt, scope));
