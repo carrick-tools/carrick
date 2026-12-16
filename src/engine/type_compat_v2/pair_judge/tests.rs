@@ -175,6 +175,21 @@ fn no_answers_moves_nothing() {
     assert!(applied.records.is_empty());
     assert_eq!(format!("{outcomes:?}"), format!("{base:?}"));
     assert!(compiler_views(&outcomes).is_none());
+
+    // Two compiler mismatches on one direction, the first without a
+    // diagnostic: the direction's reason is what it was before answers.
+    let mut first = incompatible(14);
+    first.diagnostic = None;
+    let mut second = incompatible(14);
+    second.pair_key = format!("{API}/Q~{WEB}/D14");
+    let directions = PairDirections::from_outcomes(&[first, second]);
+    assert_eq!(
+        directions.reasons_for_tests(),
+        vec![Some(
+            "producer and consumer types are incompatible".to_string()
+        )]
+    );
+    assert!(directions_models(&directions).is_empty());
 }
 
 /// Test 2: each fresh row of the apply table.
@@ -652,4 +667,110 @@ fn payload(service: &str) -> CloudRepoData {
         "commit_hash": "abc"
     }))
     .expect("a minimal blob reads")
+}
+
+/// An agreed mismatch beside a model-decided one on one direction is stated
+/// as agreed, never decided.
+#[test]
+fn an_agreed_mismatch_beside_a_decided_one_states_agreed() {
+    let open = keys("a", "h");
+    let fact = keys("b", "h");
+    let mut decided = unverifiable(14);
+    let mut agreed = incompatible(14);
+    agreed.pair_key = format!("{API}/Q~{WEB}/D14");
+    agreed.consumer_alias = "D14".to_string();
+    let given = answers(vec![
+        record(&decided, &open, PairAnswer::Incompatible, false, false),
+        record(&agreed, &fact, PairAnswer::Incompatible, false, false),
+    ]);
+    let read = |o: &PairCheckOutcome| {
+        Ok(if o.consumer_alias == "D14" {
+            fact.clone()
+        } else {
+            open.clone()
+        })
+    };
+    let mut list = vec![decided.clone(), agreed.clone()];
+    apply(
+        &mut list,
+        &given,
+        &[],
+        SourceAccess::Keys(&read),
+        &checkout(),
+    );
+    decided = list[0].clone();
+    agreed = list[1].clone();
+    assert_eq!(effect(&decided), Some(Effect::Decided));
+    assert_eq!(effect(&agreed), Some(Effect::Agreed));
+    let models = directions_models(&PairDirections::from_outcomes(&[decided, agreed]));
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].effect, Effect::Agreed);
+}
+
+/// Two calls to one operation in one holder, the code edited after a fresh
+/// answer held call A's mismatch back: the stale record is written once per
+/// call it reached, so stored flags read the same as the head.
+#[test]
+fn a_stale_record_is_written_at_every_call_it_reached() {
+    let then = keys("then", "h");
+    let at = BTreeMap::from([(14, keys("a2", "h")), (18, keys("b2", "h"))]);
+    let base = vec![incompatible(14), incompatible(18)];
+    let mut head = base.clone();
+    let held = record(&head[0], &then, PairAnswer::Compatible, false, true);
+    let written = apply_keys(&mut head, &answers(vec![held]), &at);
+    let kept = &written.records[WEB].records;
+    assert_eq!(kept.len(), 2);
+    assert!(kept.iter().all(|r| !r.fresh && r.held_back));
+
+    let mut main_side = base;
+    apply_flags(&mut main_side, &answers(kept.clone()));
+    assert_eq!(format!("{main_side:?}"), format!("{head:?}"));
+}
+
+/// The answers file speaks for the services of this checkout: a service it
+/// gives none keeps none; without the key, or for a peer, the blob's answers
+/// apply; a record of another service is not read as this one's.
+#[test]
+fn the_answers_file_speaks_for_this_checkout() {
+    let o = unverifiable(14);
+    let kept = record(&o, &keys("a", "h"), PairAnswer::Compatible, true, false);
+    let mut web = payload(WEB);
+    web.pair_judgements = Some(vec![kept.clone()]);
+    let mut peer = payload("orders-peer");
+    peer.pair_judgements = Some(vec![kept.clone()]);
+    let repos = vec![web, peer];
+    let here = BTreeSet::from([WEB.to_string()]);
+
+    // No file: every blob's answers.
+    let read = input_from(None, &repos, &here);
+    assert_eq!(read.by_service.len(), 2);
+
+    // A file with the key and none for this service: it keeps none; the
+    // peer keeps its own.
+    let read = input_from(Some(Vec::new()), &repos, &here);
+    assert_eq!(read.by_service[WEB], Vec::new());
+    assert_eq!(read.by_service["orders-peer"].len(), 1);
+
+    // A file record names its service; one for a peer is not read.
+    let mut ours = kept.clone();
+    ours.service = Some(WEB.to_string());
+    ours.answer = PairAnswer::Incompatible;
+    let mut theirs = kept.clone();
+    theirs.service = Some("orders-peer".to_string());
+    let read = input_from(Some(vec![ours, theirs]), &repos, &here);
+    assert_eq!(read.by_service[WEB].len(), 1);
+    assert_eq!(read.by_service[WEB][0].answer, PairAnswer::Incompatible);
+    assert_eq!(read.by_service[WEB][0].service, None);
+    assert_eq!(read.by_service["orders-peer"], vec![kept]);
+
+    // And the apply writes the empty list, which clears the blob's records.
+    let mut list = vec![unverifiable(14)];
+    let applied = apply_keys(
+        &mut list,
+        &input_from(Some(Vec::new()), &repos, &here),
+        &BTreeMap::new(),
+    );
+    let mut payloads = vec![repos[0].clone()];
+    attach(&mut payloads, &applied.records);
+    assert_eq!(payloads[0].pair_judgements, None);
 }

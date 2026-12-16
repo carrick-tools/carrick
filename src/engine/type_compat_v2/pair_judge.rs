@@ -255,12 +255,6 @@ pub(crate) struct Answers {
     pub(crate) by_service: BTreeMap<String, Vec<StoredPairJudgement>>,
 }
 
-impl Answers {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.by_service.values().all(Vec::is_empty)
-    }
-}
-
 fn service_id(repo: &CloudRepoData) -> &str {
     repo.service_name
         .as_deref()
@@ -305,6 +299,13 @@ fn input_from(
                 .entry(service.to_string())
                 .or_default()
                 .extend(kept.iter().cloned());
+        }
+    }
+    // A file that has the key speaks for every service of this checkout: one
+    // it gives no answers keeps none.
+    if file.is_some() {
+        for service in in_checkout {
+            by_service.entry(service.clone()).or_default();
         }
     }
     for mut record in file.into_iter().flatten() {
@@ -389,7 +390,7 @@ pub(crate) fn apply_for_run(
     in_checkout: &BTreeSet<String>,
 ) -> Applied {
     let answers = input(repos, in_checkout);
-    if answers.is_empty() {
+    if answers.by_service.is_empty() {
         return Applied::default();
     }
     let refs: Vec<&CloudRepoData> = repos.iter().collect();
@@ -459,7 +460,7 @@ pub(crate) fn apply(
 ) -> Applied {
     let started = Instant::now();
     let mut counts = ApplyCounts::default();
-    if answers.is_empty() {
+    if answers.by_service.is_empty() {
         return Applied::default();
     }
     let reads_disk = !matches!(access, SourceAccess::StoredFlags);
@@ -523,8 +524,11 @@ pub(crate) fn apply(
         }
     }
 
-    // What each record became on this run, by (service, index).
-    let mut bound: HashMap<(String, usize), StoredPairJudgement> = HashMap::new();
+    // What each record became on this run, by (service, index): one copy per
+    // call it bound, restamped to that call, so a reader by stored flags
+    // finds it at every outcome it applied to.
+    let mut bound: HashMap<(String, usize), BTreeMap<AnswerCall, StoredPairJudgement>> =
+        HashMap::new();
     let no_records: Vec<StoredPairJudgement> = Vec::new();
 
     for (outcome, binding) in outcomes.iter_mut().zip(&bindings) {
@@ -584,22 +588,33 @@ pub(crate) fn apply(
         };
 
         if matches!(binding, Binding::Keys(_)) {
+            let held_back = effect == Some(Effect::HeldBack);
             for &i in &fresh {
-                let mut record = records[i].clone();
-                record.call = call.clone();
-                record.fresh = true;
-                record.held_back = effect == Some(Effect::HeldBack);
-                bound.insert((outcome.consumer_service.clone(), i), record);
+                let copies = bound
+                    .entry((outcome.consumer_service.clone(), i))
+                    .or_default();
+                // Two manifest pairs at one call share a packet: the record
+                // held back what either of them held back.
+                let copy = copies.entry(call.clone()).or_insert_with(|| {
+                    let mut record = records[i].clone();
+                    record.call = call.clone();
+                    record.held_back = false;
+                    record
+                });
+                copy.fresh = true;
+                copy.held_back |= held_back;
             }
             for &i in &stale {
-                let key = (outcome.consumer_service.clone(), i);
-                if bound.contains_key(&key) {
-                    continue;
-                }
-                let mut record = records[i].clone();
-                record.call = call.clone();
-                record.fresh = false;
-                bound.insert(key, record);
+                bound
+                    .entry((outcome.consumer_service.clone(), i))
+                    .or_default()
+                    .entry(call.clone())
+                    .or_insert_with(|| {
+                        let mut record = records[i].clone();
+                        record.call = call.clone();
+                        record.fresh = false;
+                        record
+                    });
             }
         }
     }
@@ -614,12 +629,13 @@ pub(crate) fn apply(
             let now: Vec<StoredPairJudgement> = records
                 .iter()
                 .enumerate()
-                .map(|(i, record)| {
-                    bound.remove(&(service.clone(), i)).unwrap_or_else(|| {
+                .flat_map(|(i, record)| match bound.remove(&(service.clone(), i)) {
+                    Some(copies) => copies.into_values().collect::<Vec<_>>(),
+                    None => {
                         let mut record = record.clone();
                         record.fresh = false;
-                        record
-                    })
+                        vec![record]
+                    }
                 })
                 .collect();
             let kept = prune(now);
@@ -758,7 +774,8 @@ fn cut(reason: &str) -> String {
 }
 
 /// Keep the fresh records, plus at most [`MAX_STALE_PER_KEY`] stale ones for
-/// each `stale_key` that has no fresh record (F-A prune), then the cap.
+/// each `stale_key` that has no fresh record (F-A prune), counted per call a
+/// stale record was restamped to, then the cap.
 fn prune(records: Vec<StoredPairJudgement>) -> Kept {
     let fresh_keys: HashSet<String> = records
         .iter()
@@ -766,7 +783,7 @@ fn prune(records: Vec<StoredPairJudgement>) -> Kept {
         .map(|r| r.stale_key.clone())
         .collect();
     let mut seen: BTreeSet<StoredPairJudgement> = BTreeSet::new();
-    let mut stale_per_key: HashMap<String, usize> = HashMap::new();
+    let mut stale_per_key: HashMap<(String, AnswerCall), usize> = HashMap::new();
     let mut fresh: Vec<StoredPairJudgement> = Vec::new();
     let mut stale: Vec<StoredPairJudgement> = Vec::new();
     for mut record in records {
@@ -777,7 +794,9 @@ fn prune(records: Vec<StoredPairJudgement>) -> Kept {
         if record.fresh {
             fresh.push(record);
         } else if !fresh_keys.contains(&record.stale_key) {
-            let count = stale_per_key.entry(record.stale_key.clone()).or_default();
+            let count = stale_per_key
+                .entry((record.stale_key.clone(), record.call.clone()))
+                .or_default();
             if *count < MAX_STALE_PER_KEY {
                 *count += 1;
                 stale.push(record);

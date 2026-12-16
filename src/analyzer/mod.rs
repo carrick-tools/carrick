@@ -1249,10 +1249,18 @@ impl PairDirections {
                 .flatten()
                 .filter(|(verdict, ..)| *verdict == entry.verdict)
                 .collect();
+            // Among answers, `decided` is stated only when every publishing
+            // outcome's verdict is the model's: a compiler mismatch a model
+            // agreed with beside a decided sibling stays `agreed`.
             if publishing.iter().all(|(_, model, ..)| model.is_some()) {
-                entry.model = publishing.first().and_then(|(_, model, ..)| model.clone());
+                entry.model = publishing
+                    .iter()
+                    .find(|(_, _, decided, _)| !decided)
+                    .or(publishing.first())
+                    .and_then(|(_, model, ..)| model.clone());
             }
             if entry.verdict == TypeVerdict::Incompatible
+                && publishing.iter().any(|(_, _, decided, _)| *decided)
                 && let Some(found) = publishing
                     .iter()
                     .find(|(_, _, decided, diagnostic)| !decided && diagnostic.is_some())
