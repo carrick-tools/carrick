@@ -471,8 +471,8 @@ pub(crate) fn apply(
     }
     let reads_disk = !matches!(access, SourceAccess::StoredFlags);
     // One reader of the files for the whole run, as the queue reads them,
-    // built on the first outcome that needs a packet hash: walking the
-    // checkout is not paid for a run no answer reaches.
+    // built on the first outcome that needs a packet hash: so the
+    // checkout is not walked by a run no answer reaches.
     let mut spanner: Option<pair_packet::Spanner<'_>> = None;
     let mut keys_of = |outcome: &PairCheckOutcome| -> Result<PacketKeys, NotListed> {
         let spans = match &access {
