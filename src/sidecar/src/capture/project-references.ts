@@ -23,7 +23,7 @@
 
 import * as path from 'node:path';
 import ts from 'typescript';
-import { boundedSys, untrustedReadBound } from './checkout.js';
+import { boundedSys, realOf, untrustedReadBound } from './checkout.js';
 
 /** One parsed tsconfig. */
 export interface ServiceProject {
@@ -113,20 +113,25 @@ export class ProjectGraph {
     const key = fileKey(file);
     const from = path.relative(path.dirname(this.named.configPath), key);
     if (!from.startsWith('..') && !path.isAbsolute(from)) return undefined;
-    return this.projects().find((entry) => entry.files.size > 0 && this.importClosure(entry).has(key))?.project;
+    const real = realOf(key);
+    return this.projects().find((entry) => entry.files.size > 0 && this.importClosure(entry).has(real))?.project;
   }
 
-  /** The files `entry`'s listed files reach by import, without crossing into a referenced project's. */
+  /**
+   * The real paths of the files `entry`'s listed files reach by import,
+   * without crossing into a referenced project's. Real paths, because the
+   * compiler resolves a linked package to its real path.
+   */
   private importClosure(entry: Reached): Set<string> {
     let reached = this.importClosures.get(entry.project);
     if (reached) return reached;
     const referenced = new Set<string>();
-    for (const reference of this.closure(entry.project)) for (const f of reference.files) referenced.add(f);
+    for (const reference of this.closure(entry.project)) for (const f of reference.files) referenced.add(realOf(f));
     const options = entry.project.parsed.options;
     const host = boundedSys(untrustedReadBound(path.dirname(entry.project.configPath)));
     const cache = ts.createModuleResolutionCache(path.dirname(entry.project.configPath), (f) => f, options);
     reached = new Set<string>();
-    const queue = [...entry.files];
+    const queue = [...entry.files].map(realOf);
     while (queue.length > 0) {
       const current = queue.pop()!;
       if (reached.has(current)) continue;
@@ -137,8 +142,11 @@ export class ProjectGraph {
       for (const imported of ts.preProcessFile(text, true, true).importedFiles) {
         const resolved = ts.resolveModuleName(imported.fileName, current, options, host, cache, undefined, mode)
           .resolvedModule;
-        if (!resolved || resolved.isExternalLibraryImport) continue;
-        const target = fileKey(resolved.resolvedFileName);
+        // A workspace package linked into `node_modules` resolves to its real
+        // source path and is walked; an installed package's file is not. The
+        // compiler marks both as external libraries, so the path decides.
+        if (!resolved || resolved.resolvedFileName.includes('/node_modules/')) continue;
+        const target = realOf(resolved.resolvedFileName);
         if (!reached.has(target) && !referenced.has(target)) queue.push(target);
       }
     }

@@ -43,6 +43,18 @@ export const BadgeReply = z.object({
 export type BadgeReply = z.infer<typeof BadgeReply>;
 `;
 
+/** The package's entry: a barrel, as a workspace package exports its schemas. */
+const INDEX_TS = `export * from './schemas';
+`;
+
+/** A sibling file the service imports by relative path. */
+const DIRECT_TS = `import { z } from 'zod';
+
+export const DirectReply = z.object({ id: z.string() });
+
+export type DirectReply = z.infer<typeof DirectReply>;
+`;
+
 /** A sibling file the service never imports. */
 const UNUSED_TS = `import { z } from 'zod';
 
@@ -51,12 +63,30 @@ export const StrayReply = z.object({ code: z.string() });
 export type StrayReply = z.infer<typeof StrayReply>;
 `;
 
-const CLIENT_TS = `import { BadgeReply } from '../../lib/schemas';
+/** An installed package's own TypeScript source. */
+const KIT_TS = `import { z } from 'zod';
+
+export const KitReply = z.object({ id: z.string() });
+
+export type KitReply = z.infer<typeof KitReply>;
+`;
+
+const CLIENT_TS = `import { BadgeReply } from '@acme/lib';
+import { DirectReply } from '../../lib/src/direct';
+import { KitReply } from '@vendor/kit';
 
 declare function wrap<T>(schema: { parse(input: unknown): T }, url: string): Promise<T>;
 
 export function badge() {
   return wrap(BadgeReply, '/badge');
+}
+
+export function direct() {
+  return wrap(DirectReply, '/direct');
+}
+
+export function kit() {
+  return wrap(KitReply, '/kit');
 }
 `;
 
@@ -84,10 +114,28 @@ function workspace(configs: Record<string, unknown>): string {
   roots.push(root);
   const files: Record<string, string> = {
     'base.json': JSON.stringify({
-      compilerOptions: { strict: true, target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', skipLibCheck: true },
+      compilerOptions: {
+        strict: true,
+        target: 'ES2022',
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        customConditions: ['@acme/source'],
+        skipLibCheck: true,
+      },
     }),
-    'lib/schemas.ts': SCHEMAS_TS,
-    'lib/unused.ts': UNUSED_TS,
+    // A workspace package whose source is reached only through a custom
+    // export condition, linked into `node_modules` as a workspace install does.
+    'lib/package.json': JSON.stringify({
+      name: '@acme/lib',
+      version: '1.0.0',
+      exports: { '.': { '@acme/source': './src/index.ts', types: './dist/index.d.ts' } },
+    }),
+    'lib/src/index.ts': INDEX_TS,
+    'lib/src/schemas.ts': SCHEMAS_TS,
+    'lib/src/direct.ts': DIRECT_TS,
+    'lib/src/unused.ts': UNUSED_TS,
+    'node_modules/@vendor/kit/package.json': JSON.stringify({ name: '@vendor/kit', version: '1.0.0', types: './index.ts' }),
+    'node_modules/@vendor/kit/index.ts': KIT_TS,
     'svc/src/client.ts': CLIENT_TS,
     'svc/test/client.test.ts': CLIENT_TEST_TS,
   };
@@ -99,6 +147,8 @@ function workspace(configs: Record<string, unknown>): string {
   }
   fs.mkdirSync(path.join(root, 'node_modules'), { recursive: true });
   fs.symlinkSync(path.join(SIDECAR, 'node_modules', 'zod'), path.join(root, 'node_modules', 'zod'), 'dir');
+  fs.mkdirSync(path.join(root, 'node_modules', '@acme'), { recursive: true });
+  fs.symlinkSync(path.join('..', '..', 'lib'), path.join(root, 'node_modules', '@acme', 'lib'), 'dir');
   return path.join(root, 'svc');
 }
 
@@ -125,7 +175,7 @@ interface BundleShape {
   symbol_failures?: unknown[];
 }
 
-/** The bundled text of each `[symbol, file]`, as the scan bundles a named schema type. */
+/** The bundled text of each `[symbol, file]` keyed `symbol@file`, as the scan bundles a named schema type. */
 async function bundled(service: string, symbols: Array<[string, string]>): Promise<Map<string, string>> {
   const client = new SidecarClient();
   await client.start();
@@ -146,7 +196,7 @@ async function bundled(service: string, symbols: Array<[string, string]>): Promi
       );
       assert.strictEqual(res.symbol_failures, undefined, JSON.stringify(res.symbol_failures));
       const match = collapse(res.dts_content ?? '').match(new RegExp(`export type ${alias} = (.*?);(?: export|$)`));
-      out.set(symbol_name, match ? match[1] : `(none) ${res.dts_content}`);
+      out.set(`${symbol_name}@${source_file}`, match ? match[1] : `(none) ${res.dts_content}`);
     }
     return out;
   } finally {
@@ -155,14 +205,27 @@ async function bundled(service: string, symbols: Array<[string, string]>): Promi
 }
 
 describe('carrick#5610: a sibling-package file is typed under the project that imports it', () => {
-  it('prints a schema type from a sibling package with the members its schema requires', async () => {
-    const texts = await bundled(solution(), [['BadgeReply', '../lib/schemas.ts']]);
-    assert.strictEqual(texts.get('BadgeReply'), STRICT);
+  it('prints a schema type from a linked workspace package, read from its barrel, with the members its schema requires', async () => {
+    const texts = await bundled(solution(), [
+      ['BadgeReply', '../lib/src/index.ts'],
+      ['BadgeReply', '../lib/src/schemas.ts'],
+    ]);
+    assert.strictEqual(texts.get('BadgeReply@../lib/src/index.ts'), STRICT);
+    assert.strictEqual(texts.get('BadgeReply@../lib/src/schemas.ts'), STRICT);
   });
 
-  it('keeps a sibling file nothing imports under the named config', async () => {
-    const texts = await bundled(solution(), [['StrayReply', '../lib/unused.ts']]);
-    assert.strictEqual(texts.get('StrayReply'), '{ code?: string; }');
+  it('reads a sibling file imported by relative path the same way', async () => {
+    const texts = await bundled(solution(), [['DirectReply', '../lib/src/direct.ts']]);
+    assert.strictEqual(texts.get('DirectReply@../lib/src/direct.ts'), '{ id: string; }');
+  });
+
+  it('keeps a sibling file nothing imports, and an installed package, under the named config', async () => {
+    const texts = await bundled(solution(), [
+      ['StrayReply', '../lib/src/unused.ts'],
+      ['KitReply', '../node_modules/@vendor/kit/index.ts'],
+    ]);
+    assert.strictEqual(texts.get('StrayReply@../lib/src/unused.ts'), '{ code?: string; }');
+    assert.strictEqual(texts.get('KitReply@../node_modules/@vendor/kit/index.ts'), '{ id?: string; }');
   });
 
   it('keeps a named config that states its own options', async () => {
@@ -174,8 +237,8 @@ describe('carrick#5610: a sibling-package file is typed under the project that i
       },
       'tsconfig.test.json': TEST_CONFIG,
     });
-    const texts = await bundled(service, [['BadgeReply', '../lib/schemas.ts']]);
-    assert.strictEqual(texts.get('BadgeReply'), LOOSE);
+    const texts = await bundled(service, [['BadgeReply', '../lib/src/schemas.ts']]);
+    assert.strictEqual(texts.get('BadgeReply@../lib/src/schemas.ts'), LOOSE);
   });
 
   it('types the capture anchor under the same project, so it is not demoted', () => {
@@ -186,13 +249,13 @@ describe('carrick#5610: a sibling-package file is typed under the project that i
       repoRoot: service,
       serviceName: 'svc',
       anchors: [
-        { kind: 'symbol', alias: 'Badge_Reply', symbol_name: 'BadgeReply', source_file: '../lib/schemas.ts', anchor_origin: 'llm-symbol' },
+        { kind: 'symbol', alias: 'Badge_Reply', symbol_name: 'BadgeReply', source_file: '../lib/src/index.ts', anchor_origin: 'llm-symbol' },
         {
           kind: 'infer',
           alias: 'Badge_Call',
           source_file: 'src/client.ts',
           anchor_origin: 'deterministic-infer',
-          line_number: 6,
+          line_number: 8,
           expression_text: "wrap(BadgeReply, '/badge')",
         },
       ],
