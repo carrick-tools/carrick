@@ -241,6 +241,22 @@ const RESPONSE_BRANCH_MAX_DEPTH = 2;
  * to send the response, not what to send (carrick#1017).
  */
 /** The members of a schema value whose call is its parse: the call's object is the schema. */
+/** carrick#5602: the type text of a parsed JSON value (`{}` for `{}`). */
+function jsonValueTypeText(value: unknown): string {
+  if (value === null) return 'null';
+  if (Array.isArray(value)) {
+    const items = [...new Set(value.map(jsonValueTypeText))];
+    return items.length === 0 ? 'never[]' : `(${items.join(' | ')})[]`;
+  }
+  if (typeof value === 'object') {
+    const members = Object.entries(value as Record<string, unknown>).map(
+      ([key, member]) => `${JSON.stringify(key)}: ${jsonValueTypeText(member)}`
+    );
+    return members.length === 0 ? '{}' : `{ ${members.join('; ')} }`;
+  }
+  return typeof value;
+}
+
 const PARSE_MEMBERS = new Set<string>(['parse', 'safeParse', 'parseAsync', 'safeParseAsync']);
 
 const RESPONSE_INIT_MEMBER_NAMES = new Set<string>([
@@ -4848,7 +4864,14 @@ export class TypeInferrer {
       if (contract) return contract;
     }
 
-    const atCaller = this.typeAtThroughCall(node, request);
+    let readNode = node;
+    if (place?.kind === 'expression' && place.role === 'consumer' && place.part === 'request') {
+      const json = this.jsonTextPlaceRead(request, node);
+      if ('done' in json) return json.done;
+      readNode = json.node;
+    }
+
+    const atCaller = this.typeAtThroughCall(readNode, request);
     if (atCaller.kind === 'open') return atCaller.abstain;
     // carrick#5519: an entry of a map of argument lists is the one argument
     // its tuple holds, never the list.
@@ -5436,6 +5459,11 @@ export class TypeInferrer {
     // is the useless `string`. Drill to the serialized argument so the consumer
     // request shape is the payload's type, not `string`. General: any
     // `JSON.stringify(x)` resolves to the type of `x`.
+    // carrick#5602: a body that is a string literal holds JSON text.
+    // Text that is not JSON keeps the read it had: no question was asked here.
+    const jsonText = this.jsonTextBodyRead(request, unwrapped, 'leave');
+    if (jsonText) return jsonText;
+
     let node = this.unwrapJsonStringifyArg(unwrapped);
 
     // A locator can also land on a serialized IDENTIFIER one value-hop from
@@ -8158,26 +8186,94 @@ export class TypeInferrer {
    * `JSON.stringify()` with no argument, is left alone.
    */
   private unwrapJsonStringifyArg(node: Node): Node {
-    if (!Node.isCallExpression(node)) {
+    const call = this.jsonStringifyCall(node);
+    if (!call || call.getArguments().length === 0) {
       return node;
+    }
+    return this.unwrapExpressionNode(call.getArguments()[0]);
+  }
+
+  /** `node` as a `JSON.stringify(...)` call, else `undefined`. */
+  private jsonStringifyCall(node: Node): CallExpression | undefined {
+    if (!Node.isCallExpression(node)) {
+      return undefined;
     }
     const callee = node.getExpression();
     if (!Node.isPropertyAccessExpression(callee)) {
-      return node;
+      return undefined;
     }
     const obj = callee.getExpression();
-    if (
-      !Node.isIdentifier(obj) ||
-      obj.getText() !== "JSON" ||
-      callee.getName() !== "stringify"
-    ) {
-      return node;
+    return Node.isIdentifier(obj) && obj.getText() === "JSON" && callee.getName() === "stringify"
+      ? node
+      : undefined;
+  }
+
+  /**
+   * carrick#5602: a request body written as JSON text, read at a place a model
+   * found on a calling side's request. `node` is what the place quotes.
+   *
+   * - A `JSON.stringify(x)` call (through parentheses, `as`, `satisfies`) is
+   *   read as `x`, through `unwrapJsonStringifyArg`, the one answerer of what
+   *   a serialiser call sends. A call with a replacer, or with no argument,
+   *   sends no value the engine can name, so it is refused.
+   * - A string literal (or a template with no substitutions) is read as the
+   *   JSON value it holds (`jsonTextBodyRead`); text that is not JSON states
+   *   no request type.
+   * - Any other node is left to the ordinary read, so a body that is a real
+   *   string keeps `string`.
+   */
+  private jsonTextPlaceRead(
+    request: InferRequestItem,
+    node: Node
+  ): { node: Node } | { done: InferredType } {
+    let current = this.unwrapExpressionNode(node);
+    while (Node.isSatisfiesExpression(current)) {
+      current = this.unwrapExpressionNode(current.getExpression());
     }
-    const args = node.getArguments();
-    if (args.length === 0) {
-      return node;
+    const call = this.jsonStringifyCall(current);
+    if (call) {
+      const args = call.getArguments();
+      const replacer = args[1]?.getText();
+      if (args.length === 0 || (replacer !== undefined && replacer !== 'null' && replacer !== 'undefined')) {
+        return {
+          done: this.placeRefused(
+            request,
+            args.length === 0
+              ? 'the quoted serialiser call has no argument, so it sends no value'
+              : 'the quoted serialiser call has a replacer, so its text is not the argument'
+          ),
+        };
+      }
+      return { node: this.unwrapJsonStringifyArg(current) };
     }
-    return this.unwrapExpressionNode(args[0]);
+    const literal = this.jsonTextBodyRead(request, current, 'refuse');
+    return literal ? { done: literal } : { node };
+  }
+
+  /**
+   * carrick#5602: a request body that is a string literal (or a template with
+   * no substitutions) is the JSON value its text holds, never the literal
+   * type. Text that does not parse is refused at a place a model found
+   * (`refuse`), and is left to the ordinary read elsewhere (`leave`), where
+   * no place was asked for. `undefined` for any node that is no such literal.
+   */
+  private jsonTextBodyRead(
+    request: InferRequestItem,
+    node: Node,
+    notJson: 'refuse' | 'leave'
+  ): InferredType | undefined {
+    if (!Node.isStringLiteral(node) && !Node.isNoSubstitutionTemplateLiteral(node)) {
+      return undefined;
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(node.getLiteralText());
+    } catch {
+      return notJson === 'refuse'
+        ? this.placeRefused(request, 'the quoted request body is a string literal that is not JSON')
+        : undefined;
+    }
+    return this.createInferredType(request, jsonValueTypeText(value), false, this.getNodeLocation(node));
   }
 
   /**
