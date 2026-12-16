@@ -436,6 +436,12 @@ pub(crate) struct Kept {
     pub not_listed: u32,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times [`apply`] built a file reader on this thread.
+    static SPANNER_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How one outcome's answers were found.
 enum Binding {
     Keys(PacketKeys),
@@ -464,18 +470,22 @@ pub(crate) fn apply(
         return Applied::default();
     }
     let reads_disk = !matches!(access, SourceAccess::StoredFlags);
-    // One reader of the files for the whole run, as the queue reads them.
-    let mut spanner = match &access {
-        SourceAccess::Disk(root) => Some(pair_packet::Spanner::new(repos, root)),
-        _ => None,
-    };
+    // One reader of the files for the whole run, as the queue reads them,
+    // built on the first outcome that needs a packet hash: walking the
+    // checkout is not paid for a run no answer reaches.
+    let mut spanner: Option<pair_packet::Spanner<'_>> = None;
     let mut keys_of = |outcome: &PairCheckOutcome| -> Result<PacketKeys, NotListed> {
-        let spans = match (&access, spanner.as_mut()) {
-            (SourceAccess::Disk(_), Some(spanner)) => spanner.spans_of(outcome)?,
-            (SourceAccess::Disk(_), None) => return Err(NotListed::Unreadable),
-            (SourceAccess::StoredFlags, _) => return Err(NotListed::Unreadable),
+        let spans = match &access {
+            SourceAccess::Disk(root) => spanner
+                .get_or_insert_with(|| {
+                    #[cfg(test)]
+                    SPANNER_BUILDS.with(|n| n.set(n.get() + 1));
+                    pair_packet::Spanner::new(repos, root)
+                })
+                .spans_of(outcome)?,
+            SourceAccess::StoredFlags => return Err(NotListed::Unreadable),
             #[cfg(test)]
-            (SourceAccess::Keys(keys), _) => return keys(outcome),
+            SourceAccess::Keys(keys) => return keys(outcome),
         };
         Ok(PacketKeys {
             packet_sha256: pair_packet::packet_sha256(&spans),
@@ -530,6 +540,17 @@ pub(crate) fn apply(
         }
     }
 
+    // How many outcomes carry each stale key, per service: a call is not told
+    // from its sibling by it, so a stale record applies only where one does.
+    let mut stale_owners: HashMap<(String, String), usize> = HashMap::new();
+    for (outcome, binding) in outcomes.iter().zip(&bindings) {
+        if let Binding::Keys(keys) = binding {
+            *stale_owners
+                .entry((outcome.consumer_service.clone(), keys.stale_key.clone()))
+                .or_default() += 1;
+        }
+    }
+
     // What each record became on this run, by (service, index): one copy per
     // call it bound, restamped to that call, so a reader by stored flags
     // finds it at every outcome it applied to.
@@ -543,6 +564,7 @@ pub(crate) fn apply(
             .get(&outcome.consumer_service)
             .unwrap_or(&no_records);
         let pair_id = type_pair_key(outcome);
+        let mut ambiguous: Vec<usize> = Vec::new();
         let (fresh, stale): (Vec<usize>, Vec<usize>) = match binding {
             Binding::None => {
                 if named
@@ -558,13 +580,24 @@ pub(crate) fn apply(
                     .filter(|&i| records[i].packet_sha256 == keys.packet_sha256)
                     .collect();
                 let shown = current.get(&outcome.consumer_service);
-                let stale: Vec<usize> = (0..records.len())
+                let candidates: Vec<usize> = (0..records.len())
                     .filter(|&i| {
                         records[i].stale_key == keys.stale_key
                             && !shown.is_some_and(|shown| shown.contains(&records[i].packet_sha256))
                     })
                     .collect();
-                (fresh, stale)
+                let owners = stale_owners
+                    .get(&(outcome.consumer_service.clone(), keys.stale_key.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                if owners > 1 {
+                    // Two calls share the key: the record cannot say which
+                    // it was about, so it applies to neither.
+                    ambiguous = candidates;
+                    (fresh, Vec::new())
+                } else {
+                    (fresh, candidates)
+                }
             }
             Binding::Flags => {
                 counts.by_stored_flags += 1;
@@ -579,6 +612,11 @@ pub(crate) fn apply(
             }
         };
         let stale = if fresh.is_empty() { stale } else { Vec::new() };
+        let ambiguous = if fresh.is_empty() {
+            ambiguous
+        } else {
+            Vec::new()
+        };
         let call = AnswerCall {
             file: crate::analyzer::strip_ci_workspace_prefix(&outcome.consumer_file).to_string(),
             line: outcome.consumer_line,
@@ -621,6 +659,32 @@ pub(crate) fn apply(
                         record.fresh = false;
                         record
                     });
+            }
+            // Written at each call it could not be told from, holding back
+            // nothing, so a reader by stored flags reads what this run did.
+            for &i in &ambiguous {
+                bound
+                    .entry((outcome.consumer_service.clone(), i))
+                    .or_default()
+                    .entry(call.clone())
+                    .or_insert_with(|| {
+                        let mut record = records[i].clone();
+                        record.call = call.clone();
+                        record.fresh = false;
+                        record.held_back = false;
+                        record
+                    });
+            }
+        }
+        if matches!(binding, Binding::Flags) {
+            // This run could not re-hash these: they keep the flags they came
+            // with.
+            for &i in fresh.iter().chain(&stale) {
+                bound
+                    .entry((outcome.consumer_service.clone(), i))
+                    .or_default()
+                    .entry(records[i].call.clone())
+                    .or_insert_with(|| records[i].clone());
             }
         }
     }

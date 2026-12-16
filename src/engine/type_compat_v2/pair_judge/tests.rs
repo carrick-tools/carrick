@@ -707,9 +707,19 @@ fn an_agreed_mismatch_beside_a_decided_one_states_agreed() {
     assert_eq!(models[0].effect, Effect::Agreed);
 }
 
-/// Two calls to one operation in one holder, the code edited after a fresh
-/// answer held call A's mismatch back: the stale record is written once per
-/// call it reached, so stored flags read the same as the head.
+fn empty_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "pj-s2-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Two calls to one operation in one holder share a stale key: a stale
+/// hold-back cannot be told to belong to either, so it applies to neither,
+/// and is written so that stored flags read the same as the head.
 #[test]
 fn a_stale_record_is_written_at_every_call_it_reached() {
     let then = keys("then", "h");
@@ -718,13 +728,110 @@ fn a_stale_record_is_written_at_every_call_it_reached() {
     let mut head = base.clone();
     let held = record(&head[0], &then, PairAnswer::Compatible, false, true);
     let written = apply_keys(&mut head, &answers(vec![held]), &at);
+    assert_eq!(format!("{head:?}"), format!("{base:?}"));
     let kept = &written.records[WEB].records;
     assert_eq!(kept.len(), 2);
-    assert!(kept.iter().all(|r| !r.fresh && r.held_back));
+    assert!(kept.iter().all(|r| !r.fresh && !r.held_back));
 
     let mut main_side = base;
     apply_flags(&mut main_side, &answers(kept.clone()));
     assert_eq!(format!("{main_side:?}"), format!("{head:?}"));
+}
+
+/// A stale hold-back applies only where one current call carries its stale
+/// key: with two, a new compiler-found mismatch at either stays published.
+#[test]
+fn a_stale_hold_back_applies_to_one_call_only() {
+    let then = keys("then", "h");
+    // (a) two calls share the key.
+    let at = BTreeMap::from([(14, keys("a2", "h")), (18, keys("b2", "h"))]);
+    let mut list = vec![incompatible(14), incompatible(18)];
+    let held = record(&list[0], &then, PairAnswer::Compatible, false, true);
+    apply_keys(&mut list, &answers(vec![held.clone()]), &at);
+    for o in &list {
+        assert_eq!(o.bucket, VerdictBucket::Incompatible);
+        assert!(o.resolved);
+        assert!(o.judgement.is_none());
+    }
+    // (b) one call carries it.
+    let at = BTreeMap::from([(14, keys("a2", "h"))]);
+    let mut list = vec![incompatible(14)];
+    apply_keys(&mut list, &answers(vec![held]), &at);
+    assert_eq!(list[0].unresolved_reason, sentence(MODEL_READ_STALE));
+}
+
+/// A record bound by its stored flags (this run holds no packet for it) is
+/// written as it came in.
+#[test]
+fn a_record_read_by_stored_flags_keeps_its_flags_in_a_disk_run() {
+    let mut list = vec![unverifiable(14)];
+    let kept = record(
+        &list[0],
+        &keys("a", "h"),
+        PairAnswer::Compatible,
+        true,
+        true,
+    );
+    let only_web = BTreeSet::from([WEB.to_string()]);
+    let dir = empty_dir();
+    let applied = apply(
+        &mut list,
+        &answers(vec![kept.clone()]),
+        &[],
+        SourceAccess::Disk(&dir),
+        &only_web,
+    );
+    let out = &applied.records[WEB].records;
+    assert_eq!(out.len(), 1);
+    assert!(out[0].fresh && out[0].held_back);
+    assert_eq!(out[0], kept);
+}
+
+/// The checkout is walked only when an answer names an outcome.
+#[test]
+fn the_checkout_is_not_walked_when_no_answer_names_an_outcome() {
+    let dir = empty_dir();
+    let builds = || SPANNER_BUILDS.with(std::cell::Cell::get);
+    let before = builds();
+    // Answers for a pair no outcome has.
+    let other = unverifiable(14);
+    let mut stranger = record(&other, &keys("a", "h"), PairAnswer::Compatible, true, false);
+    stranger.pair_id = "some-other-pair".to_string();
+    let mut list = vec![unverifiable(14)];
+    apply(
+        &mut list,
+        &answers(vec![stranger]),
+        &[],
+        SourceAccess::Disk(&dir),
+        &checkout(),
+    );
+    // A file with the key and no answers.
+    let mut list = vec![unverifiable(14)];
+    apply(
+        &mut list,
+        &answers(Vec::new()),
+        &[],
+        SourceAccess::Disk(&dir),
+        &checkout(),
+    );
+    assert_eq!(builds(), before);
+    // An answer for an outcome builds it, once.
+    let mut list = vec![unverifiable(14), unverifiable(18)];
+    let named = record(
+        &list[0],
+        &keys("a", "h"),
+        PairAnswer::Compatible,
+        true,
+        false,
+    );
+    apply(
+        &mut list,
+        &answers(vec![named]),
+        &[],
+        SourceAccess::Disk(&dir),
+        &checkout(),
+    );
+    assert_eq!(builds(), before + 1);
 }
 
 /// The answers file speaks for the services of this checkout: a service it
@@ -773,4 +880,31 @@ fn the_answers_file_speaks_for_this_checkout() {
     let mut payloads = vec![repos[0].clone()];
     attach(&mut payloads, &applied.records);
     assert_eq!(payloads[0].pair_judgements, None);
+}
+
+/// A file with the key and `[]` wipes the stored answers of an in-checkout
+/// service, with nothing to hash: no file reader is built, the written blob
+/// holds no answers and no direction carries a model verdict.
+#[test]
+fn an_empty_answers_file_wipes_stored_answers_without_walking_the_checkout() {
+    let o = unverifiable(14);
+    let prior = record(&o, &keys("a", "h"), PairAnswer::Compatible, true, false);
+    let mut web = payload(WEB);
+    web.pair_judgements = Some(vec![prior]);
+    let repos = vec![web];
+    let here = BTreeSet::from([WEB.to_string()]);
+    let dir = empty_dir();
+    let before = SPANNER_BUILDS.with(std::cell::Cell::get);
+
+    let given = input_from(Some(Vec::new()), &repos, &here);
+    let mut list = vec![unverifiable(14)];
+    let refs: Vec<&CloudRepoData> = repos.iter().collect();
+    let applied = apply(&mut list, &given, &refs, SourceAccess::Disk(&dir), &here);
+    let mut payloads = repos.clone();
+    attach(&mut payloads, &applied.records);
+
+    assert_eq!(payloads[0].pair_judgements, None);
+    assert!(list[0].judgement.is_none());
+    assert!(directions_models(&PairDirections::from_outcomes(&list)).is_empty());
+    assert_eq!(SPANNER_BUILDS.with(std::cell::Cell::get), before);
 }
