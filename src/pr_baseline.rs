@@ -45,7 +45,8 @@ use sha2::{Digest, Sha256};
 use crate::analyzer::{Analyzer, ApiEndpointDetails, CrossRepoMatch, RepoPackageInfo};
 use crate::cloud_storage::{CloudRepoData, DirectionVerdict, ManifestTypeKind, SdkEdge};
 use crate::findings::{
-    BaselineCopy, Finding, MainIndexEntry, OnMainUnknown, PairCounts, PeerIndexes, SpecChange,
+    BaselineCopy, BreakStatus, Finding, MainIndexEntry, OnMainUnknown, PairCounts, PeerIndexes,
+    SpecChange,
 };
 use crate::operation::TypeVerdict;
 use crate::packages::{PackageInfo, Packages};
@@ -129,6 +130,10 @@ pub struct MainTypeSite {
     /// The answer compares two known types, so it settles the site either
     /// way. An unresolved answer says main could not judge it.
     pub resolved: bool,
+    /// A model's answer decided this site's verdict (the unsure grade, D3b):
+    /// main has a guess here, never a proven break. It counts as main's only
+    /// for a finding that is itself unsure ([`mark_on_main`]).
+    pub model_decided: bool,
 }
 
 impl MainTypeSite {
@@ -378,14 +383,38 @@ pub fn mark_on_main(pr: &mut [Finding], main: &MainSide, judgement: &CopyJudgeme
         .filter(|site| site.resolved)
         .map(|site| (site.pair.as_str(), site_id(&site.site)))
         .collect();
-    let theirs = sites_by_group(
-        main.findings.iter().flat_map(groups).chain(
-            main.stored
-                .iter()
-                .filter(|site| site.incompatible)
-                .filter(|site| !fresh.contains(&(site.pair.as_str(), site_id(&site.site))))
-                .map(|site| (site.group(), site_id(&site.site))),
-        ),
+    // A site a model decided is main's guess, not main's proof (PJ-S3): it
+    // counts as main's break only for a PR finding that is itself unsure. A
+    // proven break at the same call is still the PR's to answer for.
+    let guessed: HashSet<(&str, String)> = main
+        .recomputed
+        .iter()
+        .chain(main.stored.iter())
+        .filter(|site| site.model_decided)
+        .map(|site| (site.pair.as_str(), site_id(&site.site)))
+        .collect();
+    let stored_breaks = || {
+        main.stored
+            .iter()
+            .filter(|site| site.incompatible)
+            .filter(|site| !fresh.contains(&(site.pair.as_str(), site_id(&site.site))))
+    };
+    let theirs_unsure = sites_by_group(
+        main.findings
+            .iter()
+            .flat_map(groups)
+            .chain(stored_breaks().map(|site| (site.group(), site_id(&site.site)))),
+    );
+    let theirs_proven = sites_by_group(
+        main.findings
+            .iter()
+            .flat_map(groups)
+            .filter(|((_, pair, _), site)| !guessed.contains(&(pair.as_str(), site.clone())))
+            .chain(
+                stored_breaks()
+                    .filter(|site| !site.model_decided)
+                    .map(|site| (site.group(), site_id(&site.site))),
+            ),
     );
     let ours = sites_by_group(pr.iter().flat_map(groups));
     let count = |sites: &HashMap<SiteGroup, HashSet<String>>, group: &SiteGroup| {
@@ -404,9 +433,14 @@ pub fn mark_on_main(pr: &mut [Finding], main: &MainSide, judgement: &CopyJudgeme
             finding.set_on_main(Some(true));
             continue;
         }
+        let theirs = if matches!(finding.break_status(), BreakStatus::Candidate { .. }) {
+            &theirs_unsure
+        } else {
+            &theirs_proven
+        };
         let short: Vec<&SiteGroup> = groups
             .iter()
-            .filter(|group| count(&ours, group) > count(&theirs, group))
+            .filter(|group| count(&ours, group) > count(theirs, group))
             .collect();
         let (producer, consumer) = pair_services(finding);
         let copy = judgement.for_sides(&[producer, consumer]);
@@ -947,6 +981,9 @@ fn stored_site(pair: String, site: String, answer: &DirectionVerdict) -> MainTyp
         site,
         incompatible: answer.verdict == TypeVerdict::Incompatible,
         resolved: answer.resolved,
+        model_decided: answer.model.as_ref().is_some_and(|model| {
+            model.effect == crate::engine::type_compat_v2::pair_judge::Effect::Decided
+        }),
     }
 }
 
@@ -1954,6 +1991,7 @@ mod tests {
             site: site.to_string(),
             incompatible: false,
             resolved: false,
+            model_decided: false,
         }
     }
 
@@ -2130,6 +2168,73 @@ mod tests {
         assert_eq!(unknown(&pr[0]), Some(OnMainUnknown::MainTypesUnjudged));
     }
 
+    /// `main_copy_with`'s copy, its answer carrying what a model said of it
+    /// (contract F-V).
+    fn main_copy_with_model(site: &str, effect: &str, resolved: bool) -> CloudRepoData {
+        let mut copy = main_copy_with(site, "incompatible", resolved);
+        let model = json!({ "answer": "incompatible", "effect": effect, "reason": "raw" });
+        let verdicts = copy.compat_verdicts.as_mut().expect("verdicts");
+        let mut value = serde_json::to_value(&verdicts[0]).expect("a verdict");
+        value["response"]["model"] = model.clone();
+        value["sites"][0]["response"]["model"] = model;
+        verdicts[0] = serde_json::from_value(value).expect("a verdict reads back");
+        copy
+    }
+
+    /// The finding a model-decided outcome makes: unsure, a candidate.
+    fn decided_finding(site: &str) -> Finding {
+        retyped(site)
+            .with_edge_source(Some(crate::findings::EdgeSource::Candidate))
+            .with_verdict_state(Some(crate::findings::VerdictState::Unresolved))
+    }
+
+    fn decided_site(site: &str) -> MainTypeSite {
+        MainTypeSite {
+            incompatible: true,
+            model_decided: true,
+            ..recomputed_unresolved(site)
+        }
+    }
+
+    /// PJ-S3: main's mismatch that a model decided is a guess, never a proof.
+    /// It must not make a proven break the PR has at the same call read as
+    /// already on main, from either of main's two sources.
+    #[test]
+    fn a_model_decided_break_on_main_never_hides_a_proven_one() {
+        let site = "src/screens/rules.tsx:184";
+        // Main's stored answer is the model's.
+        let mut main = main_with_stored(&main_copy_with_model(site, "decided", false), site);
+        let mut pr = vec![retyped(site)];
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
+        assert_ne!(on_main(&pr[0]), Some(true), "stored: {:?}", pr[0]);
+
+        // Main's recomputation is the model's too, finding and site.
+        main.stored = Vec::new();
+        main.findings = vec![decided_finding(site)];
+        main.recomputed = vec![decided_site(site)];
+        let mut pr = vec![retyped(site)];
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
+        assert_ne!(on_main(&pr[0]), Some(true), "recomputed: {:?}", pr[0]);
+    }
+
+    /// A model's answer the compiler's own mismatch agreed with is a fact and
+    /// still counts as main's; so does a PR finding that is itself unsure.
+    #[test]
+    fn an_agreed_answer_and_an_unsure_pr_finding_still_read_as_on_main() {
+        let site = "src/screens/rules.tsx:184";
+        let main = main_with_stored(&main_copy_with_model(site, "agreed", true), site);
+        let mut pr = vec![retyped(site)];
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
+        assert_eq!(on_main(&pr[0]), Some(true), "agreed: {:?}", pr[0]);
+
+        let mut main = main_with_stored(&main_copy_with_model(site, "decided", false), site);
+        main.findings = vec![decided_finding(site)];
+        main.recomputed = vec![decided_site(site)];
+        let mut pr = vec![decided_finding(site)];
+        mark_on_main(&mut pr, &main, &CopyJudgement::default());
+        assert_eq!(on_main(&pr[0]), Some(true), "both unsure: {:?}", pr[0]);
+    }
+
     /// One site both sources report is one broken call: a second broken call
     /// the PR adds in the same file still reads as introduced.
     #[test]
@@ -2146,6 +2251,7 @@ mod tests {
             site: added.to_string(),
             incompatible: false,
             resolved: true,
+            model_decided: false,
         });
         // Counted twice, main would have two sites to the PR's two.
         let mut pr = vec![retyped(site), retyped(added)];

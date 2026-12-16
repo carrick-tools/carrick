@@ -323,6 +323,30 @@ function lineFor(name: string, pathPart: string): string {
   return itemLine(item, result.file);
 }
 
+test("a mismatch a model decided reads as unsure, never as the compiler's typed break (PJ-S3)", () => {
+  // The index states a model-decided mismatch as `type_mismatch` with state
+  // `unresolved` and the model-judged sentence. The typed clause is for
+  // compiler-compared rows only, so it must not stand in for the result word.
+  const result = fixture("check-mismatch.json");
+  const item = (result.items ?? []).find((row) => (row.path ?? "").includes("/api/users/:id"));
+  assert.ok(item);
+  const decided: CheckItem = {
+    ...item,
+    verdict: {
+      state: "unresolved",
+      result: "type_mismatch",
+      detail: "the compiler could not compare these types, so a model read the code at both ends and judged them; this is unsure, not a checked result",
+    },
+    actual_type: "{ id: string }",
+    expected_type: "{ id: number }",
+    direction: "response",
+  };
+  assert.equal(typedMismatchClause(decided), null);
+  const line = itemLine(decided, result.file);
+  assert.match(line, /type_mismatch \(no usable type on one side, so nothing is claimed\): .*unsure, not a checked result/);
+  assert.equal(line.includes("compiler-compared"), false);
+});
+
 test("a candidate row is labelled as one and names what produced it", () => {
   const line = lineFor("check-mismatch.json", "/api/orders");
   assert.ok(line);
