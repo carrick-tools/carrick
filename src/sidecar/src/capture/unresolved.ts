@@ -62,7 +62,7 @@ export function unresolvedAtAnchor(
 ): UnresolvedAtAnchor | undefined {
   const checker = program.getTypeChecker();
   const uncarried = uncarriedByProgram.get(program);
-  const found = findUnresolvedPlaceholders(type, program, checker, location);
+  const { paths: found, cut } = findUnresolvedPlaceholders(type, program, checker, location);
   if (uncarried) found.push(...findUncarriedPositions(type, program, checker, location, uncarried));
   // The member walk leaves the root to its callers (carrick#3995). A call,
   // `.then`, member read or binding through a value that did not resolve
@@ -79,8 +79,15 @@ export function unresolvedAtAnchor(
     found.unshift('');
   }
   const paths = [...new Set(found)].map((path) => prefixPath(pathPrefix, path));
-  if (paths.length === 0) return undefined;
-  return { paths, specifiers: unresolvedSpecifiersReachableFrom(program, sourceFile) };
+  const cutPaths = [...new Set(cut)]
+    .map((path) => prefixPath(pathPrefix, path))
+    .filter((path) => !paths.includes(path));
+  if (paths.length === 0 && cutPaths.length === 0) return undefined;
+  return {
+    paths,
+    specifiers: paths.length > 0 ? unresolvedSpecifiersReachableFrom(program, sourceFile) : [],
+    ...(cutPaths.length > 0 ? { cut: cutPaths } : {}),
+  };
 }
 
 /** Join a walk path under a prefix in the walk's own notation. */

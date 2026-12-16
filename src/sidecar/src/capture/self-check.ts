@@ -560,7 +560,7 @@ function checkedRecord(
           ctx.checker,
           stmt.name
         );
-        unresolvedPaths = findUnresolvedPlaceholders(type, ctx.program, ctx.checker, stmt.name);
+        unresolvedPaths = findUnresolvedPlaceholders(type, ctx.program, ctx.checker, stmt.name).paths;
       } else if (isErrorPlaceholder(type)) {
         unresolvedPaths = [''];
       } else if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) {

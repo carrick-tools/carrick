@@ -904,7 +904,7 @@ function writeStub(surface: SurfaceEmit, stubDir: string, ctx: StubContext): Wri
       if (!found) return anchor;
       const paths = [...new Set([...(anchor.unresolved?.paths ?? []), ...found.paths])];
       const specifiers = [...new Set([...found.modules, ...(anchor.unresolved?.specifiers ?? [])])];
-      return { ...anchor, unresolved: { paths, specifiers } };
+      return { ...anchor, unresolved: { ...anchor.unresolved, paths, specifiers } };
     });
   }
 
