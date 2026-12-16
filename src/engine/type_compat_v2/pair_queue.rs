@@ -1,0 +1,766 @@
+//! The pair queue: every pair part the compiler left "can't verify" or
+//! "incompatible", with the source spans a model reads to judge it (pair
+//! judge, ticket PJ-S1). It replaces the wire queue.
+//!
+//! The scan lists the parts and the spans ([`super::pair_packet`]); it writes
+//! no packet text. The runner reads the files, builds the packet and asks. The
+//! queue goes only in the run's question-queue file, beside `type_queue` and
+//! `claim_queue`; nothing here is on a blob and nothing moves a verdict.
+//!
+//! Listed: a judged outcome whose bucket is `incompatible` or `unverifiable`,
+//! or `compatible` with `resolved == false` (the index tells agents such a
+//! direction establishes nothing, so it reads as unverifiable), with both
+//! ends in this checkout. Never listed: an outcome that came from how the run
+//! went, and a mismatch the scanner holds back on purpose (same-service, or
+//! abstained for want of time). Each is counted.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use super::pair_packet::{self, NotListed, PacketSpan};
+use super::type_queue::service_id;
+use crate::analyzer::PairCheckOutcome;
+use crate::cloud_storage::CloudRepoData;
+use crate::services::type_sidecar::VerdictBucket;
+
+/// At most this many entries per service.
+pub(crate) const MAX_PER_SERVICE: usize = 3_000;
+
+/// A compiler reason is cut to this many characters.
+const MAX_REASON_CHARS: usize = 300;
+
+const QUEUE_OUT_VERSION: &str = "carrick.question-queue/1";
+
+/// The queue file's key.
+const QUEUE_KEY: &str = "pair_queue";
+
+/// The part's own place, as the call is.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PairCall {
+    pub file: String,
+    pub line: u32,
+}
+
+/// The pair, in the words the answers key by.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PairIdentity {
+    pub producer_service: String,
+    pub operation: String,
+    pub consumer_service: String,
+    pub consumer_file: String,
+    /// `request` or `response`.
+    pub part: String,
+}
+
+/// What the compiler said about the part.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompilerRead {
+    pub bucket: String,
+    pub resolved: bool,
+    pub reason: String,
+}
+
+/// One listed pair part (contract F-Q).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PairQueueEntry {
+    pub service: String,
+    pub pair_id: String,
+    pub pair: PairIdentity,
+    pub call: PairCall,
+    pub compiler: CompilerRead,
+    pub spans: Vec<PacketSpan>,
+    pub packet_sha256: String,
+    pub stale_key: String,
+    /// 2 for a compiler `incompatible` (a false break shown), else 1.
+    pub priority: u8,
+    /// Listed parts on the same operation and part.
+    pub waiting: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ServicePairQueue {
+    pub entries: Vec<PairQueueEntry>,
+    pub not_listed: u32,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PairQueues {
+    pub by_service: BTreeMap<String, ServicePairQueue>,
+    /// Listed parts by protocol word.
+    pub by_protocol: BTreeMap<String, usize>,
+    pub other_checkout: usize,
+    pub not_judged: usize,
+    pub held_by_gate: usize,
+    pub no_route_span: usize,
+    pub unreadable: usize,
+    /// The most characters any listed packet's spans hold, before any cut.
+    pub largest_pre_cut: usize,
+}
+
+/// The bucket word and priority a part is listed under, or `None` when the
+/// compiler's answer stands on its own.
+fn listed_bucket(outcome: &PairCheckOutcome) -> Option<(&'static str, u8)> {
+    match outcome.bucket {
+        VerdictBucket::Incompatible => Some(("incompatible", 2)),
+        VerdictBucket::Unverifiable => Some(("unverifiable", 1)),
+        VerdictBucket::Compatible if !outcome.resolved => Some(("unverifiable", 1)),
+        _ => None,
+    }
+}
+
+/// Gates that hold a mismatch back on purpose or for want of time: the pair
+/// is not for a model. A mismatch abstained for an unstated mode is not here:
+/// reading which case the call gets is what the model is asked.
+fn held_by_gate(outcome: &PairCheckOutcome) -> bool {
+    matches!(
+        outcome.gate.as_deref(),
+        Some(
+            super::SAME_SERVICE_GATE
+                | super::UNWIDENED_OUT_OF_BUDGET_GATE
+                | super::CONSUMER_UNWIDENED_OUT_OF_BUDGET_GATE
+        )
+    )
+}
+
+/// The operation as the manifest names it (`http|POST|/widgets`).
+fn operation_of(outcome: &PairCheckOutcome, consumer: &CloudRepoData) -> String {
+    consumer
+        .type_manifest
+        .iter()
+        .flatten()
+        .find(|e| e.type_alias == outcome.consumer_alias)
+        .map(|e| e.key.canonical())
+        .unwrap_or_else(|| match outcome.pseudo_method.as_str() {
+            "SOCKET" => format!("socket|{}", outcome.identity),
+            "GRAPHQL" => format!("graphql|{}", outcome.identity),
+            "PUBSUB" => format!("pubsub|{}", outcome.identity),
+            method => format!("http|{method}|{}", outcome.identity),
+        })
+}
+
+fn cut_chars(text: &str) -> String {
+    text.chars().take(MAX_REASON_CHARS).collect()
+}
+
+/// Build every analysed service's pair queue from the judge's final outcomes.
+/// `in_checkout` names the services whose source is under `repo_root`; a part
+/// with an end elsewhere is counted and not listed.
+pub(crate) fn build(
+    outcomes: &[PairCheckOutcome],
+    analysed: &[&CloudRepoData],
+    in_checkout: &BTreeSet<String>,
+    repo_root: &Path,
+) -> PairQueues {
+    let mut queues = PairQueues::default();
+    let mut spanner = pair_packet::Spanner::new(analysed, repo_root);
+    let mut listed: BTreeMap<String, Vec<PairQueueEntry>> = BTreeMap::new();
+    for outcome in outcomes {
+        let Some((bucket, priority)) = listed_bucket(outcome) else {
+            continue;
+        };
+        if !outcome.judged {
+            queues.not_judged += 1;
+            continue;
+        }
+        if held_by_gate(outcome) {
+            queues.held_by_gate += 1;
+            continue;
+        }
+        if !in_checkout.contains(&outcome.producer_service)
+            || !in_checkout.contains(&outcome.consumer_service)
+        {
+            queues.other_checkout += 1;
+            continue;
+        }
+        let spans = match spanner.spans_of(outcome) {
+            Ok(spans) => spans,
+            Err(NotListed::OtherCheckout) => {
+                queues.other_checkout += 1;
+                continue;
+            }
+            Err(NotListed::NoRouteSpan) => {
+                queues.no_route_span += 1;
+                continue;
+            }
+            Err(NotListed::Unreadable) => {
+                queues.unreadable += 1;
+                continue;
+            }
+        };
+        let Some(consumer) = analysed
+            .iter()
+            .find(|repo| service_id(repo) == outcome.consumer_service)
+        else {
+            queues.other_checkout += 1;
+            continue;
+        };
+        queues.largest_pre_cut = queues.largest_pre_cut.max(spans.pre_cut_chars);
+        let reason = outcome
+            .unresolved_reason
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .or(outcome.diagnostic.as_deref())
+            .unwrap_or_default();
+        let call_file = spans
+            .spans
+            .first()
+            .map(|s| s.file.clone())
+            .unwrap_or_default();
+        listed
+            .entry(outcome.consumer_service.clone())
+            .or_default()
+            .push(PairQueueEntry {
+                service: outcome.consumer_service.clone(),
+                pair_id: spans.pair_id.clone(),
+                pair: PairIdentity {
+                    producer_service: outcome.producer_service.clone(),
+                    operation: operation_of(outcome, consumer),
+                    consumer_service: outcome.consumer_service.clone(),
+                    consumer_file: call_file.clone(),
+                    part: spans.part.clone(),
+                },
+                call: PairCall {
+                    file: call_file,
+                    line: outcome.consumer_line,
+                },
+                compiler: CompilerRead {
+                    bucket: bucket.to_string(),
+                    resolved: outcome.resolved,
+                    reason: cut_chars(reason),
+                },
+                packet_sha256: pair_packet::packet_sha256(&spans),
+                stale_key: pair_packet::stale_key(&spans),
+                spans: spans.spans,
+                priority,
+                waiting: 0,
+            });
+    }
+    let mut waiting: HashMap<(String, String), u32> = HashMap::new();
+    for entry in listed.values().flatten() {
+        *waiting
+            .entry((entry.pair.operation.clone(), entry.pair.part.clone()))
+            .or_default() += 1;
+    }
+    for (service, mut entries) in listed {
+        for entry in &mut entries {
+            entry.waiting = waiting[&(entry.pair.operation.clone(), entry.pair.part.clone())];
+            let protocol = entry.pair.operation.split('|').next().unwrap_or("http");
+            *queues.by_protocol.entry(protocol.to_string()).or_default() += 1;
+        }
+        entries.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| b.waiting.cmp(&a.waiting))
+                .then_with(|| a.call.file.cmp(&b.call.file))
+                .then_with(|| a.call.line.cmp(&b.call.line))
+                .then_with(|| a.pair_id.cmp(&b.pair_id))
+        });
+        let not_listed = entries.len().saturating_sub(MAX_PER_SERVICE) as u32;
+        entries.truncate(MAX_PER_SERVICE);
+        queues.by_service.insert(
+            service,
+            ServicePairQueue {
+                entries,
+                not_listed,
+            },
+        );
+    }
+    queues
+}
+
+/// One line for the run's record: counts only.
+pub(crate) fn summary_line(queues: &PairQueues) -> String {
+    let listed: usize = queues.by_service.values().map(|q| q.entries.len()).sum();
+    let not_listed: u32 = queues.by_service.values().map(|q| q.not_listed).sum();
+    let protocols = queues
+        .by_protocol
+        .iter()
+        .map(|(protocol, n)| format!("{protocol} {n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "pair queue: {listed} part(s) listed in {} service(s) ({protocols}), {} in another \
+         checkout, {} not judged, {} held by a gate, {} with no route span, {} unreadable, \
+         {not_listed} past the cap, largest packet {} characters before any cut",
+        queues.by_service.len(),
+        queues.other_checkout,
+        queues.not_judged,
+        queues.held_by_gate,
+        queues.no_route_span,
+        queues.unreadable,
+        queues.largest_pre_cut
+    )
+}
+
+/// Write the queue into the run's question-queue file, replacing only its own
+/// `pair_queue` key.
+pub(crate) fn write_queue_out(path: &Path, queues: &PairQueues) -> std::io::Result<()> {
+    let mut doc = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let rows: Vec<serde_json::Value> = queues
+        .by_service
+        .values()
+        .flat_map(|queue| queue.entries.iter())
+        .map(|entry| serde_json::to_value(entry).expect("plain struct serialises"))
+        .collect();
+    doc["version"] = serde_json::Value::String(QUEUE_OUT_VERSION.to_string());
+    doc[QUEUE_KEY] = serde_json::Value::Array(rows);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(
+        path,
+        serde_json::to_vec_pretty(&doc).expect("a JSON value serialises"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::type_queue::sha256_hex;
+    use super::super::type_queue::tests::{http, manifest_entry, outcome, service};
+    use super::*;
+    use crate::mount_graph::{HandlerSpan, MountGraph, ResolvedEndpoint};
+
+    const CLIENT_FILE: &str = "src/clients/widgets.ts";
+
+    /// `sendWidget` is lines 10 to 16 (before any shift); the first call is on
+    /// line 14 and a second call to the same operation on line 15.
+    fn client(body_note: &str) -> String {
+        format!(
+            "import {{ http }} from '../lib/http';\n\
+import {{ Widget }} from '../types';\n\n\n\n\n\n\n\n\
+export function sendWidget(input: Widget) {{\n\
+  const widgetId = input.id;\n\
+  const note = {body_note};\n\
+  log(note);\n\
+  return http.post(\"/widgets\", JSON.stringify({{ widgetId }}));\n\
+  http.post(\"/widgets\", \"{{}}\");\n\
+}}\n"
+        )
+    }
+
+    /// `HttpClient.post` is lines 22 to 30.
+    fn lib() -> String {
+        format!(
+            "{}  post(path: string, body: string) {{\n\
+    const url = this.base + path;\n\
+    return this.send(url, body);\n\
+    // one\n    // two\n    // three\n    // four\n    // five\n  }}\n",
+            "\n".repeat(21)
+        )
+    }
+
+    const BARREL: &str = "export { Widget } from './widget';\n";
+    const WIDGET: &str = "// the widget a client sends\n\n\
+export interface Widget {\n\
+  id: string;\n\
+  size: number;\n\
+  label?: string;\n\
+}\n";
+    const LEGACY_WIDGET: &str = "export interface Widget { legacy: boolean }\n";
+
+    const HANDLER_FILE: &str = "src/handlers/create.ts";
+    const HANDLER: &str = "import type { Request, Response } from 'express';\n\
+export interface WidgetInput {\n\
+  id: string;\n\
+  size: number;\n\
+}\n\
+export function createWidget(req: Request, res: Response) {\n\
+  const input = req.body as WidgetInput;\n\
+  res.json({ ok: true, id: input.id });\n\
+}\n";
+
+    /// A 40-line router that registers the imported handler on line 12.
+    fn router() -> String {
+        let mut lines: Vec<String> = (1..=40).map(|n| format!("// router line {n}")).collect();
+        lines[0] = "import { createWidget } from '../handlers/create';".to_string();
+        lines[11] = "router.post('/widgets', createWidget);".to_string();
+        lines.join("\n") + "\n"
+    }
+
+    fn functions(shift: u32) -> serde_json::Value {
+        let post = serde_json::json!({
+            "name": "HttpClient.post", "file_path": "src/lib/http.ts",
+            "line_number": 22, "call_site_line": 14 + shift
+        });
+        serde_json::json!({
+            "sendWidget": { "name": "sendWidget", "file_path": CLIENT_FILE,
+                "node_type": "FunctionDeclaration", "arguments": [], "is_exported": true,
+                "line_number": 10 + shift, "end_line": 16 + shift, "calls": [post] },
+            "HttpClient.post": { "name": "HttpClient.post", "file_path": "src/lib/http.ts",
+                "node_type": "FunctionDeclaration", "arguments": [], "is_exported": false,
+                "line_number": 22, "end_line": 30 }
+        })
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        web: CloudRepoData,
+        api: CloudRepoData,
+        outcomes: Vec<PairCheckOutcome>,
+    }
+
+    fn write(dir: &Path, file: &str, text: &str) {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn typed(mut value: serde_json::Value, text: &str) -> serde_json::Value {
+        value["expanded_definition"] = serde_json::Value::String(text.to_string());
+        value
+    }
+
+    fn fixture_shifted(shift: u32) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let padded = format!("{}{}", "\n".repeat(shift as usize), client("1"));
+        write(dir.path(), CLIENT_FILE, &padded);
+        write(dir.path(), "src/lib/http.ts", &lib());
+        write(dir.path(), "src/types/index.ts", BARREL);
+        write(dir.path(), "src/types/widget.ts", WIDGET);
+        write(dir.path(), "src/legacy/widget.ts", LEGACY_WIDGET);
+        write(dir.path(), "src/routes/widgets.ts", &router());
+        write(dir.path(), HANDLER_FILE, HANDLER);
+        let consumer = typed(
+            manifest_entry(
+                http("POST", "/widgets"),
+                "consumer",
+                "request",
+                "C_widgets",
+                CLIENT_FILE,
+                14 + shift,
+                serde_json::json!([]),
+            ),
+            "Widget",
+        );
+        let producer = typed(
+            manifest_entry(
+                http("POST", "/widgets"),
+                "producer",
+                "request",
+                "P_widgets",
+                "src/routes/widgets.ts",
+                12,
+                serde_json::json!([]),
+            ),
+            "WidgetInput",
+        );
+        let web = service("orders-web", vec![consumer], functions(shift));
+        let mut api = service("orders-api", vec![producer], serde_json::json!({}));
+        let mut graph = MountGraph::default();
+        graph.endpoints.push(ResolvedEndpoint {
+            method: "POST".to_string(),
+            path: "/widgets".to_string(),
+            full_path: "/widgets".to_string(),
+            handler: Some("createWidget".to_string()),
+            owner: "router".to_string(),
+            file_location: "src/routes/widgets.ts:12".to_string(),
+            handler_span: Some(HandlerSpan {
+                start_line: 6,
+                end_line: 9,
+            }),
+            handler_file: Some(HANDLER_FILE.to_string()),
+            ..Default::default()
+        });
+        api.mount_graph = Some(graph);
+        let mut o = outcome(
+            ("orders-api", "P_widgets"),
+            ("orders-web", "C_widgets"),
+            (CLIENT_FILE, 14 + shift),
+            "the producer's type is unknown",
+        );
+        o.identity = "/widgets".to_string();
+        Fixture {
+            dir,
+            web,
+            api,
+            outcomes: vec![o],
+        }
+    }
+
+    fn fixture() -> Fixture {
+        fixture_shifted(0)
+    }
+
+    fn both() -> BTreeSet<String> {
+        ["orders-web", "orders-api"].map(String::from).into()
+    }
+
+    impl Fixture {
+        fn queue(&self, in_checkout: &BTreeSet<String>) -> PairQueues {
+            build(
+                &self.outcomes,
+                &[&self.web, &self.api],
+                in_checkout,
+                self.dir.path(),
+            )
+        }
+
+        fn entries(&self) -> Vec<PairQueueEntry> {
+            self.queue(&both())
+                .by_service
+                .remove("orders-web")
+                .map(|q| q.entries)
+                .unwrap_or_default()
+        }
+
+        fn only(&self) -> PairQueueEntry {
+            let mut entries = self.entries();
+            assert_eq!(entries.len(), 1, "{entries:#?}");
+            entries.remove(0)
+        }
+    }
+
+    fn lines_text(dir: &Path, file: &str, start: u32, end: u32) -> String {
+        std::fs::read_to_string(dir.join(file))
+            .unwrap()
+            .lines()
+            .skip(start as usize - 1)
+            .take((end - start + 1) as usize)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn one_entry_with_its_spans_and_the_documented_hash() {
+        let f = fixture();
+        let e = f.only();
+        let spans: Vec<(&str, &str, u32, u32)> = e
+            .spans
+            .iter()
+            .map(|s| (s.role.word(), s.file.as_str(), s.start, s.end))
+            .collect();
+        assert_eq!(spans[0], ("call", CLIENT_FILE, 10, 16));
+        assert_eq!(e.spans[0].mark, Some(14));
+        assert_eq!(spans[1], ("helper", "src/lib/http.ts", 22, 30));
+        assert_eq!(e.spans[1].name.as_deref(), Some("HttpClient.post"));
+        let handler_lines = HANDLER.lines().count() as u32;
+        assert_eq!(spans[2], ("route", HANDLER_FILE, 1, handler_lines));
+        let types: Vec<(&str, &str, &str)> = e
+            .spans
+            .iter()
+            .filter(|s| s.role.word() == "type")
+            .map(|s| {
+                (
+                    s.side.unwrap().word(),
+                    s.name.as_deref().unwrap(),
+                    s.file.as_str(),
+                )
+            })
+            .collect();
+        assert!(
+            types.contains(&("consumer", "Widget", "src/types/widget.ts")),
+            "{types:?}"
+        );
+        assert!(
+            types.contains(&("producer", "WidgetInput", HANDLER_FILE)),
+            "{types:?}"
+        );
+        // The documented preimage, rebuilt from the files.
+        let rows: Vec<serde_json::Value> = e
+            .spans
+            .iter()
+            .map(|s| {
+                serde_json::json!([
+                    s.role.word(),
+                    s.file,
+                    s.name,
+                    s.side.map(|side| side.word()),
+                    sha256_hex(&lines_text(f.dir.path(), &s.file, s.start, s.end)),
+                    s.mark.map(|m| m - s.start),
+                ])
+            })
+            .collect();
+        let preimage = serde_json::json!(["pair-packet/1", e.pair_id, "request", rows]);
+        assert_eq!(e.packet_sha256, sha256_hex(&preimage.to_string()));
+        assert_eq!(e.pair.part, "request");
+        assert_eq!(e.pair.operation, "http|POST|/widgets");
+        assert_eq!(e.priority, 1);
+        assert_eq!(e.waiting, 1);
+    }
+
+    #[test]
+    fn the_barrel_names_the_widget_the_file_imports_not_the_legacy_one() {
+        let e = fixture().only();
+        assert!(
+            e.spans
+                .iter()
+                .filter(|s| s.name.as_deref() == Some("Widget"))
+                .all(|s| s.file == "src/types/widget.ts"),
+            "{:#?}",
+            e.spans
+        );
+        assert!(e.spans.iter().all(|s| s.file != "src/legacy/widget.ts"));
+    }
+
+    #[test]
+    fn listing_follows_the_compilers_bucket_and_whether_it_was_judged() {
+        let mut f = fixture();
+        f.outcomes[0].bucket = VerdictBucket::Compatible;
+        f.outcomes[0].resolved = true;
+        assert!(f.entries().is_empty(), "compatible and resolved");
+        f.outcomes[0].resolved = false;
+        assert_eq!(f.only().compiler.bucket, "unverifiable");
+        f.outcomes[0].bucket = VerdictBucket::Incompatible;
+        let e = f.only();
+        assert_eq!(
+            (e.priority, e.compiler.bucket.as_str()),
+            (2, "incompatible")
+        );
+        f.outcomes[0].judged = false;
+        let q = f.queue(&both());
+        assert!(q.by_service.is_empty());
+        assert_eq!(q.not_judged, 1);
+    }
+
+    #[test]
+    fn a_mismatch_held_back_on_purpose_is_counted_and_an_unstated_mode_is_listed() {
+        let mut f = fixture();
+        f.outcomes[0].bucket = VerdictBucket::Unverifiable;
+        f.outcomes[0].gate = Some(super::super::SAME_SERVICE_GATE.to_string());
+        let q = f.queue(&both());
+        assert!(q.by_service.is_empty());
+        assert_eq!(q.held_by_gate, 1);
+        f.outcomes[0].gate = Some(super::super::UNWIDENED_OUT_OF_BUDGET_GATE.to_string());
+        assert_eq!(f.queue(&both()).held_by_gate, 1);
+        f.outcomes[0].gate = Some(super::super::UNSTATED_MODE_GATE.to_string());
+        assert_eq!(f.entries().len(), 1);
+    }
+
+    #[test]
+    fn moving_the_file_keeps_both_keys_and_an_edit_moves_only_the_packet() {
+        let base = fixture().only();
+        let moved = fixture_shifted(5).only();
+        assert_eq!(moved.call.line, 19);
+        assert_eq!(moved.packet_sha256, base.packet_sha256);
+        assert_eq!(moved.stale_key, base.stale_key);
+        // An edit to the holder's body: same lines, other text.
+        let f = fixture();
+        write(f.dir.path(), CLIENT_FILE, &client("2"));
+        let edited = f.only();
+        assert_ne!(edited.packet_sha256, base.packet_sha256);
+        assert_eq!(edited.stale_key, base.stale_key);
+        // An edit to a type the packet shows.
+        let f = fixture();
+        write(
+            f.dir.path(),
+            "src/types/widget.ts",
+            &WIDGET.replace("size: number", "size: string"),
+        );
+        let retyped = f.only();
+        assert_ne!(retyped.packet_sha256, base.packet_sha256);
+        assert_eq!(retyped.stale_key, base.stale_key);
+    }
+
+    #[test]
+    fn two_calls_in_one_holder_share_a_stale_key_and_not_a_packet_hash() {
+        let mut f = fixture();
+        let mut second = f.outcomes[0].clone();
+        second.consumer_line = 15;
+        f.outcomes.push(second);
+        let entries = f.entries();
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].packet_sha256, entries[1].packet_sha256);
+        assert_eq!(entries[0].stale_key, entries[1].stale_key);
+        assert_eq!(entries[0].waiting, 2);
+    }
+
+    #[test]
+    fn an_end_outside_the_checkout_is_counted_and_not_listed() {
+        let f = fixture();
+        let only_web: BTreeSet<String> = ["orders-web".to_string()].into();
+        let q = f.queue(&only_web);
+        assert!(q.by_service.is_empty());
+        assert_eq!(q.other_checkout, 1);
+    }
+
+    fn registering_file(path_literal: &str) -> String {
+        let mut lines: Vec<String> = (1..=300).map(|n| format!("// filler {n}")).collect();
+        lines[99] = format!("app.post(\"{path_literal}\", async (req, res) => {{");
+        lines[100] = "  const body = req.body;".to_string();
+        lines[104] = "});".to_string();
+        lines.join("\n") + "\n"
+    }
+
+    fn registered_in_the_file(f: &mut Fixture, text: &str) {
+        write(f.dir.path(), "src/routes/widgets.ts", text);
+        let graph = f.api.mount_graph.as_mut().unwrap();
+        graph.endpoints[0].handler_file = None;
+        graph.endpoints[0].file_location = "src/routes/widgets.ts:100".to_string();
+        graph.endpoints[0].handler_span = Some(HandlerSpan {
+            start_line: 100,
+            end_line: 105,
+        });
+        f.api.type_manifest.as_mut().unwrap()[0].line_number = 100;
+    }
+
+    fn route_of(e: &PairQueueEntry) -> (String, u32, u32) {
+        let r = e.spans.iter().find(|s| s.role.word() == "route").unwrap();
+        (r.file.clone(), r.start, r.end)
+    }
+
+    #[test]
+    fn a_long_registering_file_shows_the_call_that_holds_the_path() {
+        let mut f = fixture();
+        registered_in_the_file(&mut f, &registering_file("/widgets"));
+        assert_eq!(
+            route_of(&f.only()),
+            ("src/routes/widgets.ts".into(), 100, 105)
+        );
+    }
+
+    #[test]
+    fn a_long_registering_file_without_the_path_shows_the_handler_span() {
+        let mut f = fixture();
+        registered_in_the_file(&mut f, &registering_file("/other"));
+        assert_eq!(
+            route_of(&f.only()),
+            ("src/routes/widgets.ts".into(), 100, 105)
+        );
+        // The same file with no span either places nothing.
+        f.api.mount_graph.as_mut().unwrap().endpoints[0].handler_span = None;
+        let q = f.queue(&both());
+        assert!(q.by_service.is_empty());
+        assert_eq!(q.no_route_span, 1);
+    }
+
+    #[test]
+    fn a_short_router_with_an_imported_handler_shows_the_handlers_own_file() {
+        let f = fixture();
+        assert_eq!(route_of(&f.only()).0, HANDLER_FILE);
+        // Without the import's answer the short file is shown whole.
+        let mut f = fixture();
+        f.api.mount_graph.as_mut().unwrap().endpoints[0].handler_file = None;
+        assert_eq!(route_of(&f.only()), ("src/routes/widgets.ts".into(), 1, 40));
+    }
+
+    #[test]
+    fn writing_keeps_the_other_keys_byte_for_byte_and_writes_no_wire_queue() {
+        let f = fixture();
+        let q = f.queue(&both());
+        let out = f.dir.path().join("queue.json");
+        let before = serde_json::json!({
+            "version": "carrick.question-queue/1",
+            "type_queue": [{ "a": 1 }],
+            "claim_queue": [{ "b": [2, 3] }],
+            "pair_queue": [{ "old": true }]
+        });
+        std::fs::write(&out, serde_json::to_vec_pretty(&before).unwrap()).unwrap();
+        write_queue_out(&out, &q).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(after["type_queue"], before["type_queue"]);
+        assert_eq!(after["claim_queue"], before["claim_queue"]);
+        assert!(after.get("wire_queue").is_none());
+        let rows = after["pair_queue"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["service"], "orders-web");
+        assert_eq!(rows[0]["pair"]["part"], "request");
+        assert!(rows[0].get("old").is_none());
+    }
+}

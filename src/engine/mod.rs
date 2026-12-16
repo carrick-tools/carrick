@@ -3251,22 +3251,31 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     {
         warn!("could not write the type queue to the question-queue file: {e}");
     }
-    // The typed calling sides a wire check asks about (S1): the same queue
-    // file, its own key. Written only when the run names a queue file.
+    // The pair parts a model reads (pair judge, PJ-S1): the same queue file,
+    // its own key. Written only when the run names a queue file.
     if let Some(out) = std::env::var_os(type_compat_v2::type_queue::QUEUE_OUT_ENV) {
-        let wire_queues = {
-            let analysed: Vec<&CloudRepoData> = runs.iter().map(|run| &run.data).collect();
-            type_compat_v2::wire_queue::build(
-                analyzer.pair_outcomes(),
-                &analysed,
-                std::path::Path::new(repo_path),
-            )
-        };
-        info!("{}", type_compat_v2::wire_queue::summary_line(&wire_queues));
+        let analysed: Vec<&CloudRepoData> = runs.iter().map(|run| &run.data).collect();
+        let in_checkout: std::collections::BTreeSet<String> = runs
+            .iter()
+            .filter(|run| !run.carried)
+            .map(|run| {
+                run.data
+                    .service_name
+                    .clone()
+                    .unwrap_or_else(|| run.data.repo_name.clone())
+            })
+            .collect();
+        let pair_queues = type_compat_v2::pair_queue::build(
+            analyzer.pair_outcomes(),
+            &analysed,
+            &in_checkout,
+            std::path::Path::new(repo_path),
+        );
+        info!("{}", type_compat_v2::pair_queue::summary_line(&pair_queues));
         if let Err(e) =
-            type_compat_v2::wire_queue::write_queue_out(std::path::Path::new(&out), &wire_queues)
+            type_compat_v2::pair_queue::write_queue_out(std::path::Path::new(&out), &pair_queues)
         {
-            warn!("could not write the wire queue to the question-queue file: {e}");
+            warn!("could not write the pair queue to the question-queue file: {e}");
         }
     }
     let mut unconfirmed_uploads: Vec<UnconfirmedUpload> = Vec::new();
