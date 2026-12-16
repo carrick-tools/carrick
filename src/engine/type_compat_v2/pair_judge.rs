@@ -464,12 +464,18 @@ pub(crate) fn apply(
         return Applied::default();
     }
     let reads_disk = !matches!(access, SourceAccess::StoredFlags);
-    let keys_of = |outcome: &PairCheckOutcome| -> Result<PacketKeys, NotListed> {
-        let spans = match &access {
-            SourceAccess::Disk(root) => pair_packet::spans_of(outcome, repos, root)?,
-            SourceAccess::StoredFlags => return Err(NotListed::Unreadable),
+    // One reader of the files for the whole run, as the queue reads them.
+    let mut spanner = match &access {
+        SourceAccess::Disk(root) => Some(pair_packet::Spanner::new(repos, root)),
+        _ => None,
+    };
+    let mut keys_of = |outcome: &PairCheckOutcome| -> Result<PacketKeys, NotListed> {
+        let spans = match (&access, spanner.as_mut()) {
+            (SourceAccess::Disk(_), Some(spanner)) => spanner.spans_of(outcome)?,
+            (SourceAccess::Disk(_), None) => return Err(NotListed::Unreadable),
+            (SourceAccess::StoredFlags, _) => return Err(NotListed::Unreadable),
             #[cfg(test)]
-            SourceAccess::Keys(keys) => return keys(outcome),
+            (SourceAccess::Keys(keys), _) => return keys(outcome),
         };
         Ok(PacketKeys {
             packet_sha256: pair_packet::packet_sha256(&spans),
