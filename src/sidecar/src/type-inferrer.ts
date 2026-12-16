@@ -7374,9 +7374,9 @@ export class TypeInferrer {
    * Every return of `callback` hands on the value its first parameter was
    * given, or a part of it (carrick#5604): the parameter, a platform body
    * read on it, a member read rooted at it, a name destructured from it, a
-   * call that states one of those, or a conditional of those with `null` or
-   * `undefined`. Anything else, and a callback that returns nothing, builds
-   * a new value.
+   * call that states one of those, a `const` of the callback's own holding
+   * one of those, or a conditional of those with `null` or `undefined`.
+   * Anything else, and a callback that returns nothing, builds a new value.
    */
   private passesValueThrough(
     callback: ArrowFunction | FunctionExpression,
@@ -7439,20 +7439,39 @@ export class TypeInferrer {
         memberRead(node)
       );
     };
-    const passes = (expression: Node): boolean => {
+    /**
+     * A `const` the callback declares stands for what it was given: the
+     * common `const body = await res.json(); return body;`.
+     */
+    const constInside = (node: Node): Node | undefined => {
+      if (!Node.isIdentifier(node)) return undefined;
+      const local = node.getSymbol()?.getDeclarations()?.[0];
+      if (
+        !local ||
+        !Node.isVariableDeclaration(local) ||
+        local.getVariableStatement()?.getDeclarationKind() !== VariableDeclarationKind.Const ||
+        !local.getAncestors().includes(callback)
+      ) {
+        return undefined;
+      }
+      return local.getInitializer();
+    };
+    const passes = (expression: Node, hops = 0): boolean => {
       const node = strip(expression);
       if (plain(node)) return true;
+      const held = hops < 4 ? constInside(node) : undefined;
+      if (held) return passes(held, hops + 1);
       if (Node.isCallExpression(node)) {
         return node
           .getArguments()
           .some((argument, index) => plain(argument) && this.callStatesItsArgument(node, index));
       }
       if (Node.isConditionalExpression(node)) {
-        return passes(node.getWhenTrue()) && passes(node.getWhenFalse());
+        return passes(node.getWhenTrue(), hops) && passes(node.getWhenFalse(), hops);
       }
       return false;
     };
-    return returned.every(passes);
+    return returned.every((expression) => passes(expression));
   }
 
   /**

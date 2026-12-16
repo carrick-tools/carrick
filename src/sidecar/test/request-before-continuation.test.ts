@@ -164,4 +164,12 @@ describe('carrick#5604: the request a continuation reshapes', () => {
       '{ cartId: string; lines: number; } | null'
     );
   });
+
+  it('13: a typed body read held in a local keeps today\'s read', async () => {
+    assert.strictEqual(await ask('span', 'fetch(`/t/${id}`)'), '{ a: number; }');
+  });
+
+  it('14: a status guard before a typed body read keeps today\'s read', async () => {
+    assert.strictEqual(await ask('span', 'fetch(`/g/${id}`)'), '{ a: number; }');
+  });
 });

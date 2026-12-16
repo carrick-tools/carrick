@@ -36,3 +36,13 @@ export async function fetchReshapedBound(id: string) {
   const v = await fetch(`/u/${id}`).then(async (res) => ({ ...((await res.json()) as { a: number }), at: 1 }));
   return v;
 }
+export function fetchTypedLocal(id: string) {   // control: a typed body read held in a local, then returned
+  return fetch(`/t/${id}`).then(async (res) => { const item = (await res.json()) as { a: number }; return item; });
+}
+export function fetchGuarded(id: string) {      // control: a status guard, then the typed body read
+  return fetch(`/g/${id}`).then(async (res) => {
+    if (!res.ok) throw new Error('failed');
+    const item: { a: number } = await res.json();
+    return item;
+  });
+}
