@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.216](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.215...carrick-v0.3.216) (2026-12-16)
+
+
+### Bug Fixes
+
+* **compiler engine:** a request body written as JSON text is read as the value it holds ([#5603](https://github.com/carrick-tools/carrick/issues/5603)) ([0c23a92](https://github.com/carrick-tools/carrick/commit/0c23a92f89c5b0aaf32688181e1540aff524f463))
+
 ## [0.3.215](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.214...carrick-v0.3.215) (2026-12-16)
 
 
