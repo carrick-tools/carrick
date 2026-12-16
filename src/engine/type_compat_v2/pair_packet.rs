@@ -570,7 +570,7 @@ impl<'a> Spanner<'a> {
         let (start, end) = match holder {
             Some(h) => {
                 let (a, b) = (h.line_number.max(1), h.end_line.min(file_len));
-                if b < a || b - a + 1 <= CALL_WHOLE_LINES {
+                if b < a || b - a < CALL_WHOLE_LINES {
                     (a, b.max(a))
                 } else {
                     (
