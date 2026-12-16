@@ -170,7 +170,7 @@ where
     Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
-fn service_id(repo: &CloudRepoData) -> &str {
+pub(super) fn service_id(repo: &CloudRepoData) -> &str {
     repo.service_name
         .as_deref()
         .unwrap_or(repo.repo_name.as_str())
@@ -381,7 +381,12 @@ impl<'a> SideReader<'a> {
 }
 
 /// The innermost function definition in `file` holding `line`.
-fn holder_span(definitions: &Definitions, file: &str, line: u32, root: &str) -> Option<(u32, u32)> {
+pub(crate) fn holder_definition<'d>(
+    definitions: &'d Definitions,
+    file: &str,
+    line: u32,
+    root: &str,
+) -> Option<&'d crate::visitor::FunctionDefinition> {
     definitions
         .values()
         .filter(|def| {
@@ -390,14 +395,23 @@ fn holder_span(definitions: &Definitions, file: &str, line: u32, root: &str) -> 
                 && def.line_number <= line
                 && line <= def.end_line
         })
-        .map(|def| (def.line_number, def.end_line))
-        .min_by_key(|(start, end)| (end - start, std::cmp::Reverse(*start)))
+        .min_by_key(|def| {
+            (
+                def.end_line - def.line_number,
+                std::cmp::Reverse(def.line_number),
+            )
+        })
+}
+
+/// The first and last line of [`holder_definition`].
+fn holder_span(definitions: &Definitions, file: &str, line: u32, root: &str) -> Option<(u32, u32)> {
+    holder_definition(definitions, file, line, root).map(|def| (def.line_number, def.end_line))
 }
 
 /// The distinct consumer call sites (`file`, `line`) waiting on one side.
 type WaitingSites<'a> = std::collections::BTreeSet<(&'a str, u32)>;
 
-fn sha256_hex(text: &str) -> String {
+pub(crate) fn sha256_hex(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
@@ -555,13 +569,13 @@ pub(crate) fn write_queue_out(path: &Path, queues: &TypeQueues) -> std::io::Resu
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::services::type_sidecar::VerdictBucket;
 
     /// A manifest entry as a scan stores it, from JSON so the test does not
     /// restate every field.
-    fn manifest_entry(
+    pub(crate) fn manifest_entry(
         key: serde_json::Value,
         role: &str,
         kind: &str,
@@ -595,7 +609,7 @@ mod tests {
         entry
     }
 
-    fn service(
+    pub(crate) fn service(
         name: &str,
         manifest: Vec<serde_json::Value>,
         functions: serde_json::Value,
@@ -619,12 +633,12 @@ mod tests {
         .expect("a minimal blob reads")
     }
 
-    fn http(method: &str, path: &str) -> serde_json::Value {
+    pub(crate) fn http(method: &str, path: &str) -> serde_json::Value {
         let key = crate::operation::OperationKey::http(method, path);
         serde_json::to_value(&key).unwrap()
     }
 
-    fn outcome(
+    pub(crate) fn outcome(
         producer: (&str, &str),
         consumer: (&str, &str),
         site: (&str, u32),

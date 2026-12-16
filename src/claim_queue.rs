@@ -381,6 +381,18 @@ fn entry(definition: Definition, sites: Vec<(At, Waiting)>) -> ClaimQueueEntry {
     }
 }
 
+/// The definition `name` of the repo-relative `file`, as the claim queue
+/// identifies it: the one identity every queue hashes by, or why there is
+/// none ([`cause`]).
+pub(crate) fn definition_at(
+    definitions: &HashMap<String, FunctionDefinition>,
+    root: &Path,
+    file: &str,
+    name: &str,
+) -> Result<Definition, String> {
+    Known::of(definitions, root).lookup(file, name)
+}
+
 /// A file's definitions by key, each with its first and last line.
 type FileLines = HashMap<String, (u32, u32)>;
 
