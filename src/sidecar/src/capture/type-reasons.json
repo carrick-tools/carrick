@@ -64,7 +64,7 @@
     "decided": "always"
   },
   "reshaped_by_callback": {
-    "sentence": "the call's result is handed unread to a callback in its chain that builds a new value from it, and nothing in the chain states the body, so the site states no contract and nothing was compared here",
+    "sentence": "a callback in this call's chain builds a new value from the request's result, and the compiler engine could not read the request's own result apart from it, so the site states no contract and nothing was compared here",
     "decided": "always"
   },
   "not_located": {
