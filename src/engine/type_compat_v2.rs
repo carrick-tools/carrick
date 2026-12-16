@@ -17,6 +17,7 @@
 pub(crate) mod type_places;
 pub(crate) mod type_queue;
 pub(crate) mod wire_queue;
+pub(crate) mod wire_checks;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -448,6 +449,7 @@ enum ReasonDecided {
 #[derive(Debug, serde::Deserialize)]
 struct TypeReason {
     decided: ReasonDecided,
+    sentence: String,
 }
 
 /// The list, parsed once. The file is embedded at build time, so a parse
@@ -459,6 +461,19 @@ fn type_reasons() -> &'static BTreeMap<String, TypeReason> {
         serde_json::from_str(TYPE_REASONS)
             .expect("src/sidecar/src/capture/type-reasons.json parses")
     })
+}
+
+/// The fixed pre-verdict reason of a calling side a kept wire-check answer
+/// marks: this sentence and the word's own sentence from the one list. Never
+/// the model's own words, which could name "raw text" and stop the side from
+/// being queued for a place (they stay on the mark's `detail`).
+fn wire_check_reason(mark: &wire_checks::WireMark) -> String {
+    let word = mark.reason.word();
+    let sentence = type_reasons()
+        .get(word)
+        .map(|reason| reason.sentence.as_str())
+        .unwrap_or(word);
+    format!("the calling side's type was not compared: {sentence}")
 }
 
 /// True when a root finding with `reason` on an inference of `kind` is a
@@ -2399,6 +2414,14 @@ fn build_pair(producer: &ServiceEntry, consumer: &ServiceEntry) -> Option<BuiltP
         Some(no_surface_pre_verdict("producer", producer))
     } else if !consumer.has_surface {
         Some(no_surface_pre_verdict("consumer", consumer))
+    } else if let Some(mark) = consumer.entry.wire_check.as_ref() {
+        // A kept wire-check answer says the consumer's printed type is not
+        // the value on the wire. `pre_verdict_side` stays `None`: a consumer
+        // side would put the pair in `consumer_blamed`, and the retype would
+        // judge it from the consumer's code and undo the check.
+        Some(PreVerdict::NotCompared {
+            reason: wire_check_reason(mark),
+        })
     } else {
         no_request_body_pre_verdict(protocol, producer, consumer)
     };
@@ -5265,6 +5288,7 @@ mod tests {
             graphql_root: None,
             v1_before_demotion: None,
             anchor_origin: None,
+            wire_check: None,
         }
     }
 
@@ -5311,6 +5335,8 @@ mod tests {
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub,
             external_call_candidates: None,
             sdk_surface: None,
@@ -9535,7 +9561,7 @@ mod tests {
     #[test]
     fn every_listed_reason_decides_as_the_list_says() {
         let list: BTreeMap<String, serde_json::Value> = serde_json::from_str(TYPE_REASONS).unwrap();
-        assert_eq!(list.len(), 30, "{:?}", list.keys());
+        assert_eq!(list.len(), 32, "{:?}", list.keys());
         for (reason, row) in &list {
             let decided = row["decided"].as_str().unwrap();
             for kind in [InferKind::CallResult, InferKind::ResponseBody] {

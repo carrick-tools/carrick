@@ -113,8 +113,8 @@ fn cut(span: Option<(u32, u32)>, line: u32, file_len: u32) -> (u32, u32) {
 }
 
 /// The wrappers of the holder the call at `line` goes into.
-fn callees_of(
-    repo: &CloudRepoData,
+pub(super) fn callees_of(
+    definitions: &super::type_queue::Definitions,
     holder: &crate::visitor::FunctionDefinition,
     call_line_text: &str,
     line: u32,
@@ -149,7 +149,7 @@ fn callees_of(
         .filter_map(|call| {
             let file = crate::site_rows::relative(root, &call.file_path);
             let found = crate::claim_queue::definition_at(
-                &repo.function_definitions,
+                definitions,
                 root,
                 &file,
                 &call.name,
@@ -250,7 +250,7 @@ pub(crate) fn build(
                         .and_then(|l| l.get((call_line as usize).checked_sub(1)?))
                         .cloned()
                         .unwrap_or_default();
-                    callees_of(repo, holder, &text, call_line, repo_root)
+                    callees_of(&repo.function_definitions, holder, &text, call_line, repo_root)
                 })
                 .unwrap_or_default();
             listed.push(WireQueueEntry {

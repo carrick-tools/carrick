@@ -232,6 +232,26 @@ fn waiting_sides<'o, 'e>(
     if outcome.resolved {
         return Vec::new();
     }
+    // A calling side a kept wire-check answer marked `not_wire_value` waits
+    // for a place. Read from the mark, before any phrase test on the pair's
+    // reason, so a reason can never hide it.
+    let marked = entry_of(
+        outcome.consumer_service.as_str(),
+        outcome.consumer_alias.as_str(),
+    )
+    .filter(|entry| {
+        entry
+            .wire_check
+            .as_ref()
+            .is_some_and(|mark| mark.reason == super::wire_checks::WireMarkReason::NotWireValue)
+    });
+    if marked.is_some() {
+        return vec![(
+            outcome.consumer_service.as_str(),
+            outcome.consumer_alias.as_str(),
+            super::wire_checks::NOT_WIRE_VALUE.to_string(),
+        )];
+    }
     let reason = outcome.unresolved_reason.as_deref().unwrap_or("");
     // A stub that does not typecheck waits on the other side's type: the side
     // whose own stub failed stays out, and the other is asked as any

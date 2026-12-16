@@ -412,6 +412,7 @@ fn plan_end(pair: &MatchedPair, role: Role, services: &HashMap<&str, &MatchedSer
         graphql_root,
         v1_before_demotion: None,
         anchor_origin: None,
+        wire_check: None,
     };
     Plan::Ask(Box::new(Ask {
         service: end.service.clone(),

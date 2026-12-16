@@ -930,6 +930,13 @@ pub fn stored_gate<'a>(
             "the type-place answers it reads differ from the stored ones",
         ));
     }
+    // So are the wire-check answers (wire check W14).
+    if crate::engine::type_compat_v2::wire_checks::file_answers_differ(stored) {
+        return Err(Scope::analysed(
+            Reason::ConfigChanged,
+            "the wire-check answers it reads differ from the stored ones",
+        ));
+    }
     // So are the wrapper answers (W2, R23).
     if crate::house_claims::file_answers_differ(stored) {
         return Err(Scope::analysed(

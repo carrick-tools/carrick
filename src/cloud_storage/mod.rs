@@ -238,6 +238,15 @@ pub struct TypeManifestEntry {
         deserialize_with = "ManifestAnchorOrigin::read_leniently"
     )]
     pub anchor_origin: Option<ManifestAnchorOrigin>,
+    /// Set when a kept wire-check answer says this calling side's printed
+    /// type is not the value on the wire (or that such an answer went stale):
+    /// the side is not compared. Absent on every other entry.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::engine::type_compat_v2::wire_checks::read_mark_leniently"
+    )]
+    pub wire_check: Option<crate::engine::type_compat_v2::wire_checks::WireMark>,
     /// What v1 printed for this entry before a top type inside its printed
     /// shape demoted it to `Unknown` (carrick#1752). `None` on every entry
     /// v1 did not answer with a shape. Scan-local: never written to the blob.
@@ -926,6 +935,24 @@ pub struct CloudRepoData {
     /// How many answers the cap left out of `type_places`. Absent when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_places_not_listed: Option<u32>,
+    /// The answers to this service's wire-check questions the scan read
+    /// ("is this stated type the value on the wire?",
+    /// [`crate::engine::type_compat_v2::wire_checks`]): one per calling side
+    /// and type asked, each with its verdict and, for a `not_wire` one, the
+    /// model's sentence. Carried from scan to scan, and read back from the
+    /// base blob by a pull request run and the edit-time re-check. At most
+    /// [`crate::engine::type_compat_v2::wire_checks::MAX_PER_SERVICE`].
+    /// Additive and optional: absent on a service with none and on older
+    /// blobs.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::engine::type_compat_v2::wire_checks::read_leniently"
+    )]
+    pub wire_checks: Option<Vec<crate::engine::type_compat_v2::wire_checks::StoredWireCheck>>,
+    /// How many answers the cap left out of `wire_checks`. Absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_checks_not_listed: Option<u32>,
     /// v2 capture stub package for this service ("tsc as the serializer"):
     /// the compiler-emitted declaration tree + pinned deps, captured at scan
     /// time and re-assembled into the synthetic check workspace at cross-repo
@@ -1413,6 +1440,8 @@ impl CloudRepoData {
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -2775,6 +2804,7 @@ mod tests {
             graphql_root: None,
             v1_before_demotion: None,
             anchor_origin: None,
+            wire_check: None,
         };
 
         let json: serde_json::Value = serde_json::to_value(&entry).unwrap();
@@ -3184,6 +3214,8 @@ mod tests {
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,

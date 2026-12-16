@@ -717,6 +717,11 @@ fn root_reason(inf: &InferredType) -> Option<&str> {
 /// takes `declared` as its gap too: the judge found the call's own declared
 /// result states no body, which is the class.
 fn own_reads_leave_a_gap(own: &[&InferredType], gap: PlaceGap) -> bool {
+    // A printed type a kept wire-check answer called not the value on the
+    // wire is a gap whatever it printed.
+    if gap == PlaceGap::NotWire {
+        return true;
+    }
     own.iter().all(|inf| {
         if super::usable_inferred_text(&inf.type_string).is_some()
             || inf.absent_body_tolerated

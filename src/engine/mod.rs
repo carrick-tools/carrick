@@ -7892,6 +7892,10 @@ async fn analyze_current_repo_incremental(
             // stored blob kept. Read before the reach decision, which compares
             // them with main's.
             let mut place_plan = plan_type_places(&mut cloud_data, Some(prev), repo_path);
+            // The answers to its wire-check questions: a side with a current
+            // not_wire answer takes a place over its own read.
+            let wire_plan = plan_wire_checks(&mut cloud_data, Some(prev), repo_path);
+            place_plan.mark_not_wire(&wire_plan.not_wire_sides);
             protocol_infer.extend(place_plan.requests.iter().cloned());
 
             crate::phase_timing::mark(crate::phase_timing::Phase::Manifest);
@@ -8117,6 +8121,7 @@ async fn analyze_current_repo_incremental(
             };
             place_plan.refused(&place_refused);
             stamp_type_place_words(&mut cloud_data, &place_plan);
+            stamp_wire_checks(&mut cloud_data, &wire_plan);
             crate::phase_timing::mark(crate::phase_timing::Phase::Definitions);
             if let Some(stub_dir) = stub_dir {
                 let _ = std::fs::remove_dir_all(&stub_dir);
@@ -13499,6 +13504,7 @@ fn add_graphql_request_entry(
         graphql_root: None,
         v1_before_demotion: None,
         anchor_origin: None,
+        wire_check: None,
     });
 }
 
@@ -13819,6 +13825,7 @@ fn add_protocol_manifest_entry(
         graphql_root: None,
         v1_before_demotion: None,
         anchor_origin: None,
+        wire_check: None,
     });
 }
 
@@ -14276,6 +14283,8 @@ fn build_cloud_data_from_mount_graph(
         type_queue_not_listed: None,
         type_places: None,
         type_places_not_listed: None,
+        wire_checks: None,
+        wire_checks_not_listed: None,
         capture_stub: None,
         external_call_candidates: None,
         sdk_surface: None,
@@ -14572,6 +14581,46 @@ fn plan_type_places(
         info!("{}", plan.summary_line());
     }
     plan
+}
+
+/// What this service's wire-check answers make of its manifest, with the
+/// answers it keeps put on the payload. The answers are the runner's file
+/// when `CARRICK_TYPE_PLACES` names one, else `stored`'s. Empty, and the
+/// payload untouched, when there are none.
+fn plan_wire_checks(
+    cloud_data: &mut CloudRepoData,
+    stored: Option<&CloudRepoData>,
+    repo_path: &str,
+) -> type_compat_v2::wire_checks::WirePlan {
+    let service_id = cloud_data
+        .service_name
+        .clone()
+        .unwrap_or_else(|| cloud_data.repo_name.clone());
+    let answers = type_compat_v2::wire_checks::input(&service_id, stored);
+    if answers.is_empty() {
+        return Default::default();
+    }
+    let plan = type_compat_v2::wire_checks::plan(
+        &answers,
+        cloud_data.type_manifest.as_deref().unwrap_or_default(),
+        &cloud_data.function_definitions,
+        Path::new(repo_path),
+    );
+    plan.attach(cloud_data);
+    plan
+}
+
+/// Mark the calling sides the service's wire-check answers decide, once the
+/// capture printed every side's type.
+fn stamp_wire_checks(cloud_data: &mut CloudRepoData, plan: &type_compat_v2::wire_checks::WirePlan) {
+    let Some(manifest) = cloud_data.type_manifest.as_mut() else {
+        return;
+    };
+    let held = type_compat_v2::wire_checks::held_run(pr_context().is_some());
+    let stamped = plan.stamp(manifest, held);
+    if !plan.is_empty() {
+        info!("{}", plan.summary_line(&stamped));
+    }
 }
 
 /// State the reasons the service's type-place answers give its sides whose
@@ -17844,6 +17893,7 @@ fn add_manifest_pair(
             graphql_root: None,
             v1_before_demotion: None,
             anchor_origin: None,
+            wire_check: None,
         });
     }
 }
@@ -18677,6 +18727,8 @@ async fn analyze_current_repo(
     // T3): the runner's file on a writing scan, else what the stored blob
     // kept.
     let mut place_plan = plan_type_places(&mut cloud_data, stored_places, repo_path);
+    let wire_plan = plan_wire_checks(&mut cloud_data, stored_places, repo_path);
+    place_plan.mark_not_wire(&wire_plan.not_wire_sides);
     protocol_infer.extend(place_plan.requests.iter().cloned());
 
     crate::phase_timing::mark(crate::phase_timing::Phase::Manifest);
@@ -18721,6 +18773,7 @@ async fn analyze_current_repo(
     stamp_service_type_loss(&mut cloud_data);
     place_plan.refused(&place_refused);
     stamp_type_place_words(&mut cloud_data, &place_plan);
+    stamp_wire_checks(&mut cloud_data, &wire_plan);
     crate::phase_timing::mark(crate::phase_timing::Phase::Definitions);
 
     // 7. Populate cache fields for future incremental runs. The MODEL's raw
@@ -21624,6 +21677,8 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -22962,6 +23017,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 graphql_root: None,
                 v1_before_demotion: None,
                 anchor_origin: None,
+                wire_check: None,
             }]),
             file_results: Some(file_results),
             cached_detection: None,
@@ -22976,6 +23032,8 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: Some(crate::cloud_storage::CaptureStubArtifact {
                 artifact_version: 1,
                 package_name: "@carrick/acme-app".to_string(),
@@ -23269,6 +23327,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -23347,6 +23407,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -23457,6 +23519,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24392,6 +24456,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24475,6 +24541,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24571,6 +24639,8 @@ unfollowed_member_calls_total: 0,
                 type_queue_not_listed: None,
                 type_places: None,
                 type_places_not_listed: None,
+                wire_checks: None,
+                wire_checks_not_listed: None,
                 capture_stub: None,
                 external_call_candidates: None,
                 sdk_surface: None,
@@ -24676,6 +24746,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24929,6 +25001,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -25181,6 +25255,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -25345,6 +25421,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -25490,6 +25568,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -29747,6 +29827,7 @@ unfollowed_member_calls_total: 0,
             graphql_root: None,
             v1_before_demotion: None,
             anchor_origin: None,
+            wire_check: None,
         }
     }
 
@@ -42765,6 +42846,8 @@ io.on("bare:in", (event) => {});
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,

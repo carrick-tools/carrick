@@ -635,6 +635,8 @@ mod tests {
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            wire_checks: None,
+            wire_checks_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,

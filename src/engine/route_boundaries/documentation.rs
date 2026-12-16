@@ -316,6 +316,7 @@ mod tests {
             graphql_root: None,
             v1_before_demotion: None,
             anchor_origin: None,
+            wire_check: None,
         }
     }
 

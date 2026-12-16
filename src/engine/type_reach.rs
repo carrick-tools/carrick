@@ -307,6 +307,11 @@ pub(crate) fn setup_difference(
             "type_places",
             json(&stored.type_places) != json(&this_run.type_places),
         ),
+        // The wire-check answers decide which calling sides are compared.
+        (
+            "wire_checks",
+            json(&stored.wire_checks) != json(&this_run.wire_checks),
+        ),
     ]
     .into_iter()
     .filter_map(|(field, differs)| differs.then_some(field))
@@ -2203,6 +2208,7 @@ mod tests {
             graphql_root: None,
             v1_before_demotion: None,
             anchor_origin: None,
+            wire_check: None,
         }
     }
 

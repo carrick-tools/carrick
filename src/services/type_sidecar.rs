@@ -314,6 +314,10 @@ pub enum PlaceGap {
     /// declared result states no body, so a root reason of `declared` is the
     /// gap too.
     RetypeClass,
+    /// The side has a current wire-check answer saying its printed type is
+    /// not the value on the wire: whatever its own read printed, a usable
+    /// place read takes its place (wire check W8a).
+    NotWire,
 }
 
 /// What a model-found place quotes (TYPES-FLOW's `place.kind`).
