@@ -231,7 +231,7 @@ fn the_request_carries_the_place_on_the_wire_and_no_key_without_one() {
     let wire = serde_json::to_value(&plan.requests[0]).unwrap();
     assert_eq!(
         wire["place"],
-        serde_json::json!({ "kind": "schema", "role": "producer", "part": "request" })
+        serde_json::json!({ "kind": "schema", "role": "producer", "part": "request", "site_line": 6 })
     );
     let mut without = plan.requests[0].clone();
     without.place = None;
