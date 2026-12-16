@@ -530,12 +530,21 @@ interface CallResultUse {
   projections: Node[];
   /**
    * The call starts a chain, a callback in it is handed the body unread, and
-   * nothing in the chain states the body (carrick#3004). The terminal is the
-   * call itself: what the chain ends in is the value a callback built from
-   * the body, never the body, and where the call's own value is untyped the
-   * site states no response contract.
+   * nothing in the chain states the body (carrick#3004), or a callback in it
+   * is handed the request's own typed value and builds a new one from it
+   * (carrick#5604). The terminal is the call itself: what the chain ends in
+   * is the value a callback built from the body, never the body, and where
+   * the call's own value is untyped, or holds response machinery, the site
+   * states no response contract.
    */
   handedUnreadBody?: boolean;
+  /**
+   * The located call is itself a continuation that builds a new value from
+   * its receiver's result, or one sits below it in its receiver chain
+   * (carrick#5604). Which link is the request cannot be told, so the site
+   * states no response contract.
+   */
+  reshapedBelow?: boolean;
 }
 
 /**
@@ -3950,6 +3959,11 @@ export class TypeInferrer {
     const func = this.findContainingFunctionForNode(callExpr);
     const use = this.resolveCallResultTerminalNode(callExpr, func);
     const terminalNode = use.terminal;
+    // carrick#5604: the located call is the end of a chain a continuation
+    // reshapes; which link is the request cannot be told.
+    if (use.reshapedBelow) {
+      return this.reshapedByCallback(request, callExpr, `${request.file_path}:${request.line_number}`);
+    }
     const atCaller = this.callResultAtThroughCall(terminalNode, request);
     if (atCaller && 'abstain' in atCaller) return atCaller.abstain;
     // A client method whose callback adds members to the body it parsed: the
@@ -4017,6 +4031,18 @@ export class TypeInferrer {
     const resultIsCarrier =
       !explicitType &&
       this.resultCarrierArguments(returnType, terminalNode, callArgs) !== undefined;
+
+    // carrick#5604: a continuation builds a new value from the request's
+    // result, and the request's own result is a transport object. The
+    // answer below would publish `Response`; the site states no contract.
+    if (use.handedUnreadBody && !resultIsCarrier) {
+      const requestValue = unwrapResult.wasUnwrapped
+        ? printedType
+        : this.awaitedBeyondPromise(returnType) ?? this.unwrapPromiseType(returnType);
+      if (requestValue && this.typeIsOrContainsResponseMachinery(requestValue)) {
+        return this.reshapedByCallback(request, callExpr, where);
+      }
+    }
 
     // carrick#2714, carrick#1841: the call returns a request library's
     // response object, the body in a member around a status, headers and the
@@ -4275,19 +4301,7 @@ export class TypeInferrer {
       (unwrapResult.wasUnwrapped && !untypedAnswer ? unwrapResult.payloadType : undefined) ??
       returnType;
     if (use.handedUnreadBody && (untypedAnswer || this.holdsTopTypeArgument(callPayload))) {
-      this.log(
-        `Call result at ${where} is untyped and handed unread to a callback that builds a ` +
-          'new value from it; this site states no response contract'
-      );
-      return this.decidedAbstain(request, this.getNodeLocation(callExpr), {
-        path: '',
-        kind: 'unknown',
-        reason: 'reshaped_by_callback',
-        detail:
-          "this call's result is handed unread to a callback in its chain that builds a new " +
-          'value from it, and nothing in the chain states the body, so the value the chain ' +
-          'ends in is not the response this call receives',
-      });
+      return this.reshapedByCallback(request, callExpr, where);
     }
     if (untypedAnswer && func && !explicitType && !unwrapResult.wasUnwrapped && !carrierPayload) {
       const stated = this.statedInFunction(callExpr, func, {
@@ -5638,12 +5652,19 @@ export class TypeInferrer {
     // before the return-statement answer below, which for a chain is the
     // value the caller computed from the body, not the body.
     const chain = this.bodyReadInCallbackChain(callExpr);
+    // carrick#5604: the located call is the end of a chain a continuation
+    // reshapes; the request is one of its links and nothing says which.
+    if (chain.reshapedBelow) {
+      return { terminal: callExpr, projectionOnly: false, projections: [], reshapedBelow: true };
+    }
     if (chain.read) {
       return { terminal: chain.read, projectionOnly: false, projections: [] };
     }
     // carrick#3004: a callback is handed the body unread and nothing states
     // it. The return below would answer the value that callback built.
-    if (chain.handedUnread) {
+    // carrick#5604: a continuation handed the request's own typed value
+    // builds a new one from it; the return below would answer that value.
+    if (chain.handedUnread || chain.reshapedAbove) {
       return { terminal: callExpr, projectionOnly: false, projections: [], handedUnreadBody: true };
     }
 
@@ -7269,9 +7290,12 @@ export class TypeInferrer {
   private bodyReadInCallbackChain(callExpr: CallExpression): {
     read?: Node;
     handedUnread: boolean;
+    reshapedAbove: boolean;
+    reshapedBelow: boolean;
   } {
     const reads: Node[] = [];
     let handedUnread = false;
+    let reshapedAbove = false;
     let receiver: Node = callExpr;
     for (let link = 0; link < 64; link++) {
       const access = receiver.getParent();
@@ -7292,12 +7316,143 @@ export class TypeInferrer {
           if (statements) {
             handedUnread = true;
             reads.push(...statements);
+          } else if (this.reshapesRequestValue(arg, receiver)) {
+            reshapedAbove = true;
           }
         }
       }
       receiver = call;
     }
-    return reads.length === 1 ? { read: reads[0], handedUnread } : { handedUnread };
+    const reshapedBelow = this.reshapedInReceiverChain(callExpr);
+    return reads.length === 1
+      ? { read: reads[0], handedUnread, reshapedAbove, reshapedBelow }
+      : { handedUnread, reshapedAbove, reshapedBelow };
+  }
+
+  /**
+   * `callExpr`, or a call in its receiver chain, is a link whose continuation
+   * reshapes its receiver's value (carrick#5604). Receivers are walked while
+   * each is a call reached by a property access, and no further: in
+   * `make().get(url).then(cb)` the request is `.get(url)`, never `make()`.
+   */
+  private reshapedInReceiverChain(callExpr: CallExpression): boolean {
+    let call: CallExpression = callExpr;
+    for (let link = 0; link < 64; link++) {
+      const access = call.getExpression();
+      if (!Node.isPropertyAccessExpression(access)) return false;
+      const receiver = access.getExpression();
+      if (call.getArguments().some((arg) => this.reshapesRequestValue(arg, receiver))) return true;
+      const inner = peelValueWrappers(receiver);
+      if (!Node.isCallExpression(inner)) return false;
+      call = inner;
+    }
+    return false;
+  }
+
+  /**
+   * `arg` is an inline continuation of a link whose receiver is `receiver`,
+   * and it builds a new value from the one it is handed (carrick#5604). It
+   * is handed the receiver's value when its first parameter is typed, neither
+   * `any` nor `unknown`, and prints as the value the receiver settles with.
+   * It builds a new value unless every return passes that value on.
+   */
+  private reshapesRequestValue(arg: Node, receiver: Node): boolean {
+    if (!Node.isArrowFunction(arg) && !Node.isFunctionExpression(arg)) return false;
+    const param = arg.getParameters()[0];
+    if (!param) return false;
+    const paramType = param.getType();
+    if (paramType.isAny() || paramType.isUnknown()) return false;
+    if (
+      this.awaitedTypeText(receiver.getType(), arg) !== typeText(paramType, arg)
+    ) {
+      return false;
+    }
+    return !this.passesValueThrough(arg, param);
+  }
+
+  /**
+   * Every return of `callback` hands on the value its first parameter was
+   * given, or a part of it (carrick#5604): the parameter, a platform body
+   * read on it, a member read rooted at it, a name destructured from it, a
+   * call that states one of those, or a conditional of those with `null` or
+   * `undefined`. Anything else, and a callback that returns nothing, builds
+   * a new value.
+   */
+  private passesValueThrough(
+    callback: ArrowFunction | FunctionExpression,
+    param: ParameterDeclaration
+  ): boolean {
+    const returned = this.returnedExpressions(callback);
+    if (returned.length === 0) return false;
+    const nameNode = param.getNameNode();
+    const paramSymbol = Node.isIdentifier(nameNode) ? nameNode.getSymbol()?.compilerSymbol : undefined;
+    const boundNames = this.extractBindingNames(nameNode);
+
+    const strip = (node: Node): Node => {
+      let current = peelValueWrappers(node);
+      while (Node.isAwaitExpression(current)) current = peelValueWrappers(current.getExpression());
+      return current;
+    };
+    /** A name that holds the value: the parameter, or a name destructured from it. */
+    const holdsValue = (node: Node): boolean => {
+      if (!Node.isIdentifier(node)) return false;
+      const symbol = node.getSymbol();
+      if (paramSymbol) return symbol?.compilerSymbol === paramSymbol;
+      return (
+        boundNames.includes(node.getText()) &&
+        (symbol?.getDeclarations() ?? []).some(
+          (declaration) =>
+            Node.isBindingElement(declaration) &&
+            declaration.getFirstAncestorByKind(SyntaxKind.Parameter) === param
+        )
+      );
+    };
+    /** Each step of a member read is a projection on its receiver, down to a name that holds the value. */
+    const memberRead = (node: Node): boolean => {
+      let current: Node = node;
+      let steps = 0;
+      while (Node.isPropertyAccessExpression(current) || Node.isElementAccessExpression(current)) {
+        const receiver = current.getExpression();
+        if (this.projectionOnReceiver(receiver) !== current) return false;
+        current = strip(receiver);
+        steps++;
+      }
+      return steps > 0 && holdsValue(current);
+    };
+    const bodyRead = (node: Node): boolean => {
+      if (!Node.isCallExpression(node)) return false;
+      const access = node.getExpression();
+      if (!Node.isPropertyAccessExpression(access)) return false;
+      return (
+        holdsValue(strip(access.getExpression())) &&
+        this.bodyReadOnReceiver(access.getExpression()) === node
+      );
+    };
+    const plain = (expression: Node): boolean => {
+      const node = strip(expression);
+      return (
+        (paramSymbol
+          ? this.returnedParameterOrDefault(node, paramSymbol) !== undefined
+          : this.isEmptyDefault(node)) ||
+        holdsValue(node) ||
+        bodyRead(node) ||
+        memberRead(node)
+      );
+    };
+    const passes = (expression: Node): boolean => {
+      const node = strip(expression);
+      if (plain(node)) return true;
+      if (Node.isCallExpression(node)) {
+        return node
+          .getArguments()
+          .some((argument, index) => plain(argument) && this.callStatesItsArgument(node, index));
+      }
+      if (Node.isConditionalExpression(node)) {
+        return passes(node.getWhenTrue()) && passes(node.getWhenFalse());
+      }
+      return false;
+    };
+    return returned.every(passes);
   }
 
   /**
@@ -8775,6 +8930,28 @@ export class TypeInferrer {
   }
 
   /** An `unknown` answer the inferrer decided, carrying its reason at the root. */
+  /** carrick#3004, carrick#5604: a callback in the chain builds a new value; no contract here. */
+  private reshapedByCallback(
+    request: InferRequestItem,
+    callExpr: CallExpression,
+    where: string
+  ): InferredType {
+    this.log(
+      `Call result at ${where} sits in a chain where a callback builds a new value from the ` +
+        "request's result, and the request's own result cannot be read apart from it; this site " +
+        'states no response contract'
+    );
+    return this.decidedAbstain(request, this.getNodeLocation(callExpr), {
+      path: '',
+      kind: 'unknown',
+      reason: 'reshaped_by_callback',
+      detail:
+        "a callback in this call's chain builds a new value from the request's result, and the " +
+        "compiler engine could not read the request's own result apart from it, so the site " +
+        'states no contract',
+    });
+  }
+
   private decidedAbstain(
     request: InferRequestItem,
     location: SourceLocation,
@@ -12402,14 +12579,27 @@ export class TypeInferrer {
 
     let returnsArgument = false;
     const everyReturnPasses = this.returnedExpressions(fn).every((expression) => {
-      const node = peelValueWrappers(expression);
-      if (Node.isIdentifier(node) && node.getSymbol()?.compilerSymbol === parameterSymbol) {
-        returnsArgument = true;
-        return true;
-      }
-      return this.isEmptyDefault(node);
+      const returned = this.returnedParameterOrDefault(peelValueWrappers(expression), parameterSymbol);
+      if (returned === 'argument') returnsArgument = true;
+      return returned !== undefined;
     });
     return everyReturnPasses && returnsArgument ? fn : undefined;
+  }
+
+  /**
+   * What a returned expression (already peeled of its wrappers) hands back
+   * for a function's parameter: the parameter itself, an empty default, or
+   * neither. The one return test of `passThroughFunction` and of a chain
+   * continuation (carrick#5604).
+   */
+  private returnedParameterOrDefault(
+    node: Node,
+    parameterSymbol: ts.Symbol
+  ): 'argument' | 'default' | undefined {
+    if (Node.isIdentifier(node) && node.getSymbol()?.compilerSymbol === parameterSymbol) {
+      return 'argument';
+    }
+    return this.isEmptyDefault(node) ? 'default' : undefined;
   }
 
   /** `{}`, `[]`, `null` or `undefined`: a default that states no member. */
