@@ -134,22 +134,26 @@ where
 #[derive(Deserialize)]
 struct WiresFile {
     version: String,
+    /// Absent in a file a runner from before the wire check wrote.
     #[serde(default)]
-    wire_checks: Vec<serde_json::Value>,
+    wire_checks: Option<Vec<serde_json::Value>>,
 }
 
-fn read_file(path: &Path, service_id: &str) -> Result<Vec<StoredWireCheck>, String> {
+/// The service's answers in the file, `None` when the file has no
+/// `wire_checks` key (it says nothing about answers).
+fn read_file(path: &Path, service_id: &str) -> Result<Option<Vec<StoredWireCheck>>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let file: WiresFile = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     if file.version != PLACES_VERSION {
         return Err(format!("version {} is not {PLACES_VERSION}", file.version));
     }
-    Ok(file
-        .wire_checks
-        .into_iter()
-        .filter(|item| item.get("service").and_then(|s| s.as_str()) == Some(service_id))
-        .filter_map(|item| serde_json::from_value(item).ok())
-        .collect())
+    Ok(file.wire_checks.map(|items| {
+        items
+            .into_iter()
+            .filter(|item| item.get("service").and_then(|s| s.as_str()) == Some(service_id))
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect()
+    }))
 }
 
 /// The answers one service reads: the runner's file when `CARRICK_TYPE_PLACES`
@@ -166,7 +170,9 @@ pub(crate) fn input(service_id: &str, stored: Option<&CloudRepoData>) -> Vec<Sto
         return kept();
     };
     match read_file(Path::new(&path), service_id) {
-        Ok(answers) => answers,
+        Ok(Some(answers)) => answers,
+        // A readable file with no `wire_checks` key: as no file.
+        Ok(None) => kept(),
         Err(e) => {
             warn!(
                 "wire checks: the answers file could not be read ({e}); using the stored answers"
@@ -188,8 +194,10 @@ pub(crate) fn file_answers_differ(stored: &CloudRepoData) -> bool {
         .service_name
         .as_deref()
         .unwrap_or(stored.repo_name.as_str());
-    read_file(Path::new(&path), service_id)
-        .is_ok_and(|answers| answers_differ(&answers, stored.wire_checks.as_deref()))
+    matches!(
+        read_file(Path::new(&path), service_id),
+        Ok(Some(answers)) if answers_differ(&answers, stored.wire_checks.as_deref())
+    )
 }
 
 /// Whether `answers` say anything `kept` does not, or the other way round,
@@ -374,7 +382,7 @@ impl PlacePlan {
 }
 
 /// The hash of each same-repo wrapper body the call at `entry`'s line goes
-/// into, sorted: the callees the question's packet shows (the wire queue
+/// into, in the wire queue's order (what the runner compares): the callees the question's packet shows (the wire queue
 /// names them the same way). A call through a value the walk did not prove
 /// is not one. Empty when the holder or its call line cannot be read.
 fn callee_hashes(
@@ -392,13 +400,10 @@ fn callee_hashes(
         .lines(&file)
         .and_then(|lines| lines.get((line as usize).checked_sub(1)?).cloned())
         .unwrap_or_default();
-    let mut hashes: Vec<String> =
-        super::wire_queue::callees_of(definitions, holder, &call_text, line, reader.root())
-            .into_iter()
-            .map(|callee| callee.sha256)
-            .collect();
-    hashes.sort();
-    hashes
+    super::wire_queue::callees_of(definitions, holder, &call_text, line, reader.root())
+        .into_iter()
+        .map(|callee| callee.sha256)
+        .collect()
 }
 
 /// What `answers` make of one service's manifest. `definitions` are the
@@ -431,6 +436,10 @@ pub(crate) fn plan(
         let Some(side) = reader.side_of(definitions, entry) else {
             continue;
         };
+        // Wire answers are asked for HTTP sides only.
+        if entry.key.protocol() != crate::operation::Protocol::Http {
+            continue;
+        }
         let same: Vec<&StoredWireCheck> = answers
             .iter()
             .filter(|a| {
@@ -441,46 +450,65 @@ pub(crate) fn plan(
             })
             .collect();
         // Several sides of one operation in one function share the holder
-        // hash; the answers at the same anchor line, then the same quote,
-        // are this side's.
-        let mut held: Vec<&StoredWireCheck> = same
+        // hash. An answer is this side's when it is at the same anchor line,
+        // else when it has the same quote; an unchanged holder with neither
+        // is another call's answer. A quote several answer lines share
+        // names no one call: those answers are not fresh.
+        let held: Vec<&StoredWireCheck> = same
             .iter()
             .copied()
             .filter(|a| a.side.sha256 == side.sha256)
             .collect();
-        if held.iter().any(|a| a.side.anchor.line == side.anchor.line) {
-            held.retain(|a| a.side.anchor.line == side.anchor.line);
-        } else if held
+        let at_line: Vec<&StoredWireCheck> = held
             .iter()
-            .any(|a| a.side.anchor.quote == side.anchor.quote)
-        {
-            held.retain(|a| a.side.anchor.quote == side.anchor.quote);
-        }
+            .copied()
+            .filter(|a| a.side.anchor.line == side.anchor.line)
+            .collect();
+        let (held, unambiguous): (Vec<&StoredWireCheck>, bool) = if !at_line.is_empty() {
+            (at_line, true)
+        } else {
+            let same_quote: Vec<&StoredWireCheck> = held
+                .iter()
+                .copied()
+                .filter(|a| a.side.anchor.quote == side.anchor.quote)
+                .collect();
+            let lines: BTreeSet<u32> = same_quote.iter().map(|a| a.side.anchor.line).collect();
+            let one_call = lines.len() <= 1;
+            (same_quote, one_call)
+        };
         let callees = if held.is_empty() {
             Vec::new()
         } else {
             callee_hashes(&mut reader, definitions, entry)
         };
-        let sorted = |hashes: &[String]| {
-            let mut hashes = hashes.to_vec();
-            hashes.sort();
-            hashes
-        };
         let mut matched: Vec<Matched> = held
             .iter()
             .map(|a| Matched {
                 answer: (*a).clone(),
-                fresh: sorted(&a.callees_sha256) == callees,
+                fresh: unambiguous && a.callees_sha256 == callees,
             })
             .collect();
-        // With no answer for this code, an answer at the same anchor line is
-        // this side's, stale: its code changed since.
+        // With no answer for this code, an answer at the same anchor line,
+        // else with the same quote, is this side's, stale: its code changed
+        // since (an edit that moves the call moves its line too).
         if matched.is_empty() {
-            matched = same
+            let line: Vec<&StoredWireCheck> = same
                 .iter()
+                .copied()
                 .filter(|a| a.side.anchor.line == side.anchor.line)
+                .collect();
+            let chosen = if line.is_empty() {
+                same.iter()
+                    .copied()
+                    .filter(|a| a.side.anchor.quote == side.anchor.quote)
+                    .collect()
+            } else {
+                line
+            };
+            matched = chosen
+                .into_iter()
                 .map(|a| Matched {
-                    answer: (*a).clone(),
+                    answer: a.clone(),
                     fresh: false,
                 })
                 .collect();
@@ -505,7 +533,12 @@ pub(crate) fn plan(
         }
         for m in &matched {
             let mut keep = m.answer.clone();
-            keep.side = side.clone();
+            // Only a fresh match takes the current anchor: a stale answer
+            // keeps the code hash it was asked about, so it stays stale
+            // after one write and read.
+            if m.fresh {
+                keep.side = side.clone();
+            }
             kept.push(keep);
         }
         out.by_alias.insert(entry.type_alias.clone(), matched);

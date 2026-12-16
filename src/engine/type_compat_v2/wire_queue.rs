@@ -148,13 +148,8 @@ pub(super) fn callees_of(
         .into_iter()
         .filter_map(|call| {
             let file = crate::site_rows::relative(root, &call.file_path);
-            let found = crate::claim_queue::definition_at(
-                definitions,
-                root,
-                &file,
-                &call.name,
-            )
-            .ok()?;
+            let found =
+                crate::claim_queue::definition_at(definitions, root, &file, &call.name).ok()?;
             Some(WireCallee {
                 file: found.file,
                 name: found.name,
@@ -250,7 +245,13 @@ pub(crate) fn build(
                         .and_then(|l| l.get((call_line as usize).checked_sub(1)?))
                         .cloned()
                         .unwrap_or_default();
-                    callees_of(&repo.function_definitions, holder, &text, call_line, repo_root)
+                    callees_of(
+                        &repo.function_definitions,
+                        holder,
+                        &text,
+                        call_line,
+                        repo_root,
+                    )
                 })
                 .unwrap_or_default();
             listed.push(WireQueueEntry {

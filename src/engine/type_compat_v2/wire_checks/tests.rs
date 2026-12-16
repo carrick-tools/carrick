@@ -611,7 +611,11 @@ fn the_answers_side_follows_a_moved_line_and_other_sides_answers_are_not_taken()
         line: 13,
         quote: "an older line".to_string(),
     };
-    // The same holder: still this side's answer, kept at the current line.
+    // The same holder, another line and another quote: another call's
+    // answer, not this side's.
+    assert!(fx.plan(std::slice::from_ref(&answer)).kept.is_empty());
+    // The same quote at another line: this side's, kept at the current line.
+    answer.side.anchor.quote = fx.side().anchor.quote;
     let plan = fx.plan(&[answer.clone()]);
     assert_eq!(plan.kept.len(), 1);
     assert_eq!(plan.kept[0].side.anchor.line, 14);
@@ -641,4 +645,189 @@ fn the_two_reason_words_are_in_the_one_list_and_never_decided() {
             &crate::services::type_sidecar::InferKind::RequestBody
         ));
     }
+}
+
+/// Move `sendWidget` down by `shift` lines (comment lines on top), with its
+/// definition, call edge and the manifest entries following it.
+fn shift_holder(fx: &mut Fixture, shift: i32) {
+    let up = shift.unsigned_abs();
+    let path = fx.root().join("src/clients/widgets.ts");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let moved = if shift >= 0 {
+        let top: String = (0..up).map(|_| "// moved\n").collect();
+        top + &text
+    } else {
+        text.split_inclusive('\n').skip(up as usize).collect()
+    };
+    std::fs::write(&path, moved).unwrap();
+    let mut defs = serde_json::to_value(&fx.defs).unwrap();
+    let send = &mut defs["sendWidget"];
+    send["line_number"] = (send["line_number"].as_i64().unwrap() + i64::from(shift)).into();
+    send["end_line"] = (send["end_line"].as_i64().unwrap() + i64::from(shift)).into();
+    let site = send["calls"][0]["call_site_line"].as_i64().unwrap();
+    send["calls"][0]["call_site_line"] = (site + i64::from(shift)).into();
+    fx.defs = serde_json::from_value(defs).unwrap();
+    for entry in &mut fx.manifest {
+        entry.line_number = (i64::from(entry.line_number) + i64::from(shift)) as u32;
+    }
+}
+
+#[test]
+fn a_stale_answer_is_not_written_back_as_current() {
+    let fx = Fixture::new();
+    let answer = fx.answer(WireVerdict::NotWire, OLD_TYPE, Some(REASON));
+    fx.edit_holder();
+    let first = fx.plan(std::slice::from_ref(&answer));
+    assert_eq!(first.kept.len(), 1);
+    assert_eq!(first.kept[0].side.sha256, answer.side.sha256);
+    // One write and read later it is still stale.
+    let mut manifest = fx.manifest.clone();
+    let counts = fx.plan(&first.kept).stamp(&mut manifest, true);
+    assert_eq!(counts.not_wire_value, 0);
+    assert_eq!(
+        manifest[0].wire_check.as_ref().map(|m| m.reason),
+        Some(WireMarkReason::WireCheckStale)
+    );
+}
+
+#[test]
+fn a_stale_not_wire_is_found_again_when_the_edit_moves_the_calls_line() {
+    let mut fx = Fixture::new();
+    let answer = fx.answer(WireVerdict::NotWire, OLD_TYPE, Some(REASON));
+    fx.edit_holder();
+    shift_holder(&mut fx, 2);
+    for held in [true, false] {
+        let manifest = stamped(&fx, std::slice::from_ref(&answer), held);
+        assert_eq!(
+            manifest[0].wire_check.as_ref().map(|m| m.reason),
+            Some(WireMarkReason::WireCheckStale),
+            "held {held}"
+        );
+    }
+}
+
+#[test]
+fn identical_calls_in_one_function_never_take_each_others_answers() {
+    let mut fx = Fixture::new();
+    // Two calls with the same text, lines 14 and 15; the function holds 10-17.
+    let path = fx.root().join("src/clients/widgets.ts");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let call = "  return http.post(\"/widgets\", JSON.stringify({ widgetId }));";
+    std::fs::write(
+        &path,
+        text.replace(&format!("{call}\n"), &format!("{call}\n{call}\n")),
+    )
+    .unwrap();
+    let mut defs = serde_json::to_value(&fx.defs).unwrap();
+    defs["sendWidget"]["end_line"] = 17.into();
+    fx.defs = serde_json::from_value(defs).unwrap();
+    let second = {
+        let mut entry = fx.manifest[0].clone();
+        entry.type_alias = "C_widgets_two".to_string();
+        entry.line_number = 15;
+        entry
+    };
+    fx.manifest.push(second);
+    let side_of = |fx: &Fixture, n: usize| {
+        SideReader::new(fx.root())
+            .side_of(&fx.defs, &fx.manifest[n])
+            .unwrap()
+    };
+    let mut not_wire = fx.answer(WireVerdict::NotWire, OLD_TYPE, Some(REASON));
+    not_wire.side = side_of(&fx, 0);
+    let mut wire = fx.answer(WireVerdict::Wire, OLD_TYPE, None);
+    wire.side = side_of(&fx, 1);
+    // Unmoved: each side has its own answer.
+    let answers = [not_wire.clone(), wire.clone()];
+    let mut manifest = fx.manifest.clone();
+    plan(&answers, &manifest, &fx.defs, fx.root()).stamp(&mut manifest, true);
+    assert_eq!(
+        manifest[0].wire_check.as_ref().map(|m| m.reason),
+        Some(WireMarkReason::NotWireValue)
+    );
+    assert_eq!(manifest[1].wire_check, None);
+    // The function moves down: no line matches, the quote names two calls.
+    shift_holder(&mut fx, 3);
+    for held in [true, false] {
+        let mut manifest = fx.manifest.clone();
+        plan(&answers, &manifest, &fx.defs, fx.root()).stamp(&mut manifest, held);
+        for entry in &manifest {
+            assert_ne!(
+                entry.wire_check.as_ref().map(|m| m.reason),
+                Some(WireMarkReason::NotWireValue),
+                "held {held}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_side_the_wire_queue_lists_a_callee_for_gets_a_fresh_match() {
+    let mut fx = Fixture::new();
+    // The call edge carries a line the definition does not (an edge from a
+    // wrapper's other form): the wire queue lists it all the same.
+    let mut defs = serde_json::to_value(&fx.defs).unwrap();
+    defs["sendWidget"]["calls"][0]["line_number"] = 23.into();
+    fx.defs = serde_json::from_value(defs).unwrap();
+    let side = fx.side();
+    let holder = type_queue::holder_definition(
+        &fx.defs,
+        &side.anchor.file,
+        side.anchor.line,
+        &fx.root().to_string_lossy(),
+    )
+    .unwrap();
+    let text = widgets_source().lines().nth(13).unwrap().to_string();
+    let queue_callees =
+        super::super::wire_queue::callees_of(&fx.defs, holder, &text, 14, fx.root());
+    assert_eq!(queue_callees.len(), 1);
+    let answer = fx.answer(WireVerdict::NotWire, OLD_TYPE, Some(REASON));
+    assert_eq!(answer.callees_sha256, vec![queue_callees[0].sha256.clone()]);
+    let manifest = stamped(&fx, &[answer], true);
+    assert_eq!(
+        manifest[0].wire_check.as_ref().map(|m| m.reason),
+        Some(WireMarkReason::NotWireValue)
+    );
+}
+
+#[test]
+#[serial]
+fn an_answers_file_without_the_key_uses_the_stored_answers_and_an_empty_key_means_none() {
+    let fx = Fixture::new();
+    let mut stored = blank_blob();
+    stored.wire_checks = Some(vec![fx.answer(WireVerdict::Wire, OLD_TYPE, None)]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("answers.json");
+    unsafe { std::env::set_var(PLACES_ENV, &path) };
+    std::fs::write(
+        &path,
+        serde_json::json!({ "version": PLACES_VERSION, "places": [] }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(input("orders-api", Some(&stored)).len(), 1);
+    assert!(!file_answers_differ(&stored));
+    std::fs::write(
+        &path,
+        serde_json::json!({ "version": PLACES_VERSION, "places": [], "wire_checks": [] })
+            .to_string(),
+    )
+    .unwrap();
+    assert!(input("orders-api", Some(&stored)).is_empty());
+    assert!(file_answers_differ(&stored));
+    unsafe { std::env::remove_var(PLACES_ENV) };
+}
+
+#[test]
+fn an_answer_for_a_side_that_is_not_http_marks_nothing() {
+    let mut fx = Fixture::new();
+    let key = crate::operation::OperationKey::pubsub("widgets");
+    let mut value = serde_json::to_value(&fx.manifest[0]).unwrap();
+    for (k, v) in serde_json::to_value(&key).unwrap().as_object().unwrap() {
+        value[k] = v.clone();
+    }
+    fx.manifest[0] = serde_json::from_value(value).unwrap();
+    assert!(fx.side().operation.starts_with("pubsub|"));
+    let answer = fx.answer(WireVerdict::NotWire, OLD_TYPE, Some(REASON));
+    let plan = fx.plan(&[answer]);
+    assert!(plan.kept.is_empty() && plan.not_wire_sides.is_empty());
 }

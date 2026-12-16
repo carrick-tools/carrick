@@ -16,8 +16,8 @@
 
 pub(crate) mod type_places;
 pub(crate) mod type_queue;
-pub(crate) mod wire_queue;
 pub(crate) mod wire_checks;
+pub(crate) mod wire_queue;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
