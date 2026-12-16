@@ -16,8 +16,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use swc_common::{FileName, SourceMap, Spanned, errors::Handler, sync::Lrc};
 use swc_ecma_ast::{
-    CallExpr, Callee, Decl, ExportSpecifier, Expr, ImportSpecifier, KeyValueProp, MemberExpr,
-    MemberProp, ModuleDecl, ModuleExportName, ModuleItem, Pat, Stmt, Str, Tpl,
+    ArrowExpr, CallExpr, Callee, ClassMethod, ClassProp, DefaultDecl, ExportDefaultDecl,
+    ExportSpecifier, Expr, FnDecl, FnExpr, GetterProp, ImportSpecifier, KeyValueProp, MemberExpr,
+    MemberProp, MethodKind, MethodProp, ModuleDecl, ModuleExportName, ModuleItem, OptCall, Pat,
+    PrivateMethod, PrivateProp, PropName, Str, Tpl, TsEnumDecl, TsInterfaceDecl, TsTypeAliasDecl,
+    VarDecl,
 };
 use swc_ecma_visit::{Visit, VisitWith};
 
@@ -129,8 +132,9 @@ const MAX_HELPERS: usize = 2;
 const MAX_HELPER_LINES: u32 = 120;
 /// The route's span is cut to this many lines.
 const MAX_ROUTE_LINES: u32 = 250;
-/// The call holding the route's path is cut to this many lines.
-const MAX_PATH_CALL_LINES: u32 = 150;
+/// The call holding the route's path is cut to this many lines (the kit's
+/// `start + 150`).
+const MAX_PATH_CALL_LINES: u32 = 151;
 /// A type declaration is cut to this many lines.
 const MAX_TYPE_LINES: u32 = 80;
 /// Characters of type text per end.
@@ -141,6 +145,70 @@ const TYPE_DEPTH: u32 = 2;
 const MAX_REEXPORT_HOPS: usize = 8;
 /// Files searched for a name that is neither in its file nor imported.
 const MAX_FILES_SEARCHED: usize = 12;
+
+/// Callee names that are the language's and the platform's own, never a
+/// helper the code declares: the kit's skip list less the names of one
+/// project's own fetch helpers, which [`Spanner::senders`] replaces.
+const NOT_HELPERS: [&str; 58] = [
+    "fetch",
+    "json",
+    "then",
+    "catch",
+    "stringify",
+    "parse",
+    "safeParse",
+    "toString",
+    "push",
+    "map",
+    "filter",
+    "log",
+    "debug",
+    "info",
+    "warn",
+    "error",
+    "set",
+    "get",
+    "has",
+    "resolve",
+    "reject",
+    "assign",
+    "keys",
+    "entries",
+    "values",
+    "from",
+    "join",
+    "split",
+    "slice",
+    "includes",
+    "find",
+    "some",
+    "every",
+    "reduce",
+    "forEach",
+    "now",
+    "encodeURIComponent",
+    "URL",
+    "URLSearchParams",
+    "Headers",
+    "String",
+    "Number",
+    "Boolean",
+    "Promise",
+    "setTimeout",
+    "await",
+    "text",
+    "append",
+    "toISOString",
+    "Date",
+    "trim",
+    "replace",
+    "startsWith",
+    "endsWith",
+    "concat",
+    "apply",
+    "call",
+    "bind",
+];
 
 /// Names the kit never treats as the code's own types.
 const BUILT_INS: [&str; 55] = [
@@ -234,10 +302,42 @@ struct DeclAt {
     end: u32,
 }
 
-/// One file's top-level declarations and imports.
+/// A function the source writes: an arrow or function expression, a
+/// function or method declaration, or a getter.
+#[derive(Debug, Clone)]
+struct FnAt {
+    /// The name it is declared by, when it is declared by one.
+    name: Option<String>,
+    /// A function or method declaration, or a function value that is the
+    /// whole initialiser of a variable, a property or a class field: the kit's
+    /// "named" holder. Its lines are the declaration's.
+    named: bool,
+    /// A declaration with a body that a call can name: a function or method
+    /// declaration, or a variable or class field holding a function. Its
+    /// lines run from the statement's first line.
+    declares: bool,
+    start: u32,
+    end: u32,
+}
+
+/// A call expression: the name it calls (the identifier, or the member's
+/// last name) and its first and last line.
+#[derive(Debug, Clone)]
+struct CallAt {
+    name: String,
+    start: u32,
+    end: u32,
+}
+
+/// One file's declarations, functions, calls and imports.
 #[derive(Debug, Default)]
 struct Parsed {
+    /// Type declarations anywhere in the file: `type`, `interface`, `enum`,
+    /// and a `const` or `let` that holds a schema value.
     decls: Vec<DeclAt>,
+    fns: Vec<FnAt>,
+    /// In source order, an outer call before the calls inside it.
+    calls: Vec<CallAt>,
     /// Local name -> (module specifier, name exported there).
     imports: HashMap<String, (String, String)>,
     /// `export { A as B } from "m"`: exported name -> (specifier, name in m).
@@ -255,30 +355,219 @@ struct Spot {
     name: Option<String>,
 }
 
-fn decl_names(decl: &Decl) -> Vec<String> {
-    match decl {
-        Decl::TsInterface(i) => vec![i.id.sym.to_string()],
-        Decl::TsTypeAlias(t) => vec![t.id.sym.to_string()],
-        Decl::TsEnum(e) => vec![e.id.sym.to_string()],
-        Decl::Class(c) => vec![c.ident.sym.to_string()],
-        // A `const NAME =` whose value is a call or a member read: a schema
-        // built by any library.
-        Decl::Var(v) => v
-            .decls
-            .iter()
-            .filter_map(|d| match (&d.name, &d.init) {
-                (Pat::Ident(id), Some(init))
-                    if matches!(
-                        crate::graphql_document_sites::unwrap_expression(init),
-                        Expr::Call(_) | Expr::Member(_)
-                    ) =>
-                {
-                    Some(id.id.sym.to_string())
-                }
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
+/// Whether a variable's initialiser makes it a type name's declaration: a
+/// call or member read (a schema built by any library), or a bare name that
+/// starts upper case (one schema given a second name).
+fn holds_schema(init: &Expr) -> bool {
+    match crate::graphql_document_sites::unwrap_expression(init) {
+        Expr::Call(_) | Expr::Member(_) => true,
+        Expr::Ident(id) => id.sym.starts_with(|c: char| c.is_ascii_uppercase()),
+        _ => false,
+    }
+}
+
+fn prop_name(key: &PropName) -> Option<String> {
+    match key {
+        PropName::Ident(i) => Some(i.sym.to_string()),
+        PropName::Str(s) => Some(s.value.to_string_lossy().into_owned()),
+        _ => None,
+    }
+}
+
+/// A function value with nothing around it (`const f = () => {}`, not
+/// `const f = wrap(() => {})`).
+fn is_function_value(expr: &Expr) -> bool {
+    matches!(expr, Expr::Arrow(_) | Expr::Fn(_))
+}
+
+/// The name a call calls: `f(…)` is `f`, `a.b.f(…)` is `f`.
+fn callee_name(callee: &Expr) -> Option<String> {
+    match callee {
+        Expr::Ident(i) => Some(i.sym.to_string()),
+        Expr::Member(MemberExpr { prop, .. }) => match prop {
+            MemberProp::Ident(i) => Some(i.sym.to_string()),
+            MemberProp::PrivateName(p) => Some(format!("#{}", p.name)),
+            MemberProp::Computed(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// Walks one file for [`Parsed`]'s declarations, functions and calls.
+struct Collector<'a> {
+    source_map: &'a SourceMap,
+    out: &'a mut Parsed,
+}
+
+impl Collector<'_> {
+    fn line(&self, at: swc_common::BytePos) -> u32 {
+        self.source_map.lookup_char_pos(at).line as u32
+    }
+
+    fn function(
+        &mut self,
+        name: Option<String>,
+        named: bool,
+        declares: bool,
+        span: swc_common::Span,
+    ) {
+        let (start, end) = (self.line(span.lo), self.line(span.hi));
+        self.out.fns.push(FnAt {
+            name,
+            named,
+            declares,
+            start,
+            end,
+        });
+    }
+
+    fn type_decl(&mut self, name: String, span: swc_common::Span) {
+        let (start, end) = (self.line(span.lo), self.line(span.hi));
+        self.out.decls.push(DeclAt { name, start, end });
+    }
+}
+
+impl Visit for Collector<'_> {
+    fn visit_fn_decl(&mut self, decl: &FnDecl) {
+        let declares = decl.function.body.is_some();
+        self.function(
+            Some(decl.ident.sym.to_string()),
+            true,
+            declares,
+            decl.function.span,
+        );
+        decl.visit_children_with(self);
+    }
+
+    fn visit_export_default_decl(&mut self, decl: &ExportDefaultDecl) {
+        // `export default function name() {}` is a declaration, not a value.
+        if let DefaultDecl::Fn(f) = &decl.decl {
+            let declares = f.function.body.is_some();
+            let name = f.ident.as_ref().map(|i| i.sym.to_string());
+            self.function(name, true, declares, decl.span);
+            f.function.visit_children_with(self);
+            return;
+        }
+        decl.visit_children_with(self);
+    }
+
+    fn visit_class_method(&mut self, method: &ClassMethod) {
+        match method.kind {
+            MethodKind::Method => {
+                let declares = method.function.body.is_some();
+                self.function(prop_name(&method.key), true, declares, method.span);
+            }
+            MethodKind::Getter => self.function(None, false, false, method.span),
+            MethodKind::Setter => {}
+        }
+        method.visit_children_with(self);
+    }
+
+    fn visit_private_method(&mut self, method: &PrivateMethod) {
+        match method.kind {
+            MethodKind::Method => {
+                let declares = method.function.body.is_some();
+                let name = Some(format!("#{}", method.key.name));
+                self.function(name, true, declares, method.span);
+            }
+            MethodKind::Getter => self.function(None, false, false, method.span),
+            MethodKind::Setter => {}
+        }
+        method.visit_children_with(self);
+    }
+
+    fn visit_method_prop(&mut self, method: &MethodProp) {
+        let span = swc_common::Span::new(method.key.span().lo, method.function.span.hi);
+        self.function(prop_name(&method.key), true, false, span);
+        method.visit_children_with(self);
+    }
+
+    fn visit_getter_prop(&mut self, getter: &GetterProp) {
+        self.function(None, false, false, getter.span);
+        getter.visit_children_with(self);
+    }
+
+    fn visit_arrow_expr(&mut self, arrow: &ArrowExpr) {
+        self.function(None, false, false, arrow.span);
+        arrow.visit_children_with(self);
+    }
+
+    fn visit_fn_expr(&mut self, f: &FnExpr) {
+        self.function(None, false, false, f.function.span);
+        f.visit_children_with(self);
+    }
+
+    fn visit_var_decl(&mut self, var: &VarDecl) {
+        for d in &var.decls {
+            let (Pat::Ident(id), Some(init)) = (&d.name, &d.init) else {
+                continue;
+            };
+            let name = id.id.sym.to_string();
+            if is_function_value(init) {
+                // Named by the variable for the holder; declared from the
+                // statement's first line for a helper.
+                self.function(Some(name.clone()), true, false, d.span);
+                self.function(Some(name), false, true, var.span);
+            } else if holds_schema(init) {
+                self.type_decl(name, var.span);
+            }
+        }
+        var.visit_children_with(self);
+    }
+
+    fn visit_key_value_prop(&mut self, prop: &KeyValueProp) {
+        if is_function_value(&prop.value) {
+            self.function(prop_name(&prop.key), true, false, prop.span());
+        }
+        prop.visit_children_with(self);
+    }
+
+    fn visit_class_prop(&mut self, prop: &ClassProp) {
+        if prop.value.as_deref().is_some_and(is_function_value) {
+            self.function(prop_name(&prop.key), true, true, prop.span);
+        }
+        prop.visit_children_with(self);
+    }
+
+    fn visit_private_prop(&mut self, prop: &PrivateProp) {
+        if prop.value.as_deref().is_some_and(is_function_value) {
+            let name = Some(format!("#{}", prop.key.name));
+            self.function(name, true, true, prop.span);
+        }
+        prop.visit_children_with(self);
+    }
+
+    fn visit_ts_type_alias_decl(&mut self, decl: &TsTypeAliasDecl) {
+        self.type_decl(decl.id.sym.to_string(), decl.span);
+        decl.visit_children_with(self);
+    }
+
+    fn visit_ts_interface_decl(&mut self, decl: &TsInterfaceDecl) {
+        self.type_decl(decl.id.sym.to_string(), decl.span);
+        decl.visit_children_with(self);
+    }
+
+    fn visit_ts_enum_decl(&mut self, decl: &TsEnumDecl) {
+        self.type_decl(decl.id.sym.to_string(), decl.span);
+        decl.visit_children_with(self);
+    }
+
+    fn visit_call_expr(&mut self, call: &CallExpr) {
+        if let Callee::Expr(callee) = &call.callee
+            && let Some(name) = callee_name(callee)
+        {
+            let (start, end) = (self.line(call.span.lo), self.line(call.span.hi));
+            self.out.calls.push(CallAt { name, start, end });
+        }
+        call.visit_children_with(self);
+    }
+
+    fn visit_opt_call(&mut self, call: &OptCall) {
+        if let Some(name) = callee_name(&call.callee) {
+            let (start, end) = (self.line(call.span.lo), self.line(call.span.hi));
+            self.out.calls.push(CallAt { name, start, end });
+        }
+        call.visit_children_with(self);
     }
 }
 
@@ -294,27 +583,27 @@ fn parse_file(file: &str, text: String) -> Option<Parsed> {
         &handler,
         None,
     )?;
-    let line = |at: swc_common::BytePos| source_map.lookup_char_pos(at).line as u32;
     let mut parsed = Parsed::default();
+    module.visit_with(&mut Collector {
+        source_map: &source_map,
+        out: &mut parsed,
+    });
+    // An exported declaration starts at `export`.
+    let line = |at: swc_common::BytePos| source_map.lookup_char_pos(at).line as u32;
     for item in &module.body {
         match item {
-            ModuleItem::Stmt(Stmt::Decl(decl)) => {
-                for name in decl_names(decl) {
-                    let span = decl.span();
-                    parsed.decls.push(DeclAt {
-                        name,
-                        start: line(span.lo),
-                        end: line(span.hi),
-                    });
-                }
-            }
             ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => {
-                for name in decl_names(&export.decl) {
-                    parsed.decls.push(DeclAt {
-                        name,
-                        start: line(export.span.lo),
-                        end: line(export.span.hi),
-                    });
+                let (lo, hi) = (line(export.span.lo), line(export.span.hi));
+                let inner = line(export.decl.span().lo);
+                for d in parsed.decls.iter_mut() {
+                    if d.start == inner && d.end == hi {
+                        d.start = lo;
+                    }
+                }
+                for f in parsed.fns.iter_mut() {
+                    if f.start == inner && f.end == hi {
+                        f.start = lo;
+                    }
                 }
             }
             ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => {
@@ -454,6 +743,12 @@ pub(crate) struct Spanner<'a> {
     workspace: WorkspaceIndex,
     /// Name -> the files that declare it at the start of a line, by path.
     declared: Option<HashMap<String, Vec<String>>>,
+    /// The checkout's source files under a directory prefix, by path.
+    files_under: HashMap<String, Rc<Vec<String>>>,
+    /// The definitions a kept house answer says send a request whose name the
+    /// caller passes in, as (file, first line): a client, not code about one
+    /// operation.
+    senders: HashSet<(String, u32)>,
 }
 
 impl<'a> Spanner<'a> {
@@ -471,6 +766,8 @@ impl<'a> Spanner<'a> {
             resolver: BindingResolver::with_workspace(workspace.clone()),
             workspace,
             declared: None,
+            files_under: HashMap::new(),
+            senders: senders_of(repos),
         }
     }
 
@@ -560,16 +857,16 @@ impl<'a> Spanner<'a> {
         if line == 0 || line > file_len {
             return Err(NotListed::Unreadable);
         }
-        // The call: its holder, whole or cut around the call.
+        // The call: the function that holds it, whole or cut around the call.
         let holder = holder_definition(
             &consumer.function_definitions,
             &call_file,
             line,
             &self.root_str,
         );
-        let (start, end) = match holder {
-            Some(h) => {
-                let (a, b) = (h.line_number.max(1), h.end_line.min(file_len));
+        let (start, end) = match self.enclosing(&call_file, line) {
+            Some((a, b)) => {
+                let b = b.min(file_len);
                 if b < a || b - a < CALL_WHOLE_LINES {
                     (a, b.max(a))
                 } else {
@@ -618,27 +915,21 @@ impl<'a> Spanner<'a> {
             consumer_texts.push((call_file.clone(), text));
         }
         // The helpers the call goes into.
-        let call_text = self
-            .lines(&call_file)
-            .and_then(|l| l.get(line as usize - 1).cloned())
-            .unwrap_or_default();
-        if let Some(holder) = holder {
-            for helper in self.helpers_of(consumer, holder, &call_text, line) {
-                if spans
-                    .iter()
-                    .any(|s| s.file == helper.file && s.start == helper.start)
-                {
-                    continue;
-                }
-                let Some((span, n)) = self.span(SpanRole::Helper, &helper, None, None) else {
-                    continue;
-                };
-                chars += n;
-                if let Some(text) = self.text(&helper.file, helper.start, helper.end) {
-                    consumer_texts.push((helper.file.clone(), text));
-                }
-                spans.push(span);
+        for helper in self.helpers_at(consumer, &call_file, line) {
+            if spans
+                .iter()
+                .any(|s| s.file == helper.file && s.start == helper.start)
+            {
+                continue;
             }
+            let Some((span, n)) = self.span(SpanRole::Helper, &helper, None, None) else {
+                continue;
+            };
+            chars += n;
+            if let Some(text) = self.text(&helper.file, helper.start, helper.end) {
+                consumer_texts.push((helper.file.clone(), text));
+            }
+            spans.push(span);
         }
         // The route.
         let route = self
@@ -683,73 +974,157 @@ impl<'a> Spanner<'a> {
         })
     }
 
-    /// The same-repo bodies the holder's call goes into: at most
-    /// [`MAX_HELPERS`], each cut to [`MAX_HELPER_LINES`] from its first line.
-    fn helpers_of(
-        &mut self,
-        repo: &CloudRepoData,
-        holder: &crate::visitor::FunctionDefinition,
-        call_text: &str,
-        line: u32,
-    ) -> Vec<Spot> {
-        let holder_file =
-            crate::site_rows::relative(self.root, &holder.file_path.to_string_lossy());
-        let own = |call: &&crate::visitor::FunctionCallRef| {
-            call.possible_through.is_none()
-                && !(call.name == holder.name
-                    && crate::site_rows::relative(self.root, &call.file_path) == holder_file)
-        };
-        let named_on_line = |call: &&crate::visitor::FunctionCallRef| {
-            let last = call.name.rsplit('.').next().unwrap_or(&call.name);
-            !last.is_empty() && call_text.contains(&format!("{last}("))
-        };
-        let mut chosen: Vec<&crate::visitor::FunctionCallRef> = holder
-            .calls
+    /// The lines of the function that holds `line`: the innermost function
+    /// declared by a name (a function or method declaration, or a function
+    /// that is the whole value of a variable, property or class field), else
+    /// the innermost function of any kind. `None` when no function holds it
+    /// or the file does not parse.
+    fn enclosing(&mut self, file: &str, line: u32) -> Option<(u32, u32)> {
+        let parsed = self.parsed(file)?;
+        let holding = parsed
+            .fns
             .iter()
-            .filter(own)
-            .filter(|c| c.call_site_line == line)
-            .collect();
-        if chosen.is_empty() {
-            chosen = holder
-                .calls
-                .iter()
-                .filter(own)
-                .filter(named_on_line)
-                .collect();
+            .filter(|f| (f.named || !f.declares) && f.start <= line && line <= f.end);
+        let innermost = |named_only: bool| {
+            holding
+                .clone()
+                .filter(|f| !named_only || f.named)
+                .min_by_key(|f| (f.end - f.start, std::cmp::Reverse(f.start)))
+                .map(|f| (f.start, f.end))
+        };
+        innermost(true).or_else(|| innermost(false))
+    }
+
+    /// The bodies the call goes into: every call that starts on the call's
+    /// line or the line before and runs to the call's line, outer first, by
+    /// the name it calls; each name's declarations with a body, at most
+    /// [`MAX_HELPERS`] in all, each cut to [`MAX_HELPER_LINES`] from its
+    /// first line. A declaration that holds the call is not a helper, and
+    /// neither is a client: a definition a kept house answer says sends a
+    /// request its caller names.
+    fn helpers_at(&mut self, repo: &CloudRepoData, call_file: &str, line: u32) -> Vec<Spot> {
+        let Some(parsed) = self.parsed(call_file) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = Vec::new();
+        for call in &parsed.calls {
+            if call.start <= line
+                && call.start + 1 >= line
+                && call.end >= line
+                && !NOT_HELPERS.contains(&call.name.as_str())
+                && !names.contains(&call.name)
+            {
+                names.push(call.name.clone());
+            }
         }
-        let mut found = Vec::new();
-        for call in chosen {
-            let file = crate::site_rows::relative(self.root, &call.file_path);
-            let Ok(def) = crate::claim_queue::definition_at(
-                &repo.function_definitions,
-                self.root,
-                &file,
-                &call.name,
-            ) else {
-                continue;
-            };
-            let end = repo
-                .function_definitions
-                .values()
-                .find(|d| {
-                    d.name == def.name
-                        && d.line_number == def.line
-                        && crate::site_rows::relative(self.root, &d.file_path.to_string_lossy())
-                            == def.file
-                })
-                .map_or(def.line, |d| d.end_line);
-            let len = self.len(&def.file);
-            found.push(Spot {
-                end: end.min(def.line + MAX_HELPER_LINES - 1).min(len),
-                start: def.line,
-                name: Some(def.name),
-                file: def.file,
-            });
+        let mut found: Vec<Spot> = Vec::new();
+        for name in names {
+            for decl in self.fn_decls(repo, &name, call_file) {
+                if found.len() >= MAX_HELPERS {
+                    break;
+                }
+                let holds_call = decl.file == call_file && decl.start <= line && line <= decl.end;
+                let shown = found
+                    .iter()
+                    .any(|f| f.file == decl.file && f.start == decl.start);
+                if holds_call || shown || self.senders.contains(&(decl.file.clone(), decl.start)) {
+                    continue;
+                }
+                let len = self.len(&decl.file);
+                found.push(Spot {
+                    end: decl.end.min(decl.start + MAX_HELPER_LINES - 1).min(len),
+                    ..decl
+                });
+            }
             if found.len() >= MAX_HELPERS {
                 break;
             }
         }
         found
+    }
+
+    /// The declarations with a body that `name` calls, from `near`: every one
+    /// in the first files that hold any, searched in this order, at most
+    /// [`MAX_FILES_SEARCHED`] files, stopping after the file that brings the
+    /// count to two:
+    /// 1. `near` itself;
+    /// 2. the files under `near`'s first two path segments that write a
+    ///    declaration of the name, by path;
+    /// 3. the module `near` imports the name from, then the files the scan's
+    ///    call graph says `near`'s calls of that name go to.
+    fn fn_decls(&mut self, repo: &CloudRepoData, name: &str, near: &str) -> Vec<Spot> {
+        let declares = fn_declaration_pattern(name);
+        let writes = |this: &mut Self, file: &str| {
+            !is_test_file(file)
+                && this
+                    .lines(file)
+                    .is_some_and(|lines| lines.iter().any(|l| declares.is_match(l)))
+        };
+        let mut files: Vec<String> = Vec::new();
+        if writes(self, near) {
+            files.push(near.to_string());
+        }
+        let prefix = dir_prefix(near);
+        for file in self.files_under(&prefix).iter() {
+            if file != near && writes(self, file) {
+                files.push(file.clone());
+            }
+        }
+        let mut elsewhere: Vec<String> = Vec::new();
+        if let Some((specifier, imported)) =
+            self.parsed(near).and_then(|p| p.imports.get(name).cloned())
+            && let Some(file) = self.resolve_import(near, &specifier, &imported)
+        {
+            elsewhere.push(file);
+        }
+        for def in repo.function_definitions.values() {
+            if crate::site_rows::relative(self.root, &def.file_path.to_string_lossy()) != near {
+                continue;
+            }
+            for call in &def.calls {
+                if call.name.rsplit('.').next() == Some(name) {
+                    elsewhere.push(crate::site_rows::relative(self.root, &call.file_path));
+                }
+            }
+        }
+        elsewhere.sort();
+        for file in elsewhere {
+            if !files.contains(&file) && writes(self, &file) {
+                files.push(file);
+            }
+        }
+        let mut out: Vec<Spot> = Vec::new();
+        for file in files.into_iter().take(MAX_FILES_SEARCHED) {
+            if let Some(parsed) = self.parsed(&file) {
+                out.extend(
+                    parsed
+                        .fns
+                        .iter()
+                        .filter(|f| f.declares && f.name.as_deref() == Some(name))
+                        .map(|f| Spot {
+                            file: file.clone(),
+                            start: f.start,
+                            end: f.end,
+                            name: Some(name.to_string()),
+                        }),
+                );
+            }
+            if out.len() >= 2 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// The checkout's TypeScript source files under `prefix`, by path, with
+    /// tests, dependencies and build output left out.
+    fn files_under(&mut self, prefix: &str) -> Rc<Vec<String>> {
+        if let Some(known) = self.files_under.get(prefix) {
+            return known.clone();
+        }
+        let files = Rc::new(source_files(self.root, prefix));
+        self.files_under.insert(prefix.to_string(), files.clone());
+        files
     }
 
     /// The code that registers the route, by the first rule that applies.
@@ -760,20 +1135,24 @@ impl<'a> Spanner<'a> {
             .flatten()
             .find(|e| e.type_alias == outcome.producer_alias);
         let entry_at = entry.map(|e| (self.relative(&e.file_path), e.line_number));
+        // Several routes can share one location (a chain of registrations
+        // reports the chain's first line): the row for this operation there
+        // first, then this operation anywhere, then the location alone.
         let endpoint = producer.mount_graph.as_ref().and_then(|graph| {
+            let at_entry = |ep: &&crate::mount_graph::ResolvedEndpoint| {
+                crate::handler_span::split_location(&ep.file_location)
+                    .is_some_and(|(file, line)| Some((self.relative(&file), line)) == entry_at)
+            };
+            let this_operation = |ep: &&crate::mount_graph::ResolvedEndpoint| {
+                ep.method.eq_ignore_ascii_case(&outcome.pseudo_method)
+                    && (ep.full_path == outcome.identity || ep.path == outcome.identity)
+            };
             graph
                 .endpoints
                 .iter()
-                .find(|ep| {
-                    crate::handler_span::split_location(&ep.file_location)
-                        .is_some_and(|(file, line)| Some((self.relative(&file), line)) == entry_at)
-                })
-                .or_else(|| {
-                    graph.endpoints.iter().find(|ep| {
-                        ep.method.eq_ignore_ascii_case(&outcome.pseudo_method)
-                            && (ep.full_path == outcome.identity || ep.path == outcome.identity)
-                    })
-                })
+                .find(|ep| at_entry(ep) && this_operation(ep))
+                .or_else(|| graph.endpoints.iter().find(this_operation))
+                .or_else(|| graph.endpoints.iter().find(at_entry))
         });
         let registering = endpoint
             .and_then(|ep| crate::handler_span::split_location(&ep.file_location))
@@ -815,13 +1194,18 @@ impl<'a> Spanner<'a> {
         if len <= MAX_ROUTE_LINES {
             return Some(whole(&registering, len));
         }
-        // 3. The call or property that holds the route's path.
+        // 3. The call or property that holds the route's path. When the row
+        // has a handler span, a path string outside it is another use of the
+        // path (a form posting to its own route), not the registration.
         let path = endpoint.map_or(outcome.identity.as_str(), |ep| ep.path.as_str());
-        if let Some((start, end)) = self.path_call(&registering, path) {
+        let handler_span = endpoint.and_then(|ep| ep.handler_span);
+        if let Some((start, end)) = self.path_call(&registering, path)
+            && handler_span.is_none_or(|h| start <= h.end_line && h.start_line <= end)
+        {
             return Some(capped(&registering, start, end, MAX_PATH_CALL_LINES, len));
         }
         // 4. The endpoint row's handler span.
-        let span = endpoint.and_then(|ep| ep.handler_span)?;
+        let span = handler_span?;
         Some(capped(
             &registering,
             span.start_line,
@@ -1046,18 +1430,18 @@ fn dir_prefix(file: &str) -> String {
     }
 }
 
-/// Every name a source file under `root` declares at the start of a line
-/// (`type`, `interface`, `enum`, `class`, `const`), with its files in path
-/// order. Tests, dependencies and build output are not read.
-fn declarations_by_name(root: &Path) -> HashMap<String, Vec<String>> {
-    static DECL: OnceLock<Regex> = OnceLock::new();
-    let decl = DECL.get_or_init(|| {
-        Regex::new(
-            r"(?m)^[ \t]*(?:export[ \t]+)?(?:declare[ \t]+)?(?:abstract[ \t]+)?(?:type|interface|enum|class|const)[ \t]+([A-Z][A-Za-z0-9_]{2,})\b",
-        )
-        .unwrap()
-    });
-    let mut files: Vec<String> = ignore::WalkBuilder::new(root)
+/// Whether a path is a test file, which neither end's packet reads.
+fn is_test_file(rel: &str) -> bool {
+    rel.contains(".test.")
+        || rel.contains(".spec.")
+        || rel.contains("__tests__")
+        || rel.contains("/test/")
+}
+
+/// The TypeScript source files under `root/prefix`, repo-relative, by path.
+/// Tests, dependencies and build output are not listed.
+fn source_files(root: &Path, prefix: &str) -> Vec<String> {
+    let mut files: Vec<String> = ignore::WalkBuilder::new(root.join(prefix))
         .require_git(false)
         .follow_links(false)
         .filter_entry(|e| {
@@ -1080,16 +1464,62 @@ fn declarations_by_name(root: &Path) -> HashMap<String, Vec<String>> {
                 .to_string_lossy()
                 .replace('\\', "/");
             let ext = e.path().extension()?.to_str()?;
-            let is_test = rel.contains(".test.")
-                || rel.contains(".spec.")
-                || rel.contains("__tests__")
-                || rel.contains("/test/");
-            (matches!(ext, "ts" | "tsx" | "mts" | "cts") && !is_test).then_some(rel)
+            (matches!(ext, "ts" | "tsx" | "mts" | "cts") && !is_test_file(&rel)).then_some(rel)
         })
         .collect();
     files.sort();
+    files
+}
+
+/// A line that declares a function or method `name`, or a variable it may be:
+/// `function name(`, `name(` not after a dot, `name<T>(`, `const name =`.
+fn fn_declaration_pattern(name: &str) -> Regex {
+    let name = regex::escape(name);
+    Regex::new(&format!(
+        r"(?:^|[^.A-Za-z0-9_$])(?:async\s+)?(?:function\s+)?{name}\s*(?:<[^>]*>)?\s*\(|(?:const|let)\s+{name}\s*="
+    ))
+    .expect("an escaped name makes a valid pattern")
+}
+
+/// The definitions every service's kept house answers say send a request
+/// whose name (its path, event or topic) the caller passes in, as (file,
+/// first line).
+fn senders_of(repos: &[&CloudRepoData]) -> HashSet<(String, u32)> {
+    use crate::house_claims::{Slot, Status};
+    repos
+        .iter()
+        .filter_map(|r| r.house_claims.as_ref())
+        .flat_map(|file| file.claims.iter())
+        .filter(|claim| claim.status == Status::Answered)
+        .filter(|claim| {
+            claim.answer.as_ref().is_some_and(|a| {
+                a.wire == "sends"
+                    && !a.ops.is_empty()
+                    && a.ops
+                        .iter()
+                        .all(|op| matches!(op.name, Some(Slot::Param(_))))
+            })
+        })
+        .map(|claim| {
+            (
+                claim.definition.file.replace('\\', "/"),
+                claim.definition.line,
+            )
+        })
+        .collect()
+}
+
+/// Every name a source file under `root` declares (`type`, `interface`,
+/// `enum`, `class`, `const`, `let`), with its files in path order. Tests,
+/// dependencies and build output are not read.
+fn declarations_by_name(root: &Path) -> HashMap<String, Vec<String>> {
+    static DECL: OnceLock<Regex> = OnceLock::new();
+    let decl = DECL.get_or_init(|| {
+        Regex::new(r"\b(?:type|interface|enum|class|const|let)\s+([A-Z][A-Za-z0-9_]{2,})\b")
+            .unwrap()
+    });
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
-    for file in files {
+    for file in source_files(root, "") {
         let Ok(text) = std::fs::read_to_string(root.join(&file)) else {
             continue;
         };

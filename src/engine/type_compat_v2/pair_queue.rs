@@ -354,11 +354,11 @@ export function sendWidget(input: Widget, extra?: Gadget) {{\n\
     /// `HttpClient.post` is lines 22 to 30.
     fn lib() -> String {
         format!(
-            "{}  post(path: string, body: string) {{\n\
+            "{}export class HttpClient {{\n  post(path: string, body: string) {{\n\
     const url = this.base + path;\n\
     return this.send(url, body);\n\
-    // one\n    // two\n    // three\n    // four\n    // five\n  }}\n",
-            "\n".repeat(21)
+    // one\n    // two\n    // three\n    // four\n    // five\n  }}\n}}\n",
+            "\n".repeat(20)
         )
     }
 
@@ -566,7 +566,7 @@ export function createWidget(req: Request, res: Response) {\n\
         assert_eq!(spans[0], ("call", CLIENT_FILE, 10, 16));
         assert_eq!(e.spans[0].mark, Some(14));
         assert_eq!(spans[1], ("helper", "src/lib/http.ts", 22, 30));
-        assert_eq!(e.spans[1].name.as_deref(), Some("HttpClient.post"));
+        assert_eq!(e.spans[1].name.as_deref(), Some("post"));
         let handler_lines = HANDLER.lines().count() as u32;
         assert_eq!(spans[2], ("route", HANDLER_FILE, 1, handler_lines));
         let types: Vec<(&str, &str, &str)> = e
@@ -802,5 +802,215 @@ export function createWidget(req: Request, res: Response) {\n\
         assert_eq!(rows[0]["service"], "orders-web");
         assert_eq!(rows[0]["pair"]["part"], "request");
         assert!(rows[0].get("old").is_none());
+    }
+
+    /// The spans of one role, as (file, start, end).
+    fn spans_with(e: &PairQueueEntry, role: &str) -> Vec<(String, u32, u32)> {
+        e.spans
+            .iter()
+            .filter(|s| s.role.word() == role)
+            .map(|s| (s.file.clone(), s.start, s.end))
+            .collect()
+    }
+
+    /// A client whose call (line 16) sits in a callback inside a method,
+    /// wrapped by a local retry method that starts on the line before.
+    const RETRYING_CLIENT: &str = "import { deliver } from '../lib/deliver';\n\
+import { Widget } from '../types';\n\n\n\n\n\n\n\n\
+export class WidgetClient {\n\
+  private async retrying<T>(op: () => Promise<T>): Promise<T> {\n\
+    return op();\n\
+  }\n\
+  createWidget(input: Widget) {\n\
+    return this.retrying(() =>\n\
+      deliver(\"/widgets\", input)\n\
+    );\n\
+  }\n\
+}\n";
+
+    const DELIVER: &str = "export async function deliver(path: string, body: unknown) {\n\
+  const res = await fetch(path, { method: 'POST', body: JSON.stringify(body) });\n\
+  return res.json();\n\
+}\n\
+export async function deliver(path: string): Promise<unknown>;\n";
+
+    /// The fixture with [`RETRYING_CLIENT`] as the consumer, and the scan's
+    /// function rows naming the callback as the call's holder and `deliver`
+    /// by its first line only.
+    fn retrying_fixture() -> Fixture {
+        let mut f = fixture();
+        write(f.dir.path(), CLIENT_FILE, RETRYING_CLIENT);
+        write(f.dir.path(), "src/lib/deliver.ts", DELIVER);
+        let deliver = serde_json::json!({
+            "name": "deliver", "file_path": "src/lib/deliver.ts",
+            "line_number": 1, "call_site_line": 16
+        });
+        let functions = serde_json::json!({
+            "WidgetClient.createWidget": { "name": "WidgetClient.createWidget",
+                "file_path": CLIENT_FILE, "node_type": "MethodDeclaration", "arguments": [],
+                "is_exported": false, "line_number": 14, "end_line": 18, "calls": [] },
+            "createWidget.callback": { "name": "createWidget.callback",
+                "file_path": CLIENT_FILE, "node_type": "ArrowFunction", "arguments": [],
+                "is_exported": false, "line_number": 15, "end_line": 17, "calls": [deliver] },
+            "deliver": { "name": "deliver", "file_path": "src/lib/deliver.ts",
+                "node_type": "FunctionDeclaration", "arguments": [], "is_exported": true,
+                "line_number": 1, "end_line": 1 }
+        });
+        f.web.function_definitions = serde_json::from_value(functions).unwrap();
+        f.web.type_manifest.as_mut().unwrap()[0].line_number = 16;
+        f.outcomes[0].consumer_line = 16;
+        f
+    }
+
+    #[test]
+    fn the_call_span_is_the_named_function_not_the_callback_inside_it() {
+        let e = retrying_fixture().only();
+        assert_eq!(spans_with(&e, "call"), [(CLIENT_FILE.to_string(), 14, 18)]);
+        assert_eq!(e.spans[0].mark, Some(16));
+    }
+
+    #[test]
+    fn helpers_are_the_calls_on_the_line_and_the_line_before_each_with_its_body() {
+        let e = retrying_fixture().only();
+        let helpers = spans_with(&e, "helper");
+        assert_eq!(
+            helpers,
+            [
+                (CLIENT_FILE.to_string(), 11, 13),
+                ("src/lib/deliver.ts".to_string(), 1, 4)
+            ],
+            "{:#?}",
+            e.spans
+        );
+        assert!(
+            e.spans
+                .iter()
+                .filter(|s| s.role.word() == "helper")
+                .all(|s| s.end > s.start)
+        );
+    }
+
+    #[test]
+    fn a_client_whose_kept_answer_takes_the_name_from_its_caller_is_not_a_helper() {
+        let mut f = retrying_fixture();
+        let claims: crate::house_claims::ClaimsFile = serde_json::from_value(serde_json::json!({
+            "version": "carrick.house-claims/1",
+            "claims": [{
+                "definition": { "file": "src/lib/deliver.ts", "name": "deliver",
+                    "occurrence": 1, "line": 1, "sha256": "0" },
+                "status": "answered",
+                "answer": { "wire": "sends", "ops": [{ "op": "request", "protocol": "http",
+                    "name": { "param": "path" }, "payload": { "param": "body" } }] }
+            }]
+        }))
+        .unwrap();
+        f.web.house_claims = Some(claims.clone());
+        let helpers = spans_with(&f.only(), "helper");
+        assert_eq!(helpers, [(CLIENT_FILE.to_string(), 11, 13)]);
+        // A client that names its own operation is a helper still.
+        let mut fixed = claims;
+        fixed.claims[0].answer.as_mut().unwrap().ops[0].name =
+            Some(serde_json::from_value(serde_json::json!({ "quote": "\"/widgets\"" })).unwrap());
+        f.web.house_claims = Some(fixed);
+        assert_eq!(spans_with(&f.only(), "helper").len(), 2);
+    }
+
+    /// A 300-line server file whose routes are one chain of registrations
+    /// that the scan reports at the chain's first line (99).
+    fn chained_server() -> String {
+        let mut lines: Vec<String> = (1..=300).map(|n| format!("// filler {n}")).collect();
+        lines[98] = "server".to_string();
+        lines[99] = "  .route(\"/ping\", \"GET\", () => \"ok\")".to_string();
+        lines[100] = "  .route(\"/widgets\", \"POST\", async (req) => {".to_string();
+        lines[101] = "    const body = req.body;".to_string();
+        lines[102] = "    return body;".to_string();
+        lines[103] = "  });".to_string();
+        lines.join("\n") + "\n"
+    }
+
+    #[test]
+    fn a_chain_of_routes_at_one_location_shows_this_operations_registration() {
+        let mut f = fixture();
+        registered_in_the_file(&mut f, &chained_server());
+        let graph = f.api.mount_graph.as_mut().unwrap();
+        let mut ping = graph.endpoints[0].clone();
+        ping.method = "GET".to_string();
+        ping.path = "/ping".to_string();
+        ping.full_path = "/ping".to_string();
+        for ep in [&mut ping, &mut graph.endpoints[0]] {
+            ep.file_location = "src/routes/widgets.ts:99".to_string();
+            ep.handler_span = None;
+        }
+        graph.endpoints.insert(0, ping);
+        f.api.type_manifest.as_mut().unwrap()[0].line_number = 99;
+        assert_eq!(
+            route_of(&f.only()),
+            ("src/routes/widgets.ts".into(), 101, 104)
+        );
+    }
+
+    #[test]
+    fn a_path_string_outside_the_handler_span_is_not_the_registration() {
+        let mut f = fixture();
+        let mut lines: Vec<String> = registering_file("/other")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        lines[199] = "  submit(\"/widgets\", { method: \"post\" });".to_string();
+        registered_in_the_file(&mut f, &(lines.join("\n") + "\n"));
+        assert_eq!(
+            route_of(&f.only()),
+            ("src/routes/widgets.ts".into(), 100, 105)
+        );
+    }
+
+    #[test]
+    fn a_long_registration_call_is_cut_to_151_lines() {
+        let mut f = fixture();
+        let mut lines: Vec<String> = (1..=300).map(|n| format!("  // body {n}")).collect();
+        lines[99] = "app.post(\"/widgets\", async (req, res) => {".to_string();
+        lines[279] = "});".to_string();
+        registered_in_the_file(&mut f, &(lines.join("\n") + "\n"));
+        f.api.mount_graph.as_mut().unwrap().endpoints[0].handler_span = None;
+        assert_eq!(
+            route_of(&f.only()),
+            ("src/routes/widgets.ts".into(), 100, 250)
+        );
+    }
+
+    #[test]
+    fn a_class_is_not_a_type_and_a_schema_given_a_second_name_is() {
+        let f = fixture();
+        write(
+            f.dir.path(),
+            "src/types/widget.ts",
+            "export class Widget {\n  id = '';\n}\n\
+export const WidgetInput = WidgetShape;\n\
+export const WidgetShape = schema.object({ id: schema.string() });\n",
+        );
+        write(
+            f.dir.path(),
+            HANDLER_FILE,
+            "export function createWidget(req: { body: unknown }, res: { json(v: unknown): void }) {\n\
+  const input = req.body as WidgetInput;\n\
+  res.json({ ok: true, id: input.id });\n\
+}\n",
+        );
+        let e = f.only();
+        let types: Vec<(String, u32, u32)> = spans_with(&e, "type");
+        assert!(
+            !types
+                .iter()
+                .any(|t| t.0 == "src/types/widget.ts" && t.1 == 1),
+            "{types:?}"
+        );
+        assert!(
+            types.contains(&("src/types/widget.ts".to_string(), 4, 4)),
+            "{types:?}"
+        );
+        assert!(
+            types.contains(&("src/types/widget.ts".to_string(), 5, 5)),
+            "{types:?}"
+        );
     }
 }
