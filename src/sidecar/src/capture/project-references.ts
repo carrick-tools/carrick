@@ -69,6 +69,7 @@ export class ProjectGraph {
   private walked: Reached[] | undefined;
   private readonly namedFiles: Set<string>;
   private readonly closures = new Map<ServiceProject, Reached[]>();
+  private readonly importClosures = new Map<ServiceProject, Set<string>>();
 
   /** Throws when the named config cannot be read, as a bare parse would. */
   constructor(configPath: string) {
@@ -85,11 +86,64 @@ export class ProjectGraph {
    * The project that owns `file`: the first in search order (the named
    * config, then its references depth-first in declared order; a config
    * reached twice is visited once) that lists it while no project in its own
-   * reference closure lists it. The named config when none does.
+   * reference closure lists it. A file outside the named config's directory
+   * that no project lists is the first project's whose sources reach it by
+   * import (`importingOwnerOf`, carrick#5610). The named config otherwise.
    */
   ownerOf(file: string): ServiceProject {
     if (!this.hasReferences) return this.named;
-    return this.listingOwnerOf(file) ?? this.named;
+    return this.listingOwnerOf(file) ?? this.importingOwnerOf(file) ?? this.named;
+  }
+
+  /**
+   * The project a file outside the named config's directory (a sibling
+   * package's) is typed under when no project lists it (carrick#5610): the
+   * first in search order whose listed files import it, directly or through
+   * other unlisted files, as the repo's own build types it. A file a
+   * project's references list is that reference's, so the walk does not
+   * cross into it. Undefined for a file inside the directory (the per-file
+   * rule, `GoverningConfigs`, decides those) and for one nothing reaches.
+   *
+   * Without this, such a file was typed under the named config, which for a
+   * solution config states no options at all: a schema type read there under
+   * no `strictNullChecks` printed every member optional.
+   */
+  importingOwnerOf(file: string): ServiceProject | undefined {
+    if (!this.hasReferences) return undefined;
+    const key = fileKey(file);
+    const from = path.relative(path.dirname(this.named.configPath), key);
+    if (!from.startsWith('..') && !path.isAbsolute(from)) return undefined;
+    return this.projects().find((entry) => entry.files.size > 0 && this.importClosure(entry).has(key))?.project;
+  }
+
+  /** The files `entry`'s listed files reach by import, without crossing into a referenced project's. */
+  private importClosure(entry: Reached): Set<string> {
+    let reached = this.importClosures.get(entry.project);
+    if (reached) return reached;
+    const referenced = new Set<string>();
+    for (const reference of this.closure(entry.project)) for (const f of reference.files) referenced.add(f);
+    const options = entry.project.parsed.options;
+    const host = boundedSys(untrustedReadBound(path.dirname(entry.project.configPath)));
+    const cache = ts.createModuleResolutionCache(path.dirname(entry.project.configPath), (f) => f, options);
+    reached = new Set<string>();
+    const queue = [...entry.files];
+    while (queue.length > 0) {
+      const current = queue.pop()!;
+      if (reached.has(current)) continue;
+      reached.add(current);
+      const text = host.readFile(current);
+      if (text === undefined) continue;
+      const mode = ts.getImpliedNodeFormatForFile(current, cache.getPackageJsonInfoCache(), host, options);
+      for (const imported of ts.preProcessFile(text, true, true).importedFiles) {
+        const resolved = ts.resolveModuleName(imported.fileName, current, options, host, cache, undefined, mode)
+          .resolvedModule;
+        if (!resolved || resolved.isExternalLibraryImport) continue;
+        const target = fileKey(resolved.resolvedFileName);
+        if (!reached.has(target) && !referenced.has(target)) queue.push(target);
+      }
+    }
+    this.importClosures.set(entry.project, reached);
+    return reached;
   }
 
   /**
