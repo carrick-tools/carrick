@@ -179,6 +179,36 @@ export function onlyRejects() {
 export function forward() {
   return pass();
 }
+
+declare function post(url: string, init: { method: string; body: string }): Promise<unknown>;
+
+export function resetKey(taskId: string, key: string) {
+  return post('/keys/' + key + '/reset', {
+    method: 'POST',
+    body: JSON.stringify({ taskId }),
+  });
+}
+
+export function mintCredentials(id: string) {
+  return post('/builds/' + id, {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
+export function resetWithReplacer(taskId: string) {
+  return post('/keys/reset', {
+    method: 'POST',
+    body: JSON.stringify({ taskId }, ['taskId']),
+  });
+}
+
+export function sendText(noteText: string) {
+  return post('/notes', {
+    method: 'POST',
+    body: noteText,
+  });
+}
 `;
 
 /** A file the side's program does not hold (outside the tsconfig include). */
@@ -527,6 +557,50 @@ describe('model-built index T3: the read at a model-found place', () => {
 
   it("refuses a file the side's program does not hold", async () => {
     refused(await readAt('{ lost: true }', { kind: 'expression', role: 'consumer', part: 'request' }, 'outside'));
+  });
+
+  describe('a request body written as JSON text (carrick#5602)', () => {
+    const sends: Place = { kind: 'expression', role: 'consumer', part: 'request' };
+
+    it("reads a quoted serialiser call as the value it serialises", async () => {
+      const read = await readAt('JSON.stringify({ taskId })', sends, 'places');
+      assert.match(collapse(read.type_string), /^\{ taskId: string;? ?\}$/, read.type_string);
+    });
+
+    it('reads a body that is a JSON string literal as the value it holds', async () => {
+      const read = await readAt("'{}'", sends, 'places');
+      assert.strictEqual(collapse(read.type_string), '{}', read.type_string);
+    });
+
+    it('reads a located body that is a JSON string literal as the value it holds', async () => {
+      const start = PLACES_TS.indexOf("'{}'");
+      const alias = 'jsontext-request-body';
+      const res = await client.send<{ inferred_types?: Inferred[] }>({
+        action: 'infer',
+        request_id: alias,
+        requests: [
+          {
+            file_path: placesPath,
+            line_number: PLACES_TS.slice(0, start).split('\n').length,
+            span_start: start,
+            span_end: start + 4,
+            infer_kind: 'request_body',
+            alias,
+          },
+        ],
+      });
+      const read = (res.inferred_types ?? []).find((t) => t.alias === alias);
+      assert.strictEqual(collapse(read?.type_string ?? ''), '{}', read?.type_string);
+    });
+
+    it('refuses a serialiser call with a replacer', async () => {
+      refused(await readAt("JSON.stringify({ taskId }, ['taskId'])", sends, 'places'));
+    });
+
+    it('keeps string for a body that is a real string', async () => {
+      const read = await readAt('noteText', sends, 'places', 2);
+      assert.strictEqual(collapse(read.type_string), 'string', read.type_string);
+    });
   });
 
   describe('a quote that is close to one node', () => {
