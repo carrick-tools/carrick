@@ -104,9 +104,15 @@ pub(crate) struct PairQueues {
 fn listed_bucket(outcome: &PairCheckOutcome) -> Option<(&'static str, u8)> {
     match outcome.bucket {
         VerdictBucket::Incompatible => Some(("incompatible", 2)),
-        VerdictBucket::Unverifiable => Some(("unverifiable", 1)),
-        VerdictBucket::Compatible if !outcome.resolved => Some(("unverifiable", 1)),
-        _ => None,
+        // A gate that caught the `any` is published as unverifiable too.
+        VerdictBucket::Unverifiable | VerdictBucket::GateCaughtBakedAny => {
+            Some(("unverifiable", 1))
+        }
+        // A producer wider than the call needs is published compatible.
+        VerdictBucket::Compatible | VerdictBucket::ProducerWider if !outcome.resolved => {
+            Some(("unverifiable", 1))
+        }
+        VerdictBucket::Compatible | VerdictBucket::ProducerWider => None,
     }
 }
 
@@ -333,8 +339,9 @@ mod tests {
     fn client(body_note: &str) -> String {
         format!(
             "import {{ http }} from '../lib/http';\n\
-import {{ Widget }} from '../types';\n\n\n\n\n\n\n\n\
-export function sendWidget(input: Widget) {{\n\
+import {{ Widget }} from '../types';\n\
+import type {{ Gadget }} from '@acme/core';\n\n\n\n\n\n\n\
+export function sendWidget(input: Widget, extra?: Gadget) {{\n\
   const widgetId = input.id;\n\
   const note = {body_note};\n\
   log(note);\n\
@@ -424,6 +431,27 @@ export function createWidget(req: Request, res: Response) {\n\
         write(dir.path(), "src/types/index.ts", BARREL);
         write(dir.path(), "src/types/widget.ts", WIDGET);
         write(dir.path(), "src/legacy/widget.ts", LEGACY_WIDGET);
+        // A package of the workspace, and a same-named decoy that sorts first.
+        write(
+            dir.path(),
+            "packages/core/package.json",
+            r#"{ "name": "@acme/core", "main": "src/index.ts" }"#,
+        );
+        write(
+            dir.path(),
+            "packages/core/src/index.ts",
+            "export { Gadget } from './gadget';\n",
+        );
+        write(
+            dir.path(),
+            "packages/core/src/gadget.ts",
+            "export interface Gadget {\n  serial: string;\n}\n",
+        );
+        write(
+            dir.path(),
+            "packages/aaa/src/gadget.ts",
+            "export interface Gadget { decoy: true }\n",
+        );
         write(dir.path(), "src/routes/widgets.ts", &router());
         write(dir.path(), HANDLER_FILE, HANDLER);
         let consumer = typed(
@@ -596,6 +624,18 @@ export function createWidget(req: Request, res: Response) {\n\
             e.spans
         );
         assert!(e.spans.iter().all(|s| s.file != "src/legacy/widget.ts"));
+    }
+
+    #[test]
+    fn a_type_imported_by_package_name_resolves_to_that_package_not_the_decoy() {
+        let e = fixture().only();
+        let gadgets: Vec<&str> = e
+            .spans
+            .iter()
+            .filter(|s| s.name.as_deref() == Some("Gadget"))
+            .map(|s| s.file.as_str())
+            .collect();
+        assert_eq!(gadgets, ["packages/core/src/gadget.ts"], "{:#?}", e.spans);
     }
 
     #[test]

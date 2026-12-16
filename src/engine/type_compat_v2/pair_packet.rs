@@ -22,10 +22,10 @@ use swc_ecma_ast::{
 use swc_ecma_visit::{Visit, VisitWith};
 
 use super::type_queue::{holder_definition, service_id};
-use crate::agents::file_orchestrator::FileOrchestrator;
 use crate::analyzer::PairCheckOutcome;
 use crate::cloud_storage::{CloudRepoData, ManifestTypeKind};
 use crate::import_bindings::BindingResolver;
+use crate::workspace_resolver::WorkspaceIndex;
 
 /// The preimage tag of [`packet_sha256`].
 pub(crate) const PACKET_TAG: &str = "pair-packet/1";
@@ -138,7 +138,7 @@ const MAX_TYPE_CHARS: usize = 9_000;
 /// How many declarations deep a name is followed.
 const TYPE_DEPTH: u32 = 2;
 /// Re-export hops followed from an import to its declaration.
-const MAX_REEXPORT_HOPS: u32 = 8;
+const MAX_REEXPORT_HOPS: usize = 8;
 /// Files searched for a name that is neither in its file nor imported.
 const MAX_FILES_SEARCHED: usize = 12;
 
@@ -451,12 +451,16 @@ pub(crate) struct Spanner<'a> {
     files: HashMap<String, Option<Lines>>,
     parsed: HashMap<String, Option<Rc<Parsed>>>,
     resolver: BindingResolver,
+    workspace: WorkspaceIndex,
     /// Name -> the files that declare it at the start of a line, by path.
     declared: Option<HashMap<String, Vec<String>>>,
 }
 
 impl<'a> Spanner<'a> {
     pub(crate) fn new(repos: &'a [&'a CloudRepoData], root: &'a Path) -> Self {
+        // The index every type request resolves specifiers through: packages
+        // and aliases as well as relative paths.
+        let workspace = WorkspaceIndex::build_with_aliases(root, None);
         Self {
             repos,
             root,
@@ -464,7 +468,8 @@ impl<'a> Spanner<'a> {
             root_canonical: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
             files: HashMap::new(),
             parsed: HashMap::new(),
-            resolver: BindingResolver::new(),
+            resolver: BindingResolver::with_workspace(workspace.clone()),
+            workspace,
             declared: None,
         }
     }
@@ -966,7 +971,8 @@ impl<'a> Spanner<'a> {
         {
             return Some(file);
         }
-        self.declaring_file(near, specifier, imported, 0)
+        let mut visited = HashSet::new();
+        self.declaring_file(near, specifier, imported, &mut visited)
     }
 
     fn relative_to_root(&self, target: &Path) -> Option<String> {
@@ -978,31 +984,36 @@ impl<'a> Spanner<'a> {
     }
 
     /// Follow `name` from `importer` through re-exports to the file that
-    /// declares it.
+    /// declares it, each (file, name) once and at most
+    /// [`MAX_REEXPORT_HOPS`] files deep.
     fn declaring_file(
         &mut self,
         importer: &str,
         specifier: &str,
         name: &str,
-        hops: u32,
+        visited: &mut HashSet<(String, String)>,
     ) -> Option<String> {
-        if hops > MAX_REEXPORT_HOPS {
+        if visited.len() > MAX_REEXPORT_HOPS {
             return None;
         }
-        let target =
-            FileOrchestrator::resolve_relative_import(&self.root.join(importer), specifier)?;
+        let target = self
+            .workspace
+            .resolve_module_path(&self.root.join(importer), specifier)?;
         let file = self.relative_to_root(&target)?;
+        if !visited.insert((file.clone(), name.to_string())) {
+            return None;
+        }
         let parsed = self.parsed(&file)?;
         if parsed.decls.iter().any(|d| d.name == name) {
             return Some(file);
         }
         if let Some((next, original)) = parsed.reexports.get(name)
-            && let Some(found) = self.declaring_file(&file, next, original, hops + 1)
+            && let Some(found) = self.declaring_file(&file, next, original, visited)
         {
             return Some(found);
         }
         for star in &parsed.stars {
-            if let Some(found) = self.declaring_file(&file, star, name, hops + 1) {
+            if let Some(found) = self.declaring_file(&file, star, name, visited) {
                 return Some(found);
             }
         }
@@ -1046,18 +1057,21 @@ fn declarations_by_name(root: &Path) -> HashMap<String, Vec<String>> {
         )
         .unwrap()
     });
-    let skipped = |name: &str| {
-        matches!(
-            name,
-            "node_modules" | "dist" | "build" | "generated" | ".git" | "target"
-        )
-    };
-    let mut files: Vec<String> = walkdir::WalkDir::new(root)
+    let mut files: Vec<String> = ignore::WalkBuilder::new(root)
+        .require_git(false)
         .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| !(e.file_type().is_dir() && e.file_name().to_str().is_some_and(skipped)))
+        .filter_entry(|e| {
+            !(e.file_type().is_some_and(|t| t.is_dir())
+                && e.file_name().to_str().is_some_and(|name| {
+                    matches!(
+                        name,
+                        "node_modules" | "dist" | "build" | "generated" | "target"
+                    )
+                }))
+        })
+        .build()
         .flatten()
-        .filter(|e| e.file_type().is_file())
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .filter_map(|e| {
             let rel = e
                 .path()
