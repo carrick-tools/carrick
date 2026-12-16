@@ -195,6 +195,7 @@ fn a_valid_place_becomes_an_expression_read_at_its_span_with_the_sides_role() {
             kind: PlaceKind::Schema,
             role: ManifestRole::Producer,
             part: ManifestTypeKind::Request,
+            site_line: 6,
             gap: PlaceGap::RootReason,
         })
     );
@@ -215,8 +216,8 @@ fn a_valid_place_becomes_an_expression_read_at_its_span_with_the_sides_role() {
     assert_eq!(calling.alias.as_deref(), Some("C_audit_Place"));
     assert_eq!(calling.line_number, 3);
     assert_eq!(
-        calling.place.map(|p| (p.role, p.kind)),
-        Some((ManifestRole::Consumer, PlaceKind::Expression))
+        calling.place.map(|p| (p.role, p.kind, p.site_line)),
+        Some((ManifestRole::Consumer, PlaceKind::Expression, 3))
     );
     // The answers are kept with the hash of what holds each place.
     assert_eq!(plan.kept.len(), 2);

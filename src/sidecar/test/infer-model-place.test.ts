@@ -216,6 +216,24 @@ export function sendForm() {
     body: 'ping=1',
   });
 }
+
+declare const client: {
+  submitCompletion(req: { id: string; body: object }): Promise<unknown>;
+};
+
+export async function submit(done: boolean, id: string, checkpoint: string, error: string) {
+  if (done) {
+    const result = await client.submitCompletion({
+      id, body: { success: true, checkpoint },
+    });
+    return result;
+  } else {
+    const result = await client.submitCompletion({
+      id, body: { success: false, error },
+    });
+    return result;
+  }
+}
 `;
 
 /** A file the side's program does not hold (outside the tsconfig include). */
@@ -270,6 +288,8 @@ type Place = {
   kind: 'expression' | 'annotation' | 'type_argument' | 'schema';
   role: 'producer' | 'consumer';
   part: 'request' | 'response';
+  /** The line of the call the side belongs to. */
+  site_line?: number;
 };
 
 const KIND_DECL =
@@ -633,6 +653,45 @@ describe('model-built index T3: the read at a model-found place', () => {
     it('keeps string for a body that is a real string', async () => {
       const read = await readAt('noteText', sends, 'places', 2);
       assert.strictEqual(collapse(read.type_string), 'string', read.type_string);
+    });
+  });
+
+  describe('a request place and the call the side belongs to (carrick#5605)', () => {
+    const CALL = 'const result = await client.submitCompletion({';
+    const lineOf = (quote: string, nth: number): number => {
+      let at = -1;
+      for (let i = 0; i < nth; i++) at = PLACES_TS.indexOf(quote, at + 1);
+      return PLACES_TS.slice(0, at).split('\n').length;
+    };
+    const sendsAt = (site: number): Place => ({
+      kind: 'expression',
+      role: 'consumer',
+      part: 'request',
+      site_line: site,
+    });
+
+    it('refuses a quote that is the request call statement itself', async () => {
+      const read = await readAt(CALL, sendsAt(lineOf(CALL, 2)), 'places', 2);
+      refused(read);
+      assert.match(JSON.stringify(read.any_provenance), /is the request call itself/);
+    });
+
+    it('refuses a quote that lies at another call of the same text', async () => {
+      const read = await readAt(CALL, sendsAt(lineOf(CALL, 2)), 'places', 1);
+      refused(read);
+      assert.match(JSON.stringify(read.any_provenance), /lies at another call/);
+    });
+
+    it('still reads the body object the call sends', async () => {
+      const body = '{ success: false, error }';
+      const read = await readAt(body, sendsAt(lineOf(CALL, 2)), 'places');
+      assert.match(collapse(read.type_string), /success: boolean|success: false/, read.type_string);
+    });
+
+    it("still reads a quoted serialiser call inside the side's own call", async () => {
+      const quote = 'JSON.stringify({ taskId })';
+      const read = await readAt(quote, sendsAt(lineOf("return post('/keys/' + key", 1)), 'places');
+      assert.match(collapse(read.type_string), /^\{ taskId: string;? ?\}$/, read.type_string);
     });
   });
 

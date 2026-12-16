@@ -675,6 +675,7 @@ fn read_request(
                 kind: place.kind,
                 role: entry.role,
                 part: entry.type_kind,
+                site_line: entry.line_number,
                 gap,
             }),
         },
