@@ -210,6 +210,10 @@ export function sendText(noteText: string) {
   });
 }
 
+export function sendChained(key: string) {
+  return post('/chained/' + key, { method: 'POST', body: JSON.stringify({ key }) }).then((r) => r);
+}
+
 export function sendForm() {
   return post('/forms', {
     method: 'POST',
@@ -680,6 +684,19 @@ describe('model-built index T3: the read at a model-found place', () => {
       const read = await readAt(CALL, sendsAt(lineOf(CALL, 2)), 'places', 1);
       refused(read);
       assert.match(JSON.stringify(read.any_provenance), /lies at another call/);
+    });
+
+    it('refuses a quote that is the request call under a chain on the same line', async () => {
+      const quote = "post('/chained/' + key, { method: 'POST', body: JSON.stringify({ key }) })";
+      const read = await readAt(quote, sendsAt(lineOf(quote, 1)), 'places');
+      refused(read);
+      assert.match(JSON.stringify(read.any_provenance), /is the request call itself/);
+    });
+
+    it('checks nothing when the side states no line', async () => {
+      const quote = "JSON.stringify({ key })";
+      const read = await readAt(quote, sendsAt(0), 'places');
+      assert.match(collapse(read.type_string), /^\{ key: string;? ?\}$/, read.type_string);
     });
 
     it('still reads the body object the call sends', async () => {

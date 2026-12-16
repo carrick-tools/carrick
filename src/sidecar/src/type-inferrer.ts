@@ -8227,7 +8227,8 @@ export class TypeInferrer {
   /**
    * carrick#5605: why a consumer request place quotes a call instead of the
    * value the side's call sends, or undefined. The side's call is the
-   * outermost call starting on its own line. A place that is that call (or the
+   * outermost call starting on its own line, with every call it is chained on.
+   * A place that is that call (or the
    * statement holding it) reads the call's result, and a place that is another
    * call of the same callee text is a different call site. A call that builds
    * the body, or a serialiser inside the side's call, is neither.
@@ -8237,7 +8238,7 @@ export class TypeInferrer {
     siteLine: number | undefined,
     node: Node
   ): string | undefined {
-    if (siteLine === undefined) return undefined;
+    if (!siteLine) return undefined;
     const onLine = descendantsOnLine(sourceFile, siteLine).filter(
       (entry) => entry.kind === SyntaxKind.CallExpression
     );
@@ -8245,6 +8246,15 @@ export class TypeInferrer {
       .filter((entry) => !onLine.some((o) => o !== entry && o.start <= entry.start && entry.end <= o.end))
       .map((entry) => entry.node as ts.CallExpression);
     if (sideCalls.length === 0) return undefined;
+    // A chain on the request (`send(...).then(cb)`) starts on the same line:
+    // every call the outermost one is made on is the side's call too.
+    for (const outer of [...sideCalls]) {
+      let receiver: ts.Expression = outer.expression;
+      while (ts.isPropertyAccessExpression(receiver) || ts.isCallExpression(receiver)) {
+        if (ts.isCallExpression(receiver)) sideCalls.push(receiver);
+        receiver = receiver.expression;
+      }
+    }
     let held: Node = this.unwrapExpressionNode(node);
     if (Node.isExpressionStatement(held)) held = this.unwrapExpressionNode(held.getExpression());
     if (!Node.isCallExpression(held)) return undefined;
