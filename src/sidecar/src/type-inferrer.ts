@@ -5460,7 +5460,8 @@ export class TypeInferrer {
     // request shape is the payload's type, not `string`. General: any
     // `JSON.stringify(x)` resolves to the type of `x`.
     // carrick#5602: a body that is a string literal holds JSON text.
-    const jsonText = this.jsonTextBodyRead(request, unwrapped);
+    // Text that is not JSON keeps the read it had: no question was asked here.
+    const jsonText = this.jsonTextBodyRead(request, unwrapped, 'leave');
     if (jsonText) return jsonText;
 
     let node = this.unwrapJsonStringifyArg(unwrapped);
@@ -8245,17 +8246,22 @@ export class TypeInferrer {
       }
       return { node: this.unwrapJsonStringifyArg(current) };
     }
-    const literal = this.jsonTextBodyRead(request, current);
+    const literal = this.jsonTextBodyRead(request, current, 'refuse');
     return literal ? { done: literal } : { node };
   }
 
   /**
    * carrick#5602: a request body that is a string literal (or a template with
    * no substitutions) is the JSON value its text holds, never the literal
-   * type. Text that does not parse states no request type. `undefined` for
-   * any node that is no such literal.
+   * type. Text that does not parse is refused at a place a model found
+   * (`refuse`), and is left to the ordinary read elsewhere (`leave`), where
+   * no place was asked for. `undefined` for any node that is no such literal.
    */
-  private jsonTextBodyRead(request: InferRequestItem, node: Node): InferredType | undefined {
+  private jsonTextBodyRead(
+    request: InferRequestItem,
+    node: Node,
+    notJson: 'refuse' | 'leave'
+  ): InferredType | undefined {
     if (!Node.isStringLiteral(node) && !Node.isNoSubstitutionTemplateLiteral(node)) {
       return undefined;
     }
@@ -8263,12 +8269,9 @@ export class TypeInferrer {
     try {
       value = JSON.parse(node.getLiteralText());
     } catch {
-      return this.decidedAbstain(request, this.getNodeLocation(node), {
-        path: '',
-        kind: 'unknown',
-        reason: 'question_failed_check',
-        detail: 'the request body is a string literal that is not JSON, so it states no request type',
-      });
+      return notJson === 'refuse'
+        ? this.placeRefused(request, 'the quoted request body is a string literal that is not JSON')
+        : undefined;
     }
     return this.createInferredType(request, jsonValueTypeText(value), false, this.getNodeLocation(node));
   }

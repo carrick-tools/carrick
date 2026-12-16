@@ -209,6 +209,13 @@ export function sendText(noteText: string) {
     body: noteText,
   });
 }
+
+export function sendForm() {
+  return post('/forms', {
+    method: 'POST',
+    body: 'ping=1',
+  });
+}
 `;
 
 /** A file the side's program does not hold (outside the tsconfig include). */
@@ -595,6 +602,32 @@ describe('model-built index T3: the read at a model-found place', () => {
 
     it('refuses a serialiser call with a replacer', async () => {
       refused(await readAt("JSON.stringify({ taskId }, ['taskId'])", sends, 'places'));
+    });
+
+    it('refuses a quoted body that is a string literal holding no JSON', async () => {
+      refused(await readAt("'ping=1'", sends, 'places'));
+    });
+
+    it('leaves a located body that is a string literal holding no JSON to the read it had', async () => {
+      const start = PLACES_TS.indexOf("'ping=1'");
+      const alias = 'text-request-body';
+      const res = await client.send<{ inferred_types?: Inferred[] }>({
+        action: 'infer',
+        request_id: alias,
+        requests: [
+          {
+            file_path: placesPath,
+            line_number: PLACES_TS.slice(0, start).split('\n').length,
+            span_start: start,
+            span_end: start + 8,
+            infer_kind: 'request_body',
+            alias,
+          },
+        ],
+      });
+      const read = (res.inferred_types ?? []).find((t) => t.alias === alias);
+      assert.strictEqual(collapse(read?.type_string ?? ''), '"ping=1"', read?.type_string);
+      assert.strictEqual(read?.any_provenance?.length ?? 0, 0);
     });
 
     it('keeps string for a body that is a real string', async () => {
