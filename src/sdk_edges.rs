@@ -748,6 +748,8 @@ mod tests {
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -1413,6 +1415,7 @@ mod tests {
             unresolved_reason: None,
             notes: Vec::new(),
             producer_wider: false,
+            model: None,
         }
     }
 
@@ -1543,6 +1546,7 @@ mod tests {
             consumer_surface_hash: None,
             left_to_consumer: false,
             decided_by_pr_diff: false,
+            judgement: None,
         }
     }
 
@@ -1627,6 +1631,7 @@ mod tests {
             ),
             notes: Vec::new(),
             producer_wider: false,
+            model: None,
         });
 
         let joined = run(

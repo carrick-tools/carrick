@@ -23,6 +23,7 @@ PairCheckOutcome {
     consumer_surface_hash: None,
     left_to_consumer: false,
     decided_by_pr_diff: false,
+    judgement: None,
 }
 PairCheckOutcome {
     pair_key: "api/P~web/C8",
@@ -50,6 +51,7 @@ PairCheckOutcome {
     consumer_surface_hash: None,
     left_to_consumer: true,
     decided_by_pr_diff: false,
+    judgement: None,
 }
 PairCheckOutcome {
     pair_key: "api/P~web/C9",
@@ -83,6 +85,7 @@ PairCheckOutcome {
     consumer_surface_hash: None,
     left_to_consumer: true,
     decided_by_pr_diff: false,
+    judgement: None,
 }
 PairCheckOutcome {
     pair_key: "api/SelfRoute~api/S1",
@@ -114,6 +117,7 @@ PairCheckOutcome {
     consumer_surface_hash: None,
     left_to_consumer: false,
     decided_by_pr_diff: false,
+    judgement: None,
 }
 PairCheckOutcome {
     pair_key: "legacy/NsRoute~web/N1",
@@ -143,6 +147,7 @@ PairCheckOutcome {
     consumer_surface_hash: None,
     left_to_consumer: false,
     decided_by_pr_diff: false,
+    judgement: None,
 }
 == main run: asked
 check api/P~web/C10
@@ -176,6 +181,7 @@ PairCheckOutcome {
     consumer_surface_hash: None,
     left_to_consumer: false,
     decided_by_pr_diff: false,
+    judgement: None,
 }
 PairCheckOutcome {
     pair_key: "api/P~web/C8",
@@ -203,6 +209,7 @@ PairCheckOutcome {
     consumer_surface_hash: None,
     left_to_consumer: true,
     decided_by_pr_diff: false,
+    judgement: None,
 }
 PairCheckOutcome {
     pair_key: "api/P~web/C9",
@@ -236,6 +243,7 @@ PairCheckOutcome {
     consumer_surface_hash: None,
     left_to_consumer: true,
     decided_by_pr_diff: false,
+    judgement: None,
 }
 PairCheckOutcome {
     pair_key: "api/SelfRoute~api/S1",
@@ -267,6 +275,7 @@ PairCheckOutcome {
     consumer_surface_hash: None,
     left_to_consumer: false,
     decided_by_pr_diff: false,
+    judgement: None,
 }
 PairCheckOutcome {
     pair_key: "legacy/NsRoute~web/N1",
@@ -296,6 +305,7 @@ PairCheckOutcome {
     consumer_surface_hash: None,
     left_to_consumer: false,
     decided_by_pr_diff: false,
+    judgement: None,
 }
 == pull request run: asked
 check api/P~web/C9

@@ -57,6 +57,8 @@ fn create_test_repo_data(repo_name: &str, commit_hash: &str) -> CloudRepoData {
         type_queue_not_listed: None,
         type_places: None,
         type_places_not_listed: None,
+        pair_judgements: None,
+        pair_judgements_not_listed: None,
         capture_stub: None,
         external_call_candidates: None,
         sdk_surface: None,

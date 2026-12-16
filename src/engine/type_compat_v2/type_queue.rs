@@ -424,6 +424,9 @@ pub(crate) fn build(
     analysed: &[&CloudRepoData],
     repo_root: &Path,
 ) -> TypeQueues {
+    // The sides wait on the compiler's verdict, never a model's (D9).
+    let views = super::pair_judge::compiler_views(outcomes);
+    let outcomes = views.as_deref().unwrap_or(outcomes);
     let entries: HashMap<(&str, &str), (&CloudRepoData, &TypeManifestEntry)> = analysed
         .iter()
         .flat_map(|repo| {
@@ -671,6 +674,7 @@ pub(super) mod tests {
             consumer_surface_hash: None,
             left_to_consumer: false,
             decided_by_pr_diff: false,
+            judgement: None,
         }
     }
 

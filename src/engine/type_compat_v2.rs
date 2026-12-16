@@ -14,6 +14,7 @@
 //! the analyzer joins to `CrossRepoMatch` edges by structured identity.
 //! No verdict travels as a parsed human label anywhere on this path.
 
+pub(crate) mod pair_judge;
 pub(crate) mod pair_packet;
 pub(crate) mod pair_queue;
 pub(crate) mod type_places;
@@ -445,10 +446,11 @@ enum ReasonDecided {
     Never,
 }
 
-/// One word's row; the sentence is the readers' and is not read here.
+/// One word's row: when it is a decision, and the sentence a reader is told.
 #[derive(Debug, serde::Deserialize)]
 struct TypeReason {
     decided: ReasonDecided,
+    sentence: String,
 }
 
 /// The list, parsed once. The file is embedded at build time, so a parse
@@ -460,6 +462,14 @@ fn type_reasons() -> &'static BTreeMap<String, TypeReason> {
         serde_json::from_str(TYPE_REASONS)
             .expect("src/sidecar/src/capture/type-reasons.json parses")
     })
+}
+
+/// The reader sentence of a word of the list. A word the list does not hold
+/// is a broken build, caught by the test that every stated word is listed.
+pub(crate) fn reason_sentence(word: &str) -> &'static str {
+    type_reasons()
+        .get(word)
+        .map_or("", |reason| reason.sentence.as_str())
 }
 
 /// True when a root finding with `reason` on an inference of `kind` is a
@@ -3290,6 +3300,14 @@ pub(crate) const SAME_SERVICE_MISMATCH_NOT_REPORTED: &str =
 /// The gate a held-back same-service mismatch is stamped with.
 const SAME_SERVICE_GATE: &str = "same_service";
 
+/// The gates that mark a mismatch held back on purpose or for want of time,
+/// not by what the two types are: no pair-judge answer touches them (D8).
+pub(crate) const HELD_FOR_THE_RUN_GATES: [&str; 3] = [
+    SAME_SERVICE_GATE,
+    UNWIDENED_OUT_OF_BUDGET_GATE,
+    CONSUMER_UNWIDENED_OUT_OF_BUDGET_GATE,
+];
+
 /// Publish every same-service pair the check found incompatible as
 /// unverifiable, saying why ([`SAME_SERVICE_MISMATCH_NOT_REPORTED`]).
 ///
@@ -5209,6 +5227,7 @@ fn outcome_for(
         consumer_surface_hash: pair.consumer_surface_hash.clone(),
         left_to_consumer: false,
         decided_by_pr_diff: false,
+        judgement: None,
     }
 }
 
@@ -5312,6 +5331,8 @@ mod tests {
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub,
             external_call_candidates: None,
             sdk_surface: None,
@@ -6575,6 +6596,7 @@ mod tests {
             consumer_surface_hash: None,
             left_to_consumer: false,
             decided_by_pr_diff: false,
+            judgement: None,
         };
         apply_retype(&mut outcome, answer, STATED_FORM);
         outcome
@@ -11426,6 +11448,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             consumer_surface_hash: None,
             left_to_consumer: false,
             decided_by_pr_diff: false,
+            judgement: None,
         };
         let before = vec![
             outcome("app", "app", VerdictBucket::Incompatible),
@@ -11570,6 +11593,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 unresolved_reason: Some(SAME_SERVICE_MISMATCH_NOT_REPORTED.to_string()),
                 notes: Vec::new(),
                 producer_wider: false,
+                model: None,
             }
         );
     }

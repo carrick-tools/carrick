@@ -3386,6 +3386,7 @@ mod evidence_tests {
                 unresolved_reason: None,
                 notes: Vec::new(),
                 producer_wider: false,
+                model: None,
             })
         };
         let edge = |request, response| EdgeDirections {
