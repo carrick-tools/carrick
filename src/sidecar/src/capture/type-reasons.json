@@ -120,11 +120,11 @@
     "decided": "never"
   },
   "not_wire_value": {
-    "sentence": "the type read here is not what the call sends or reads on the wire, and the right type has not been found yet",
+    "sentence": "the type read here is not what this call sends or reads, and the right type has not been found yet",
     "decided": "never"
   },
   "wire_check_stale": {
-    "sentence": "an earlier check found that the type read here is not what the call sends or reads on the wire, and the code has changed since, so the next index checks it again",
+    "sentence": "an earlier check found the type read here is not what this call sends or reads, and the code has changed since, so the next index checks it again",
     "decided": "never"
   }
 }
