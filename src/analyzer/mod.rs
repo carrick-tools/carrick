@@ -2129,7 +2129,7 @@ pub struct PairCheckOutcome {
 /// producer service and operation, the consumer service and file, and the
 /// direction. It leaves out the line, which a PR moves by editing the consumer
 /// file above the call, and the aliases, which hash that line.
-fn type_pair_key(outcome: &PairCheckOutcome) -> String {
+pub(crate) fn type_pair_key(outcome: &PairCheckOutcome) -> String {
     pair_key_of(
         &outcome.producer_service,
         &outcome.pseudo_method,
