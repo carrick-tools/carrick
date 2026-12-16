@@ -155,6 +155,7 @@ export const InferRequestItemSchema = z.object({
       kind: z.enum(['expression', 'annotation', 'type_argument', 'schema']),
       role: z.enum(['producer', 'consumer']),
       part: z.enum(['request', 'response']),
+      site_line: z.number().int().nonnegative().optional(),
     })
     .strict()
     .optional(),

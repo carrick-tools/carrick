@@ -4866,6 +4866,8 @@ export class TypeInferrer {
 
     let readNode = node;
     if (place?.kind === 'expression' && place.role === 'consumer' && place.part === 'request') {
+      const wrongCall = this.requestCallPlaceFault(sourceFile, place.site_line, node);
+      if (wrongCall) return this.placeRefused(request, wrongCall);
       const json = this.jsonTextPlaceRead(request, node);
       if ('done' in json) return json.done;
       readNode = json.node;
@@ -8222,6 +8224,51 @@ export class TypeInferrer {
    * - Any other node is left to the ordinary read, so a body that is a real
    *   string keeps `string`.
    */
+  /**
+   * carrick#5605: why a consumer request place quotes a call instead of the
+   * value the side's call sends, or undefined. The side's call is the
+   * outermost call starting on its own line, with every call it is chained on.
+   * A place that is that call (or the
+   * statement holding it) reads the call's result, and a place that is another
+   * call of the same callee text is a different call site. A call that builds
+   * the body, or a serialiser inside the side's call, is neither.
+   */
+  private requestCallPlaceFault(
+    sourceFile: SourceFile,
+    siteLine: number | undefined,
+    node: Node
+  ): string | undefined {
+    if (!siteLine) return undefined;
+    const onLine = descendantsOnLine(sourceFile, siteLine).filter(
+      (entry) => entry.kind === SyntaxKind.CallExpression
+    );
+    const sideCalls = onLine
+      .filter((entry) => !onLine.some((o) => o !== entry && o.start <= entry.start && entry.end <= o.end))
+      .map((entry) => entry.node as ts.CallExpression);
+    if (sideCalls.length === 0) return undefined;
+    // A chain on the request (`send(...).then(cb)`) starts on the same line:
+    // every call the outermost one is made on is the side's call too.
+    for (const outer of [...sideCalls]) {
+      let receiver: ts.Expression = outer.expression;
+      while (ts.isPropertyAccessExpression(receiver) || ts.isCallExpression(receiver)) {
+        if (ts.isCallExpression(receiver)) sideCalls.push(receiver);
+        receiver = receiver.expression;
+      }
+    }
+    let held: Node = this.unwrapExpressionNode(node);
+    if (Node.isExpressionStatement(held)) held = this.unwrapExpressionNode(held.getExpression());
+    if (!Node.isCallExpression(held)) return undefined;
+    const call = held.compilerNode;
+    if (sideCalls.includes(call)) {
+      return 'the quoted request place is the request call itself, not a value the call sends';
+    }
+    const file = sourceFile.compilerNode;
+    const callee = call.expression.getText(file);
+    return sideCalls.some((side) => side.expression.getText(file) === callee)
+      ? "the quoted request place lies at another call of the request call's text, outside the side's own call"
+      : undefined;
+  }
+
   private jsonTextPlaceRead(
     request: InferRequestItem,
     node: Node

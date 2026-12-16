@@ -1262,6 +1262,12 @@ export interface PlaceRead {
   role: 'producer' | 'consumer';
   /** Which part of the operation the place types. */
   part: 'request' | 'response';
+  /**
+   * carrick#5605: the line the side's own call site starts on. A consumer
+   * request place is checked against the call there: it never quotes that
+   * call, nor another call of the same text.
+   */
+  site_line?: number;
 }
 
 // ============================================================================

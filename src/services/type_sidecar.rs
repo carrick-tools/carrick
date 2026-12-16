@@ -293,6 +293,9 @@ pub struct PlaceRead {
     pub kind: PlaceKind,
     pub role: crate::cloud_storage::ManifestRole,
     pub part: crate::cloud_storage::ManifestTypeKind,
+    /// The line the side's own call site starts on (carrick#5605): a consumer
+    /// request place is checked against the call there.
+    pub site_line: u32,
     /// Which own reads of the side leave the gap the place fills. Scanner
     /// only: never sent to the compiler engine.
     #[serde(skip)]
