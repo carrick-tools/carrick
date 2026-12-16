@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.217](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.216...carrick-v0.3.217) (2026-12-16)
+
+
+### Features
+
+* **sidecar:** write the wire queue of typed calling sides to the question-queue file ([#5618](https://github.com/carrick-tools/carrick/issues/5618)) ([30c72bb](https://github.com/carrick-tools/carrick/commit/30c72bbb795887910e19182773820666f810f64c))
+
+
+### Bug Fixes
+
+* **compiler engine:** type a sibling-package file under the project that imports it ([#5611](https://github.com/carrick-tools/carrick/issues/5611)) ([d095e3e](https://github.com/carrick-tools/carrick/commit/d095e3ef660c04d2b2376a00691afaea40150b9a))
+
 ## [0.3.216](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.215...carrick-v0.3.216) (2026-12-16)
 
 
