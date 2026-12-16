@@ -145,6 +145,8 @@ function workspace(configs: Record<string, unknown>): string {
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     fs.writeFileSync(abs, text);
   }
+  // A checkout: the sibling package is the user's own source, not an install.
+  fs.mkdirSync(path.join(root, '.git'), { recursive: true });
   fs.mkdirSync(path.join(root, 'node_modules'), { recursive: true });
   fs.symlinkSync(path.join(SIDECAR, 'node_modules', 'zod'), path.join(root, 'node_modules', 'zod'), 'dir');
   fs.mkdirSync(path.join(root, 'node_modules', '@acme'), { recursive: true });
