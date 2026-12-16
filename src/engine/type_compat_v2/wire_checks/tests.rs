@@ -611,9 +611,10 @@ fn the_answers_side_follows_a_moved_line_and_other_sides_answers_are_not_taken()
         line: 13,
         quote: "an older line".to_string(),
     };
-    // The same holder, another line and another quote: another call's
-    // answer, not this side's.
-    assert!(fx.plan(std::slice::from_ref(&answer)).kept.is_empty());
+    // Another line and another quote, of text no call has now: this side's
+    // answer, stale, kept as it stands.
+    let stale = fx.plan(std::slice::from_ref(&answer));
+    assert_eq!(stale.kept, vec![answer.clone()]);
     // The same quote at another line: this side's, kept at the current line.
     answer.side.anchor.quote = fx.side().anchor.quote;
     let plan = fx.plan(&[answer.clone()]);
@@ -745,7 +746,10 @@ fn identical_calls_in_one_function_keep_their_own_answers_when_the_function_move
         manifest[0].wire_check.as_ref().map(|m| m.reason),
         Some(WireMarkReason::NotWireValue)
     );
-    assert_eq!(manifest[1].wire_check, None);
+    assert_eq!(
+        manifest[1].wire_check.as_ref().map(|m| m.reason),
+        Some(WireMarkReason::NotWireValue)
+    );
     // The function moves down: the calls pair with their answers by order.
     shift_holder(&mut fx, 3);
     for held in [true, false] {
@@ -756,7 +760,11 @@ fn identical_calls_in_one_function_keep_their_own_answers_when_the_function_move
             Some(WireMarkReason::NotWireValue),
             "held {held}"
         );
-        assert_eq!(manifest[1].wire_check, None, "held {held}");
+        assert_eq!(
+            manifest[1].wire_check.as_ref().map(|m| m.reason),
+            Some(WireMarkReason::NotWireValue),
+            "held {held}"
+        );
     }
 }
 
@@ -869,7 +877,11 @@ fn identical_calls_one_line_apart_do_not_swap_answers_when_the_function_moves_by
                 Some(WireMarkReason::NotWireValue),
                 "shift {shift} held {held}"
             );
-            assert_eq!(manifest[1].wire_check, None, "shift {shift} held {held}");
+            assert_eq!(
+                manifest[1].wire_check.as_ref().map(|m| m.reason),
+                Some(WireMarkReason::NotWireValue),
+                "shift {shift} held {held}"
+            );
         }
     }
 }
@@ -926,18 +938,120 @@ fn calls_k_lines_apart_keep_their_own_answers_when_the_function_moves_by_k() {
 }
 
 #[test]
-fn one_answered_call_of_two_identical_ones_is_held_not_current_when_the_function_moves() {
+fn one_answered_call_of_two_identical_ones_answers_both_when_the_function_moves() {
     let (mut fx, answers) = two_calls(1);
-    // Only the first call was ever answered.
+    // Only the first call was ever answered; the calls print the same text,
+    // so its answer is fresh for both.
     let only = [answers[0].clone()];
     shift_holder(&mut fx, 3);
     let mut manifest = fx.manifest.clone();
     let counts = plan(&only, &manifest, &fx.defs, fx.root()).stamp(&mut manifest, true);
-    assert_eq!(counts.not_wire_value, 0);
-    for entry in &manifest {
-        assert_eq!(
-            entry.wire_check.as_ref().map(|m| m.reason),
-            Some(WireMarkReason::WireCheckStale)
-        );
+    assert_eq!(counts.not_wire_value, 1);
+    assert_eq!(
+        manifest[0].wire_check.as_ref().map(|m| m.reason),
+        Some(WireMarkReason::NotWireValue)
+    );
+    // The second call prints another type: the answer is not about it.
+    assert_eq!(
+        manifest[1].wire_check.as_ref().map(|m| m.reason),
+        Some(WireMarkReason::WireCheckStale)
+    );
+}
+
+/// The answers file after an edit and a questions run: the old answer `a`
+/// and the new answer `b` of one current side. `b` is current; the side
+/// prints `OLD_TYPE`.
+fn old_and_new_answers(
+    fx: &Fixture,
+    old_line: Option<u32>,
+    old_verdict: WireVerdict,
+) -> (StoredWireCheck, StoredWireCheck) {
+    let mut old = fx.answer(old_verdict, OLD_TYPE, None);
+    fx.edit_holder();
+    let new = fx.answer(WireVerdict::NotWire, OLD_TYPE, Some(REASON));
+    if let Some(line) = old_line {
+        old.side.anchor.line = line;
     }
+    (old, new)
+}
+
+fn assert_new_answer_is_current(fx: &Fixture, answers: &[StoredWireCheck], new: &StoredWireCheck) {
+    let plan = fx.plan(answers);
+    assert_eq!(plan.kept, vec![new.clone()]);
+    let mut manifest = fx.manifest.clone();
+    plan.stamp(&mut manifest, true);
+    assert_eq!(
+        manifest[0].wire_check.as_ref().map(|m| m.reason),
+        Some(WireMarkReason::NotWireValue)
+    );
+}
+
+#[test]
+fn the_old_answer_at_the_same_line_does_not_hide_the_new_answer() {
+    let fx = Fixture::new();
+    let (old, new) = old_and_new_answers(&fx, None, WireVerdict::Wire);
+    assert_new_answer_is_current(&fx, &[old, new.clone()], &new);
+}
+
+#[test]
+fn the_old_answer_at_an_old_line_does_not_hide_the_new_answer() {
+    let fx = Fixture::new();
+    let (old, new) = old_and_new_answers(&fx, Some(11), WireVerdict::Wire);
+    assert_new_answer_is_current(&fx, &[old, new.clone()], &new);
+}
+
+#[test]
+fn a_pure_shift_leftover_and_the_new_answer_are_kept_once_at_the_current_line() {
+    let fx = Fixture::new();
+    fx.edit_holder();
+    let new = fx.answer(WireVerdict::NotWire, OLD_TYPE, Some(REASON));
+    let mut leftover = new.clone();
+    leftover.side.anchor.line = 11;
+    assert_new_answer_is_current(&fx, &[leftover, new.clone()], &new);
+}
+
+#[test]
+fn an_edit_to_the_calls_own_text_and_its_line_leaves_a_stale_not_wire() {
+    let mut fx = Fixture::new();
+    let answer = fx.answer(WireVerdict::NotWire, OLD_TYPE, Some(REASON));
+    let path = fx.root().join("src/clients/widgets.ts");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace("{ widgetId }", "{ widgetId, extra: 1 }"),
+    )
+    .unwrap();
+    shift_holder(&mut fx, 2);
+    let manifest = stamped(&fx, std::slice::from_ref(&answer), true);
+    assert_eq!(
+        manifest[0].wire_check.as_ref().map(|m| m.reason),
+        Some(WireMarkReason::WireCheckStale)
+    );
+}
+
+#[test]
+fn a_new_call_in_the_same_file_takes_nothing_from_the_answered_call() {
+    let mut fx = Fixture::new();
+    let answer = fx.answer(WireVerdict::NotWire, OLD_TYPE, Some(REASON));
+    // A new call of the same operation outside any function of the file.
+    let path = fx.root().join("src/clients/widgets.ts");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace("// line 19", "http.post(\"/widgets\", other);"),
+    )
+    .unwrap();
+    let mut other = fx.manifest[0].clone();
+    other.type_alias = "C_widgets_new".to_string();
+    other.line_number = 19;
+    fx.manifest.push(other);
+    let mut manifest = fx.manifest.clone();
+    let plan = fx.plan(std::slice::from_ref(&answer));
+    plan.stamp(&mut manifest, true);
+    assert_eq!(
+        manifest[0].wire_check.as_ref().map(|m| m.reason),
+        Some(WireMarkReason::NotWireValue)
+    );
+    assert_eq!(manifest[1].wire_check, None);
+    assert_eq!(plan.kept, vec![answer]);
 }

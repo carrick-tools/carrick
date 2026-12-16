@@ -406,7 +406,15 @@ fn callee_hashes(
         .collect()
 }
 
-/// What calls share a kind of answer: the operation, role and part, the file
+/// The operation, role and part, and the file, of a side.
+fn kind_key(side: &QueuedSide) -> String {
+    format!(
+        "{}|{:?}|{:?}|{}",
+        side.operation, side.role, side.part, side.anchor.file
+    )
+}
+
+/// What calls share their answers: the operation, role and part, the file
 /// and the call line's text.
 fn group_key(side: &QueuedSide) -> String {
     format!(
@@ -437,9 +445,16 @@ pub(crate) fn plan(
     }
     let mut reader = SideReader::new(repo_root);
     let mut kept: Vec<StoredWireCheck> = Vec::new();
-    // Each group's current sides, in line order.
-    let mut groups: BTreeMap<String, Vec<(u32, &str)>> = BTreeMap::new();
+    // The HTTP consumer sides this service has now, with their wrappers.
+    struct Current<'m> {
+        alias: &'m str,
+        side: QueuedSide,
+        callees: Vec<String>,
+    }
+    let mut sides: Vec<Current<'_>> = Vec::new();
     for entry in manifest {
+        // An alias two entries share names no one side. Wire answers are
+        // asked for HTTP sides only.
         if entry.role != ManifestRole::Consumer
             || alias_count[entry.type_alias.as_str()] > 1
             || entry.key.protocol() != crate::operation::Protocol::Http
@@ -447,96 +462,76 @@ pub(crate) fn plan(
             continue;
         }
         if let Some(side) = reader.side_of(definitions, entry) {
-            groups
-                .entry(group_key(&side))
-                .or_default()
-                .push((side.anchor.line, entry.type_alias.as_str()));
+            let callees = callee_hashes(&mut reader, definitions, entry);
+            sides.push(Current {
+                alias: entry.type_alias.as_str(),
+                side,
+                callees,
+            });
         }
     }
-    for sides in groups.values_mut() {
-        sides.sort();
-    }
-    for entry in manifest {
-        // An alias two entries share names no one side.
-        if entry.role != ManifestRole::Consumer || alias_count[entry.type_alias.as_str()] > 1 {
-            continue;
-        }
-        let Some(side) = reader.side_of(definitions, entry) else {
-            continue;
-        };
-        // Wire answers are asked for HTTP sides only.
-        if entry.key.protocol() != crate::operation::Protocol::Http {
-            continue;
-        }
-        let group = group_key(&side);
-        let in_group: Vec<&StoredWireCheck> = answers
+    // An answer is fresh for a side with the same call text, holder and
+    // wrappers; no line decides it, so a move or an edit elsewhere in the
+    // file keeps it. Identical calls share their answers (`stamp` tells
+    // them apart by type).
+    let fresh_for = |current: &Current<'_>| -> Vec<usize> {
+        answers
             .iter()
-            .filter(|a| group_key(&a.side) == group)
-            .collect();
-        let callees = if in_group.is_empty() {
-            Vec::new()
-        } else {
-            callee_hashes(&mut reader, definitions, entry)
-        };
-        // The calls of one operation and part with the same text in one file
-        // are paired with their stored answers by order, never by absolute
-        // line: an edit above moves them all by the same distance.
-        let mut matched: Vec<Matched> = if in_group.is_empty() {
-            // The call's own text changed: an answer at the same anchor line
-            // of the same operation, part and file is this side's, stale.
+            .enumerate()
+            .filter(|(_, a)| {
+                group_key(&a.side) == group_key(&current.side)
+                    && a.side.sha256 == current.side.sha256
+                    && a.callees_sha256 == current.callees
+            })
+            .map(|(n, _)| n)
+            .collect()
+    };
+    let fresh: Vec<Vec<usize>> = sides.iter().map(fresh_for).collect();
+    let claimed: BTreeSet<usize> = fresh.iter().flatten().copied().collect();
+    let mut quotes: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for current in &sides {
+        quotes
+            .entry(kind_key(&current.side))
+            .or_default()
+            .insert(current.side.anchor.quote.as_str());
+    }
+    for (current, fresh) in sides.iter().zip(&fresh) {
+        let side = &current.side;
+        let mut matched: Vec<Matched> = if fresh.is_empty() {
+            // No answer for this code: an unclaimed answer for the same call
+            // text, or for text no call has now (the call was edited), is
+            // this side's, stale.
+            let kind = kind_key(side);
             answers
                 .iter()
-                .filter(|a| {
-                    a.side.operation == side.operation
-                        && a.side.role == side.role
-                        && a.side.part == side.part
-                        && a.side.anchor.file == side.anchor.file
-                        && a.side.anchor.line == side.anchor.line
+                .enumerate()
+                .filter(|(n, a)| {
+                    !claimed.contains(n)
+                        && kind_key(&a.side) == kind
+                        && (a.side.anchor.quote == side.anchor.quote
+                            || !quotes[&kind].contains(a.side.anchor.quote.as_str()))
                 })
-                .map(|a| Matched {
+                .map(|(_, a)| Matched {
                     answer: a.clone(),
                     fresh: false,
                 })
                 .collect()
         } else {
-            let stored_calls: BTreeSet<(u32, &str)> = in_group
+            // Only a fresh answer takes the current anchor.
+            fresh
                 .iter()
-                .map(|a| (a.side.anchor.line, a.side.sha256.as_str()))
-                .collect();
-            let current = &groups[&group];
-            let position = current
-                .iter()
-                .position(|(_, alias)| *alias == entry.type_alias.as_str());
-            match position {
-                Some(i) if stored_calls.len() == current.len() => {
-                    let call = *stored_calls.iter().nth(i).expect("counts are equal");
-                    in_group
-                        .iter()
-                        .filter(|a| (a.side.anchor.line, a.side.sha256.as_str()) == call)
-                        .map(|a| Matched {
-                            answer: (*a).clone(),
-                            fresh: a.side.sha256 == side.sha256 && a.callees_sha256 == callees,
-                        })
-                        .collect()
-                }
-                // The counts differ, so no call is known from another: every
-                // answer of the group is held, none is current.
-                _ => in_group
-                    .iter()
-                    .map(|a| Matched {
-                        answer: (*a).clone(),
-                        fresh: false,
-                    })
-                    .collect(),
-            }
+                .map(|n| {
+                    let mut answer = answers[*n].clone();
+                    answer.side = side.clone();
+                    Matched {
+                        answer,
+                        fresh: true,
+                    }
+                })
+                .collect()
         };
         if matched.is_empty() {
             continue;
-        }
-        // Code-stale answers are kept only when the side has none that
-        // matches.
-        if matched.iter().any(|m| m.fresh) {
-            matched.retain(|m| m.fresh);
         }
         let mut seen: BTreeSet<String> = BTreeSet::new();
         matched.retain(|m| seen.insert(serde_json::to_string(&m.answer).unwrap_or_default()));
@@ -546,19 +541,10 @@ pub(crate) fn plan(
             .iter()
             .any(|m| m.fresh && m.answer.verdict == WireVerdict::NotWire)
         {
-            out.not_wire_sides.insert(entry.type_alias.clone());
+            out.not_wire_sides.insert(current.alias.to_string());
         }
-        for m in &matched {
-            let mut keep = m.answer.clone();
-            // Only a fresh match takes the current anchor: a stale answer
-            // keeps the code hash it was asked about, so it stays stale
-            // after one write and read.
-            if m.fresh {
-                keep.side = side.clone();
-            }
-            kept.push(keep);
-        }
-        out.by_alias.insert(entry.type_alias.clone(), matched);
+        kept.extend(matched.iter().map(|m| m.answer.clone()));
+        out.by_alias.insert(current.alias.to_string(), matched);
     }
     out.not_listed = kept.len().saturating_sub(MAX_PER_SERVICE) as u32;
     kept.truncate(MAX_PER_SERVICE);
