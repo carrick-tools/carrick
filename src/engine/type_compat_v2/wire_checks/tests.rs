@@ -707,7 +707,7 @@ fn a_stale_not_wire_is_found_again_when_the_edit_moves_the_calls_line() {
 }
 
 #[test]
-fn identical_calls_in_one_function_never_take_each_others_answers() {
+fn identical_calls_in_one_function_keep_their_own_answers_when_the_function_moves() {
     let mut fx = Fixture::new();
     // Two calls with the same text, lines 14 and 15; the function holds 10-17.
     let path = fx.root().join("src/clients/widgets.ts");
@@ -746,18 +746,17 @@ fn identical_calls_in_one_function_never_take_each_others_answers() {
         Some(WireMarkReason::NotWireValue)
     );
     assert_eq!(manifest[1].wire_check, None);
-    // The function moves down: no line matches, the quote names two calls.
+    // The function moves down: the calls pair with their answers by order.
     shift_holder(&mut fx, 3);
     for held in [true, false] {
         let mut manifest = fx.manifest.clone();
         plan(&answers, &manifest, &fx.defs, fx.root()).stamp(&mut manifest, held);
-        for entry in &manifest {
-            assert_ne!(
-                entry.wire_check.as_ref().map(|m| m.reason),
-                Some(WireMarkReason::NotWireValue),
-                "held {held}"
-            );
-        }
+        assert_eq!(
+            manifest[0].wire_check.as_ref().map(|m| m.reason),
+            Some(WireMarkReason::NotWireValue),
+            "held {held}"
+        );
+        assert_eq!(manifest[1].wire_check, None, "held {held}");
     }
 }
 
@@ -830,4 +829,115 @@ fn an_answer_for_a_side_that_is_not_http_marks_nothing() {
     let answer = fx.answer(WireVerdict::NotWire, OLD_TYPE, Some(REASON));
     let plan = fx.plan(&[answer]);
     assert!(plan.kept.is_empty() && plan.not_wire_sides.is_empty());
+}
+
+#[test]
+fn identical_calls_one_line_apart_do_not_swap_answers_when_the_function_moves_by_one() {
+    for shift in [1, -1] {
+        let mut fx = Fixture::new();
+        let path = fx.root().join("src/clients/widgets.ts");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let call = "  return http.post(\"/widgets\", JSON.stringify({ widgetId }));";
+        std::fs::write(
+            &path,
+            text.replace(&format!("{call}\n"), &format!("{call}\n{call}\n")),
+        )
+        .unwrap();
+        let mut defs = serde_json::to_value(&fx.defs).unwrap();
+        defs["sendWidget"]["end_line"] = 17.into();
+        fx.defs = serde_json::from_value(defs).unwrap();
+        let mut second = fx.manifest[0].clone();
+        second.type_alias = "C_widgets_two".to_string();
+        second.line_number = 15;
+        fx.manifest.push(second);
+        let side_of = |fx: &Fixture, n: usize| {
+            SideReader::new(fx.root())
+                .side_of(&fx.defs, &fx.manifest[n])
+                .unwrap()
+        };
+        let mut not_wire = fx.answer(WireVerdict::NotWire, OLD_TYPE, Some(REASON));
+        not_wire.side = side_of(&fx, 0);
+        let mut wire = fx.answer(WireVerdict::Wire, OLD_TYPE, None);
+        wire.side = side_of(&fx, 1);
+        shift_holder(&mut fx, shift);
+        let answers = [not_wire, wire];
+        for held in [true, false] {
+            let mut manifest = fx.manifest.clone();
+            plan(&answers, &manifest, &fx.defs, fx.root()).stamp(&mut manifest, held);
+            assert_eq!(
+                manifest[0].wire_check.as_ref().map(|m| m.reason),
+                Some(WireMarkReason::NotWireValue),
+                "shift {shift} held {held}"
+            );
+            assert_eq!(manifest[1].wire_check, None, "shift {shift} held {held}");
+        }
+    }
+}
+
+/// Two calls with the same text `gap` lines apart in `sendWidget`, the first
+/// answered `NOT_WIRE` about `OLD_TYPE`, the second `WIRE` about `NEW_TYPE`.
+fn two_calls(gap: u32) -> (Fixture, [StoredWireCheck; 2]) {
+    let mut fx = Fixture::new();
+    let path = fx.root().join("src/clients/widgets.ts");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let call = "  return http.post(\"/widgets\", JSON.stringify({ widgetId }));";
+    let filler: String = (1..gap).map(|n| format!("  // filler {n}\n")).collect();
+    std::fs::write(
+        &path,
+        text.replace(&format!("{call}\n"), &format!("{call}\n{filler}{call}\n")),
+    )
+    .unwrap();
+    let mut defs = serde_json::to_value(&fx.defs).unwrap();
+    defs["sendWidget"]["end_line"] = (16 + gap).into();
+    fx.defs = serde_json::from_value(defs).unwrap();
+    let mut second = fx.manifest[0].clone();
+    second.type_alias = "C_widgets_two".to_string();
+    second.line_number = 14 + gap;
+    second.expanded_definition = Some(NEW_TYPE.to_string());
+    fx.manifest.push(second);
+    let side_of = |fx: &Fixture, n: usize| {
+        SideReader::new(fx.root())
+            .side_of(&fx.defs, &fx.manifest[n])
+            .unwrap()
+    };
+    let mut not_wire = fx.answer(WireVerdict::NotWire, OLD_TYPE, Some(REASON));
+    not_wire.side = side_of(&fx, 0);
+    let mut wire = fx.answer(WireVerdict::Wire, NEW_TYPE, None);
+    wire.side = side_of(&fx, 1);
+    (fx, [not_wire, wire])
+}
+
+#[test]
+fn calls_k_lines_apart_keep_their_own_answers_when_the_function_moves_by_k() {
+    for k in [2u32, 5] {
+        let (mut fx, answers) = two_calls(k);
+        shift_holder(&mut fx, k as i32);
+        for held in [true, false] {
+            let mut manifest = fx.manifest.clone();
+            plan(&answers, &manifest, &fx.defs, fx.root()).stamp(&mut manifest, held);
+            assert_eq!(
+                manifest[0].wire_check.as_ref().map(|m| m.reason),
+                Some(WireMarkReason::NotWireValue),
+                "k {k} held {held}"
+            );
+            assert_eq!(manifest[1].wire_check, None, "k {k} held {held}");
+        }
+    }
+}
+
+#[test]
+fn one_answered_call_of_two_identical_ones_is_held_not_current_when_the_function_moves() {
+    let (mut fx, answers) = two_calls(1);
+    // Only the first call was ever answered.
+    let only = [answers[0].clone()];
+    shift_holder(&mut fx, 3);
+    let mut manifest = fx.manifest.clone();
+    let counts = plan(&only, &manifest, &fx.defs, fx.root()).stamp(&mut manifest, true);
+    assert_eq!(counts.not_wire_value, 0);
+    for entry in &manifest {
+        assert_eq!(
+            entry.wire_check.as_ref().map(|m| m.reason),
+            Some(WireMarkReason::WireCheckStale)
+        );
+    }
 }

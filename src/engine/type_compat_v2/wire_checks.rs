@@ -406,6 +406,15 @@ fn callee_hashes(
         .collect()
 }
 
+/// What calls share a kind of answer: the operation, role and part, the file
+/// and the call line's text.
+fn group_key(side: &QueuedSide) -> String {
+    format!(
+        "{}|{:?}|{:?}|{}|{}",
+        side.operation, side.role, side.part, side.anchor.file, side.anchor.quote
+    )
+}
+
 /// What `answers` make of one service's manifest. `definitions` are the
 /// service's functions, as the queue read them; `repo_root` is the root the
 /// manifest's paths are under.
@@ -428,6 +437,25 @@ pub(crate) fn plan(
     }
     let mut reader = SideReader::new(repo_root);
     let mut kept: Vec<StoredWireCheck> = Vec::new();
+    // Each group's current sides, in line order.
+    let mut groups: BTreeMap<String, Vec<(u32, &str)>> = BTreeMap::new();
+    for entry in manifest {
+        if entry.role != ManifestRole::Consumer
+            || alias_count[entry.type_alias.as_str()] > 1
+            || entry.key.protocol() != crate::operation::Protocol::Http
+        {
+            continue;
+        }
+        if let Some(side) = reader.side_of(definitions, entry) {
+            groups
+                .entry(group_key(&side))
+                .or_default()
+                .push((side.anchor.line, entry.type_alias.as_str()));
+        }
+    }
+    for sides in groups.values_mut() {
+        sides.sort();
+    }
     for entry in manifest {
         // An alias two entries share names no one side.
         if entry.role != ManifestRole::Consumer || alias_count[entry.type_alias.as_str()] > 1 {
@@ -440,79 +468,68 @@ pub(crate) fn plan(
         if entry.key.protocol() != crate::operation::Protocol::Http {
             continue;
         }
-        let same: Vec<&StoredWireCheck> = answers
+        let group = group_key(&side);
+        let in_group: Vec<&StoredWireCheck> = answers
             .iter()
-            .filter(|a| {
-                a.side.operation == side.operation
-                    && a.side.role == side.role
-                    && a.side.part == side.part
-                    && a.side.anchor.file == side.anchor.file
-            })
+            .filter(|a| group_key(&a.side) == group)
             .collect();
-        // Several sides of one operation in one function share the holder
-        // hash. An answer is this side's when it is at the same anchor line,
-        // else when it has the same quote; an unchanged holder with neither
-        // is another call's answer. A quote several answer lines share
-        // names no one call: those answers are not fresh.
-        let held: Vec<&StoredWireCheck> = same
-            .iter()
-            .copied()
-            .filter(|a| a.side.sha256 == side.sha256)
-            .collect();
-        let at_line: Vec<&StoredWireCheck> = held
-            .iter()
-            .copied()
-            .filter(|a| a.side.anchor.line == side.anchor.line)
-            .collect();
-        let (held, unambiguous): (Vec<&StoredWireCheck>, bool) = if !at_line.is_empty() {
-            (at_line, true)
-        } else {
-            let same_quote: Vec<&StoredWireCheck> = held
-                .iter()
-                .copied()
-                .filter(|a| a.side.anchor.quote == side.anchor.quote)
-                .collect();
-            let lines: BTreeSet<u32> = same_quote.iter().map(|a| a.side.anchor.line).collect();
-            let one_call = lines.len() <= 1;
-            (same_quote, one_call)
-        };
-        let callees = if held.is_empty() {
+        let callees = if in_group.is_empty() {
             Vec::new()
         } else {
             callee_hashes(&mut reader, definitions, entry)
         };
-        let mut matched: Vec<Matched> = held
-            .iter()
-            .map(|a| Matched {
-                answer: (*a).clone(),
-                fresh: unambiguous && a.callees_sha256 == callees,
-            })
-            .collect();
-        // With no answer for this code, an answer at the same anchor line,
-        // else with the same quote, is this side's, stale: its code changed
-        // since (an edit that moves the call moves its line too).
-        if matched.is_empty() {
-            let line: Vec<&StoredWireCheck> = same
+        // The calls of one operation and part with the same text in one file
+        // are paired with their stored answers by order, never by absolute
+        // line: an edit above moves them all by the same distance.
+        let mut matched: Vec<Matched> = if in_group.is_empty() {
+            // The call's own text changed: an answer at the same anchor line
+            // of the same operation, part and file is this side's, stale.
+            answers
                 .iter()
-                .copied()
-                .filter(|a| a.side.anchor.line == side.anchor.line)
-                .collect();
-            let chosen = if line.is_empty() {
-                same.iter()
-                    .copied()
-                    .filter(|a| a.side.anchor.quote == side.anchor.quote)
-                    .collect()
-            } else {
-                line
-            };
-            matched = chosen
-                .into_iter()
+                .filter(|a| {
+                    a.side.operation == side.operation
+                        && a.side.role == side.role
+                        && a.side.part == side.part
+                        && a.side.anchor.file == side.anchor.file
+                        && a.side.anchor.line == side.anchor.line
+                })
                 .map(|a| Matched {
                     answer: a.clone(),
                     fresh: false,
                 })
+                .collect()
+        } else {
+            let stored_calls: BTreeSet<(u32, &str)> = in_group
+                .iter()
+                .map(|a| (a.side.anchor.line, a.side.sha256.as_str()))
                 .collect();
-        }
+            let current = &groups[&group];
+            let position = current
+                .iter()
+                .position(|(_, alias)| *alias == entry.type_alias.as_str());
+            match position {
+                Some(i) if stored_calls.len() == current.len() => {
+                    let call = *stored_calls.iter().nth(i).expect("counts are equal");
+                    in_group
+                        .iter()
+                        .filter(|a| (a.side.anchor.line, a.side.sha256.as_str()) == call)
+                        .map(|a| Matched {
+                            answer: (*a).clone(),
+                            fresh: a.side.sha256 == side.sha256 && a.callees_sha256 == callees,
+                        })
+                        .collect()
+                }
+                // The counts differ, so no call is known from another: every
+                // answer of the group is held, none is current.
+                _ => in_group
+                    .iter()
+                    .map(|a| Matched {
+                        answer: (*a).clone(),
+                        fresh: false,
+                    })
+                    .collect(),
+            }
+        };
         if matched.is_empty() {
             continue;
         }
