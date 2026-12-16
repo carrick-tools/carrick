@@ -118,5 +118,9 @@
   "no_type_stated": {
     "sentence": "the code states no type for this value anywhere",
     "decided": "never"
+  },
+  "inside_wrapper": {
+    "sentence": "the call is to a function the project declares that makes the request and returns a value of its own, so the response type is read inside that function, not at this call",
+    "decided": "never"
   }
 }

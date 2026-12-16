@@ -11908,6 +11908,20 @@ impl RequestSummaryIndex {
         self.reached.get(file)
     }
 
+    /// Whether a call of a wrapper holds the response body
+    /// ([`ReturnChains::caller_holds`], carrick#4371).
+    pub fn caller_holds(
+        &self,
+        root: &Path,
+        file: &Path,
+        call: (u32, u32),
+        request: Option<(&Path, u32)>,
+        results: &crate::result_shapes::ResultIndex,
+    ) -> Option<crate::return_flow::HandBack> {
+        self.returned
+            .caller_holds(root, file, call, request, results)
+    }
+
     /// Record what the call reaches, when the rows say it.
     fn record_reach(
         &mut self,
@@ -12025,6 +12039,14 @@ pub struct ReturnChains {
     /// The calls this pass reads as the platform's own `fetch`
     /// ([`RequestKind::Fetch`]), by file as walked and SWC span.
     fetches: HashSet<(PathBuf, u32, u32)>,
+    /// The function each call of the service's files runs, as this pass
+    /// resolves the callee, by the file as walked and the call's SWC span:
+    /// what a caller of a wrapper calls ([`Self::caller_holds`]).
+    callees: HashMap<(PathBuf, u32, u32), (PathBuf, String)>,
+    /// The function a call is written in, by the file as walked and the
+    /// call's SWC span start: a function's own calls, not a nested
+    /// function's ([`Self::caller_holds`]).
+    written_in: HashMap<(PathBuf, u32), String>,
 }
 
 /// The labelled call a site's request is made at, as
@@ -12125,6 +12147,73 @@ impl ReturnChains {
         }
         // A call this pass does not follow, around or over the chain.
         Some(HandBack::Undecided)
+    }
+
+    /// Whether a call of a wrapper holds the response body (carrick#4371,
+    /// ruled 16 Dec 2026): [`Self::hands_back`] asked of the function the
+    /// call at `call` of `file` (as walked) runs, at the call its chain of
+    /// returns ends at. Where this pass resolves no callee for the call, the
+    /// function `request` is written in: the request's file and SWC span
+    /// start, as a member another module declares states it.
+    ///
+    /// [`HandBack::Other`] is a value the wrapper makes itself (an envelope,
+    /// a flag, a member its label does not name): the call holds no
+    /// response, and its row states none. `None`, [`HandBack::Body`] and
+    /// [`HandBack::Undecided`] read the response at the call, as before.
+    ///
+    /// [`HandBack::Body`]: crate::return_flow::HandBack::Body
+    /// [`HandBack::Other`]: crate::return_flow::HandBack::Other
+    /// [`HandBack::Undecided`]: crate::return_flow::HandBack::Undecided
+    pub fn caller_holds(
+        &self,
+        root: &Path,
+        file: &Path,
+        call: (u32, u32),
+        request: Option<(&Path, u32)>,
+        results: &crate::result_shapes::ResultIndex,
+    ) -> Option<crate::return_flow::HandBack> {
+        use crate::return_flow::{HandBack, NoChain};
+        let deciding = match self.callees.get(&(file.to_path_buf(), call.0, call.1)) {
+            Some((callee_file, key)) => (callee_file.clone(), key.clone()),
+            None => {
+                let (module, start) = request?;
+                self.written_in(module, start)?
+            }
+        };
+        let end = match self.of(&deciding.0, &deciding.1)? {
+            Ok(record) => record.end.clone(),
+            Err(NoChain::Own) => return Some(HandBack::Other),
+            Err(NoChain::Unfollowed) => return Some(HandBack::Undecided),
+        };
+        self.hands_back(
+            root,
+            (&deciding.0, &deciding.1),
+            &LabelledCall {
+                file: &end.file,
+                line: end.line,
+                span: (end.span_start, end.span_end),
+            },
+            &[],
+            results,
+        )
+    }
+
+    /// The function the call starting at `start` of `module` is written in,
+    /// with that file as walked. A module named another way than this pass
+    /// walked it (a symlink, a relative form) is matched on its canonical
+    /// path.
+    fn written_in(&self, module: &Path, start: u32) -> Option<(PathBuf, String)> {
+        if let Some(key) = self.written_in.get(&(module.to_path_buf(), start)) {
+            return Some((module.to_path_buf(), key.clone()));
+        }
+        let canonical =
+            |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let wanted = canonical(module);
+        self.written_in
+            .iter()
+            .filter(|((_, at), _)| *at == start)
+            .find(|((file, _), _)| canonical(file) == wanted)
+            .map(|((file, _), key)| (file.clone(), key.clone()))
     }
 
     /// Whether the call at `span` of `file` (as walked) is the platform's
@@ -12702,6 +12791,12 @@ pub fn summarize(
                 .returned
                 .by_function
                 .insert((path.to_path_buf(), key.clone()), record);
+            for call in &files[*path].functions[key].calls {
+                index
+                    .returned
+                    .written_in
+                    .insert((path.to_path_buf(), call.site.span_start), key.clone());
+            }
             platform_fetches(
                 &composer,
                 path,
@@ -12719,6 +12814,16 @@ pub fn summarize(
         for call in &module_level.calls {
             if call.invokes_param.is_some() {
                 continue;
+            }
+            if let Some((callee_file, key)) = composer.target(path, call)
+                && files
+                    .get(&callee_file)
+                    .is_some_and(|read| read.functions.contains_key(&key))
+            {
+                index.returned.callees.insert(
+                    (path.to_path_buf(), call.site.span_start, call.site.span_end),
+                    (callee_file, key),
+                );
             }
             if let Some((callee_file, callee)) = composer.callee(path, call) {
                 index.record_reach(inputs, path, call, &callee_file, &callee);
@@ -13020,6 +13125,18 @@ fn emit(
         }
         if !call.jsx && composer.inputs.fell_back(file, call.site.lo, call.site.hi) {
             index.fell_back += 1;
+        }
+        // The function the call runs, where it is one this pass reads: what
+        // a caller of a wrapper holds is read down its returns (carrick#4371).
+        if let Some((callee_file, key)) = composer.target(file, call)
+            && files
+                .get(&callee_file)
+                .is_some_and(|read| read.functions.contains_key(&key))
+        {
+            index.returned.callees.insert(
+                (file.to_path_buf(), call.site.span_start, call.site.span_end),
+                (callee_file, key),
+            );
         }
         let mut rows: Vec<SummaryRow> = Vec::new();
         match composer.callee(file, call) {

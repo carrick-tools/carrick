@@ -651,6 +651,18 @@ pub struct DataCallResult {
     /// the same run.
     #[serde(skip)]
     pub holds_transport: bool,
+    /// A row at a call of a wrapper that hands back a value it makes itself
+    /// (an envelope, a flag, a member its label does not name) rather than
+    /// the request's response ([`crate::request_summary::ReturnChains::caller_holds`],
+    /// carrick#4371): the call's value is the wrapper's own, so the row
+    /// states no response type from it. Its response side is left unplaced
+    /// with the reason `inside_wrapper`, which the type queue asks about.
+    ///
+    /// Never from the model and never on the wire: the member join sets it
+    /// on the rows it rebuilds every scan, read by the type requests on the
+    /// same run.
+    #[serde(skip)]
+    pub wrapper_own_value: bool,
 }
 
 /// The model's row at a request line its callers' rows state
@@ -2289,6 +2301,7 @@ mod tests {
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
 
         let json = serde_json::to_string(&data_call).unwrap();
@@ -2357,6 +2370,7 @@ mod tests {
                 static_asset: None,
                 request_line: None,
                 holds_transport: false,
+                wrapper_own_value: false,
             }],
             graphql_operations: vec![],
             pubsub_operations: vec![],

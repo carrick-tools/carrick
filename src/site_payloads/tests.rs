@@ -842,6 +842,7 @@ fn caller_row(
         library_semantics: Vec::new(),
         at_caller: true,
         holds_transport: false,
+        wrapper_own_value: false,
         call_body,
         static_asset: None,
         request_line: None,

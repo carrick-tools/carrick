@@ -4361,6 +4361,7 @@ mod tests {
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         }
     }
 

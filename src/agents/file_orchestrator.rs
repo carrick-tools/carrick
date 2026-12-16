@@ -1907,13 +1907,16 @@ pub(crate) fn route_response_request(
 /// explicit requests, the infer requests, the inline aliases, and the asks a
 /// caller row's response waits on (carrick#4196), and how many such rows were
 /// not asked because their function holds no transport response
-/// (carrick#4270).
+/// (carrick#4270), and the answers stated here and never asked: the
+/// response of a call of a wrapper that hands back its own value
+/// (carrick#4371).
 pub type TypeRequestsAndBodyAsks = (
     Vec<SymbolRequest>,
     Vec<InferRequestItem>,
     Vec<(String, String)>,
     Vec<InferRequestItem>,
     usize,
+    Vec<crate::services::type_sidecar::InferredType>,
 );
 
 impl FileOrchestrator {
@@ -4956,6 +4959,14 @@ impl FileOrchestrator {
                 &env_schema,
                 true,
             );
+            Self::mark_wrapper_own_values(
+                &mut pf.resolved,
+                &pf.resolved_members,
+                &summaries,
+                repo_root,
+                file,
+                &self.result_index,
+            );
         }
 
         // A request line its callers' rows state (carrick#3961) gives up its
@@ -5626,7 +5637,7 @@ impl FileOrchestrator {
         Vec<InferRequestItem>,
         Vec<(String, String)>,
     ) {
-        let (explicit, infer, inline, _, _) = self.collect_type_requests_and_body_asks(
+        let (explicit, infer, inline, _, _, _) = self.collect_type_requests_and_body_asks(
             file_results,
             repo_path,
             mount_graph,
@@ -5676,6 +5687,8 @@ impl FileOrchestrator {
         // The caller rows that wait on the answer and are not asked: their
         // function holds no transport response (carrick#4270).
         let mut body_asks_skipped: usize = 0;
+        // The answers stated here, never asked (carrick#4371).
+        let mut answered: Vec<crate::services::type_sidecar::InferredType> = Vec::new();
         let body_ask = std::cell::Cell::new(false);
         let should_infer_request_body = crate::type_manifest::producer_reads_request_body;
         // `consumer_response` marks a symbol named for what a consumer call
@@ -6480,7 +6493,17 @@ impl FileOrchestrator {
                         line_number,
                     ),
                 };
-                {
+                // A call of a wrapper that hands back a value of its own
+                // (carrick#4371): that value is no response, so nothing is
+                // read at the call. The side is left unplaced, with the
+                // reason the type queue asks about.
+                if data_call.wrapper_own_value {
+                    answered.push(crate::services::type_sidecar::inside_wrapper_answer(
+                        response_alias.clone(),
+                        file_path_absolute.clone(),
+                        line_number,
+                    ));
+                } else {
                     let (anchor, anchor_file, anchor_absolute, anchor_line) = response_from;
                     if asked_for_body {
                         // Typed from the answer alone.
@@ -6696,6 +6719,7 @@ impl FileOrchestrator {
             inline_aliases,
             body_asks,
             body_asks_skipped,
+            answered,
         )
     }
 
@@ -9588,6 +9612,7 @@ impl FileOrchestrator {
                     static_asset: None,
                     request_line: None,
                     holds_transport: false,
+                    wrapper_own_value: false,
                 })),
             });
         }
@@ -9724,6 +9749,7 @@ impl FileOrchestrator {
                 static_asset: None,
                 request_line: None,
                 holds_transport: row.holds_transport,
+                wrapper_own_value: false,
             })),
         }
     }
@@ -10087,6 +10113,7 @@ impl FileOrchestrator {
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         }
     }
 
@@ -11900,6 +11927,40 @@ impl FileOrchestrator {
         refused.len()
     }
 
+    /// Mark each row the member join states at a call of a wrapper that hands
+    /// back a value it makes itself (carrick#4371, ruled 16 Dec 2026): an
+    /// envelope, a flag, a member its label does not name. Asked of the one
+    /// answer to where a caller holds the body
+    /// ([`crate::request_summary::ReturnChains::caller_holds`]): the
+    /// function the call runs, as the summaries resolve it, or else the
+    /// function the member's request is written in. Only a positive
+    /// [`HandBack::Other`] marks a row; a chain this pass did not follow
+    /// leaves the response read at the call, as before.
+    ///
+    /// [`HandBack::Other`]: crate::return_flow::HandBack::Other
+    fn mark_wrapper_own_values(
+        resolved: &mut [Resolved],
+        resolved_members: &HashMap<u32, (PathBuf, ResolvedMember)>,
+        summaries: &crate::request_summary::RequestSummaryIndex,
+        root: &Path,
+        file: &Path,
+        results: &crate::result_shapes::ResultIndex,
+    ) {
+        for statement in resolved.iter_mut() {
+            if statement.source != ResolutionSource::ImportedMember {
+                continue;
+            }
+            let (Some(span), ResolvedRow::Call(row)) = (statement.span, &mut statement.row) else {
+                continue;
+            };
+            let request = resolved_members
+                .get(&span.0)
+                .map(|(module, member)| (module.as_path(), member.member.request_start));
+            row.wrapper_own_value = summaries.caller_holds(root, file, span, request, results)
+                == Some(crate::return_flow::HandBack::Other);
+        }
+    }
+
     /// The member name a candidate call site names: its callee property
     /// (`client.createArtifactUrl`), or its callee object when the call is a
     /// bare identifier. The same name the join keys on, written once so the
@@ -12380,19 +12441,26 @@ impl FileOrchestrator {
         reached_only: Option<&crate::engine::type_reach::ReachedOnly>,
         on_requests: &mut dyn FnMut(BTreeSet<String>),
     ) -> Result<TypeResolutionResult, Box<dyn std::error::Error>> {
-        let (mut explicit, mut infer, mut inline_aliases, mut body_asks, body_asks_skipped) = self
-            .collect_type_requests_and_body_asks(
-                file_results,
-                repo_path,
-                mount_graph,
-                config,
-                modules,
-            );
+        let (
+            mut explicit,
+            mut infer,
+            mut inline_aliases,
+            mut body_asks,
+            body_asks_skipped,
+            mut answered,
+        ) = self.collect_type_requests_and_body_asks(
+            file_results,
+            repo_path,
+            mount_graph,
+            config,
+            modules,
+        );
         // A pull request run that types only what its change reaches sends
         // no request for an alias main's types stand in for (carrick#3105).
         if let Some(only) = reached_only {
             body_asks.retain(|ask| only.sends(ask.alias.as_deref()));
             inline_aliases.retain(|(alias, _)| only.sends(Some(alias)));
+            answered.retain(|answer| only.sends(Some(&answer.alias)));
         }
         // A caller row's own call is asked first, and joins the requests
         // only where the answer names the body member it read (carrick#4196).
@@ -12492,6 +12560,7 @@ impl FileOrchestrator {
         result
             .inferred_types
             .extend(infer.iter().filter_map(InferRequestItem::no_body_answer));
+        result.inferred_types.extend(answered);
         // Every request as sent, for the type-reach record (carrick#3101).
         result.note_request_files(&explicit, &infer);
         // Kept only where the answer published is marked too: the type an
@@ -15777,6 +15846,7 @@ export * from "./aFetch.js";"#,
                     static_asset: None,
                     request_line: None,
                     holds_transport: false,
+                    wrapper_own_value: false,
                 }],
                 graphql_operations: vec![],
                 pubsub_operations: vec![],
@@ -15840,6 +15910,7 @@ export * from "./aFetch.js";"#,
                     static_asset: None,
                     request_line: None,
                     holds_transport: false,
+                    wrapper_own_value: false,
                 }
             };
 
@@ -15931,6 +16002,7 @@ export * from "./aFetch.js";"#,
                     static_asset: None,
                     request_line: None,
                     holds_transport: false,
+                    wrapper_own_value: false,
                 }],
                 ..Default::default()
             },
@@ -16106,6 +16178,7 @@ export * from "./aFetch.js";"#,
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         }
     }
 
@@ -16600,6 +16673,7 @@ export * from "./aFetch.js";"#,
                 static_asset: None,
                 request_line: None,
                 holds_transport: false,
+                wrapper_own_value: false,
             }],
             ..Default::default()
         };
@@ -16701,6 +16775,7 @@ export * from "./aFetch.js";"#,
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
 
         let mut file_results = HashMap::new();
@@ -16838,6 +16913,7 @@ export * from "./aFetch.js";"#,
                         static_asset: None,
                         request_line: None,
                         holds_transport: false,
+                        wrapper_own_value: false,
                     }],
                     graphql_operations: vec![],
                     pubsub_operations: vec![],
@@ -16928,6 +17004,7 @@ export * from "./aFetch.js";"#,
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
 
         let mut file_results = HashMap::new();
@@ -17033,6 +17110,7 @@ export * from "./aFetch.js";"#,
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
         let mut file_results = HashMap::new();
         file_results.insert(
@@ -17131,6 +17209,7 @@ export * from "./aFetch.js";"#,
                         static_asset: None,
                         request_line: None,
                         holds_transport: false,
+                        wrapper_own_value: false,
                     },
                     DataCallResult {
                         call_kind: None,
@@ -17161,6 +17240,7 @@ export * from "./aFetch.js";"#,
                         static_asset: None,
                         request_line: None,
                         holds_transport: false,
+                        wrapper_own_value: false,
                     },
                 ],
                 graphql_operations: vec![],
@@ -17228,6 +17308,7 @@ export * from "./aFetch.js";"#,
                     static_asset: None,
                     request_line: None,
                     holds_transport: false,
+                    wrapper_own_value: false,
                 }],
                 graphql_operations: vec![],
                 pubsub_operations: vec![],
@@ -17298,6 +17379,7 @@ export * from "./aFetch.js";"#,
                         static_asset: None,
                         request_line: None,
                         holds_transport: false,
+                        wrapper_own_value: false,
                     },
                     DataCallResult {
                         call_kind: None,
@@ -17328,6 +17410,7 @@ export * from "./aFetch.js";"#,
                         static_asset: None,
                         request_line: None,
                         holds_transport: false,
+                        wrapper_own_value: false,
                     },
                 ],
                 graphql_operations: vec![],
@@ -17570,6 +17653,7 @@ export * from "./aFetch.js";"#,
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
         let mut file_results = HashMap::new();
         file_results.insert(
@@ -17671,6 +17755,7 @@ export * from "./aFetch.js";"#,
             static_asset: None,
             request_line: None,
             holds_transport,
+            wrapper_own_value: false,
         };
         let mut file_results = HashMap::new();
         file_results.insert(
@@ -17691,7 +17776,7 @@ export * from "./aFetch.js";"#,
             Path::new(""),
             Path::new(""),
         );
-        let (explicit, infer, inline, body_asks, skipped) = orchestrator
+        let (explicit, infer, inline, body_asks, skipped, _) = orchestrator
             .collect_type_requests_and_body_asks(
                 &file_results,
                 &repo.path().to_string_lossy(),
@@ -17778,6 +17863,7 @@ export * from "./aFetch.js";"#,
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
         let mut file_results = HashMap::new();
         file_results.insert(
@@ -17918,6 +18004,7 @@ export * from "./aFetch.js";"#,
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
         let anchors = RequestLineAnchors {
             file: wrapper_path.to_string_lossy().into_owned(),
@@ -17952,6 +18039,7 @@ export * from "./aFetch.js";"#,
             static_asset: None,
             request_line: carried.then(|| Box::new(anchors.clone())),
             holds_transport: false,
+            wrapper_own_value: false,
         };
         let mut file_results = HashMap::new();
         file_results.insert(
@@ -18102,6 +18190,7 @@ export * from "./aFetch.js";"#,
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
         let mut file_results = HashMap::new();
         file_results.insert(
@@ -18860,6 +18949,7 @@ export * from "./aFetch.js";"#,
                 static_asset: None,
                 request_line: None,
                 holds_transport: false,
+                wrapper_own_value: false,
             }],
             graphql_operations: vec![],
             pubsub_operations: vec![],
@@ -18973,6 +19063,7 @@ export * from "./aFetch.js";"#,
                 static_asset: None,
                 request_line: None,
                 holds_transport: false,
+                wrapper_own_value: false,
             }],
             graphql_operations: vec![],
             pubsub_operations: vec![
@@ -19345,6 +19436,7 @@ export * from "./aFetch.js";"#,
                 static_asset: None,
                 request_line: None,
                 holds_transport: false,
+                wrapper_own_value: false,
             }],
             graphql_operations: vec![],
             pubsub_operations: vec![],
@@ -22301,6 +22393,7 @@ export { routes };
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         }
     }
 
@@ -23422,6 +23515,7 @@ export { routes };
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
         let facts = crate::request_summary::fact_files::FactFiles {
             graphql_client_calls: BTreeMap::from([(
@@ -25177,6 +25271,7 @@ export function publishWrapped(order: OrderPlaced): void {
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         }
     }
 

@@ -150,6 +150,7 @@ fn analyzer_result(client_file: &str, site: &Site) -> HashMap<String, FileAnalys
         static_asset: None,
         request_line: None,
         holds_transport: false,
+        wrapper_own_value: false,
     };
 
     let mut file_results = HashMap::new();

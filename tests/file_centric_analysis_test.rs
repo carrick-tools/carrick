@@ -170,6 +170,7 @@ fn test_file_analysis_result_structures() {
         static_asset: None,
         request_line: None,
         holds_transport: false,
+        wrapper_own_value: false,
     };
     assert_eq!(data_call.target, "https://api.example.com/users");
     assert_eq!(data_call.method, Some("POST".to_string()));
@@ -274,6 +275,7 @@ fn test_file_analysis_result_serialization() {
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         }],
         dispatch_tables: Vec::new(),
     };
@@ -649,6 +651,7 @@ fn test_data_call_extraction() {
                 static_asset: None,
                 request_line: None,
                 holds_transport: false,
+                wrapper_own_value: false,
             },
             DataCallResult {
                 call_kind: None,
@@ -679,6 +682,7 @@ fn test_data_call_extraction() {
                 static_asset: None,
                 request_line: None,
                 holds_transport: false,
+                wrapper_own_value: false,
             },
             DataCallResult {
                 call_kind: None,
@@ -709,6 +713,7 @@ fn test_data_call_extraction() {
                 static_asset: None,
                 request_line: None,
                 holds_transport: false,
+                wrapper_own_value: false,
             },
         ],
         dispatch_tables: Vec::new(),

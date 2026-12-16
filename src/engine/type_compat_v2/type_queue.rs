@@ -55,12 +55,15 @@ const MAX_QUOTE_CHARS: usize = 200;
 /// queued side states when its question was not answered here (T3), so the
 /// side stays queued. `question_stale` is the runner's only sign that a kept
 /// answer's place changed: an edit to the code holding the place leaves the
-/// side's own hash as it was.
-const ASKED_ROOT_REASONS: [&str; 8] = [
+/// side's own hash as it was. `inside_wrapper` is a call of a wrapper that
+/// hands back a value of its own: the place is inside the wrapper
+/// (carrick#4371).
+const ASKED_ROOT_REASONS: [&str; 9] = [
     "not_located",
     "unplaced_top_type",
     "machinery_envelope",
     "serialised_body_unread",
+    crate::services::type_sidecar::INSIDE_WRAPPER,
     super::type_places::QUESTION_STALE,
     super::type_places::QUESTION_OVER_BUDGET,
     super::type_places::QUESTION_PENDING,
@@ -558,6 +561,20 @@ pub(crate) fn write_queue_out(path: &Path, queues: &TypeQueues) -> std::io::Resu
 mod tests {
     use super::*;
     use crate::services::type_sidecar::VerdictBucket;
+
+    /// carrick#4371: a call of a wrapper that hands back its own value is
+    /// asked where the wrapper places the type. The word is in the one list,
+    /// and it decides no verdict, so the pair waits on the place.
+    #[test]
+    fn a_call_of_a_wrapper_s_own_value_is_asked() {
+        use crate::services::type_sidecar::{INSIDE_WRAPPER, InferKind};
+        assert!(is_asked_root_reason(INSIDE_WRAPPER));
+        assert!(super::super::type_reasons().contains_key(INSIDE_WRAPPER));
+        assert!(!super::super::reason_decided(
+            INSIDE_WRAPPER,
+            &InferKind::CallResult
+        ));
+    }
 
     /// A manifest entry as a scan stores it, from JSON so the test does not
     /// restate every field.

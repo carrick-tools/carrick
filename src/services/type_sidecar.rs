@@ -372,6 +372,39 @@ impl InferRequestItem {
     }
 }
 
+/// The root reason of a call of a wrapper that hands back a value of its own
+/// (carrick#4371): the response is read inside the wrapper, never at the call.
+/// A key of `src/sidecar/src/capture/type-reasons.json`, asked by the type
+/// queue.
+pub const INSIDE_WRAPPER: &str = "inside_wrapper";
+
+/// The scanner's answer for the response of a call of a wrapper that hands
+/// back a value of its own (carrick#4371): `unknown`, unplaced at its root as
+/// [`INSIDE_WRAPPER`]. Never asked of the sidecar, so nothing reads the call's
+/// own value; the capture takes the placeholder an unrequested alias takes.
+pub fn inside_wrapper_answer(alias: String, file_path: String, line: u32) -> InferredType {
+    InferredType {
+        alias,
+        type_string: "unknown".to_string(),
+        is_explicit: false,
+        source_location: SourceLocation {
+            file_path,
+            start_line: line,
+            end_line: line,
+            start_column: None,
+            end_column: None,
+        },
+        infer_kind: InferKind::CallResult,
+        any_provenance: vec![TypeProvenance {
+            path: String::new(),
+            kind: "unknown".to_string(),
+            reason: INSIDE_WRAPPER.to_string(),
+            detail: None,
+        }],
+        ..Default::default()
+    }
+}
+
 /// A call's place in its file, in the sidecar's numbering
 /// ([`InferRequestItem::through_call`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

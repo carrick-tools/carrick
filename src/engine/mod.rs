@@ -6323,7 +6323,7 @@ fn reach_request_files(
     payload_infer: &[crate::services::type_sidecar::InferRequestItem],
     absent_documents: &BTreeMap<String, AbsentModuleType>,
 ) -> BTreeMap<String, BTreeSet<String>> {
-    let (mut explicit, mut infer, _, body_asks, _) = file_orchestrator
+    let (mut explicit, mut infer, _, body_asks, _, _) = file_orchestrator
         .collect_type_requests_and_body_asks(
             merged_results,
             repo_path,
@@ -15070,7 +15070,9 @@ fn run_capture_for_service(
     warmup: Option<crate::services::type_sidecar::CaptureWarmup>,
 ) -> Option<PathBuf> {
     crate::scan_stage::enter(crate::scan_stage::Stage::TypeCapture);
-    let (mut explicit, mut infer, mut inline_aliases, body_asks, _) = file_orchestrator
+    // The answers stated with the requests (carrick#4371) are in
+    // `type_resolution` already; the capture anchors none of them.
+    let (mut explicit, mut infer, mut inline_aliases, body_asks, _, _) = file_orchestrator
         .collect_type_requests_and_body_asks(file_results, repo_path, mount_graph, config, modules);
     // The caller rows whose own call the resolution read a body member out
     // of joined its requests there (carrick#4196); the rest never did.
@@ -19272,6 +19274,7 @@ mod tests {
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         }
     }
 
@@ -20736,7 +20739,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             Path::new(""),
         );
         let modules = service_module_index(&repo, &Config::default());
-        let (_, _, _, body_asks, _) = orchestrator.collect_type_requests_and_body_asks(
+        let (_, _, _, body_asks, _, _) = orchestrator.collect_type_requests_and_body_asks(
             &file_results,
             &repo,
             &mount_graph,
@@ -23549,6 +23552,7 @@ unfollowed_member_calls_total: 0,
                     static_asset: None,
                     request_line: None,
                     holds_transport: false,
+                    wrapper_own_value: false,
                 })
                 .collect(),
             graphql_operations: vec![],
@@ -23681,6 +23685,7 @@ unfollowed_member_calls_total: 0,
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
         let mut file_results = HashMap::new();
         file_results.insert(
@@ -23803,6 +23808,7 @@ unfollowed_member_calls_total: 0,
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
         let declared =
             crate::forwarded_body::CallBody::Param(crate::forwarded_body::DeclaredParam {
@@ -26246,6 +26252,7 @@ unfollowed_member_calls_total: 0,
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
         let multi_line = "register(\n  listOrders,\n  \"orders.save\",\n)";
         let chain = "register(listOrders, \"orders.then\").then(() => undefined)";
@@ -26351,6 +26358,7 @@ unfollowed_member_calls_total: 0,
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
         let mut result = FileAnalysisResult {
             data_calls: vec![
@@ -31496,6 +31504,7 @@ unfollowed_member_calls_total: 0,
             static_asset: None,
             request_line: None,
             holds_transport: false,
+            wrapper_own_value: false,
         };
         let mut file_results = HashMap::new();
         file_results.insert(
