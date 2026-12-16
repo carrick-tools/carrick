@@ -20,6 +20,8 @@ Two services:
 |---|---|---|---|
 | `page.ts:5` | `listItems` | an envelope it builds (`{ success, data }` or `{ success, error }`) | `unknown`, reason `inside_wrapper`, queued |
 | `page.ts:9` | `placeOrder` | what `send` resolves to, unchanged | the type read at the call, not queued |
+| `page.ts:14` | `fetchItems` | the parse of the platform `fetch` | not withdrawn, not queued as `inside_wrapper` |
+| `page.ts:18` | `readItems` | the parse of `request`, a package call no label describes | not withdrawn, not queued as `inside_wrapper` |
 
 The model's answer for the api's routes is in
 `model-cassette/analyze-file/routes.json`. No answer is given for the web

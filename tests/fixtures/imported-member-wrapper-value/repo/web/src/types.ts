@@ -17,4 +17,6 @@ export type Result<T> = { success: true; data: T } | { success: false; error: st
 export interface ShopApi {
   listItems(): Promise<Result<Item[]>>;
   placeOrder(order: OrderBody): Promise<Receipt>;
+  fetchItems(): Promise<Item[]>;
+  readItems(): Promise<unknown>;
 }

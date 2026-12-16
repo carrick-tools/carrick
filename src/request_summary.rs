@@ -12157,9 +12157,12 @@ impl ReturnChains {
     /// start, as a member another module declares states it.
     ///
     /// [`HandBack::Other`] is a value the wrapper makes itself (an envelope,
-    /// a flag, a member its label does not name): the call holds no
-    /// response, and its row states none. `None`, [`HandBack::Body`] and
-    /// [`HandBack::Undecided`] read the response at the call, as before.
+    /// a flag, nothing, a member its label does not name): the call holds no
+    /// response, and its row states none. A chain that reads no member hands
+    /// back the request's own result, whole or parsed, and is
+    /// [`HandBack::Undecided`] here even where the label reads the body
+    /// elsewhere. `None`, [`HandBack::Body`] and [`HandBack::Undecided`] read
+    /// the response at the call, as before.
     ///
     /// [`HandBack::Body`]: crate::return_flow::HandBack::Body
     /// [`HandBack::Other`]: crate::return_flow::HandBack::Other
@@ -12172,7 +12175,7 @@ impl ReturnChains {
         request: Option<(&Path, u32)>,
         results: &crate::result_shapes::ResultIndex,
     ) -> Option<crate::return_flow::HandBack> {
-        use crate::return_flow::{HandBack, NoChain};
+        use crate::return_flow::{HandBack, NoChain, Step};
         let deciding = match self.callees.get(&(file.to_path_buf(), call.0, call.1)) {
             Some((callee_file, key)) => (callee_file.clone(), key.clone()),
             None => {
@@ -12180,22 +12183,34 @@ impl ReturnChains {
                 self.written_in(module, start)?
             }
         };
-        let end = match self.of(&deciding.0, &deciding.1)? {
-            Ok(record) => record.end.clone(),
+        let record = match self.of(&deciding.0, &deciding.1)? {
+            Ok(record) => record,
             Err(NoChain::Own) => return Some(HandBack::Other),
             Err(NoChain::Unfollowed) => return Some(HandBack::Undecided),
         };
-        self.hands_back(
+        let answer = self.hands_back(
             root,
             (&deciding.0, &deciding.1),
             &LabelledCall {
-                file: &end.file,
-                line: end.line,
-                span: (end.span_start, end.span_end),
+                file: &record.end.file,
+                line: record.end.line,
+                span: (record.end.span_start, record.end.span_end),
             },
             &[],
             results,
-        )
+        );
+        // A chain that reads no member hands back the request's own result,
+        // whole or parsed, whatever its label reads as the body: the caller
+        // keeps the type read at its call. Only a member the label does not
+        // name (`res.status`, `res.ok`) is the wrapper's own value.
+        let reads_member = record
+            .steps
+            .iter()
+            .any(|step| matches!(step, Step::Member(_)));
+        match answer {
+            Some(HandBack::Other) if !reads_member => Some(HandBack::Undecided),
+            answer => answer,
+        }
     }
 
     /// The function the call starting at `start` of `module` is written in,
@@ -16239,6 +16254,63 @@ function build() { return {}; }
          export async function member(url: string) { const res = await fetch(new URL(url, BASE)); return { status: res.status, json: await res.json() }; }\n\
          export async function thenParse(url: string) { return fetch(new URL(url, BASE)).then((r) => r.json()); }\n\
          export async function retryFetch(url: string) { return retry(() => fetch(new URL(url, BASE))); }\n";
+
+    /// carrick#4371: a call of a function that hands back a value it makes
+    /// itself holds no response; one that hands back the request's result,
+    /// whole or parsed, keeps the type read at the call. Asked of the
+    /// function the call runs, as these summaries resolve it.
+    #[test]
+    fn a_call_of_a_wrapper_holds_no_response_only_where_the_wrapper_makes_its_own_value() {
+        use crate::return_flow::HandBack;
+        let (dir, index) = summarized(&[
+            (
+                "src/net.ts",
+                "export async function envelope(url: string) { const res = await fetch(url); return { ok: res.ok, data: await res.json() }; }\n\
+                 export async function whole(url: string) { return fetch(url); }\n\
+                 export async function parsed(url: string) { const res = await fetch(url); return res.json(); }\n",
+            ),
+            (
+                "src/use.ts",
+                "import { envelope, whole, parsed } from './net';\n\
+                 export const a = () => envelope('/v1/a');\n\
+                 export const b = () => whole('/v1/b');\n\
+                 export const c = () => parsed('/v1/c');\n",
+            ),
+        ]);
+        let file = index
+            .rows
+            .keys()
+            .find(|path| path.ends_with("src/use.ts"))
+            .unwrap_or_else(|| panic!("rows at the callers: {:?}", index.rows.keys()))
+            .clone();
+        let results = crate::result_shapes::ResultIndex::default();
+        let held: BTreeMap<u32, Option<HandBack>> = index
+            .rows(&file)
+            .expect("rows at the callers")
+            .values()
+            .flatten()
+            .map(|row| {
+                (
+                    row.line,
+                    index.caller_holds(
+                        dir.path(),
+                        &file,
+                        (row.span_start, row.span_end),
+                        None,
+                        &results,
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(held.get(&2), Some(&Some(HandBack::Other)), "{held:?}");
+        for line in [3, 4] {
+            assert!(
+                held.get(&line)
+                    .is_some_and(|answer| answer.is_some_and(|a| a != HandBack::Other)),
+                "line {line}: {held:?}"
+            );
+        }
+    }
 
     /// carrick#4270: a caller's row holds the transport where its function
     /// can hand back the request's transport response held inside its value,

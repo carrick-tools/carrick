@@ -1,4 +1,4 @@
-import { send, type Shape } from '@fixture/send';
+import { request, send, type Shape } from '@fixture/send';
 import type { Item, OrderBody, Receipt, Result, ShopApi } from './types';
 
 const ItemsShape: Shape<Item[]> = { parse: (value) => value as Item[] };
@@ -16,6 +16,16 @@ export class ShopClient implements ShopApi {
 
   async placeOrder(order: OrderBody): Promise<Receipt> {
     return send(ReceiptShape, '/v1/orders', { method: 'POST', body: order });
+  }
+
+  async fetchItems(): Promise<Item[]> {
+    const res = await fetch('/v1/items', { headers: { accept: 'json' } });
+    return res.json();
+  }
+
+  async readItems(): Promise<unknown> {
+    const reply = await request('/v1/items', { method: 'GET' });
+    return reply.json();
   }
 }
 

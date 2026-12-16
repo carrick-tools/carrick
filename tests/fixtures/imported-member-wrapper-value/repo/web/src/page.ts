@@ -9,3 +9,11 @@ export async function buy(item: string): Promise<number> {
   const receipt = await createShopClient().placeOrder({ item });
   return receipt.total;
 }
+
+export async function showFetched(): Promise<Item[]> {
+  return await createShopClient().fetchItems();
+}
+
+export async function showRead(): Promise<unknown> {
+  return await createShopClient().readItems();
+}

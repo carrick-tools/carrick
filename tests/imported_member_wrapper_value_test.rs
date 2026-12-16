@@ -247,3 +247,31 @@ fn a_call_of_a_wrapper_that_hands_back_the_request_result_keeps_its_type() {
         queued()
     );
 }
+
+/// `fetchItems` hands back the parse of the platform `fetch`, and
+/// `readItems` the parse of a package call no label describes: each hands
+/// back the request's result, parsed, so neither is withdrawn.
+#[test]
+fn a_call_of_a_wrapper_that_hands_back_the_parsed_result_is_not_withdrawn() {
+    for line in [14, 18] {
+        assert_eq!(
+            row("page.ts", line),
+            ("GET /v1/items".to_string(), "imported_member".to_string()),
+            "page.ts:{line}"
+        );
+        let entry = response_entry("page.ts", line);
+        assert_ne!(
+            root_reason(entry),
+            Some(REASON),
+            "page.ts:{line}: {entry:#}"
+        );
+        let anchor = format!("web/src/page.ts:{line}");
+        assert!(
+            queued()
+                .iter()
+                .all(|(_, at, reason)| !(at == &anchor && reason == REASON)),
+            "page.ts:{line} is not queued as a wrapper's own value: {:#?}",
+            queued()
+        );
+    }
+}
