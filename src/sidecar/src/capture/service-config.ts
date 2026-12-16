@@ -87,6 +87,8 @@ const FILE_CONFIG_NAMES = ['tsconfig.json', 'jsconfig.json'];
  * directory named `node_modules`, as tsserver's does. A file no config inside
  * the service lists falls back to the service config (`findServiceTsconfig`
  * or the named one) and the project of its references that lists the file,
+ * then, for a file outside the service (a sibling package's), the project
+ * whose sources import it (`ProjectGraph.importingOwnerOf`, carrick#5610),
  * else to that config itself; with no service config, to none.
  *
  * The scanner's `module_aliases::Governing` is the same rule, and
@@ -129,7 +131,7 @@ export class GoverningConfigs {
       dir = path.dirname(dir);
     }
     if (this.serviceConfig === undefined) return undefined;
-    return this.listingOwner(this.serviceConfig, absolute) ?? this.serviceConfig;
+    return this.listingOwner(this.serviceConfig, absolute, true) ?? this.serviceConfig;
   }
 
   private configsIn(dir: string): string[] {
@@ -141,8 +143,12 @@ export class GoverningConfigs {
     return configs;
   }
 
-  /** The project reached from `config` that lists `file`, absolute. */
-  private listingOwner(config: string, file: string): string | undefined {
+  /**
+   * The project reached from `config` that lists `file`, absolute. As the
+   * fallback (`importing`), a file outside the service that no project lists
+   * is the project's whose sources import it (carrick#5610).
+   */
+  private listingOwner(config: string, file: string, importing = false): string | undefined {
     if (!this.graphs.has(config)) {
       try {
         this.graphs.set(config, { graph: new ProjectGraph(config), reported: 0 });
@@ -153,7 +159,7 @@ export class GoverningConfigs {
     }
     const entry = this.graphs.get(config);
     if (entry === undefined) return undefined;
-    const owner = entry.graph.listingOwnerOf(file);
+    const owner = entry.graph.listingOwnerOf(file) ?? (importing ? entry.graph.importingOwnerOf(file) : undefined);
     entry.graph.diagnostics.slice(entry.reported).forEach(this.report);
     entry.reported = entry.graph.diagnostics.length;
     return owner?.configPath;
