@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.214](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.213...carrick-v0.3.214) (2026-12-15)
+
+
+### Bug Fixes
+
+* **sidecar:** trace an unresolved value through ??, ||, ?:, array literals and in-tree calls ([#5557](https://github.com/carrick-tools/carrick/issues/5557)) ([#5588](https://github.com/carrick-tools/carrick/issues/5588)) ([18bdcf2](https://github.com/carrick-tools/carrick/commit/18bdcf2bca9502014c41a097a42858ec574055a0))
+
 ## [0.3.213](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.212...carrick-v0.3.213) (2026-12-15)
 
 
