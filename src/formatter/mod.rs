@@ -145,6 +145,10 @@ pub fn format_analysis_results(
         output.push_str(&format_critical_section(&categorized.risks));
         output.push_str("\n\n");
     }
+    if !categorized.unsure.is_empty() {
+        output.push_str(&format_unsure_section(&categorized.unsure));
+        output.push_str("\n\n");
+    }
     if !categorized.missing.is_empty() {
         output.push_str(&format_connectivity_section(
             &categorized.missing,
@@ -401,6 +405,17 @@ fn format_verdict(
             "**{} contract risk{}**",
             categorized.risks.len(),
             plural(categorized.risks.len())
+        ));
+    }
+    if !categorized.unsure.is_empty() {
+        parts.push(format!(
+            "{} unsure mismatch{}",
+            categorized.unsure.len(),
+            if categorized.unsure.len() == 1 {
+                ""
+            } else {
+                "es"
+            }
         ));
     }
     if !categorized.missing.is_empty() {
@@ -942,6 +957,9 @@ struct EnvVarSuggestionGroup {
 struct CategorizedFindings<'a> {
     /// Contract risks: type mismatches and method mismatches.
     risks: Vec<&'a Finding>,
+    /// Mismatches `break_status()` marks `Candidate`: unsure, so listed in
+    /// their own group and never counted as contract risks (carrick#5629).
+    unsure: Vec<&'a Finding>,
     /// Consumer calls with no producer.
     missing: Vec<&'a Finding>,
     /// Producers with no consumer.
@@ -982,6 +1000,7 @@ impl CategorizedFindings<'_> {
 
 fn categorize_findings(findings: &[Finding]) -> CategorizedFindings<'_> {
     let mut risks = Vec::new();
+    let mut unsure = Vec::new();
     let mut missing = Vec::new();
     let mut orphaned = Vec::new();
     let mut env_var_calls = Vec::new();
@@ -993,11 +1012,13 @@ fn categorize_findings(findings: &[Finding]) -> CategorizedFindings<'_> {
 
     for finding in findings {
         match finding {
-            // The terminal lists every mismatch as a risk, whatever its
-            // certainty; only "not a break" would stay out of the list.
+            // One answerer: `break_status()`. A candidate is unsure and gets
+            // its own group; only "not a break" stays out of both lists.
             Finding::TypeMismatch { .. } | Finding::MethodMismatch { .. } => {
-                if finding.break_status() != BreakStatus::NotABreak {
-                    risks.push(finding);
+                match finding.break_status() {
+                    BreakStatus::NotABreak => {}
+                    BreakStatus::Candidate { .. } => unsure.push(finding),
+                    _ => risks.push(finding),
                 }
             }
             Finding::MissingEndpoint { .. } => missing.push(finding),
@@ -1018,6 +1039,7 @@ fn categorize_findings(findings: &[Finding]) -> CategorizedFindings<'_> {
 
     CategorizedFindings {
         risks,
+        unsure,
         missing,
         orphaned,
         configuration: group_env_var_suggestions(&env_var_calls),
@@ -1065,14 +1087,31 @@ fn format_degraded_types_section(degraded: &[&Finding]) -> String {
 }
 
 fn format_critical_section(risks: &[&Finding]) -> String {
+    format_mismatch_table(
+        "Contract risks",
+        "A consumer call conflicts with the producer it targets in the index. These break the consumer at runtime.",
+        risks,
+    )
+}
+
+/// Mismatches Carrick could not prove, listed apart from the contract risks
+/// and left out of the headline count (carrick#5629).
+fn format_unsure_section(unsure: &[&Finding]) -> String {
+    format_mismatch_table(
+        "Unsure mismatches",
+        "A model read the code, or a type could not be resolved, so these mismatches are unsure rather than checked. They are not counted as contract risks.",
+        unsure,
+    )
+}
+
+fn format_mismatch_table(heading: &str, intro: &str, risks: &[&Finding]) -> String {
     let mut output = String::new();
     output.push_str(&format!(
-        "<details>\n<summary><strong>Contract risks ({})</strong></summary>\n\n",
+        "<details>\n<summary><strong>{} ({})</strong></summary>\n\n",
+        heading,
         risks.len()
     ));
-    output.push_str(
-        "> A consumer call conflicts with the producer it targets in the index. These break the consumer at runtime.\n\n",
-    );
+    output.push_str(&format!("> {}\n\n", intro));
     output.push_str("| Endpoint | Issue |\n| :--- | :--- |\n");
     for finding in risks {
         let (endpoint, detail) = match finding {
@@ -1573,7 +1612,7 @@ fn group_env_var_suggestions(findings: &[&Finding]) -> Vec<EnvVarSuggestionGroup
 mod tests {
     use super::*;
     use crate::findings::{
-        FileNotReadReason, Finding, PackageVersionRef, Removal, RemovedSide, tier,
+        EdgeSource, FileNotReadReason, Finding, PackageVersionRef, Removal, RemovedSide, tier,
     };
     use crate::operation::EndpointProvenance;
 
@@ -1991,6 +2030,75 @@ mod tests {
         assert!(output.contains("Property 'role' is missing"));
         assert!(output.contains("> [!CAUTION]"));
         assert!(output.contains("<!-- CARRICK_ISSUE_COUNT:1 -->"));
+    }
+
+    const PINNED_REPORT_NO_UNSURE: &str = "<!-- CARRICK_OUTPUT_START -->\n<!-- CARRICK_ISSUE_COUNT:1 -->\n## 🪢 Carrick\n\n> [!CAUTION]\n> **1 contract risk** across 3 repos.\n\nIndexed **0 endpoints** and **0 cross-service calls**.\n\n<details>\n<summary><strong>Contract risks (1)</strong></summary>\n\n> A consumer call conflicts with the producer it targets in the index. These break the consumer at runtime.\n\n| Endpoint | Issue |\n| :--- | :--- |\n| `GET /api/users` | producer `UserResponse` vs consumer `User[]`: Property 'role' is missing |\n\n</details>\n\n<!-- CARRICK_OUTPUT_END -->\n";
+
+    fn unsure_type_mismatch_finding() -> Finding {
+        Finding::type_mismatch(
+            "POST",
+            "/api/items",
+            None,
+            vec!["web/src/items.ts:8".to_string()],
+            "ItemBody",
+            "ItemInput",
+            "a model judged these incompatible",
+        )
+        .with_edge_source(Some(EdgeSource::Candidate))
+    }
+
+    /// carrick#5629: one proven and one unsure mismatch. The headline and
+    /// "Contract risks" hold the proven row only; the unsure row has its own
+    /// group.
+    #[test]
+    fn test_unsure_mismatch_is_listed_apart_and_not_counted() {
+        let output = format_analysis_results(
+            result_with(vec![
+                type_mismatch_finding(),
+                unsure_type_mismatch_finding(),
+            ]),
+            &topology_baseline(),
+            None,
+        );
+        assert!(output.contains("**1 contract risk**"));
+        assert!(output.contains("1 unsure mismatch"));
+        assert!(output.contains("<!-- CARRICK_ISSUE_COUNT:1 -->"));
+        let risks_start = output.find("Contract risks (1)").unwrap();
+        let unsure_start = output.find("Unsure mismatches (1)").unwrap();
+        assert!(risks_start < unsure_start);
+        let risks = &output[risks_start..unsure_start];
+        assert!(risks.contains("GET /api/users"));
+        assert!(!risks.contains("POST /api/items"));
+        assert!(output[unsure_start..].contains("POST /api/items"));
+    }
+
+    /// carrick#5629: a result with only an unsure mismatch has no contract
+    /// risk headline and no issue count.
+    #[test]
+    fn test_only_unsure_mismatch_has_no_contract_risk_count() {
+        let output = format_analysis_results(
+            result_with(vec![unsure_type_mismatch_finding()]),
+            &topology_baseline(),
+            None,
+        );
+        assert!(!output.contains("**1 contract risk"));
+        assert!(!output.contains("Contract risks ("));
+        assert!(!output.contains("[!CAUTION]"));
+        assert!(output.contains("<!-- CARRICK_ISSUE_COUNT:0 -->"));
+        assert!(output.contains("Unsure mismatches (1)"));
+    }
+
+    /// carrick#5629: the report for a result with no unsure finding stays as
+    /// it was, byte for byte.
+    #[test]
+    fn test_report_without_unsure_finding_is_unchanged() {
+        let output = format_analysis_results(
+            result_with(vec![type_mismatch_finding()]),
+            &topology_baseline(),
+            None,
+        );
+        assert!(!output.contains("Unsure mismatches"));
+        assert_eq!(output, PINNED_REPORT_NO_UNSURE);
     }
 
     #[test]
