@@ -10,7 +10,7 @@
 // edit after the fact file lands says its Read lines once, under the same cap
 // and the same said-once claims as any other fact line.
 
-import { chainLinesEnabled, contractLinesEnabled, readLinesEnabled } from "../facts/enabled.ts";
+import { chainLinesEnabled, contractLinesEnabled } from "../facts/enabled.ts";
 import type { FactOutcome } from "../facts/lines.ts";
 import { clearOwed, factsOwed } from "./reuse.ts";
 
@@ -35,7 +35,7 @@ export async function owedLines(
     root,
     files.map((file) => ({ file, read: true })),
     session,
-    { limit: options.limit, exclude: options.exclude, contract: contractLinesEnabled(), chain: chainLinesEnabled(), chainOnly: !readLinesEnabled() },
+    { limit: options.limit, exclude: options.exclude, contract: contractLinesEnabled(), chain: chainLinesEnabled() },
   );
   if (!outcome.present) return null;
   clearOwed(session, owed);

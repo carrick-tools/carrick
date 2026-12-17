@@ -2,19 +2,14 @@
 // only. Shared by `hook post-read` (a Read of the file) and `hook post-bash`
 // (a shell command that reads it).
 //
-// Behind its own opt-in switch, `CARRICK_READ_LINES=1` (`readLinesEnabled`):
-// unset, every file takes the binary's `check`, as before. With it on and a
-// fact file, the answer is the fact lines of the whole file (op and fn kinds,
-// `facts/lines.ts` with `read: true`; never a contract line), read locally; no
-// carrick process starts. A file the fact file cannot answer
-// (`FactOutcome.answered`) takes the binary's `check`. The lines the fact file
-// prints carry no uses-count line, and one that was said here is not said
-// again at the edit.
+// Every file takes the binary's `check`. The fact file is opened only for the
+// chain line and a consumer request row's line (`facts/lines.ts` with
+// `read: true`).
 
 import path from "node:path";
 import { createLogger } from "../log.ts";
 import { resolveRoot, rootNote } from "../root.ts";
-import { chainLinesEnabled, contractLinesEnabled, readLinesEnabled } from "../facts/enabled.ts";
+import { chainLinesEnabled, contractLinesEnabled } from "../facts/enabled.ts";
 import { markOwed, markRead, markTold, owedRoots, toldKey } from "./reuse.ts";
 import { stampOf } from "./generation.ts";
 import type { LocalStamp } from "../hosted-snapshot.ts";
@@ -69,8 +64,7 @@ async function checkRead(file: string, root: string, session: string | undefined
  * The answers for `files` (absolute): one cap across all of them (at most
  * `options.limit` fact lines, default `MAX_FACT_LINES`, skipping the keys in
  * `options.exclude`; `options.facts: false` skips the fact file, for a command
- * that also writes, P9). Each file the fact file answered is marked read and
- * starts no process; every other file takes the binary's `check`. A file read
+ * that also writes, P9). Every file takes the binary's `check`. A file read
  * while the workspace has no fact file is owed its fact lines, and the first
  * call after the file lands says them (`owed.ts`); `files` may be empty for
  * that.
@@ -98,11 +92,10 @@ export async function answerReads(
   const used: string[] = [];
   let factsMs: number | undefined;
   const unanswered: Array<{ file: string; root: string }> = [];
-  // With the Read switch off, the fact file is still opened for the chain line
-  // and a consumer request row's line (the contract kind; the chain switch
-  // implies it): no other fact line prints, and every file still takes the binary's `check`.
-  const wholeFile = readLinesEnabled();
-  const { MAX_FACT_LINES, factLines } = (wholeFile || contractLinesEnabled()) && options.facts !== false ? await import("../facts/lines.ts") : { MAX_FACT_LINES: 0, factLines: null };
+  // The fact file is opened for the chain line and a consumer request row's
+  // line (the contract kind; the chain switch implies it): no other fact line
+  // prints, and every file takes the binary's `check`.
+  const { MAX_FACT_LINES, factLines } = contractLinesEnabled() && options.facts !== false ? await import("../facts/lines.ts") : { MAX_FACT_LINES: 0, factLines: null };
   for (const [root, group] of roots) {
     const outcome =
       factLines === null
@@ -111,7 +104,7 @@ export async function answerReads(
             root,
             group.map((file) => ({ file, read: true })),
             session,
-            { limit: (options.limit ?? MAX_FACT_LINES) - used.length, exclude: new Set([...(options.exclude ?? []), ...used]), contract: contractLinesEnabled(), chain: chainLinesEnabled(), chainOnly: !wholeFile },
+            { limit: (options.limit ?? MAX_FACT_LINES) - used.length, exclude: new Set([...(options.exclude ?? []), ...used]), contract: contractLinesEnabled(), chain: chainLinesEnabled() },
           );
     if (outcome !== null) {
       factsMs = (factsMs ?? 0) + outcome.ms;
@@ -124,13 +117,7 @@ export async function answerReads(
     // No fact file yet (a new workspace before its first refresh lands): these
     // files take the binary's answer below and are owed their fact lines.
     if (session && outcome !== null && !outcome.present && outcome.stale) markOwed(session, group, root);
-    for (const file of group) {
-      if (outcome?.answered.includes(file)) {
-        if (session) markRead(session, file);
-      } else {
-        unanswered.push({ file, root });
-      }
-    }
+    for (const file of group) unanswered.push({ file, root });
   }
   // Files read before the fact file landed get their lines now that it has,
   // once, after this action's own and under the same cap (`owed.ts`).
