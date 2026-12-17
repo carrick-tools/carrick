@@ -323,7 +323,7 @@ function lineFor(name: string, pathPart: string): string {
   return itemLine(item, result.file);
 }
 
-test("a mismatch a model decided reads as unsure, never as the compiler's typed break (PJ-S3)", () => {
+test("a mismatch a model decided reads as the model's verdict, never as the compiler's typed break (PJ-S3)", () => {
   // The index states a model-decided mismatch as `type_mismatch` with state
   // `unresolved` and the model-judged sentence. The typed clause is for
   // compiler-compared rows only, so it must not stand in for the result word.
@@ -335,7 +335,7 @@ test("a mismatch a model decided reads as unsure, never as the compiler's typed 
     verdict: {
       state: "unresolved",
       result: "type_mismatch",
-      detail: "the compiler could not compare these types, so a model read the code at both ends and judged them; this is unsure, not a checked result",
+      detail: "the compiler could not compare these types, so a model read both ends and gave this verdict",
     },
     actual_type: "{ id: string }",
     expected_type: "{ id: number }",
@@ -343,7 +343,7 @@ test("a mismatch a model decided reads as unsure, never as the compiler's typed 
   };
   assert.equal(typedMismatchClause(decided), null);
   const line = itemLine(decided, result.file);
-  assert.match(line, /type_mismatch \(no usable type on one side, so nothing is claimed\): .*unsure, not a checked result/);
+  assert.match(line, /type_mismatch \(no usable type on one side, so nothing is claimed\): .*a model read both ends and gave this verdict/);
   assert.equal(line.includes("compiler-compared"), false);
 });
 
