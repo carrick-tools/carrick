@@ -30,7 +30,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::pair_packet::{self, NotListed};
+use super::pair_packet::{self, NotListed, SiblingCheckouts, TypeSide};
 use super::type_places::{PLACES_ENV, PLACES_VERSION};
 use crate::analyzer::{PairCheckOutcome, type_pair_key};
 use crate::cloud_storage::CloudRepoData;
@@ -94,6 +94,11 @@ pub struct StoredPairJudgement {
     /// mismatch back.
     #[serde(default)]
     pub held_back: bool,
+    /// Written by the scanner only, on a pair whose ends are in two
+    /// repositories: each end's hash when the answer was fresh, so a run that
+    /// holds one end finds an edit there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends: Option<pair_packet::EndHashes>,
 }
 
 /// What an answer did to its outcome (F-V `effect`).
@@ -356,6 +361,8 @@ pub(crate) fn carry_in(cloud_data: &mut CloudRepoData, stored: Option<&CloudRepo
 pub(crate) struct PacketKeys {
     pub packet_sha256: String,
     pub stale_key: String,
+    /// Each end's hash, for a pair read across two repositories.
+    pub ends: Option<pair_packet::EndHashes>,
 }
 
 /// How a run reads whether an answer is about its code.
@@ -398,7 +405,13 @@ pub(crate) fn apply_for_run(
         PairSources::Disk(root) => SourceAccess::Disk(root.as_path()),
         PairSources::StoredFlags => SourceAccess::StoredFlags,
     };
-    let applied = apply(outcomes, &answers, &refs, access, in_checkout);
+    // A writing scan of a questions run holds the project's other
+    // repositories beside this one; every other run holds none.
+    let siblings = match sources {
+        PairSources::Disk(_) => SiblingCheckouts::from_env(),
+        PairSources::StoredFlags => SiblingCheckouts::default(),
+    };
+    let applied = apply(outcomes, &answers, &refs, access, in_checkout, &siblings);
     tracing::info!("{}", summary_line(&applied.counts));
     applied
 }
@@ -445,8 +458,30 @@ thread_local! {
 /// How one outcome's answers were found.
 enum Binding {
     Keys(PacketKeys),
-    Flags,
+    /// By stored flags; with the hash of the one end this run holds, read
+    /// now, when an answer kept its ends' hashes.
+    Flags(Option<(TypeSide, String)>),
     None,
+}
+
+/// The run's one reader of the files, built on the first outcome that needs
+/// a packet hash: so the checkout is not walked by a run no answer reaches.
+fn reader<'s, 'a>(
+    spanner: &'s mut Option<pair_packet::Spanner<'a>>,
+    repos: &'a [&'a CloudRepoData],
+    root: Option<&'a Path>,
+    siblings: &'a SiblingCheckouts,
+) -> Option<&'s mut pair_packet::Spanner<'a>> {
+    let root = root?;
+    Some(spanner.get_or_insert_with(|| {
+        #[cfg(test)]
+        SPANNER_BUILDS.with(|n| n.set(n.get() + 1));
+        pair_packet::Spanner::with_siblings(repos, root, siblings)
+    }))
+}
+
+fn repo_of<'r>(repos: &[&'r CloudRepoData], service: &str) -> Option<&'r CloudRepoData> {
+    repos.iter().copied().find(|r| service_id(r) == service)
 }
 
 fn same_file(a: &str, b: &str) -> bool {
@@ -455,14 +490,17 @@ fn same_file(a: &str, b: &str) -> bool {
 
 /// Apply the kept answers to `outcomes` by the apply table (D3), once, after
 /// every pass of the check. `in_checkout` names the services whose sources
-/// this run holds; a pair with an end outside it is read by stored flags
-/// whatever `access` says.
+/// this run holds. A pair whose producer is in a sibling checkout
+/// (`siblings`, at its blob's commit) is read there; any other pair with an
+/// end outside this checkout is read by stored flags whatever `access` says,
+/// and the end this run holds is re-read when the answer kept its hash.
 pub(crate) fn apply(
     outcomes: &mut [PairCheckOutcome],
     answers: &Answers,
     repos: &[&CloudRepoData],
     access: SourceAccess<'_>,
     in_checkout: &BTreeSet<String>,
+    siblings: &SiblingCheckouts,
 ) -> Applied {
     let started = Instant::now();
     let mut counts = ApplyCounts::default();
@@ -474,23 +512,9 @@ pub(crate) fn apply(
     // built on the first outcome that needs a packet hash: so the
     // checkout is not walked by a run no answer reaches.
     let mut spanner: Option<pair_packet::Spanner<'_>> = None;
-    let mut keys_of = |outcome: &PairCheckOutcome| -> Result<PacketKeys, NotListed> {
-        let spans = match &access {
-            SourceAccess::Disk(root) => spanner
-                .get_or_insert_with(|| {
-                    #[cfg(test)]
-                    SPANNER_BUILDS.with(|n| n.set(n.get() + 1));
-                    pair_packet::Spanner::new(repos, root)
-                })
-                .spans_of(outcome)?,
-            SourceAccess::StoredFlags => return Err(NotListed::Unreadable),
-            #[cfg(test)]
-            SourceAccess::Keys(keys) => return keys(outcome),
-        };
-        Ok(PacketKeys {
-            packet_sha256: pair_packet::packet_sha256(&spans),
-            stale_key: pair_packet::stale_key(&spans),
-        })
+    let root = match &access {
+        SourceAccess::Disk(root) => Some(*root),
+        _ => None,
     };
 
     // Each outcome's binding. An outcome whose pair no answer names needs no
@@ -505,6 +529,7 @@ pub(crate) fn apply(
             )
         })
         .collect();
+    let no_records: Vec<StoredPairJudgement> = Vec::new();
     let bindings: Vec<Binding> = outcomes
         .iter()
         .map(|outcome| {
@@ -515,15 +540,67 @@ pub(crate) fn apply(
             if !ids.contains(pair_id.as_str()) {
                 return Binding::None;
             }
-            let both_here = in_checkout.contains(&outcome.consumer_service)
-                && in_checkout.contains(&outcome.producer_service);
-            if !reads_disk || !both_here {
-                return Binding::Flags;
+            if !reads_disk {
+                return Binding::Flags(None);
             }
-            match keys_of(outcome) {
-                Ok(keys) => Binding::Keys(keys),
-                Err(NotListed::OtherCheckout) => Binding::Flags,
-                Err(_) => Binding::None,
+            let consumer_here = in_checkout.contains(&outcome.consumer_service);
+            let producer_here = in_checkout.contains(&outcome.producer_service);
+            let producer_sibling = !producer_here
+                && consumer_here
+                && match (
+                    repo_of(repos, &outcome.consumer_service),
+                    repo_of(repos, &outcome.producer_service),
+                ) {
+                    (Some(consumer), Some(producer)) => {
+                        producer.repo_name != consumer.repo_name && siblings.of(producer).is_some()
+                    }
+                    _ => false,
+                };
+            if !(consumer_here && (producer_here || producer_sibling)) {
+                // One end here: re-read it when an answer kept its hash.
+                let side = if consumer_here {
+                    Some(TypeSide::Consumer)
+                } else if producer_here {
+                    Some(TypeSide::Producer)
+                } else {
+                    None
+                };
+                let kept_ends = answers
+                    .by_service
+                    .get(&outcome.consumer_service)
+                    .unwrap_or(&no_records)
+                    .iter()
+                    .any(|r| r.pair_id == pair_id && r.ends.is_some());
+                let end = side.filter(|_| kept_ends).and_then(|side| {
+                    let hash = reader(&mut spanner, repos, root, siblings)?
+                        .end_sha256(outcome, side)
+                        .ok()?;
+                    Some((side, hash))
+                });
+                return Binding::Flags(end);
+            }
+            let spans = match &access {
+                SourceAccess::Disk(_) => {
+                    reader(&mut spanner, repos, root, siblings).map(|s| s.spans_of(outcome))
+                }
+                SourceAccess::StoredFlags => None,
+                #[cfg(test)]
+                SourceAccess::Keys(keys) => {
+                    return match keys(outcome) {
+                        Ok(keys) => Binding::Keys(keys),
+                        Err(NotListed::OtherCheckout) => Binding::Flags(None),
+                        Err(_) => Binding::None,
+                    };
+                }
+            };
+            match spans {
+                Some(Ok(spans)) => Binding::Keys(PacketKeys {
+                    packet_sha256: pair_packet::packet_sha256(&spans),
+                    stale_key: pair_packet::stale_key(&spans),
+                    ends: spans.ends,
+                }),
+                Some(Err(NotListed::OtherCheckout)) => Binding::Flags(None),
+                _ => Binding::None,
             }
         })
         .collect();
@@ -556,7 +633,6 @@ pub(crate) fn apply(
     // finds it at every outcome it applied to.
     let mut bound: HashMap<(String, usize), BTreeMap<AnswerCall, StoredPairJudgement>> =
         HashMap::new();
-    let no_records: Vec<StoredPairJudgement> = Vec::new();
 
     for (outcome, binding) in outcomes.iter_mut().zip(&bindings) {
         let records = answers
@@ -599,7 +675,7 @@ pub(crate) fn apply(
                     (fresh, candidates)
                 }
             }
-            Binding::Flags => {
+            Binding::Flags(end) => {
                 counts.by_stored_flags += 1;
                 let at_call: Vec<usize> = (0..records.len())
                     .filter(|&i| {
@@ -608,7 +684,18 @@ pub(crate) fn apply(
                             && same_file(&records[i].call.file, &outcome.consumer_file)
                     })
                     .collect();
-                at_call.iter().partition(|&&i| records[i].fresh)
+                // An answer whose end here was edited since is stale.
+                let moved = |i: usize| {
+                    end.as_ref().is_some_and(|(side, hash)| {
+                        records[i]
+                            .ends
+                            .as_ref()
+                            .is_some_and(|e| e.of(*side) != hash)
+                    })
+                };
+                at_call
+                    .iter()
+                    .partition(|&&i| records[i].fresh && !moved(i))
             }
         };
         let stale = if fresh.is_empty() { stale } else { Vec::new() };
@@ -646,6 +733,9 @@ pub(crate) fn apply(
                     record
                 });
                 copy.fresh = true;
+                if let Binding::Keys(keys) = binding {
+                    copy.ends = keys.ends.clone();
+                }
                 copy.held_back |= held_back;
             }
             for &i in &stale {
@@ -676,15 +766,20 @@ pub(crate) fn apply(
                     });
             }
         }
-        if matches!(binding, Binding::Flags) {
+        if matches!(binding, Binding::Flags(_)) {
             // This run could not re-hash these: they keep the flags they came
-            // with.
+            // with, but for an answer whose end here was edited, now stale.
             for &i in fresh.iter().chain(&stale) {
+                let is_fresh = fresh.contains(&i);
                 bound
                     .entry((outcome.consumer_service.clone(), i))
                     .or_default()
                     .entry(records[i].call.clone())
-                    .or_insert_with(|| records[i].clone());
+                    .or_insert_with(|| {
+                        let mut record = records[i].clone();
+                        record.fresh &= is_fresh;
+                        record
+                    });
             }
         }
     }

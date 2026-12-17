@@ -91,6 +91,8 @@ pub(crate) struct PairQueues {
     /// Listed parts by protocol word.
     pub by_protocol: BTreeMap<String, usize>,
     pub other_checkout: usize,
+    /// Listed parts whose other end was read in a sibling checkout.
+    pub in_sibling: usize,
     pub not_judged: usize,
     pub held_by_gate: usize,
     pub no_route_span: usize,
@@ -167,19 +169,24 @@ fn cut_chars(text: &str) -> String {
 }
 
 /// Build every analysed service's pair queue from the judge's final outcomes.
-/// `in_checkout` names the services whose source is under `repo_root`; a part
-/// with an end elsewhere is counted and not listed.
+/// `in_checkout` names the services whose source is under `repo_root`. A
+/// part whose call is here and whose other end is in a sibling checkout
+/// (`siblings`, at the end's indexed commit; its blob is in `analysed`) is
+/// listed with that end read there. Any other part with an end elsewhere is
+/// counted and not listed.
 pub(crate) fn build(
     outcomes: &[PairCheckOutcome],
     analysed: &[&CloudRepoData],
     in_checkout: &BTreeSet<String>,
     repo_root: &Path,
+    siblings: &pair_packet::SiblingCheckouts,
 ) -> PairQueues {
     // Listed by the compiler's verdict, never a model's (D9).
     let views = super::pair_judge::compiler_views(outcomes);
     let outcomes = views.as_deref().unwrap_or(outcomes);
     let mut queues = PairQueues::default();
-    let mut spanner = pair_packet::Spanner::new(analysed, repo_root);
+    let mut spanner = pair_packet::Spanner::with_siblings(analysed, repo_root, siblings);
+    let repo_of = |service: &str| analysed.iter().copied().find(|r| service_id(r) == service);
     let mut listed: BTreeMap<String, Vec<PairQueueEntry>> = BTreeMap::new();
     for outcome in outcomes {
         let Some((bucket, priority)) = listed_bucket(outcome) else {
@@ -193,7 +200,17 @@ pub(crate) fn build(
             queues.held_by_gate += 1;
             continue;
         }
-        if !in_checkout.contains(&outcome.producer_service)
+        let in_sibling = !in_checkout.contains(&outcome.producer_service)
+            && match (
+                repo_of(&outcome.consumer_service),
+                repo_of(&outcome.producer_service),
+            ) {
+                (Some(consumer), Some(producer)) => {
+                    producer.repo_name != consumer.repo_name && siblings.of(producer).is_some()
+                }
+                _ => false,
+            };
+        if !(in_checkout.contains(&outcome.producer_service) || in_sibling)
             || !in_checkout.contains(&outcome.consumer_service)
         {
             queues.other_checkout += 1;
@@ -222,6 +239,9 @@ pub(crate) fn build(
             continue;
         };
         queues.largest_pre_cut = queues.largest_pre_cut.max(spans.pre_cut_chars);
+        if in_sibling {
+            queues.in_sibling += 1;
+        }
         let reason = outcome
             .unresolved_reason
             .as_deref()
@@ -305,7 +325,7 @@ pub(crate) fn summary_line(queues: &PairQueues) -> String {
         .map(|(protocol, n)| format!("{protocol} {n}"))
         .collect::<Vec<_>>()
         .join(", ");
-    format!(
+    let line = format!(
         "pair queue: {listed} part(s) listed in {} service(s) ({protocols}), {} in another \
          checkout, {} not judged, {} held by a gate, {} with no route span, {} unreadable, \
          {not_listed} past the cap, largest packet {} characters before any cut",
@@ -316,6 +336,13 @@ pub(crate) fn summary_line(queues: &PairQueues) -> String {
         queues.no_route_span,
         queues.unreadable,
         queues.largest_pre_cut
+    );
+    if queues.in_sibling == 0 {
+        return line;
+    }
+    format!(
+        "{line}; {} of the listed read their other end in a sibling checkout",
+        queues.in_sibling
     )
 }
 
@@ -546,6 +573,7 @@ export function createWidget(req: Request, res: Response) {\n\
                 &[&self.web, &self.api],
                 in_checkout,
                 self.dir.path(),
+                &pair_packet::SiblingCheckouts::default(),
             )
         }
 
@@ -600,6 +628,7 @@ export function createWidget(req: Request, res: Response) {\n\
                     reason: "the call sends what the handler reads".to_string(),
                     fresh: false,
                     held_back: false,
+                    ends: None,
                 }],
             )]
             .into(),
@@ -612,6 +641,7 @@ export function createWidget(req: Request, res: Response) {\n\
                 &[&f.web, &f.api],
                 SourceAccess::Disk(f.dir.path()),
                 &both(),
+                &pair_packet::SiblingCheckouts::default(),
             );
             (outcomes, applied)
         };
@@ -651,8 +681,304 @@ export function createWidget(req: Request, res: Response) {\n\
             &[&web, &api],
             SourceAccess::StoredFlags,
             &both(),
+            &pair_packet::SiblingCheckouts::default(),
         );
         assert_eq!(format!("{main_side:?}"), format!("{published:?}"));
+    }
+
+    const API_REPO: &str = "widgets-api";
+    const API_COMMIT: &str = "1111111111111111111111111111111111111111";
+
+    /// The fixture split over two repositories: the call in this checkout,
+    /// the router and its handler in a sibling checkout at the producer
+    /// blob's commit.
+    struct TwoRepos {
+        f: Fixture,
+        api_dir: tempfile::TempDir,
+        siblings: pair_packet::SiblingCheckouts,
+    }
+
+    fn two_repos_at(commit: &str) -> TwoRepos {
+        let mut f = fixture();
+        let api_dir = tempfile::tempdir().unwrap();
+        for file in ["src/routes/widgets.ts", HANDLER_FILE] {
+            let text = std::fs::read_to_string(f.dir.path().join(file)).unwrap();
+            write(api_dir.path(), file, &text);
+            std::fs::remove_file(f.dir.path().join(file)).unwrap();
+        }
+        f.api.repo_name = API_REPO.to_string();
+        f.api.commit_hash = API_COMMIT.to_string();
+        let siblings = pair_packet::SiblingCheckouts::new(vec![pair_packet::SiblingCheckout {
+            repo_name: API_REPO.to_string(),
+            commit: commit.to_string(),
+            path: api_dir.path().to_path_buf(),
+        }]);
+        TwoRepos {
+            f,
+            api_dir,
+            siblings,
+        }
+    }
+
+    fn two_repos() -> TwoRepos {
+        two_repos_at(API_COMMIT)
+    }
+
+    fn only(service: &str) -> BTreeSet<String> {
+        [service.to_string()].into()
+    }
+
+    impl TwoRepos {
+        fn queue(&self) -> PairQueues {
+            build(
+                &self.f.outcomes,
+                &[&self.f.web, &self.f.api],
+                &only("orders-web"),
+                self.f.dir.path(),
+                &self.siblings,
+            )
+        }
+
+        fn only(&self) -> PairQueueEntry {
+            let mut entries = self
+                .queue()
+                .by_service
+                .remove("orders-web")
+                .map(|q| q.entries)
+                .unwrap_or_default();
+            assert_eq!(entries.len(), 1, "{entries:#?}");
+            entries.remove(0)
+        }
+    }
+
+    /// carrick-cloud#4608: a part whose route is in another repository is
+    /// listed when that repository's checkout is beside this one at the
+    /// producer's indexed commit, with the route and the producer's types
+    /// read there and named by repository.
+    #[test]
+    fn a_part_whose_route_is_in_a_sibling_checkout_is_listed_with_that_end_read_there() {
+        let two = two_repos();
+        let q = two.queue();
+        assert_eq!(q.other_checkout, 0);
+        assert_eq!(q.in_sibling, 1);
+        assert!(
+            summary_line(&q)
+                .ends_with("; 1 of the listed read their other end in a sibling checkout"),
+            "{}",
+            summary_line(&q)
+        );
+        let e = two.only();
+        let route = e
+            .spans
+            .iter()
+            .find(|s| s.role == pair_packet::SpanRole::Route)
+            .unwrap();
+        assert_eq!(route.file, HANDLER_FILE);
+        assert_eq!(route.repo.as_deref(), Some(API_REPO));
+        assert_eq!(
+            route.sha256,
+            sha256_hex(&lines_text(
+                two.api_dir.path(),
+                HANDLER_FILE,
+                route.start,
+                route.end
+            ))
+        );
+        let producer_type = e
+            .spans
+            .iter()
+            .find(|s| s.side == Some(pair_packet::TypeSide::Producer))
+            .unwrap();
+        assert_eq!(producer_type.name.as_deref(), Some("WidgetInput"));
+        assert_eq!(producer_type.repo.as_deref(), Some(API_REPO));
+        for s in e.spans.iter().filter(|s| {
+            matches!(
+                s.role,
+                pair_packet::SpanRole::Call | pair_packet::SpanRole::Helper
+            ) || s.side == Some(pair_packet::TypeSide::Consumer)
+        }) {
+            assert_eq!(s.repo, None, "{s:?}");
+        }
+        // The same route text as the one-checkout packet, so the model is
+        // shown the same code.
+        let one = fixture().only();
+        let one_route = one
+            .spans
+            .iter()
+            .find(|s| s.role == pair_packet::SpanRole::Route)
+            .unwrap();
+        assert_eq!(
+            (one_route.file.as_str(), one_route.sha256.as_str()),
+            (route.file.as_str(), route.sha256.as_str())
+        );
+        // The hash names where each span was read.
+        assert_ne!(e.packet_sha256, one.packet_sha256);
+    }
+
+    #[test]
+    fn a_sibling_checkout_at_another_commit_or_none_is_not_read() {
+        let moved = two_repos_at("2222222222222222222222222222222222222222");
+        let q = moved.queue();
+        assert_eq!((q.other_checkout, q.in_sibling), (1, 0));
+        assert!(q.by_service.is_empty());
+        let none = two_repos();
+        let q = build(
+            &none.f.outcomes,
+            &[&none.f.web, &none.f.api],
+            &only("orders-web"),
+            none.f.dir.path(),
+            &pair_packet::SiblingCheckouts::default(),
+        );
+        assert_eq!((q.other_checkout, q.in_sibling), (1, 0));
+        assert_eq!(
+            summary_line(&q),
+            summary_line(&PairQueues {
+                other_checkout: 1,
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn an_edit_in_the_other_repository_moves_the_packet_hash_and_not_the_stale_key() {
+        let two = two_repos();
+        let before = two.only();
+        write(
+            two.api_dir.path(),
+            HANDLER_FILE,
+            &HANDLER.replace("ok: true", "ok: false"),
+        );
+        let after = two.only();
+        assert_ne!(after.packet_sha256, before.packet_sha256);
+        assert_eq!(after.stale_key, before.stale_key);
+    }
+
+    /// One checkout, no siblings: the queue file has no key this change
+    /// adds, and its hash is the documented preimage (the rows keep six
+    /// fields).
+    #[test]
+    fn a_single_repository_queue_has_no_new_key_and_the_documented_hash() {
+        let f = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("question-queue.json");
+        write_queue_out(&path, &f.queue(&both())).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"repo\""), "{text}");
+        assert!(!text.contains("\"ends\""), "{text}");
+        let e = f.only();
+        let rows: Vec<serde_json::Value> = e
+            .spans
+            .iter()
+            .map(|s| {
+                serde_json::json!([
+                    s.role.word(),
+                    s.file,
+                    s.name,
+                    s.side.map(pair_packet::TypeSide::word),
+                    s.sha256,
+                    s.mark.map(|m| m - s.start),
+                ])
+            })
+            .collect();
+        let preimage = serde_json::json!([pair_packet::PACKET_TAG, e.pair_id, e.pair.part, rows]);
+        assert_eq!(e.packet_sha256, sha256_hex(&preimage.to_string()));
+    }
+
+    fn answer_to(entry: &PairQueueEntry) -> super::super::pair_judge::Answers {
+        use super::super::pair_judge::{AnswerCall, Answers, PairAnswer, StoredPairJudgement};
+        Answers {
+            by_service: [(
+                "orders-web".to_string(),
+                vec![StoredPairJudgement {
+                    service: None,
+                    pair_id: entry.pair_id.clone(),
+                    call: AnswerCall {
+                        file: entry.call.file.clone(),
+                        line: entry.call.line,
+                    },
+                    packet_sha256: entry.packet_sha256.clone(),
+                    stale_key: entry.stale_key.clone(),
+                    answer: PairAnswer::Compatible,
+                    reason: "the call sends what the handler reads".to_string(),
+                    fresh: false,
+                    held_back: false,
+                    ends: None,
+                }],
+            )]
+            .into(),
+        }
+    }
+
+    /// carrick-cloud#4608: the answer to a part read across two checkouts
+    /// applies on the questions run that holds both, keeps each end's hash,
+    /// and goes stale on a later run that holds one end when that end is
+    /// edited: the calling repository's pull request, or the route's own
+    /// repository's run.
+    #[test]
+    fn an_answer_read_across_two_checkouts_goes_stale_on_an_edit_at_either_end() {
+        use super::super::pair_judge::{self, Answers, SourceAccess};
+        let two = two_repos();
+        let entry = two.only();
+        let mut outcomes = two.f.outcomes.clone();
+        let written = pair_judge::apply(
+            &mut outcomes,
+            &answer_to(&entry),
+            &[&two.f.web, &two.f.api],
+            SourceAccess::Disk(two.f.dir.path()),
+            &only("orders-web"),
+            &two.siblings,
+        );
+        assert_eq!(outcomes[0].bucket, VerdictBucket::Compatible);
+        let kept = written.records["orders-web"].records.clone();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].fresh);
+        assert!(kept[0].ends.is_some());
+        let kept = Answers {
+            by_service: [("orders-web".to_string(), kept)].into(),
+        };
+
+        // The calling repository alone (a pull request run: no siblings).
+        let calling_side = |two: &TwoRepos| {
+            let mut outcomes = two.f.outcomes.clone();
+            let applied = pair_judge::apply(
+                &mut outcomes,
+                &kept,
+                &[&two.f.web, &two.f.api],
+                SourceAccess::Disk(two.f.dir.path()),
+                &only("orders-web"),
+                &pair_packet::SiblingCheckouts::default(),
+            );
+            (outcomes, applied)
+        };
+        let (same, rewritten) = calling_side(&two);
+        assert_eq!(same[0].bucket, VerdictBucket::Compatible);
+        assert!(rewritten.records["orders-web"].records[0].fresh);
+        write(two.f.dir.path(), CLIENT_FILE, &client("2"));
+        let (edited, rewritten) = calling_side(&two);
+        assert_eq!(edited[0].bucket, VerdictBucket::Unverifiable);
+        assert!(!rewritten.records["orders-web"].records[0].fresh);
+
+        // The route's repository alone: its own run, the caller a peer.
+        let two = two_repos();
+        let route_side = |two: &TwoRepos| {
+            let mut outcomes = two.f.outcomes.clone();
+            pair_judge::apply(
+                &mut outcomes,
+                &kept,
+                &[&two.f.web, &two.f.api],
+                SourceAccess::Disk(two.api_dir.path()),
+                &only("orders-api"),
+                &pair_packet::SiblingCheckouts::default(),
+            );
+            outcomes
+        };
+        assert_eq!(route_side(&two)[0].bucket, VerdictBucket::Compatible);
+        write(
+            two.api_dir.path(),
+            HANDLER_FILE,
+            &HANDLER.replace("ok: true", "ok: false"),
+        );
+        assert_eq!(route_side(&two)[0].bucket, VerdictBucket::Unverifiable);
     }
 
     #[test]

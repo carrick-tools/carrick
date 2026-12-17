@@ -3087,6 +3087,22 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             .collect::<Vec<_>>(),
     );
 
+    // The project's other repositories a questions run fetched beside this
+    // one, and the peers whose code they hold, kept for the pair queue: a
+    // part whose other end is in one of them is listed with that end read
+    // there. Taken here, before the blobs move into the analyzer. Empty on
+    // every other run.
+    let siblings = type_compat_v2::pair_packet::SiblingCheckouts::from_env();
+    let sibling_peers: Vec<CloudRepoData> = if siblings.is_empty() {
+        Vec::new()
+    } else {
+        all_repo_data
+            .iter()
+            .filter(|repo| siblings.of(repo).is_some())
+            .cloned()
+            .collect()
+    };
+
     enter_stage(crate::scan_stage::Stage::CrossRepoCheck)?;
     let sp = logging::spinner("Running cross-repo analysis...");
     let analyzer = match build_cross_repo_analyzer(
@@ -3261,7 +3277,11 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     // The pair parts a model reads (pair judge, PJ-S1): the same queue file,
     // its own key. Written only when the run names a queue file.
     if let Some(out) = std::env::var_os(type_compat_v2::type_queue::QUEUE_OUT_ENV) {
-        let analysed: Vec<&CloudRepoData> = runs.iter().map(|run| &run.data).collect();
+        let analysed: Vec<&CloudRepoData> = runs
+            .iter()
+            .map(|run| &run.data)
+            .chain(sibling_peers.iter())
+            .collect();
         let in_checkout: std::collections::BTreeSet<String> = runs
             .iter()
             .filter(|run| !run.carried)
@@ -3277,6 +3297,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             &analysed,
             &in_checkout,
             std::path::Path::new(repo_path),
+            &siblings,
         );
         info!("{}", type_compat_v2::pair_queue::summary_line(&pair_queues));
         if let Err(e) =

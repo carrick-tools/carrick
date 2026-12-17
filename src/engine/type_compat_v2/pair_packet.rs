@@ -93,6 +93,92 @@ pub(crate) struct PacketSpan {
     pub mark: Option<u32>,
     /// sha256 of the span's lines joined by `\n`, with no line numbers.
     pub sha256: String,
+    /// The sibling repository the span was read from, when the other end of
+    /// the pair is in another repository ([`SiblingCheckouts`]). Absent for
+    /// a span of this checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+}
+
+/// The tag of a sibling checkouts file.
+pub(crate) const SIBLINGS_VERSION: &str = "carrick.sibling-checkouts/1";
+
+/// Names the file the runner writes when it has fetched the project's other
+/// repositories beside this checkout, each at the commit its index was made
+/// at.
+pub(crate) const SIBLINGS_ENV: &str = "CARRICK_SIBLING_CHECKOUTS";
+
+/// One sibling repository's checkout.
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SiblingCheckout {
+    pub repo_name: String,
+    pub commit: String,
+    pub path: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct SiblingsFile {
+    version: String,
+    #[serde(default)]
+    checkouts: Vec<SiblingCheckout>,
+}
+
+/// The other repositories of the project that this run holds on disk. An end
+/// of a pair in one of them is read there, but only when the checkout is at
+/// the commit the end's blob was indexed at: the blob's lines name that
+/// commit's code.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SiblingCheckouts {
+    by_repo: HashMap<String, SiblingCheckout>,
+}
+
+impl SiblingCheckouts {
+    pub(crate) fn new(checkouts: Vec<SiblingCheckout>) -> Self {
+        Self {
+            by_repo: checkouts
+                .into_iter()
+                .map(|c| (c.repo_name.clone(), c))
+                .collect(),
+        }
+    }
+
+    /// The checkouts the file [`SIBLINGS_ENV`] names; none when the variable
+    /// is unset or the file does not read.
+    pub(crate) fn from_env() -> Self {
+        let Some(path) = std::env::var_os(SIBLINGS_ENV) else {
+            return Self::default();
+        };
+        let read = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| {
+                serde_json::from_str::<SiblingsFile>(&text).map_err(|e| e.to_string())
+            });
+        match read {
+            Ok(file) if file.version == SIBLINGS_VERSION => Self::new(file.checkouts),
+            Ok(file) => {
+                tracing::warn!(
+                    "sibling checkouts: version {} is not {SIBLINGS_VERSION}; none used",
+                    file.version
+                );
+                Self::default()
+            }
+            Err(e) => {
+                tracing::warn!("sibling checkouts: the file could not be read ({e}); none used");
+                Self::default()
+            }
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_repo.is_empty()
+    }
+
+    /// The checkout that holds `repo`'s code at its indexed commit.
+    pub(crate) fn of(&self, repo: &CloudRepoData) -> Option<&SiblingCheckout> {
+        self.by_repo
+            .get(&repo.repo_name)
+            .filter(|c| c.commit == repo.commit_hash && repo.dirty != Some(true))
+    }
 }
 
 /// Every span of one pair part's packet, in the order the packet shows them:
@@ -108,6 +194,92 @@ pub(crate) struct PacketSpans {
     pub call_holder: String,
     /// The characters of every span's text, before the runner cuts any.
     pub pre_cut_chars: usize,
+    /// Each end's own hash, when the other end was read in a sibling
+    /// checkout: a run that holds only one end re-reads that one.
+    pub ends: Option<EndHashes>,
+}
+
+/// The preimage tag of one end's hash.
+pub(crate) const END_TAG: &str = "pair-end/1";
+
+/// The hash of each end of a pair whose ends are in two repositories, over
+/// the same rows as [`packet_sha256`] for that end's spans alone. Kept on the
+/// answer by the scanner (contract F-A), never written by the runner.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EndHashes {
+    pub consumer: String,
+    pub producer: String,
+}
+
+impl EndHashes {
+    pub(crate) fn of(&self, side: TypeSide) -> &str {
+        match side {
+            TypeSide::Consumer => &self.consumer,
+            TypeSide::Producer => &self.producer,
+        }
+    }
+}
+
+/// One end of a packet as read, before the two ends are joined.
+struct EndRead {
+    /// The call and its helpers, or the code that registers the operation.
+    spans: Vec<PacketSpan>,
+    /// The types the end names, in order, each with its span when it read.
+    types: Vec<(Spot, Option<(PacketSpan, usize)>)>,
+    chars: usize,
+    call_holder: String,
+    /// The sibling repository the end was read in.
+    repo: Option<String>,
+}
+
+impl EndRead {
+    /// The end's spans as the joined packet shows them, types once each.
+    fn end_spans(&self) -> Vec<PacketSpan> {
+        let mut shown: HashSet<(&str, u32)> = HashSet::new();
+        let mut out = self.spans.clone();
+        for (spot, span) in &self.types {
+            if !shown.insert((spot.file.as_str(), spot.start)) {
+                continue;
+            }
+            if let Some((span, _)) = span {
+                out.push(span.clone());
+            }
+        }
+        out
+    }
+}
+
+fn part_of(outcome: &PairCheckOutcome) -> &'static str {
+    match outcome.type_kind {
+        ManifestTypeKind::Request => "request",
+        ManifestTypeKind::Response => "response",
+    }
+}
+
+/// One packet row of the hash preimage. A span read in a sibling repository
+/// names it; a span of this checkout has the row it always had.
+fn hash_row(s: &PacketSpan, with_repo: bool) -> serde_json::Value {
+    let mut row = serde_json::json!([
+        s.role.word(),
+        s.file,
+        s.name,
+        s.side.map(TypeSide::word),
+        s.sha256,
+        s.mark.map(|m| m.saturating_sub(s.start)),
+    ]);
+    if with_repo && let (Some(repo), Some(items)) = (&s.repo, row.as_array_mut()) {
+        items.push(serde_json::Value::String(repo.clone()));
+    }
+    row
+}
+
+/// sha256 over `["pair-end/1", pair_id, part, side, rows]`. A row does not
+/// name its repository: each end is hashed where it lives, so a run reading
+/// it in its own checkout and one reading it as a sibling agree.
+fn end_hash(pair_id: &str, part: &str, side: TypeSide, spans: &[PacketSpan]) -> String {
+    let rows: Vec<serde_json::Value> = spans.iter().map(|s| hash_row(s, false)).collect();
+    let preimage = serde_json::json!([END_TAG, pair_id, part, side.word(), rows]);
+    super::type_queue::sha256_hex(&preimage.to_string())
 }
 
 /// Why a pair part has no packet.
@@ -823,6 +995,12 @@ type Lines = Rc<Vec<String>>;
 /// root.
 pub(crate) struct Spanner<'a> {
     repos: &'a [&'a CloudRepoData],
+    /// The project's other repositories on disk, read for a pair's other end.
+    siblings: Option<&'a SiblingCheckouts>,
+    /// A reader per sibling repository, made on first use.
+    children: HashMap<String, Spanner<'a>>,
+    /// The sibling repository this reader reads; stamped on its spans.
+    repo_tag: Option<String>,
     root: &'a Path,
     root_str: String,
     root_canonical: PathBuf,
@@ -847,6 +1025,9 @@ impl<'a> Spanner<'a> {
         let workspace = WorkspaceIndex::build_with_aliases(root, None);
         Self {
             repos,
+            siblings: None,
+            children: HashMap::new(),
+            repo_tag: None,
             root,
             root_str: root.to_string_lossy().to_string(),
             root_canonical: root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
@@ -858,6 +1039,33 @@ impl<'a> Spanner<'a> {
             files_under: HashMap::new(),
             senders: senders_of(repos),
         }
+    }
+
+    /// A reader that also reads a pair's other end in a sibling checkout.
+    pub(crate) fn with_siblings(
+        repos: &'a [&'a CloudRepoData],
+        root: &'a Path,
+        siblings: &'a SiblingCheckouts,
+    ) -> Self {
+        let mut spanner = Self::new(repos, root);
+        if !siblings.is_empty() {
+            spanner.siblings = Some(siblings);
+        }
+        spanner
+    }
+
+    /// The sibling checkout `producer`'s code is read in, when it is in
+    /// another repository than `consumer` and a checkout at its indexed
+    /// commit is on disk.
+    fn sibling_of(
+        &self,
+        consumer: &CloudRepoData,
+        producer: &CloudRepoData,
+    ) -> Option<&'a SiblingCheckout> {
+        if producer.repo_name == consumer.repo_name {
+            return None;
+        }
+        self.siblings?.of(producer)
     }
 
     fn relative(&self, file: &str) -> String {
@@ -925,6 +1133,7 @@ impl<'a> Spanner<'a> {
                 end: spot.end,
                 mark,
                 sha256: super::type_queue::sha256_hex(&text),
+                repo: self.repo_tag.clone(),
             },
             chars,
         ))
@@ -940,6 +1149,91 @@ impl<'a> Spanner<'a> {
         let producer = self
             .repo(&outcome.producer_service)
             .ok_or(NotListed::OtherCheckout)?;
+        let here = self.consumer_end(consumer, outcome)?;
+        let (there, read_apart) = match self.sibling_of(consumer, producer) {
+            Some(sibling) => (self.child(sibling).producer_end(producer, outcome)?, true),
+            None => (self.producer_end(producer, outcome)?, false),
+        };
+        let pair_id = crate::analyzer::type_pair_key(outcome);
+        let part = part_of(outcome);
+        let ends = read_apart.then(|| EndHashes {
+            consumer: end_hash(&pair_id, part, TypeSide::Consumer, &here.end_spans()),
+            producer: end_hash(&pair_id, part, TypeSide::Producer, &there.end_spans()),
+        });
+        let mut chars = here.chars + there.chars;
+        let mut spans = here.spans;
+        spans.extend(there.spans);
+        let mut shown: HashSet<(Option<String>, String, u32)> = HashSet::new();
+        for (repo, types) in [(here.repo, here.types), (there.repo, there.types)] {
+            for (spot, span) in types {
+                if !shown.insert((repo.clone(), spot.file, spot.start)) {
+                    continue;
+                }
+                if let Some((span, n)) = span {
+                    chars += n;
+                    spans.push(span);
+                }
+            }
+        }
+        Ok(PacketSpans {
+            pair_id,
+            part: part.to_string(),
+            spans,
+            call_holder: here.call_holder,
+            pre_cut_chars: chars,
+            ends,
+        })
+    }
+
+    /// One end's hash, read in this checkout alone: for a run that holds this
+    /// end of a pair and not the other, so an edit here makes a kept answer
+    /// stale. The same rows [`Self::spans_of`] hashes for that end.
+    pub(crate) fn end_sha256(
+        &mut self,
+        outcome: &PairCheckOutcome,
+        side: TypeSide,
+    ) -> Result<String, NotListed> {
+        let end = match side {
+            TypeSide::Consumer => {
+                let consumer = self
+                    .repo(&outcome.consumer_service)
+                    .ok_or(NotListed::OtherCheckout)?;
+                self.consumer_end(consumer, outcome)?
+            }
+            TypeSide::Producer => {
+                let producer = self
+                    .repo(&outcome.producer_service)
+                    .ok_or(NotListed::OtherCheckout)?;
+                self.producer_end(producer, outcome)?
+            }
+        };
+        Ok(end_hash(
+            &crate::analyzer::type_pair_key(outcome),
+            part_of(outcome),
+            side,
+            &end.end_spans(),
+        ))
+    }
+
+    /// The reader of one sibling checkout, made on first use.
+    fn child(&mut self, sibling: &'a SiblingCheckout) -> &mut Spanner<'a> {
+        let repos = self.repos;
+        self.children
+            .entry(sibling.repo_name.clone())
+            .or_insert_with(|| {
+                let mut child = Spanner::new(repos, &sibling.path);
+                child.repo_tag = Some(sibling.repo_name.clone());
+                child
+            })
+    }
+
+    /// The calling end: the call, the helpers it goes into, and the types
+    /// they name.
+    fn consumer_end(
+        &mut self,
+        consumer: &CloudRepoData,
+        outcome: &PairCheckOutcome,
+    ) -> Result<EndRead, NotListed> {
         let call_file = self.relative(&outcome.consumer_file);
         let line = outcome.consumer_line;
         let file_len = self.len(&call_file);
@@ -1020,6 +1314,25 @@ impl<'a> Spanner<'a> {
             }
             spans.push(span);
         }
+        let types = self.typed(&consumer_texts, TypeSide::Consumer);
+        Ok(EndRead {
+            spans,
+            types,
+            chars,
+            call_holder,
+            repo: self.repo_tag.clone(),
+        })
+    }
+
+    /// The other end: the code that registers the operation, and the types
+    /// it names.
+    fn producer_end(
+        &mut self,
+        producer: &CloudRepoData,
+        outcome: &PairCheckOutcome,
+    ) -> Result<EndRead, NotListed> {
+        let mut chars = 0;
+        let mut spans: Vec<PacketSpan> = Vec::new();
         // The route. A non-HTTP operation the route rules cannot place (a
         // resolver in a map) is placed by its first served row.
         let (key, rows) = self.operation_rows(producer, outcome);
@@ -1066,35 +1379,30 @@ impl<'a> Spanner<'a> {
             ));
             spans.push(route_span);
         }
-        // The types each end names.
-        let consumer_types = self.types_for(&consumer_texts);
-        let producer_types = self.types_for(&producer_texts);
-        let mut shown: HashSet<(String, u32)> = HashSet::new();
-        for (side, found) in [
-            (TypeSide::Consumer, consumer_types),
-            (TypeSide::Producer, producer_types),
-        ] {
-            for spot in found {
-                if !shown.insert((spot.file.clone(), spot.start)) {
-                    continue;
-                }
-                if let Some((span, n)) = self.span(SpanRole::Type, &spot, Some(side), None) {
-                    chars += n;
-                    spans.push(span);
-                }
-            }
-        }
-        let part = match outcome.type_kind {
-            ManifestTypeKind::Request => "request",
-            ManifestTypeKind::Response => "response",
-        };
-        Ok(PacketSpans {
-            pair_id: crate::analyzer::type_pair_key(outcome),
-            part: part.to_string(),
+        let types = self.typed(&producer_texts, TypeSide::Producer);
+        Ok(EndRead {
             spans,
-            call_holder,
-            pre_cut_chars: chars,
+            types,
+            chars,
+            call_holder: String::new(),
+            repo: self.repo_tag.clone(),
         })
+    }
+
+    /// The type declarations `texts` name, each with its span when its lines
+    /// read.
+    fn typed(
+        &mut self,
+        texts: &[(String, String)],
+        side: TypeSide,
+    ) -> Vec<(Spot, Option<(PacketSpan, usize)>)> {
+        self.types_for(texts)
+            .into_iter()
+            .map(|spot| {
+                let span = self.span(SpanRole::Type, &spot, Some(side), None);
+                (spot, span)
+            })
+            .collect()
     }
 
     /// The lines of the function that holds `line`: the innermost function
@@ -1759,20 +2067,7 @@ pub(crate) fn spans_of(
 
 /// sha256 over the canonical JSON of the preimage the plan's F-Q names.
 pub(crate) fn packet_sha256(spans: &PacketSpans) -> String {
-    let rows: Vec<serde_json::Value> = spans
-        .spans
-        .iter()
-        .map(|s| {
-            serde_json::json!([
-                s.role.word(),
-                s.file,
-                s.name,
-                s.side.map(TypeSide::word),
-                s.sha256,
-                s.mark.map(|m| m.saturating_sub(s.start)),
-            ])
-        })
-        .collect();
+    let rows: Vec<serde_json::Value> = spans.spans.iter().map(|s| hash_row(s, true)).collect();
     let preimage = serde_json::json!([PACKET_TAG, spans.pair_id, spans.part, rows]);
     super::type_queue::sha256_hex(&preimage.to_string())
 }

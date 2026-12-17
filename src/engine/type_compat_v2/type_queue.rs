@@ -795,6 +795,7 @@ export function postAudit(req: Request, res: Response) {\n\
             reason: "raw text".to_string(),
             fresh: true,
             held_back: false,
+            ends: None,
         };
         let answers = pair_judge::Answers {
             by_service: [("web".to_string(), vec![record])].into(),
@@ -804,6 +805,7 @@ export function postAudit(req: Request, res: Response) {\n\
             &answers,
             &[],
             pair_judge::SourceAccess::StoredFlags,
+            &Default::default(),
             &Default::default(),
         );
         assert_eq!(
