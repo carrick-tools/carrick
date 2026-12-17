@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.218](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.217...carrick-v0.3.218) (2026-12-17)
+
+
+### Features
+
+* **compiler engine:** apply kept pair-judge answers after the judge (PJ-S2) ([#5625](https://github.com/carrick-tools/carrick/issues/5625)) ([4c521cb](https://github.com/carrick-tools/carrick/commit/4c521cbdd76f34b7f5e3b4d2852f445d9ba3eddd))
+* **compiler engine:** the pair queue lists every protocol's other end ([#5638](https://github.com/carrick-tools/carrick/issues/5638)) ([57e9955](https://github.com/carrick-tools/carrick/commit/57e995592a2a351358cec59ba1729935482f62f4))
+* **pair judge:** the pair queue and the one packet-span function (PJ-S1) ([#5624](https://github.com/carrick-tools/carrick/issues/5624)) ([73f72d3](https://github.com/carrick-tools/carrick/commit/73f72d38bdd67d19379819a3598254446b4061f1))
+
+
+### Bug Fixes
+
+* **check:** an unsure stored mismatch no longer dates a proven edit-time break ([#5627](https://github.com/carrick-tools/carrick/issues/5627)) ([#5632](https://github.com/carrick-tools/carrick/issues/5632)) ([701e783](https://github.com/carrick-tools/carrick/commit/701e783089299a075e3680edde3afb2687ce984b))
+* **compiler engine:** a model-decided verdict never hides or passes as a proof (PJ-S3) ([#5626](https://github.com/carrick-tools/carrick/issues/5626)) ([27cc773](https://github.com/carrick-tools/carrick/commit/27cc773fe69324e604d97658ed0c74668b4f3d48))
+* **compiler engine:** pair-judge reason sentences after the wording pass ([#5636](https://github.com/carrick-tools/carrick/issues/5636)) ([465c8b1](https://github.com/carrick-tools/carrick/commit/465c8b1e115e1406f7ece74f2fa0a3053fe06d93))
+* **report:** list model-judged and unproven mismatches apart from contract risks ([#5633](https://github.com/carrick-tools/carrick/issues/5633)) ([8b5c4b9](https://github.com/carrick-tools/carrick/commit/8b5c4b906600d441b620f91a50a07a5d9e4ee496))
+
 ## [0.3.217](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.216...carrick-v0.3.217) (2026-12-16)
 
 
