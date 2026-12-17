@@ -62,6 +62,7 @@ fn keys(packet: &str, holder: &str) -> PacketKeys {
     PacketKeys {
         packet_sha256: format!("packet-{packet}"),
         stale_key: format!("holder-{holder}"),
+        ends: None,
     }
 }
 
@@ -85,6 +86,7 @@ fn record(
         reason: RAW.to_string(),
         fresh,
         held_back,
+        ends: None,
     }
 }
 
@@ -110,11 +112,25 @@ fn apply_keys(
             .cloned()
             .ok_or(NotListed::NoRouteSpan)
     };
-    apply(outcomes, given, &[], SourceAccess::Keys(&read), &checkout())
+    apply(
+        outcomes,
+        given,
+        &[],
+        SourceAccess::Keys(&read),
+        &checkout(),
+        &SiblingCheckouts::default(),
+    )
 }
 
 fn apply_flags(outcomes: &mut [PairCheckOutcome], given: &Answers) -> Applied {
-    apply(outcomes, given, &[], SourceAccess::StoredFlags, &checkout())
+    apply(
+        outcomes,
+        given,
+        &[],
+        SourceAccess::StoredFlags,
+        &checkout(),
+        &SiblingCheckouts::default(),
+    )
 }
 
 fn effect(o: &PairCheckOutcome) -> Option<Effect> {
@@ -697,6 +713,7 @@ fn an_agreed_mismatch_beside_a_decided_one_states_agreed() {
         &[],
         SourceAccess::Keys(&read),
         &checkout(),
+        &SiblingCheckouts::default(),
     );
     decided = list[0].clone();
     agreed = list[1].clone();
@@ -780,6 +797,7 @@ fn a_record_read_by_stored_flags_keeps_its_flags_in_a_disk_run() {
         &[],
         SourceAccess::Disk(&dir),
         &only_web,
+        &SiblingCheckouts::default(),
     );
     let out = &applied.records[WEB].records;
     assert_eq!(out.len(), 1);
@@ -804,6 +822,7 @@ fn the_checkout_is_not_walked_when_no_answer_names_an_outcome() {
         &[],
         SourceAccess::Disk(&dir),
         &checkout(),
+        &SiblingCheckouts::default(),
     );
     // A file with the key and no answers.
     let mut list = vec![unverifiable(14)];
@@ -813,6 +832,7 @@ fn the_checkout_is_not_walked_when_no_answer_names_an_outcome() {
         &[],
         SourceAccess::Disk(&dir),
         &checkout(),
+        &SiblingCheckouts::default(),
     );
     assert_eq!(builds(), before);
     // An answer for an outcome builds it, once.
@@ -830,6 +850,7 @@ fn the_checkout_is_not_walked_when_no_answer_names_an_outcome() {
         &[],
         SourceAccess::Disk(&dir),
         &checkout(),
+        &SiblingCheckouts::default(),
     );
     assert_eq!(builds(), before + 1);
 }
@@ -899,7 +920,14 @@ fn an_empty_answers_file_wipes_stored_answers_without_walking_the_checkout() {
     let given = input_from(Some(Vec::new()), &repos, &here);
     let mut list = vec![unverifiable(14)];
     let refs: Vec<&CloudRepoData> = repos.iter().collect();
-    let applied = apply(&mut list, &given, &refs, SourceAccess::Disk(&dir), &here);
+    let applied = apply(
+        &mut list,
+        &given,
+        &refs,
+        SourceAccess::Disk(&dir),
+        &here,
+        &SiblingCheckouts::default(),
+    );
     let mut payloads = repos.clone();
     attach(&mut payloads, &applied.records);
 

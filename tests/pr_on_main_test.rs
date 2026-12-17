@@ -5481,6 +5481,136 @@ async fn a_pull_request_scan_stores_no_type_reach_record() {
     assert!(blob.get("type_reach").is_none(), "{blob:#}");
 }
 
+// ---- Pairs across two repositories (carrick#5640) -------------------------
+
+/// Scan `consumer` into `store` as a questions run with the project's other
+/// repository checked out beside it: `producer`'s checkout, at the commit its
+/// blob in `store` names, in the siblings file. Returns the pair queue the
+/// run wrote.
+async fn questions_run_with_sibling(
+    store: &Store,
+    consumer: &Path,
+    producer: &Path,
+    scratch: &Path,
+) -> serde_json::Value {
+    let siblings = scratch.join("siblings.json");
+    let name = producer.file_name().unwrap().to_str().unwrap();
+    let file = serde_json::json!({
+        "version": "carrick.sibling-checkouts/1",
+        "checkouts": [{ "repo_name": name, "commit": head(producer), "path": producer }],
+    });
+    std::fs::write(&siblings, file.to_string()).unwrap();
+    let queue = scratch.join("question-queue.json");
+    {
+        let _siblings = EnvVar::set("CARRICK_SIBLING_CHECKOUTS", &siblings.to_string_lossy());
+        let _out = EnvVar::set("CARRICK_QUESTION_QUEUE_OUT", &queue.to_string_lossy());
+        scan_seed_repo(store, consumer).await;
+    }
+    serde_json::from_str(&std::fs::read_to_string(&queue).unwrap()).unwrap()
+}
+
+/// The listed parts of `queue` as (operation, call, the repository its
+/// route was read in).
+fn cross_repo_parts(queue: &serde_json::Value) -> Vec<(String, String, Option<String>)> {
+    queue["pair_queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let route = e["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["role"] == "route")
+                .unwrap_or_else(|| panic!("a part with no route span: {e:#}"));
+            (
+                e["pair"]["operation"].as_str().unwrap().to_string(),
+                format!(
+                    "{}:{}",
+                    e["call"]["file"].as_str().unwrap(),
+                    e["call"]["line"]
+                ),
+                route["repo"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+/// carrick#5640: on a questions run of the calling repository, with the
+/// serving repository checked out beside it at its blob's commit, every
+/// protocol lists a part whose two ends are in the two repositories, with the
+/// route read in the sibling and named by it. The producers carry the seed
+/// shape breaks, so each pair is one the compiler finds incompatible: HTTP,
+/// GraphQL, a socket event and a pub/sub topic (storefront against
+/// orders-api), and a queue job, which rides pub/sub (jobs-sender against
+/// jobs-worker). RPC procedures across two repositories are not here: the
+/// procedure fixture's client names its router by a file of the same
+/// repository (carrick#5659).
+#[tokio::test]
+async fn a_questions_run_lists_a_part_whose_route_is_in_the_other_repository_for_every_protocol() {
+    let _serial = SERIAL.lock().await;
+    seed_env();
+    let tmp = tempfile::tempdir().unwrap();
+
+    let web = tmp.path().join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    let orders = seed_repo(&web, "orders-api");
+    let storefront = seed_repo(&web, "storefront");
+    for seed in [
+        "http-field-rename",
+        "graphql-field-rename",
+        "socket-field-rename",
+        "pubsub-field-rename",
+    ] {
+        apply_seed(&orders, seed);
+    }
+    commit(&orders, "shape breaks");
+    let store = Store::default();
+    scan_seed_repo(&store, &orders).await;
+    let queue = questions_run_with_sibling(&store, &storefront, &orders, &web).await;
+    let parts = cross_repo_parts(&queue);
+    let here = |op: &str, call: &str| {
+        (
+            op.to_string(),
+            call.to_string(),
+            Some("orders-api".to_string()),
+        )
+    };
+    for want in [
+        here("http|GET|/api/v1/orders/:encoded", "src/checkout.ts:4"),
+        here("graphql|query|order", "src/order-query.ts:9"),
+        here("socket|CLIENT->SERVER|order:update", "src/live.ts:12"),
+        here("pubsub|payments.settled", "src/payments.ts:10"),
+    ] {
+        assert!(parts.contains(&want), "{want:?} is not listed: {parts:#?}");
+    }
+    assert!(
+        parts
+            .iter()
+            .all(|(_, _, repo)| repo.as_deref() == Some("orders-api")),
+        "every route is in the other repository: {parts:#?}"
+    );
+
+    let jobs = tmp.path().join("jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    let worker = seed_repo(&jobs, "jobs-worker");
+    let sender = seed_repo(&jobs, "jobs-sender");
+    apply_seed(&sender, "queue-payload-field-removed");
+    commit(&sender, "payload field removed");
+    let store = Store::default();
+    scan_seed_repo(&store, &worker).await;
+    let queue = questions_run_with_sibling(&store, &sender, &worker, &jobs).await;
+    assert_eq!(
+        cross_repo_parts(&queue),
+        vec![(
+            "pubsub|welcome-mail".to_string(),
+            "src/mail.ts:10".to_string(),
+            Some("jobs-worker".to_string())
+        )],
+        "{queue:#}"
+    );
+}
+
 // ---- Type reach (carrick#3102) -------------------------------------------
 //
 // A PR run decides, per service, which manifest aliases its change can reach
