@@ -1283,13 +1283,19 @@ const HAND_BACK_SHAPES_ROWS: [(&str, &str); 24] = [
 ];
 
 /// Every `web` consumer response entry, as `file:line` and its `type_state`:
-/// the two model-owned callers of `app.ts` and the twelve summaries-owned
-/// callers whose answer the engine keeps.
-const HAND_BACK_SHAPES_ENTRIES: [(&str, &str); 14] = [
+/// the two model-owned callers of `app.ts`, the twelve summaries-owned
+/// callers whose answer the engine keeps, and the two model rows the
+/// cassette states at `chain.ts`'s own fetches. Those name the literal host
+/// `https://api.example.com`, which another repo may declare internal, so
+/// they carry an entry (carrick#5658); no route serves them, so they pair
+/// with nothing.
+const HAND_BACK_SHAPES_ENTRIES: [(&str, &str); 16] = [
     ("web/src/app.ts:4", "implicit"),
     ("web/src/app.ts:9", "unknown"),
     ("web/src/app.ts:14", "implicit"),
     ("web/src/app.ts:19", "unknown"),
+    ("web/src/chain.ts:14", "explicit"),
+    ("web/src/chain.ts:28", "unknown"),
     ("web/src/chain-use.ts:9", "unknown"),
     ("web/src/lib-use.ts:6", "unknown"),
     ("web/src/more-use.ts:4", "unknown"),
