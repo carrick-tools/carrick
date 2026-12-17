@@ -1211,7 +1211,8 @@
         "title": "risks_introduced",
         "conclusion": "failure",
         "rows": [
-          {"kind": "risk_introduced", "label": "GET /api/v1/returns/:returnId", "site": "src/return-view.ts:5"}
+          {"kind": "risk_introduced", "label": "GET /api/v1/returns/:returnId", "site": "src/return-view.ts:5"},
+          {"kind": "risk_introduced", "label": "GET /api/v1/returns/:returnId", "site": "src/gen/returns.options.ts:9"}
         ]
       }
     },

@@ -3860,13 +3860,43 @@ async fn seed_generated_client_decl_field_rename() {
 }
 
 /// The route's `items` becomes `count`. The pair rests on a model-stated row,
-/// so it is a candidate, and it also posts at the generated options' fetch.
+/// so it is a candidate. It holds two places (carrick#5641): the generated
+/// options' own `fetch`, whose declared type is now stale for every user of
+/// the helper (the same row the query-hook seed expects inside its
+/// `queryFn`), and the reader that gets that type through `fetchQuery`. The
+/// seed's answer lists both, and no other.
 #[tokio::test]
 async fn seed_fetchquery_options_field_rename() {
     let _serial = SERIAL.lock().await;
     let payload = manifest_seed_payload("fetchquery-options-field-rename").await;
-    let finding = seed_finding_at(&payload, "type_mismatch", "src/return-view.ts:5");
-    assert_marks(&finding, Some(false), Some("candidate"), Some("resolved"));
+    for site in ["src/return-view.ts:5", "src/gen/returns.options.ts:9"] {
+        let finding = seed_finding_at(&payload, "type_mismatch", site);
+        assert_marks(&finding, Some(false), Some("candidate"), Some("resolved"));
+    }
+    assert_risk_rows_are_the_answer("fetchquery-options-field-rename", &payload);
+}
+
+/// Every introduced `type_mismatch` site of the payload, candidates too, is a
+/// risk row of the seed's answer, and every answer risk row is one: the cloud
+/// lists candidate rows the PR introduced, so a candidate the answer lacks is
+/// a row no answer matches.
+fn assert_risk_rows_are_the_answer(name: &str, payload: &serde_json::Value) {
+    let mut found: Vec<String> = findings_of(payload)
+        .iter()
+        .filter(|f| f["kind"] == "type_mismatch" && f["on_main"] == false)
+        .flat_map(|f| f["call_sites"].as_array().cloned().unwrap_or_default())
+        .filter_map(|site| site.as_str().map(str::to_string))
+        .collect();
+    let mut answer: Vec<String> = seed_entry(name)["expect"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["kind"] == "risk_introduced")
+        .filter_map(|row| row["site"].as_str().map(str::to_string))
+        .collect();
+    found.sort();
+    answer.sort();
+    assert_eq!(found, answer, "{name}: risk sites against the answer");
 }
 
 /// The route's `rating` becomes `score`; the hook's fetch is the call row.
