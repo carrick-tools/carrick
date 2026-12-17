@@ -882,6 +882,19 @@ export function createWidget(req: Request, res: Response) {\n\
             .collect();
         let preimage = serde_json::json!([pair_packet::PACKET_TAG, e.pair_id, e.pair.part, rows]);
         assert_eq!(e.packet_sha256, sha256_hex(&preimage.to_string()));
+        // The record a one-checkout run keeps has no `ends` either.
+        let mut outcomes = f.outcomes.clone();
+        let written = super::super::pair_judge::apply(
+            &mut outcomes,
+            &answer_to(&e),
+            &[&f.web, &f.api],
+            super::super::pair_judge::SourceAccess::Disk(f.dir.path()),
+            &both(),
+            &pair_packet::SiblingCheckouts::default(),
+        );
+        let records = serde_json::to_string(&written.records["orders-web"].records).unwrap();
+        assert!(records.contains("\"fresh\":true"), "{records}");
+        assert!(!records.contains("\"ends\""), "{records}");
     }
 
     fn answer_to(entry: &PairQueueEntry) -> super::super::pair_judge::Answers {
