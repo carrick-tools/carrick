@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.221](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.220...carrick-v0.3.221) (2026-12-17)
+
+
+### CI/CD
+
+* **release:** start auto-release after the inherit workflow; hold when the release PR's checks still run ([#5660](https://github.com/carrick-tools/carrick/issues/5660)) ([5fba6e5](https://github.com/carrick-tools/carrick/commit/5fba6e5577d4e47728bc10adf6d3b688471efc07))
+
 ## [0.3.220](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.219...carrick-v0.3.220) (2026-12-17)
 
 
