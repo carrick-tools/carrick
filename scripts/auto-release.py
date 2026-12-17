@@ -37,6 +37,7 @@ The decision logic is `decide_advance`.
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -130,6 +131,12 @@ def collect(repo):
 ENQUEUE = """mutation($id: ID!) {
   enqueuePullRequest(input: {pullRequestId: $id}) { mergeQueueEntry { id } }
 }"""
+
+
+# GitHub's refusal text when the release PR's own required checks have not
+# finished (`Required status check "CI result" is expected`). It reaches us as
+# the stderr text inside the RuntimeError that run() raises.
+CHECKS_RUNNING = re.compile(r'Required status check "[^"]*" is expected')
 
 
 def enqueue(repo, pr):
@@ -245,6 +252,9 @@ def main(argv):
         try:
             enqueue(repo, facts["pr"])
         except RuntimeError as e:
+            if CHECKS_RUNNING.search(str(e)):
+                print("hold: the release PR's own checks are still running; the next run retries")
+                return 0
             print(f"enqueue failed: {e}")
             return 2
         print(f"enqueued #{facts['pr']['number']}")

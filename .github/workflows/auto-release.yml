@@ -20,8 +20,19 @@ name: Auto release
 # release token; the default token's push would start nothing. Same variable,
 # same dry run.
 
+# A version PR's merge commit inherits its release-check status from
+# release-check-inherit.yml, posted with GITHUB_TOKEN, and a status posted with
+# that token starts no `status` run. The workflow_run trigger fires whatever
+# token that workflow used, so it starts the advance step after a version PR
+# merges and the enqueue step after a docs or test merge. A workflow_run job
+# runs the default branch's file with secrets: the checkout stays on main and
+# never takes the triggering run's head.
+
 on:
   status:
+  workflow_run:
+    workflows: ["Release check inherit"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -48,7 +59,10 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (vars.AUTO_RELEASE_ENABLED == 'true' &&
-       (github.event_name == 'schedule' || github.event.context == 'release-check'))
+       (github.event_name == 'schedule' ||
+        github.event.context == 'release-check' ||
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.conclusion == 'success')))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
