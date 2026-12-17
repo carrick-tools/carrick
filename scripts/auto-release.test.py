@@ -163,7 +163,65 @@ class ReleaseDiff(unittest.TestCase):
         self.assertEqual(ar.release_diff(git(self.root, "rev-parse", "main"), head, cwd=self.root)[0], 1)
 
 
+class EnqueueRefusal(unittest.TestCase):
+    """GitHub refusing the enqueue while the release PR's own checks run is a hold."""
+
+    def run_main(self, error):
+        import contextlib
+        import io
+        import os
+        saved = (ar.collect, ar.enqueue, os.environ.get("AUTO_RELEASE_ENABLED"))
+
+        def refuse(repo, pr):
+            raise RuntimeError(error)
+        ar.collect = lambda repo: {**PASS, "pr": {"number": 1, "id": "x", "isDraft": False}}
+        ar.enqueue = refuse
+        os.environ["AUTO_RELEASE_ENABLED"] = "true"
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = ar.main([])
+        finally:
+            ar.collect, ar.enqueue = saved[0], saved[1]
+            if saved[2] is None:
+                del os.environ["AUTO_RELEASE_ENABLED"]
+            else:
+                os.environ["AUTO_RELEASE_ENABLED"] = saved[2]
+        return code, out.getvalue()
+
+    def test_checks_still_running_is_a_hold_with_exit_0(self):
+        code, out = self.run_main(
+            'gh api graphql: Required status check "CI result" is expected.')
+        self.assertEqual(code, 0)
+        self.assertIn("hold: the release PR's own checks are still running; the next run retries", out)
+        self.assertNotIn("enqueue failed", out)
+
+    def test_any_other_refusal_stays_exit_2(self):
+        code, out = self.run_main("gh api graphql: Pull request is not mergeable")
+        self.assertEqual(code, 2)
+        self.assertIn("enqueue failed", out)
+
+
 class Workflow(unittest.TestCase):
+    def workflow_text(self):
+        return pathlib.Path(__file__).with_name("..").joinpath(
+            ".github", "workflows", "auto-release.yml").resolve().read_text()
+
+    def test_runs_after_the_inherit_workflow_completes(self):
+        # The merge commit's status is posted with GITHUB_TOKEN, which starts no
+        # `status` run; workflow_run fires whatever token the first workflow used.
+        import re
+        inherit = pathlib.Path(__file__).with_name("..").joinpath(
+            ".github", "workflows", "release-check-inherit.yml").resolve().read_text()
+        name = re.search(r"^name:\s*(.+?)\s*$", inherit, re.M).group(1).strip("\"'")
+        text = self.workflow_text()
+        self.assertRegex(text, r"(?m)^  workflow_run:\n    workflows: \[\"%s\"\]\n    types: \[completed\]" % re.escape(name))
+        self.assertIn("github.event_name == 'workflow_run'", text)
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", text)
+        job_if = text.split("  decide:", 1)[1].split("runs-on:", 1)[0]
+        self.assertIn("vars.AUTO_RELEASE_ENABLED == 'true'", job_if)
+        self.assertIn("workflow_run", job_if)
+
     def test_decide_step_uses_release_token(self):
         # A readied or enqueued PR made with the default token fires no
         # merge_group CI; the release token does.
