@@ -349,7 +349,6 @@ test("a Read prints no contract line even when the caller asks for the contract 
   const ws = await workspace(t, bothSides());
   for (const rel of ["api/src/tasks.ts", "web/src/client.ts"]) {
     const read = await factLines(ws.root, [{ file: ws.at(rel), read: true }], "read-contract", { home: ws.home, contract: true });
-    assert.ok(read.lines.length > 0, `${rel}: the Read prints its op lines`);
     assert.ok(!read.lines.some(isContract), `${rel}: ${read.lines.join(" | ")}`);
     assert.deepEqual(Object.keys(read.claims).filter((key) => key.startsWith("contract::")), [], rel);
     // The proof is not vacuous: an edit of the same file prints a contract line.
@@ -370,10 +369,9 @@ test("with every switch on, the Read hook prints no contract line on either side
         tool_input: { file_path: ws.at(rel) },
         tool_response: { file: { filePath: ws.at(rel), content: "x" } },
       },
-      env: fakeEnv({ HOME: ws.home, CLAUDE_PROJECT_DIR: ws.root, CARRICK_READ_LINES: "1", CARRICK_CONTRACT_LINES: "1", CARRICK_FAKE_FIXTURE: fixturePath("check-silent.json") }),
+      env: fakeEnv({ HOME: ws.home, CLAUDE_PROJECT_DIR: ws.root, CARRICK_CONTRACT_LINES: "1", CARRICK_FAKE_FIXTURE: fixturePath("check-silent.json") }),
     });
     assert.equal(read.code, 0);
-    assert.ok(context(read.stdout).includes("op line for"), `${rel}: the Read printed its op line: ${read.stdout}`);
     assert.ok(!context(read.stdout).split("\n\n").some(isContract), `${rel}: ${read.stdout}`);
   }
 });

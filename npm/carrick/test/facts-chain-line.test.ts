@@ -396,7 +396,6 @@ test("a Read of a function a route's handler reaches prints the chain line and c
   const read = await run(ws, READ_LINES(ws), { session: "read" });
   assert.deepEqual(read.lines, [BUILD_GET]);
   assert.ok("chain::orders-api::src/services/lines.ts::buildLines" in read.claims);
-  assert.deepEqual(read.answered, [], "the chain kind alone never answers the file");
 });
 
 test("the chain line said at a Read is silent at the Edit and at a second Read of the same session, and says once in another session", async (t) => {
@@ -435,11 +434,10 @@ test("a Read skips a route the read file registers itself, and one whose caller 
   assert.ok(edit.lines.length > 0);
 });
 
-test("chainOnly: the Read prints the chain line and no op, fn or name line, and answers no file", async (t) => {
+test("the Read prints the chain line and no op, fn or name line", async (t) => {
   const ws = await workspace(t, baseRows());
-  const out = await factLines(ws.root, [READ_LINES(ws)], "only", { home: ws.home, contract: true, chain: true, chainOnly: true });
+  const out = await factLines(ws.root, [READ_LINES(ws)], "only", { home: ws.home, contract: true, chain: true });
   assert.deepEqual(out.lines, [BUILD_GET]);
-  assert.deepEqual(out.answered, []);
 });
 
 test("a Read with the chain kind off prints no chain line", async (t) => {
@@ -460,13 +458,11 @@ const readHook = (ws: Ws, session: string, env: Record<string, string>) =>
     env: fakeEnv({ HOME: ws.home, CLAUDE_PROJECT_DIR: ws.root, CARRICK_FAKE_FIXTURE: fixturePath("check-silent.json"), ...env }),
   });
 
-test("the Read hook prints the chain line with the Read switch off and with it on, and not with the chain switch off", async (t) => {
+test("the Read hook prints the chain line, and not with the chain switch off", async (t) => {
   const ws = await workspace(t, baseRows());
   const cases: Array<[Record<string, string>, boolean]> = [
     [{}, true],
-    [{ CARRICK_READ_LINES: "1" }, true],
     [{ CARRICK_CHAIN_LINES: "0" }, false],
-    [{ CARRICK_READ_LINES: "1", CARRICK_CHAIN_LINES: "0" }, false],
     [{ CARRICK_FACT_LINES: "0" }, false],
   ];
   for (const [i, [env, prints]] of cases.entries()) {

@@ -64,8 +64,7 @@ const MAX_PROOF_FAILURES = 3;
  * `removedText` is the text of each `removed` line, in order, when the
  * patch's other lines were checked against the file: with it the file before
  * the edit can be rebuilt. `read` is a Read of the file (T5): the whole file
- * is reached and only the op and fn lookups run; never `whole`, which would
- * make every declaration new for the same-name rule.
+ * is reached and only the chain kind and the request-row line run.
  */
 export type FactEdit = {
   file: string;
@@ -108,14 +107,6 @@ export type FactOutcome = {
    * With it the edit hook asks no probe and queues the edit (T12-2).
    */
   present: boolean;
-  /**
-   * The `read` files (as given) the fact file answered: the store holds fn
-   * rows, the file sits in a mapped repo, scanned cleanly, both lookups ran
-   * without throwing, and the file declares a named thing or holds an unnamed
-   * op row. Only for these does a Read skip the binary's `check`; when
-   * answered and nothing prints, nothing prints (T5, P7).
-   */
-  answered: string[];
   /**
    * Stop word -> how many candidates it dropped in this call, once per kind
    * and row, never once per peer file. Written to the timing row as `facts_stops`.
@@ -480,13 +471,13 @@ export function pickLines(
  * line between tiers 2 and 3: for a changed function the cloud walked to from
  * routes' handlers (`k: "chain"`), one line naming the first of its routes
  * whose line holds here, in the route's lead and its contract row's first
- * group. A `read` edit never gets the contract kind; with `options.chain` it gets the chain kind alone, one line for the file (`chainCandidates`), and with `options.chainOnly` (the Read switch is off) nothing else, and the file is not `answered`.
+ * group. A `read` edit never gets the contract kind; with `options.chain` it gets the chain kind alone, one line for the file (`chainCandidates`); nothing else.
  */
 export async function factLines(
   root: string,
   edits: readonly FactEdit[],
   session: string | undefined,
-  options: { home?: string; now?: number; env?: NodeJS.ProcessEnv; limit?: number; exclude?: ReadonlySet<string>; contract?: boolean; chain?: boolean; chainOnly?: boolean; store?: FactStore | null } = {},
+  options: { home?: string; now?: number; env?: NodeJS.ProcessEnv; limit?: number; exclude?: ReadonlySet<string>; contract?: boolean; chain?: boolean; store?: FactStore | null } = {},
 ): Promise<FactOutcome> {
   const started = performance.now();
   const now = options.now ?? Date.now();
@@ -496,13 +487,12 @@ export async function factLines(
   const callersRead: string[] = [];
   let stale = true;
   let present = false;
-  const answered: string[] = [];
   const stops: Record<string, number> = {};
   const stopped = (word: StopWord): void => {
     stops[word] = (stops[word] ?? 0) + 1;
   };
   const sameName: NameCandidate[] = [];
-  const done = (): FactOutcome => ({ lines, used, claims, stale, callersRead, present, answered, stops, sameName, ms: Math.round((performance.now() - started) * 10) / 10 });
+  const done = (): FactOutcome => ({ lines, used, claims, stale, callersRead, present, stops, sameName, ms: Math.round((performance.now() - started) * 10) / 10 });
   let store: FactStore | null = null;
   const found: Record<Exclude<Kind, "contract">, Candidate[]> = { op: [], matched: [], fn: [], name: [], pkg: [] };
   // The contract kind, by tier, joined after the loop: every tier-1 line
@@ -886,26 +876,24 @@ export async function factLines(
         }
         chained.push({ at, names: [...names].sort((a, b) => start.get(a)! - start.get(b)!), outer, read: edit.read === true });
       }
-      // A Read of the chain kind alone (the Read switch is off): no op, fn or name lookup, and the file is never answered.
-      if (edit.read && options.chainOnly === true) continue;
+      // A Read gets the chain kind and the request-row line alone: no op, fn or name lookup.
+      if (edit.read) continue;
       // The op rows this edit reaches: tier 1 of the contract kind.
       const reachedOps: FactRow[] = [];
       const goneKeys = new Set<string>();
       // The op rows of this file whose stored site the edit left unwritten (T-I5). The text before is the index commit's.
-      if (!edit.read) {
-        isolated("op", () => {
-          const commit = indexedCommit(commits, at.repo);
-          if (commit === null || git.failed) return [];
-          const gone = goneRows(facts.sited(at.repo, at.rel), scan.calls, () => {
-            const old = textAtCommit(edit.file, commit, options.env);
-            const oldScan = old === null ? null : scanSource(old, isJsx(edit.file));
-            return oldScan?.ok ? oldScan.calls : null;
-          });
-          for (const row of gone) goneKeys.add(rowKey(row));
-          return gone.map((row) => ({ key: `gone::${rowKey(row)}`, text: goneText(row), named: pathsOf(row.others) }));
+      isolated("op", () => {
+        const commit = indexedCommit(commits, at.repo);
+        if (commit === null || git.failed) return [];
+        const gone = goneRows(facts.sited(at.repo, at.rel), scan.calls, () => {
+          const old = textAtCommit(edit.file, commit, options.env);
+          const oldScan = old === null ? null : scanSource(old, isJsx(edit.file));
+          return oldScan?.ok ? oldScan.calls : null;
         });
-      }
-      const opRan = isolated("op", () => {
+        for (const row of gone) goneKeys.add(rowKey(row));
+        return gone.map((row) => ({ key: `gone::${rowKey(row)}`, text: goneText(row), named: pathsOf(row.others) }));
+      });
+      isolated("op", () => {
         const rows: FactRow[] = [];
         for (const name of names) {
           const own = namedRows(facts, at.repo, name, at.rel);
@@ -953,7 +941,7 @@ export async function factLines(
         }
       }
       // The functions' callers in other files: only the row in this file.
-      const fnRan = isolated("fn", () =>
+      isolated("fn", () =>
         names.flatMap((name) =>
           facts
             .callers(at.repo, name)
@@ -963,21 +951,10 @@ export async function factLines(
               text: fn.text,
               named: pathsOf(fn.others),
               holds: callersHold(at, fn),
-              // A Read's fn lines never stand in for the uses-count line of an edit.
-              ...(edit.read ? {} : { file: edit.file }),
+              file: edit.file,
             })),
         ),
       );
-      if (edit.read) {
-        // No same-name line on a Read: every declaration would read as new.
-        try {
-          if (opRan && fnRan && facts.hasCallers() && (scan.spans.length > 0 || facts.unnamed(at.repo, at.rel).length > 0)) answered.push(edit.file);
-        } catch (error) {
-          log("read answer check failed", String(error));
-          stopped("rule_failed");
-        }
-        continue;
-      }
       isolated("name", () => sameNameLines(facts, at, checkouts, text, scan, edit, isJsx(edit.file), memo, edit.file));
     }
     for (const one of chained) {
@@ -1011,8 +988,6 @@ export async function factLines(
     }
   } catch (error) {
     log("fact lines failed", String(error));
-    // Nothing printed, so nothing was answered: a Read keeps the binary path.
-    answered.length = 0;
   } finally {
     store?.close();
   }

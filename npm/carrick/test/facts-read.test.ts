@@ -1,8 +1,7 @@
-// The Read moment answers from the fact file (T5): a Read, or a shell command that
-// only reads, of a TypeScript file in a mapped repo prints the op and fn lines of the
-// whole file and starts no carrick process; a file the fact file cannot answer keeps
-// today's `check` answer. Rows are hand-written in the wire's shape; peers sit in the
-// committed `web` repo (`facts-helpers.ts`).
+// The Read moment: a Read, or a shell command that only reads, of a TypeScript
+// file takes the binary's `check` answer, whatever the fact file holds. Rows are
+// hand-written in the wire's shape; peers sit in the committed `web` repo
+// (`facts-helpers.ts`).
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -10,11 +9,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { renderPostRead } from "../src/render.ts";
-import { readSession } from "../src/hook/reuse.ts";
 import { FACTS_MARKER } from "../src/facts/fetch.ts";
-import { factsPath, FACTS_STALE_MS, loadSqlite, touchFetched } from "../src/facts/store.ts";
+import { FACTS_STALE_MS, touchFetched } from "../src/facts/store.ts";
 import { fakeEnv, fixture, fixturePath, runHook } from "./helpers.ts";
-import { context, lineOf, nameRow, nextCarrier, patchEdit, workspace } from "./facts-helpers.ts";
+import { context, workspace } from "./facts-helpers.ts";
 import type { Ws } from "./facts-helpers.ts";
 
 const FN_NAMES = ["listOrders", "createOrder", "cancelOrder", "refundOrder", "shipOrder", "archiveOrder"];
@@ -86,11 +84,8 @@ function logPath(t: { after: (fn: () => void) => void }): string {
   return path.join(dir, "argv.log");
 }
 
-/** The Read switch on: every test below that expects fact lines at a Read sets it. */
-const READ_ON = { CARRICK_READ_LINES: "1" };
-
-/** Run post-read for a Read of `rel`, the Read switch on; `env` can change the switches. */
-function read(ws: Ws, rel: string, session: string, argvLog: string, env: Record<string, string> = READ_ON) {
+/** Run post-read for a Read of `rel`; `env` can change the switches. */
+function read(ws: Ws, rel: string, session: string, argvLog: string, env: Record<string, string> = {}) {
   const file = ws.at(rel);
   return runHook("post-read.ts", {
     payload: {
@@ -105,8 +100,8 @@ function read(ws: Ws, rel: string, session: string, argvLog: string, env: Record
   });
 }
 
-/** Run post-bash for a shell command with no output, the Read switch on; `env` can change the switches. */
-function shell(ws: Ws, command: string, session: string, argvLog: string, env: Record<string, string> = READ_ON) {
+/** Run post-bash for a shell command with no output; `env` can change the switches. */
+function shell(ws: Ws, command: string, session: string, argvLog: string, env: Record<string, string> = {}) {
   return runHook("post-bash.ts", {
     payload: { hook_event_name: "PostToolUse", tool_name: "Bash", session_id: session, cwd: ws.root, tool_input: { command }, tool_response: { stdout: "" } },
     env: fakeEnv({ HOME: ws.home, CLAUDE_PROJECT_DIR: ws.root, CARRICK_FAKE_FIXTURE: fixturePath("check-uses.json"), CARRICK_FAKE_ARGV_LOG: argvLog, ...env }),
@@ -124,7 +119,7 @@ function sameAsMain(stdout: string, name: string): void {
   assert.equal(stdout, fs.readFileSync(snapshot, "utf8"));
 }
 
-test("with the Read switch unset, a Read prints byte for byte what main prints", async (t) => {
+test("a Read prints byte for byte what main prints", async (t) => {
   const ws = await workspace(t, FILES, ROWS);
   const log = logPath(t);
   const run = await read(ws, "api/src/orders.ts", "read-unset", log, {});
@@ -132,7 +127,21 @@ test("with the Read switch unset, a Read prints byte for byte what main prints",
   sameAsMain(run.stdout, "facts-read-unset-read.snapshot.txt");
 });
 
-test("with the Read switch unset, a shell read prints byte for byte what main prints", async (t) => {
+// `CARRICK_READ_LINES` once opted a Read into whole-file fact lines read locally;
+// that path is gone, so the variable changes nothing (carrick#4249).
+test("CARRICK_READ_LINES=1 changes nothing: a Read and a shell read print what they print with it unset", async (t) => {
+  const ws = await workspace(t, FILES, ROWS);
+  const readLog = logPath(t);
+  const run = await read(ws, "api/src/orders.ts", "read-removed", readLog, { CARRICK_READ_LINES: "1" });
+  assert.equal(argvCalls(readLog), 1);
+  sameAsMain(run.stdout, "facts-read-unset-read.snapshot.txt");
+  const shellLog = logPath(t);
+  const ran = await shell(ws, "cat api/src/orders.ts api/src/more.ts", "read-removed-shell", shellLog, { CARRICK_READ_LINES: "1" });
+  assert.equal(argvCalls(shellLog), 2);
+  sameAsMain(ran.stdout, "facts-read-unset-shell.snapshot.txt");
+});
+
+test("a shell read prints byte for byte what main prints", async (t) => {
   const ws = await workspace(t, FILES, ROWS);
   const log = logPath(t);
   const run = await shell(ws, "cat api/src/orders.ts api/src/more.ts", "read-unset-shell", log, {});
@@ -140,75 +149,8 @@ test("with the Read switch unset, a shell read prints byte for byte what main pr
   sameAsMain(run.stdout, "facts-read-unset-shell.snapshot.txt");
 });
 
-test("any Read switch value but \"1\" keeps main's answer", async (t) => {
-  const ws = await workspace(t, FILES, ROWS);
-  for (const value of ["0", "true", ""]) {
-    const log = logPath(t);
-    const run = await read(ws, "api/src/orders.ts", `read-value-${value}`, log, { CARRICK_READ_LINES: value });
-    assert.equal(argvCalls(log), 1, `CARRICK_READ_LINES=${JSON.stringify(value)}`);
-    sameAsMain(run.stdout, "facts-read-unset-read.snapshot.txt");
-  }
-});
-
-test("a Read with a fact file starts no carrick process and names the file's dependents", async (t) => {
-  const ws = await workspace(t, FILES, ROWS);
-  const log = logPath(t);
-  const run = await read(ws, "api/src/orders.ts", "read-one", log);
-  assert.equal(context(run.stdout), [NAMED_OP, INLINE_OP, fnText("listOrders")].join("\n\n"));
-  assert.equal(argvCalls(log), 0);
-});
-
-test("a shell read of two files shares one cap", async (t) => {
-  const ws = await workspace(t, FILES, ROWS);
-  const log = logPath(t);
-  const run = await shell(ws, "cat api/src/orders.ts api/src/more.ts", "read-two", log);
-  assert.equal(context(run.stdout), [NAMED_OP, INLINE_OP, MORE_OP].join("\n\n"));
-  assert.equal(argvCalls(log), 0);
-});
-
-test("a fact said at the Read is not repeated at the edit, and the uses-count line is left out", async (t) => {
-  const ws = await workspace(t, FILES, ROWS);
-  const log = logPath(t);
-  await read(ws, "api/src/orders.ts", "read-edit", log);
-  const file = ws.at("api/src/orders.ts");
-  const edit = await patchEdit(ws, file, [{ newStart: lineOf(file, "return res.json"), lines: ["+  return res.json([]);"] }], { session: "read-edit" });
-  assert.equal(context(edit.stdout), "");
-  assert.equal(/Other files use what this file declares/.test(await nextCarrier(ws, "read-edit")), false);
-});
-
-test("a Read never prints a same-name line", async (t) => {
-  // Peers really declare each name on the row's line (3), and the read file's own
-  // op and fn rows are left out so the cap is not full; one fn row elsewhere keeps
-  // `hasCallers` true. With `whole` in place of `read` these lines would print.
-  const names = FN_NAMES.map((name) => nameRow(name, "web", `src/dup/${name}.ts`));
-  const dups = Object.fromEntries(FN_NAMES.map((name) => [`web/src/dup/${name}.ts`, `// a\n// b\nexport function ${name}() {\n  return 1;\n}\n`]));
-  const elsewhere = { ...fnRows[0], repo: "web", file: "src/client.ts", name: "c", text: "c is called from x" };
-  const ws = await workspace(t, { ...FILES, ...dups }, [...names, elsewhere]);
-  const log = logPath(t);
-  const run = await read(ws, "api/src/orders.ts", "read-name", log);
-  assert.ok(!context(run.stdout).includes("a function named"), context(run.stdout));
-  assert.deepEqual(
-    Object.keys(readSession("read-name", ws.home).facts).filter((key) => key.startsWith("name::")),
-    [],
-  );
-});
-
-test("a throwing fn lookup sends the Read to the binary's check, once (P7)", async (t) => {
-  const ws = await workspace(t, FILES, ROWS);
-  const sqlite = (await loadSqlite())!;
-  const db = new sqlite.DatabaseSync(factsPath(ws.root));
-  db.prepare("UPDATE fns SET others = 'not json' WHERE name = 'listOrders'").run();
-  db.close();
-  const log = logPath(t);
-  const run = await read(ws, "api/src/orders.ts", "read-throws", log);
-  assert.equal(argvCalls(log), 1);
-  const answer = renderPostRead(fixture("check-uses.json"), "api/src/orders.ts");
-  assert.ok(answer, "the fixture has an answer");
-  assert.ok(context(run.stdout).includes(answer), context(run.stdout));
-});
-
 test("a stale fact file starts the refresh at a Read, a fresh one does not", async (t) => {
-  const refresh = { ...READ_ON, CARRICK_NO_FACTS_REFRESH: "" };
+  const refresh = { CARRICK_NO_FACTS_REFRESH: "" };
   const marker = (ws: Ws) => path.join(ws.root, ".carrick", FACTS_MARKER);
   const fresh = await workspace(t, FILES, ROWS);
   await read(fresh, "api/src/orders.ts", "read-fresh", logPath(t), refresh);
@@ -227,7 +169,7 @@ test("a types-only file keeps today's answer", async (t) => {
   assert.equal(context(run.stdout), renderPostRead(fixture("check-uses.json"), "api/src/types.ts"));
 });
 
-test("with the switch off, a Read is byte-identical to before", async (t) => {
+test("with fact lines off, a Read is byte-identical to before", async (t) => {
   const ws = await workspace(t, FILES, ROWS);
   const log = logPath(t);
   const env = fakeEnv({ HOME: ws.home, CLAUDE_PROJECT_DIR: ws.root, CARRICK_FAKE_FIXTURE: fixturePath("check-uses.json"), CARRICK_FAKE_ARGV_LOG: log, CARRICK_FACT_LINES: "0" });
