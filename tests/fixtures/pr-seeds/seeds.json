@@ -374,8 +374,7 @@
         "conclusion": "success",
         "quiet": true,
         "rows": []
-      },
-      "known_miss": {"stage": "finding", "issues": ["carrick#3224"]}
+      }
     },
     {
       "name": "pubsub-subscriber-topic-in-option-default",
@@ -391,8 +390,7 @@
         "conclusion": "success",
         "quiet": true,
         "rows": []
-      },
-      "known_miss": {"stage": "finding", "issues": ["carrick#3224"]}
+      }
     },
     {
       "name": "http-route-path-into-runtime-head",
@@ -408,8 +406,7 @@
         "conclusion": "success",
         "quiet": true,
         "rows": []
-      },
-      "known_miss": {"stage": "finding", "issues": ["carrick#4800"]}
+      }
     },
     {
       "name": "trpc-procedure-added",
