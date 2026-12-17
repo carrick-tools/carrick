@@ -278,6 +278,16 @@ fn still_called_row(label: &str, payload: &Value) -> Option<(usize, String)> {
     }
 }
 
+/// Whether the payload's break row for `label` is an orphaned listener (a
+/// sender removal), at `site` when the row names one.
+fn sender_removal(label: &str, site: Option<&str>, payload: &Value) -> bool {
+    array(&payload["findings"]).iter().any(|f| {
+        f["kind"] == "orphaned_endpoint"
+            && names(label, &f["removed"]["method"], &f["removed"]["path"])
+            && site.is_none_or(|site| array(&f["sites"]).iter().any(|s| s == site))
+    })
+}
+
 /// Every wrong scanner stage of seed `entry` against its payload, each with
 /// what is wrong. Empty: the scanner stages are all right.
 pub fn wrong_scanner_stages(entry: &Value, payload: &Value) -> Vec<(usize, String)> {
@@ -290,7 +300,12 @@ pub fn wrong_scanner_stages(entry: &Value, payload: &Value) -> Vec<(usize, Strin
         let found = match row["kind"].as_str().unwrap_or_default() {
             // A removed route a client still calls posts as a risk row, but
             // its stages are the break family's (no type verdict is involved).
-            "risk_introduced" | "risk_could_not_compare" if is_removed(label, payload) => {
+            // A sender removal (a queue or topic its listener still reads) has
+            // no delta row and no consumer call: its orphaned listener, at the
+            // row's site, is the break family's row too.
+            "risk_introduced" | "risk_could_not_compare"
+                if is_removed(label, payload) || sender_removal(label, site, payload) =>
+            {
                 still_called_row(label, payload)
             }
             "risk_introduced" | "risk_could_not_compare" => risk_row(label, site, payload),

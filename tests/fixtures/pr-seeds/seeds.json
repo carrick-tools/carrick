@@ -948,7 +948,8 @@
         "title": "not_clean",
         "conclusion": "failure",
         "rows": [
-          {"kind": "removed_still_called", "label": "PUBSUB welcome-mail"}
+          {"kind": "removed_still_called", "label": "PUBSUB welcome-mail"},
+          {"kind": "risk_introduced", "label": "PUBSUB welcome-mail", "site": "src/mail-worker.ts:9"}
         ]
       },
       "known_miss": {"stage": "shown", "issues": ["carrick-cloud#2829", "carrick-cloud#3438"]}
