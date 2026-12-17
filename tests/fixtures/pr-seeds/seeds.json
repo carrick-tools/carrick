@@ -694,7 +694,8 @@
         "rows": [
           {"kind": "delta_new", "label": "QUERY orderById"},
           {"kind": "delta_removed", "label": "QUERY order"},
-          {"kind": "removed_still_called", "label": "QUERY order"}
+          {"kind": "removed_still_called", "label": "QUERY order"},
+          {"kind": "risk_introduced", "label": "QUERY order", "site": "src/order-query.ts:9"}
         ]
       },
       "known_miss": {"stage": "shown", "issues": ["carrick#3092", "carrick-cloud#2866"]}
@@ -795,7 +796,8 @@
         "rows": [
           {"kind": "delta_new", "label": "CLIENT->SERVER order:changed"},
           {"kind": "delta_removed", "label": "CLIENT->SERVER order:update"},
-          {"kind": "removed_still_called", "label": "CLIENT->SERVER order:update"}
+          {"kind": "removed_still_called", "label": "CLIENT->SERVER order:update"},
+          {"kind": "risk_introduced", "label": "CLIENT->SERVER order:update", "site": "src/live.ts:12"}
         ]
       },
       "known_miss": {"stage": "shown", "issues": ["carrick#3092", "carrick-cloud#2866"]}
@@ -812,7 +814,8 @@
         "title": "not_clean",
         "conclusion": "failure",
         "rows": [
-          {"kind": "removed_still_called", "label": "SERVER->CLIENT order:shipped"}
+          {"kind": "removed_still_called", "label": "SERVER->CLIENT order:shipped"},
+          {"kind": "risk_introduced", "label": "SERVER->CLIENT order:shipped", "site": "src/live.ts:15"}
         ]
       },
       "known_miss": {"stage": "shown", "issues": ["carrick-cloud#2829", "carrick-cloud#3438"]}
@@ -896,7 +899,8 @@
         "rows": [
           {"kind": "delta_new", "label": "PUBSUB payments.cleared"},
           {"kind": "delta_removed", "label": "PUBSUB payments.settled"},
-          {"kind": "removed_still_called", "label": "PUBSUB payments.settled"}
+          {"kind": "removed_still_called", "label": "PUBSUB payments.settled"},
+          {"kind": "risk_introduced", "label": "PUBSUB payments.settled", "site": "src/payments.ts:10"}
         ]
       },
       "known_miss": {"stage": "shown", "issues": ["carrick#3092", "carrick-cloud#2866"]}
@@ -914,7 +918,8 @@
         "title": "not_clean",
         "conclusion": "failure",
         "rows": [
-          {"kind": "removed_still_called", "label": "PUBSUB orders.shipped"}
+          {"kind": "removed_still_called", "label": "PUBSUB orders.shipped"},
+          {"kind": "risk_introduced", "label": "PUBSUB orders.shipped", "site": "src/payments.ts:14"}
         ]
       },
       "known_miss": {"stage": "shown", "issues": ["carrick-cloud#2829", "carrick-cloud#3438"]}
@@ -1280,7 +1285,8 @@
         "rows": [
           {"kind": "delta_new", "label": "QUERY orderSummaries"},
           {"kind": "delta_removed", "label": "QUERY orderSummary"},
-          {"kind": "removed_still_called", "label": "QUERY orderSummary"}
+          {"kind": "removed_still_called", "label": "QUERY orderSummary"},
+          {"kind": "risk_introduced", "label": "QUERY orderSummary", "site": "src/order-summary.ts:5"}
         ]
       }
     },
@@ -1342,7 +1348,8 @@
         "title": "not_clean",
         "conclusion": "failure",
         "rows": [
-          {"kind": "removed_still_called", "label": "CLIENT->SERVER vehicle:update"}
+          {"kind": "removed_still_called", "label": "CLIENT->SERVER vehicle:update"},
+          {"kind": "risk_introduced", "label": "CLIENT->SERVER vehicle:update", "site": "api/src/realtime.ts:11"}
         ]
       },
       "known_miss": {"stage": "shown", "issues": ["carrick-cloud#2829", "carrick-cloud#3438"]}
