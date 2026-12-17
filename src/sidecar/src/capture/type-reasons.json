@@ -120,19 +120,19 @@
     "decided": "never"
   },
   "model_judged": {
-    "sentence": "the compiler could not compare these types, so a model read the code at both ends and gave this verdict, which the compiler did not check",
+    "sentence": "the compiler could not compare these types, so a model read both ends and gave this verdict",
     "decided": "never"
   },
   "model_disagrees": {
-    "sentence": "the compiler found a mismatch, but a model reading the code at both ends did not, so it is not reported as a break",
+    "sentence": "the compiler found a mismatch, but a model reading both ends did not, so it is not reported as a break",
     "decided": "never"
   },
   "model_unconfirmed": {
-    "sentence": "the compiler found a mismatch, but a model reading the code at both ends could not confirm it, so it is not reported as a break",
+    "sentence": "the compiler found a mismatch, but a model reading both ends could not confirm it, so it is not reported as a break",
     "decided": "never"
   },
   "model_read_stale": {
-    "sentence": "a model did not confirm this mismatch, and the code has changed since that read, so it stays unreported until the code is read again",
+    "sentence": "a model did not confirm this mismatch and the code has changed since, so it stays unreported until it is read again",
     "decided": "never"
   }
 }
