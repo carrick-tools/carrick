@@ -1343,7 +1343,15 @@ pub(crate) fn apply_pair_outcomes(outcomes: &[PairCheckOutcome], matches: &mut [
     let mut compatible: HashSet<VerdictKey> = HashSet::new();
     for outcome in outcomes {
         let key = verdict_key_of_outcome(outcome);
-        match verdict_of_bucket(outcome.bucket) {
+        // An edge's verdict is what the compiler proved. A pair a model
+        // decided compatible is reached and not verified (PJ-S3): it must
+        // not read as compiler-compared. The model's answer stays on the
+        // direction (`resolved` false, `model`).
+        let verdict = match verdict_of_bucket(outcome.bucket) {
+            TypeVerdict::Compatible if model_decided(outcome) => TypeVerdict::Unverifiable,
+            other => other,
+        };
+        match verdict {
             TypeVerdict::Incompatible => {
                 // Multiple type_kinds for one pair collapse to the first
                 // reason in outcome order (sorted by pair_key upstream).
@@ -2422,6 +2430,7 @@ impl Analyzer {
                 incompatible: !self.reads_model_place(outcome)
                     && outcome.bucket == crate::services::type_sidecar::VerdictBucket::Incompatible,
                 resolved: outcome.resolved && !self.reads_model_place(outcome),
+                model_decided: model_decided(outcome),
             })
             .collect()
     }
@@ -7324,6 +7333,99 @@ mod tests {
             (Some(EdgeSource::Fact), Some(VerdictState::Resolved))
         );
         assert_eq!(stored(&agreed), vec![Some(EdgeSource::Fact)]);
+    }
+
+    /// PJ-S3: an edge's verdict is what the compiler proved. A pair a model
+    /// decided is compatible only on the model's word (`resolved` false), so
+    /// the edge, and the Verified table that reads it, says "reached, not
+    /// verified" and never "compiler-compared".
+    #[test]
+    fn an_edge_a_model_decided_compatible_is_not_compiler_compared() {
+        use crate::engine::type_compat_v2::pair_judge::{
+            CompilerVerdict, Effect, PairAnswer, PairJudgement,
+        };
+        let mut judged = outcome(
+            "GET",
+            "/widgets",
+            PAYMENTS_CONSUMER_LOC,
+            VerdictBucket::Compatible,
+            None,
+        );
+        judged.judgement = Some(PairJudgement {
+            answer: PairAnswer::Compatible,
+            reason: "raw".to_string(),
+            effect: Effect::Decided,
+            fresh: true,
+            compiler: CompilerVerdict {
+                bucket: VerdictBucket::Unverifiable,
+                gate: None,
+                diagnostic: None,
+                resolved: false,
+                unresolved_reason: None,
+                notes: Vec::new(),
+                consumer_reads: Vec::new(),
+            },
+        });
+        let mut matches = vec![edge("http|GET|/widgets")];
+        apply_pair_outcomes(std::slice::from_ref(&judged), &mut matches);
+        assert_eq!(matches[0].type_verdict, Some(TypeVerdict::Unverifiable));
+        assert_eq!(matches[0].type_compatible, None);
+
+        // The model only agreeing with a compiler's compatible changes nothing.
+        let mut agreed = judged;
+        agreed.judgement.as_mut().unwrap().effect = Effect::Agreed;
+        let mut matches = vec![edge("http|GET|/widgets")];
+        apply_pair_outcomes(std::slice::from_ref(&agreed), &mut matches);
+        assert_eq!(matches[0].type_verdict, Some(TypeVerdict::Compatible));
+    }
+
+    /// PJ-S3: main's recomputed answer says which sites a model decided, so
+    /// the PR comparison can tell main's guess from main's proof.
+    #[test]
+    fn type_sites_name_the_sites_a_model_decided() {
+        use crate::engine::type_compat_v2::pair_judge::{
+            CompilerVerdict, Effect, PairAnswer, PairJudgement,
+        };
+        let judged = |effect: Effect| {
+            let mut row = outcome(
+                "GET",
+                "/widgets",
+                "src/client.ts:9",
+                VerdictBucket::Incompatible,
+                Some("sentence"),
+            );
+            row.judgement = Some(PairJudgement {
+                answer: PairAnswer::Incompatible,
+                reason: "raw".to_string(),
+                effect,
+                fresh: true,
+                compiler: CompilerVerdict {
+                    bucket: VerdictBucket::Unverifiable,
+                    gate: None,
+                    diagnostic: None,
+                    resolved: false,
+                    unresolved_reason: None,
+                    notes: Vec::new(),
+                    consumer_reads: Vec::new(),
+                },
+            });
+            row
+        };
+        let decided = |effect: Effect| {
+            let sites = analyzer_with_outcomes(vec![judged(effect)]).type_sites();
+            assert_eq!(sites.len(), 1);
+            sites[0].model_decided
+        };
+        assert!(decided(Effect::Decided));
+        assert!(!decided(Effect::Agreed));
+        let plain = analyzer_with_outcomes(vec![outcome(
+            "GET",
+            "/widgets",
+            "src/client.ts:9",
+            VerdictBucket::Incompatible,
+            None,
+        )]);
+        assert!(!plain.type_sites()[0].model_decided);
     }
 
     /// Model-built index T3 (R7): a mismatch on a pair whose side was read at
