@@ -209,6 +209,13 @@ pub(crate) const END_TAG: &str = "pair-end/1";
 pub struct EndHashes {
     pub consumer: String,
     pub producer: String,
+    /// The commit of the producer's blob the route was read at (its sibling
+    /// checkout's commit). A run that holds only the call cannot re-read the
+    /// route, so an answer is stale there once the producer's blob names
+    /// another commit (carrick#5657). Absent on an answer kept before it was
+    /// written, which reads as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer_commit: Option<String>,
 }
 
 impl EndHashes {
@@ -1159,6 +1166,7 @@ impl<'a> Spanner<'a> {
         let ends = read_apart.then(|| EndHashes {
             consumer: end_hash(&pair_id, part, TypeSide::Consumer, &here.end_spans()),
             producer: end_hash(&pair_id, part, TypeSide::Producer, &there.end_spans()),
+            producer_commit: Some(producer.commit_hash.clone()),
         });
         let mut chars = here.chars + there.chars;
         let mut spans = here.spans;

@@ -459,9 +459,34 @@ thread_local! {
 enum Binding {
     Keys(PacketKeys),
     /// By stored flags; with the hash of the one end this run holds, read
-    /// now, when an answer kept its ends' hashes.
-    Flags(Option<(TypeSide, String)>),
+    /// now, when an answer kept its ends' hashes, and the producer's
+    /// blob as this run holds it when that end is not in this checkout.
+    Flags(Option<(TypeSide, String)>, Option<PeerBlob>),
     None,
+}
+
+/// The producer's blob a run holds only as a stored peer: an answer read
+/// across two repositories is stale once it names another commit
+/// (carrick#5657).
+struct PeerBlob {
+    commit: String,
+    dirty: bool,
+}
+
+/// The producer's peer blob, when the producer's code is not in this
+/// checkout.
+fn producer_peer(
+    repos: &[&CloudRepoData],
+    outcome: &PairCheckOutcome,
+    in_checkout: &BTreeSet<String>,
+) -> Option<PeerBlob> {
+    if in_checkout.contains(&outcome.producer_service) {
+        return None;
+    }
+    repo_of(repos, &outcome.producer_service).map(|r| PeerBlob {
+        commit: r.commit_hash.clone(),
+        dirty: r.dirty == Some(true),
+    })
 }
 
 /// The run's one reader of the files, built on the first outcome that needs
@@ -540,8 +565,9 @@ pub(crate) fn apply(
             if !ids.contains(pair_id.as_str()) {
                 return Binding::None;
             }
+            let peer = || producer_peer(repos, outcome, in_checkout);
             if !reads_disk {
-                return Binding::Flags(None);
+                return Binding::Flags(None, peer());
             }
             let consumer_here = in_checkout.contains(&outcome.consumer_service);
             let producer_here = in_checkout.contains(&outcome.producer_service);
@@ -577,7 +603,7 @@ pub(crate) fn apply(
                         .ok()?;
                     Some((side, hash))
                 });
-                return Binding::Flags(end);
+                return Binding::Flags(end, peer());
             }
             let spans = match &access {
                 SourceAccess::Disk(_) => {
@@ -588,7 +614,7 @@ pub(crate) fn apply(
                 SourceAccess::Keys(keys) => {
                     return match keys(outcome) {
                         Ok(keys) => Binding::Keys(keys),
-                        Err(NotListed::OtherCheckout) => Binding::Flags(None),
+                        Err(NotListed::OtherCheckout) => Binding::Flags(None, peer()),
                         Err(_) => Binding::None,
                     };
                 }
@@ -599,7 +625,7 @@ pub(crate) fn apply(
                     stale_key: pair_packet::stale_key(&spans),
                     ends: spans.ends,
                 }),
-                Some(Err(NotListed::OtherCheckout)) => Binding::Flags(None),
+                Some(Err(NotListed::OtherCheckout)) => Binding::Flags(None, peer()),
                 _ => Binding::None,
             }
         })
@@ -675,7 +701,7 @@ pub(crate) fn apply(
                     (fresh, candidates)
                 }
             }
-            Binding::Flags(end) => {
+            Binding::Flags(end, peer) => {
                 counts.by_stored_flags += 1;
                 let at_call: Vec<usize> = (0..records.len())
                     .filter(|&i| {
@@ -684,14 +710,22 @@ pub(crate) fn apply(
                             && same_file(&records[i].call.file, &outcome.consumer_file)
                     })
                     .collect();
-                // An answer whose end here was edited since is stale.
+                // An answer whose end here was edited since is stale, and so
+                // is one read across two repositories whose route this run
+                // cannot re-read once the producer's blob names another
+                // commit than the one the route was read at (carrick#5657).
                 let moved = |i: usize| {
-                    end.as_ref().is_some_and(|(side, hash)| {
-                        records[i]
-                            .ends
-                            .as_ref()
-                            .is_some_and(|e| e.of(*side) != hash)
-                    })
+                    let Some(ends) = records[i].ends.as_ref() else {
+                        return false;
+                    };
+                    let edited_here = end
+                        .as_ref()
+                        .is_some_and(|(side, hash)| ends.of(*side) != hash);
+                    let route_moved = match (peer.as_ref(), ends.producer_commit.as_deref()) {
+                        (Some(peer), Some(read_at)) => peer.dirty || peer.commit != read_at,
+                        _ => false,
+                    };
+                    edited_here || route_moved
                 };
                 // An answer read across two repositories cannot be re-read
                 // here at its other end, so an edit there goes unseen. It
@@ -782,7 +816,7 @@ pub(crate) fn apply(
                     });
             }
         }
-        if matches!(binding, Binding::Flags(_)) {
+        if matches!(binding, Binding::Flags(..)) {
             // This run could not re-hash these: they keep the flags they came
             // with, but for an answer whose end here was edited, now stale.
             for &i in fresh.iter().chain(&stale) {

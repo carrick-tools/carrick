@@ -1035,6 +1035,111 @@ export function createWidget(req: Request, res: Response) {\n\
         assert_eq!(route_side(&two)[0].bucket, VerdictBucket::Unverifiable);
     }
 
+    /// carrick#5657: the calling repository's run cannot re-read the route,
+    /// so an answer read across two repositories keeps the commit of the
+    /// producer's blob the route was read at, and is stale on a run holding
+    /// only the call once the producer's blob names another commit: a kept
+    /// "compatible" must not keep deciding an open pair after the route
+    /// changed. An answer kept without that commit reads as before, and the
+    /// next questions run restamps it.
+    #[test]
+    fn a_cross_repository_answer_is_stale_on_the_calling_side_once_the_producer_blob_moves() {
+        use super::super::pair_judge::{self, Answers, SourceAccess};
+        const MOVED: &str = "3333333333333333333333333333333333333333";
+        let two = two_repos();
+        let entry = two.only();
+        let mut outcomes = two.f.outcomes.clone();
+        let written = pair_judge::apply(
+            &mut outcomes,
+            &answer_to(&entry),
+            &[&two.f.web, &two.f.api],
+            SourceAccess::Disk(two.f.dir.path()),
+            &only("orders-web"),
+            &two.siblings,
+        );
+        let records = written.records["orders-web"].records.clone();
+        assert_eq!(
+            records[0].ends.as_ref().unwrap().producer_commit.as_deref(),
+            Some(API_COMMIT)
+        );
+        let text = serde_json::to_string(&records[0]).unwrap();
+        assert!(
+            text.contains(&format!("\"producer_commit\":\"{API_COMMIT}\"")),
+            "{text}"
+        );
+        let kept = Answers {
+            by_service: [("orders-web".to_string(), records.clone())].into(),
+        };
+        let calling_side = |api: &CloudRepoData, kept: &Answers, access: SourceAccess<'_>| {
+            let mut outcomes = two.f.outcomes.clone();
+            let applied = pair_judge::apply(
+                &mut outcomes,
+                kept,
+                &[&two.f.web, api],
+                access,
+                &only("orders-web"),
+                &pair_packet::SiblingCheckouts::default(),
+            );
+            (outcomes, applied)
+        };
+
+        // The producer's blob at the commit the route was read at: fresh.
+        let (same, rewritten) =
+            calling_side(&two.f.api, &kept, SourceAccess::Disk(two.f.dir.path()));
+        assert_eq!(same[0].bucket, VerdictBucket::Compatible);
+        assert!(rewritten.records["orders-web"].records[0].fresh);
+
+        // The route's repository indexed again at another commit: stale on
+        // the calling side, on disk and by stored flags alike, and written
+        // stale so a later run reads it stale too.
+        let mut moved = two.f.api.clone();
+        moved.commit_hash = MOVED.to_string();
+        let (edited, rewritten) = calling_side(&moved, &kept, SourceAccess::Disk(two.f.dir.path()));
+        assert_eq!(edited[0].bucket, VerdictBucket::Unverifiable);
+        assert!(!rewritten.records["orders-web"].records[0].fresh);
+        let (flags, _) = calling_side(&moved, &kept, SourceAccess::StoredFlags);
+        assert_eq!(flags[0].bucket, VerdictBucket::Unverifiable);
+        // A dirty producer blob at the same commit is not the code read.
+        let mut dirty = two.f.api.clone();
+        dirty.dirty = Some(true);
+        let (dirtied, _) = calling_side(&dirty, &kept, SourceAccess::Disk(two.f.dir.path()));
+        assert_eq!(dirtied[0].bucket, VerdictBucket::Unverifiable);
+
+        // An answer kept before the commit was written reads as before.
+        let mut older = records.clone();
+        older[0].ends.as_mut().unwrap().producer_commit = None;
+        let older = Answers {
+            by_service: [("orders-web".to_string(), older)].into(),
+        };
+        let (before, _) = calling_side(&moved, &older, SourceAccess::Disk(two.f.dir.path()));
+        assert_eq!(before[0].bucket, VerdictBucket::Compatible);
+
+        // The next questions run, the route's checkout at the new commit,
+        // binds by packet hash (the route's lines did not move), finds the
+        // answer fresh and restamps the commit.
+        let siblings = pair_packet::SiblingCheckouts::new(vec![pair_packet::SiblingCheckout {
+            repo_name: API_REPO.to_string(),
+            commit: MOVED.to_string(),
+            path: two.api_dir.path().to_path_buf(),
+        }]);
+        let mut outcomes = two.f.outcomes.clone();
+        let restamped = pair_judge::apply(
+            &mut outcomes,
+            &kept,
+            &[&two.f.web, &moved],
+            SourceAccess::Disk(two.f.dir.path()),
+            &only("orders-web"),
+            &siblings,
+        );
+        assert_eq!(outcomes[0].bucket, VerdictBucket::Compatible);
+        let record = &restamped.records["orders-web"].records[0];
+        assert!(record.fresh);
+        assert_eq!(
+            record.ends.as_ref().unwrap().producer_commit.as_deref(),
+            Some(MOVED)
+        );
+    }
+
     #[test]
     fn one_entry_with_its_spans_and_the_documented_hash() {
         let f = fixture();
