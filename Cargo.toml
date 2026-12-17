@@ -1,6 +1,6 @@
 [package]
 name = "carrick"
-version = "0.3.219"
+version = "0.3.220"
 edition = "2024"
 
 # Non-virtual workspace on purpose: release-please's rust strategy edits this

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.220](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.219...carrick-v0.3.220) (2026-12-17)
+
+
+### Bug Fixes
+
+* **release:** auto-release checks the PR's own diff and moves the release branch ([#5656](https://github.com/carrick-tools/carrick/issues/5656)) ([e6ed370](https://github.com/carrick-tools/carrick/commit/e6ed370a454f66a04c9309e7927dacc13eb0b92c))
+
 ## [0.3.219](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.218...carrick-v0.3.219) (2026-12-17)
 
 
