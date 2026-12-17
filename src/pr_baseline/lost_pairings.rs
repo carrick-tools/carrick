@@ -233,17 +233,25 @@ impl Group {
             ]),
             service_untouched(untouched, &self.removed_service),
         );
+        // A registration the PR wrote whose name the scan could not read may
+        // still serve the removed operation (carrick#3224): the diff placing
+        // the removal and the unread registration that may serve it
+        // contradict each other, so the PR is not shown to have removed it.
+        // That doubt is `on_main_unknown`, never `on_main: false`.
+        let unread = self.removals.iter().any(|(_, _, unread)| *unread);
+        let decision = match decision {
+            Decision::OnMain(false) if unread => Decision::Unknown(OnMainUnknown::RemovalUnplaced),
+            decision => decision,
+        };
         let (on_main, on_main_unknown) = match decision {
             Decision::OnMain(value) => (Some(value), None),
             Decision::Unknown(reason) => (None, Some(reason)),
         };
         Removal {
             removed: self.removed.clone(),
-            // A registration the PR wrote whose name the scan could not read
-            // may still serve the removed operation: the row is a candidate
-            // whatever its rows on main were (carrick#3224), as the delta's
-            // removed row is.
-            edge_source: if self.removals.iter().any(|(_, _, unread)| *unread) {
+            // The same registration makes the row a candidate whatever its
+            // rows on main were, as the delta's removed row is.
+            edge_source: if unread {
                 Some(EdgeSource::Candidate)
             } else {
                 EdgeSource::fold(
@@ -1226,19 +1234,48 @@ mod tests {
     }
 
     /// A removed operation an unread registration the PR wrote may still
-    /// serve marks a candidate row, whatever its sources (carrick#3224); one
-    /// with none stays the fact its sources state.
+    /// serve marks a candidate row, whatever its sources, and the PR is not
+    /// shown to have removed it: `on_main_unknown`, never `on_main: false`
+    /// (carrick#3224). One with none stays the fact its sources state, placed
+    /// against main.
     #[test]
     fn a_removal_an_unread_registration_may_serve_marks_a_candidate() {
-        let edge = |unread: bool| {
+        let marks = |unread: bool| {
             let (mut main, run) = http_break(true);
             main.operations[0].unread_registration = unread;
             let mut pr = vec![];
             mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None);
-            serde_json::to_value(&pr[0]).unwrap()["edge_source"].clone()
+            let v = serde_json::to_value(&pr[0]).unwrap();
+            (
+                v["edge_source"].clone(),
+                on_main(&pr[0]),
+                v["break"].clone(),
+            )
         };
-        assert_eq!(edge(true), json!("candidate"));
-        assert_eq!(edge(false), json!("fact"));
+        assert_eq!(
+            marks(true),
+            (
+                json!("candidate"),
+                (None, Some(OnMainUnknown::RemovalUnplaced)),
+                json!("candidate")
+            )
+        );
+        assert_eq!(
+            marks(false),
+            (json!("fact"), (Some(false), None), json!("certain"))
+        );
+    }
+
+    /// Main's own placement still wins over an unread registration: a removal
+    /// main's commits made is on main whatever the PR wrote (carrick#3224).
+    #[test]
+    fn an_unread_registration_leaves_a_removal_on_main() {
+        let (mut main, run) = http_break(false);
+        main.operations[0].unread_registration = true;
+        main.operations[0].placed_by_main = true;
+        let mut pr = vec![];
+        mark_lost_pairings(&mut pr, &main, &run, &CopyJudgement::default(), None);
+        assert_eq!(on_main(&pr[0]), (Some(true), None));
     }
 
     /// One row per (removed operation, surviving service): two files of one

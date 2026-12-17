@@ -2396,7 +2396,7 @@ async fn manifest_seed_payload(name: &str) -> serde_json::Value {
     // reject.
     if entry["expect"]["conclusion"] == "success" && seed_stages::declared_stage(&entry).is_none() {
         if entry["main_moves"].is_null() {
-            assert_no_lost_pairing(&payload);
+            assert_no_lost_pairing_but_unread(&payload);
         } else {
             // A quiet PR on a copy main moved may still lose a pairing the
             // stale copy held; the row is then never compared (F1-T2).
@@ -3616,6 +3616,23 @@ fn assert_no_lost_pairing(payload: &serde_json::Value) {
     }
 }
 
+/// No row says the PR removed something another service still uses, save a
+/// removal an unread registration the PR wrote may still serve (carrick#3224):
+/// that row is a candidate the run could not judge against main
+/// (`on_main_unknown`), never the PR's own break.
+fn assert_no_lost_pairing_but_unread(payload: &serde_json::Value) {
+    for finding in findings_of(payload) {
+        if finding.get("removed").is_some() {
+            assert!(
+                finding["edge_source"] == "candidate"
+                    && finding.get("on_main").is_none()
+                    && finding["on_main_unknown"] == "removal_unplaced",
+                "a lost pairing: {finding:#}"
+            );
+        }
+    }
+}
+
 /// The delta the manifest's correct check names for seed `name`, in any order.
 fn assert_manifest_delta(payload: &serde_json::Value, name: &str) {
     for (side, kind) in [
@@ -4119,7 +4136,9 @@ async fn seed_http_path_into_option_default() {
 /// A removed HTTP route, procedure, socket or pub/sub row the PR rewrote into
 /// a registration whose name the scan cannot read is a candidate in the delta,
 /// and so is the break row its lost pairing marks (carrick#3224, carrick#3225):
-/// the registration may still be there, so neither is stated as fact.
+/// the registration may still be there, so neither is stated as fact, and the
+/// break row is not marked as the PR's (`on_main_unknown`, never
+/// `on_main: false`).
 fn assert_unread_registration_removal_is_candidate(
     payload: &serde_json::Value,
     break_row: (&str, &str, &str),
@@ -4135,6 +4154,8 @@ fn assert_unread_registration_removal_is_candidate(
     let (kind, method, path) = break_row;
     let row = lost_pairing_row(payload, kind, method, path);
     assert_eq!(row["edge_source"], "candidate", "{row:#}");
+    assert!(row.get("on_main").is_none(), "{row:#}");
+    assert_eq!(row["on_main_unknown"], "removal_unplaced", "{row:#}");
 }
 
 /// A socket listener's event moves into an option whose default is the same

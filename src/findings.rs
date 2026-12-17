@@ -184,7 +184,9 @@ pub enum OnMainUnknown {
     /// A pairing main had was lost here, but the run cannot show that this
     /// PR's diff removed the side that is gone (carrick#3092): the removal is
     /// not placed in the diff and the removed side's service is not provably
-    /// untouched, or the two contradict each other. Doubt lands here, never on
+    /// untouched, or the two contradict each other, or the PR wrote a
+    /// registration whose name the scan cannot read that may still serve the
+    /// removed side (carrick#3224). Doubt lands here, never on
     /// `on_main: false`.
     RemovalUnplaced,
     /// The pairing exists only at the PR's head, but the PR changed an input
