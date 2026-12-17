@@ -510,15 +510,16 @@ impl UrlNormalizer {
     }
 
     /// Whether a consumer call keyed `canonical_path` gets a type anchor: a
-    /// bare route, or a literal `http(s)://` host this service does not
-    /// declare external. Another repo's carrick.json may declare that host
-    /// internal, and the join then pairs the call by its path (carrick#3441);
-    /// the key keeps the host because this scan cannot know that. An unread
-    /// `${HOST}/path` base has no host to place (carrick#5658).
+    /// bare route, or an origin outside this service ([`Self::outside_origin`])
+    /// it does not declare external. Another repo's carrick.json may declare
+    /// that host internal, and the join then pairs the call by its path
+    /// (carrick#3441); the key keeps the host because this scan cannot know
+    /// that. A loopback origin is this machine, never another repo's domain,
+    /// and an unread `${HOST}/path` base has no host to place (carrick#5658).
     pub fn anchors_call_type(&self, canonical_path: &str) -> bool {
         canonical_path.starts_with('/')
             || self
-                .absolute_host(canonical_path)
+                .outside_origin(canonical_path)
                 .is_some_and(|host| !self.is_external_host(&host))
     }
 
@@ -1723,6 +1724,27 @@ mod tests {
     /// `stripped_host` is a variable expression standing in for the origin
     /// returns `None`, so a caller retaining the host never records
     /// `${API_URL}` as a domain.
+    #[test]
+    fn a_type_anchor_is_kept_for_a_route_or_a_host_another_repo_may_declare() {
+        let config = Config {
+            external_domains: ["https://registry.example".to_string()]
+                .into_iter()
+                .collect(),
+            ..Config::default()
+        };
+        let normalizer = UrlNormalizer::new(&config);
+        for (key, anchored) in [
+            ("/oauth/register", true),
+            ("https://app.ledger.example/oauth/register", true),
+            ("https://registry.example/-/package/x", false),
+            ("http://localhost:4100/${url}", false),
+            ("http://127.0.0.1:8080/json", false),
+            ("${API_BASE}/types/check", false),
+        ] {
+            assert_eq!(normalizer.anchors_call_type(key), anchored, "{key}");
+        }
+    }
+
     #[test]
     fn absolute_host_retains_only_literal_hosts() {
         let config = create_test_config();

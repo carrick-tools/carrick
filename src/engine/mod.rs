@@ -23734,8 +23734,8 @@ unfollowed_member_calls_total: 0,
     /// carrick#5658: a call whose key keeps a literal host gets its consumer
     /// entries, keyed with the host: another repo may declare that host
     /// internal, and the join then pairs it by its path (carrick#3441). A
-    /// host this service declares external, and an unread `${HOST}` base,
-    /// get none.
+    /// host this service declares external and an unread `${HOST}` base get
+    /// none.
     #[test]
     fn a_call_keyed_with_a_literal_host_gets_consumer_entries() {
         let config = Config {
