@@ -3851,13 +3851,12 @@ async fn seed_generated_client_decl_field_rename() {
 #[tokio::test]
 async fn seed_fetchquery_options_field_rename() {
     let _serial = SERIAL.lock().await;
-    let name = "fetchquery-options-field-rename";
-    let payload = manifest_seed_payload(name).await;
+    let payload = manifest_seed_payload("fetchquery-options-field-rename").await;
     for site in ["src/return-view.ts:5", "src/gen/returns.options.ts:9"] {
         let finding = seed_finding_at(&payload, "type_mismatch", site);
         assert_marks(&finding, Some(false), Some("candidate"), Some("resolved"));
     }
-    assert_risk_rows_are_the_answer(name, &payload);
+    assert_risk_rows_are_the_answer("fetchquery-options-field-rename", &payload);
 }
 
 /// Every introduced `type_mismatch` site of the payload, candidates too, is a
