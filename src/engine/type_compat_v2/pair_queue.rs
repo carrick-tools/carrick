@@ -927,6 +927,47 @@ export function createWidget(req: Request, res: Response) {\n\
     /// and goes stale on a later run that holds one end when that end is
     /// edited: the calling repository's pull request, or the route's own
     /// repository's run.
+    /// carrick-cloud#4608: the calling repository's run cannot re-read the
+    /// route, so after an edit there its kept answer still reads fresh. An
+    /// answer that decided an open pair "compatible" must not then hold back
+    /// the mismatch the compiler finds against the route's new index: that
+    /// answer never read the code the mismatch is about.
+    #[test]
+    fn a_cross_repository_answer_does_not_hold_back_a_mismatch_it_did_not_hold_back_when_read() {
+        use super::super::pair_judge::{self, Answers, SourceAccess};
+        let two = two_repos();
+        let entry = two.only();
+        let mut outcomes = two.f.outcomes.clone();
+        let written = pair_judge::apply(
+            &mut outcomes,
+            &answer_to(&entry),
+            &[&two.f.web, &two.f.api],
+            SourceAccess::Disk(two.f.dir.path()),
+            &only("orders-web"),
+            &two.siblings,
+        );
+        assert_eq!(outcomes[0].bucket, VerdictBucket::Compatible);
+        let records = written.records["orders-web"].records.clone();
+        assert!(!records[0].held_back);
+        let kept = Answers {
+            by_service: [("orders-web".to_string(), records)].into(),
+        };
+        // The route's repository changed what it reads; checked against its
+        // new index, the compiler now finds a mismatch.
+        let mut now = two.f.outcomes.clone();
+        now[0].bucket = VerdictBucket::Incompatible;
+        now[0].diagnostic = Some("Property 'serial' is missing".to_string());
+        pair_judge::apply(
+            &mut now,
+            &kept,
+            &[&two.f.web, &two.f.api],
+            SourceAccess::Disk(two.f.dir.path()),
+            &only("orders-web"),
+            &pair_packet::SiblingCheckouts::default(),
+        );
+        assert_eq!(now[0].bucket, VerdictBucket::Incompatible, "{:?}", now[0]);
+    }
+
     #[test]
     fn an_answer_read_across_two_checkouts_goes_stale_on_an_edit_at_either_end() {
         use super::super::pair_judge::{self, Answers, SourceAccess};

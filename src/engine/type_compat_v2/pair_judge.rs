@@ -693,9 +693,25 @@ pub(crate) fn apply(
                             .is_some_and(|e| e.of(*side) != hash)
                     })
                 };
+                // An answer read across two repositories cannot be re-read
+                // here at its other end, so an edit there goes unseen. It
+                // keeps holding back what it held back when read, and holds
+                // back no mismatch it did not: that one is about code the
+                // answer never read.
+                let compiler_mismatch =
+                    compiler_class(outcome) == Some(CompilerClass::Incompatible);
+                let would_newly_hold = |i: usize| {
+                    compiler_mismatch
+                        && records[i].ends.is_some()
+                        && !records[i].held_back
+                        && matches!(
+                            records[i].answer,
+                            PairAnswer::Compatible | PairAnswer::CannotTell
+                        )
+                };
                 at_call
                     .iter()
-                    .partition(|&&i| records[i].fresh && !moved(i))
+                    .partition(|&&i| records[i].fresh && !moved(i) && !would_newly_hold(i))
             }
         };
         let stale = if fresh.is_empty() { stale } else { Vec::new() };
