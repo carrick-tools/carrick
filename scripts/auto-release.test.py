@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Tests for scripts/auto-release.py `decide`. Run: python3 scripts/auto-release.test.py"""
 import importlib.util
+import json
 import pathlib
+import subprocess
+import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location(
@@ -49,6 +52,117 @@ class Decide(unittest.TestCase):
         self.assertEqual(ar.decide({"pr": None, "enabled": "true"})[0], "hold")
 
 
+MERGE = "a" * 40
+BEHIND = "b" * 40
+ADVANCE = {"candidate": {"number": 5, "sha": MERGE}, "cut": "cut",
+           "cut_lines": ["decision: cut", "ok: aaaaaaaa is on main"],
+           "release_sha": BEHIND, "release_is_ancestor": True, "enabled": "true"}
+
+
+def advance_facts(**kw):
+    return {**ADVANCE, **kw}
+
+
+class DecideAdvance(unittest.TestCase):
+    def test_cut_and_release_behind_fast_forwards(self):
+        action, reasons = ar.decide_advance(advance_facts())
+        self.assertEqual(action, "advance")
+        self.assertTrue(any("fast-forwards" in r for r in reasons))
+
+    def test_cut_check_not_cut_moves_nothing(self):
+        for d in ("hold", "error", "resume", "nothing", None):
+            action, reasons = ar.decide_advance(advance_facts(cut=d))
+            self.assertIn(action, ("hold", "nothing"), d)
+            self.assertTrue(any("release-cut-check.py" in r for r in reasons), d)
+
+    def test_cut_check_hold_holds(self):
+        self.assertEqual(ar.decide_advance(advance_facts(cut="hold"))[0], "hold")
+
+    def test_release_not_an_ancestor_holds_with_reason(self):
+        action, reasons = ar.decide_advance(advance_facts(release_is_ancestor=False))
+        self.assertEqual(action, "hold")
+        self.assertTrue(any(r.startswith("hold:") and "not an ancestor" in r for r in reasons))
+
+    def test_release_already_there_is_nothing(self):
+        self.assertEqual(ar.decide_advance(advance_facts(release_sha=MERGE))[0], "nothing")
+
+    def test_no_merged_release_pr_is_nothing(self):
+        self.assertEqual(ar.decide_advance(advance_facts(candidate=None))[0], "nothing")
+
+    def test_variable_off_is_disabled_with_facts(self):
+        for v in ("", None, "false", "True"):
+            action, reasons = ar.decide_advance(advance_facts(enabled=v))
+            self.assertEqual(action, "disabled", v)
+            self.assertTrue(any("fast-forwards" in r for r in reasons))
+            self.assertTrue(any("cut" in r and r.startswith("ok:") for r in reasons))
+            self.assertIn("hold: AUTO_RELEASE_ENABLED is not 'true'", reasons)
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def write(root, files):
+    for path, text in files.items():
+        p = pathlib.Path(root, path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+
+class ReleaseDiff(unittest.TestCase):
+    """The release PR is checked against the commit it sits on, not main's tip."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        r = self.root = self.tmp.name
+        git(r, "init", "-q", "-b", "main")
+        git(r, "config", "user.email", "t@example.com")
+        git(r, "config", "user.name", "t")
+        write(r, {
+            "release-please-config.json": json.dumps({"packages": {".": {"extra-files": []}}}),
+            ".release-please-manifest.json": json.dumps({".": "1.0.0"}),
+            "CHANGELOG.md": "# Changelog\n",
+            "Cargo.toml": '[package]\nname = "x"\nversion = "1.0.0"\n',
+            "tests/fixtures/pr-seeds/seeds.json": "[]\n",
+        })
+        git(r, "add", "-A")
+        git(r, "commit", "-q", "-m", "base")
+        git(r, "checkout", "-q", "-b", "release-pr")
+        write(r, {
+            ".release-please-manifest.json": json.dumps({".": "1.0.1"}),
+            "CHANGELOG.md": "# Changelog\n\n## 1.0.1\n",
+            "Cargo.toml": '[package]\nname = "x"\nversion = "1.0.1"\n',
+        })
+        git(r, "commit", "-q", "-am", "chore(main): release 1.0.1")
+        self.head = git(r, "rev-parse", "HEAD")
+        git(r, "checkout", "-q", "main")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_pr_on_main_tip_is_version_only(self):
+        tip = git(self.root, "rev-parse", "main")
+        self.assertEqual(ar.release_diff(tip, self.head, cwd=self.root)[0], 0)
+
+    def test_pr_one_commit_behind_main_decides_as_a_clean_one(self):
+        # A seed-only PR merged after release-please wrote the release PR.
+        write(self.root, {"tests/fixtures/pr-seeds/seeds.json": "[1]\n"})
+        git(self.root, "commit", "-q", "-am", "test(seeds): one more seed")
+        tip = git(self.root, "rev-parse", "main")
+        code, _ = ar.release_diff(tip, self.head, cwd=self.root)
+        self.assertEqual(code, 0)
+        self.assertEqual(ar.decide(facts(diff_exit=code))[0], "enqueue")
+
+    def test_pr_that_changes_more_than_versions_still_holds(self):
+        git(self.root, "checkout", "-q", "release-pr")
+        write(self.root, {"src.rs": "fn main() {}\n"})
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "stray")
+        head = git(self.root, "rev-parse", "HEAD")
+        self.assertEqual(ar.release_diff(git(self.root, "rev-parse", "main"), head, cwd=self.root)[0], 1)
+
+
 class Workflow(unittest.TestCase):
     def test_decide_step_uses_release_token(self):
         # A readied or enqueued PR made with the default token fires no
@@ -58,6 +172,15 @@ class Workflow(unittest.TestCase):
         step = text.split("- name: Decide and enqueue", 1)[1]
         line = next(l for l in step.splitlines() if l.strip().startswith("GH_TOKEN:"))
         self.assertIn("secrets.RELEASE_PLEASE_TOKEN", line)
+
+    def test_advance_step_uses_release_token(self):
+        # A push to `release` made with the default token starts no release.yml.
+        text = pathlib.Path(__file__).with_name("..").joinpath(
+            ".github", "workflows", "auto-release.yml").resolve().read_text()
+        step = text.split("- name: Advance release", 1)[1]
+        line = next(l for l in step.splitlines() if l.strip().startswith("GH_TOKEN:"))
+        self.assertIn("secrets.RELEASE_PLEASE_TOKEN", line)
+        self.assertIn("scripts/auto-release.py advance", step)
 
 
 if __name__ == "__main__":
