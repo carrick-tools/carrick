@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.222](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.221...carrick-v0.3.222) (2026-12-17)
+
+
+### Features
+
+* **compiler engine:** the pair queue reads a route in a sibling checkout ([#5640](https://github.com/carrick-tools/carrick/issues/5640)) ([0b26b4a](https://github.com/carrick-tools/carrick/commit/0b26b4a85bd7c8c6854a9cbc090c3853a7c9e264))
+
 ## [0.3.221](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.220...carrick-v0.3.221) (2026-12-17)
 
 
