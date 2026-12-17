@@ -2948,6 +2948,8 @@ pub fn join_fields_changed(payload: &CloudRepoData, stored: &CloudRepoData) -> b
         || rows(&payload.sdk_edges) != rows(&stored.sdk_edges)
         || rows(&payload.sdk_unresolved) != rows(&stored.sdk_unresolved)
         || payload.boundary != stored.boundary
+        || rows(&payload.pair_judgements) != rows(&stored.pair_judgements)
+        || payload.pair_judgements_not_listed != stored.pair_judgements_not_listed
 }
 
 /// A carried service's payload, when this run's join changed what its stored

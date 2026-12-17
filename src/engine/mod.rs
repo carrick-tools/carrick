@@ -1504,8 +1504,14 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             .as_ref()
             .filter(|settle| !settle.verifies())
             .map(pair_settle::SettleFrom::join_misses);
-        let (analyzer, type_check) =
-            build_cross_repo_analyzer(all_repo_data, Vec::new(), sidecar, settle).await?;
+        let (analyzer, type_check) = build_cross_repo_analyzer(
+            all_repo_data,
+            Vec::new(),
+            sidecar,
+            settle,
+            type_compat_v2::pair_judge::PairSources::StoredFlags,
+        )
+        .await?;
         let results = analyzer.get_results();
         let mut join = crate::local_mode::LocalJoin::from_results(
             &results,
@@ -3088,6 +3094,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         current_services_data,
         sidecar,
         settle,
+        type_compat_v2::pair_judge::PairSources::Disk(PathBuf::from(repo_path)),
     )
     .await
     {
@@ -3313,6 +3320,9 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             &git_state.commit,
             crate::cloud_storage::ScannerBuild::current().as_ref(),
         );
+        // Each consumer's kept pair-judge answers, as this run's apply left
+        // them (F-A).
+        type_compat_v2::pair_judge::attach(&mut payloads, analyzer.pair_judgement_records());
         // SDK edges ride along on the same terms as the verdicts: small,
         // consumer-side, canonical-keyed, and attached before the size guard.
         crate::sdk_edges::attach_sdk_edges(&mut payloads, &sdk_join);
@@ -7901,6 +7911,7 @@ async fn analyze_current_repo_incremental(
             // stored blob kept. Read before the reach decision, which compares
             // them with main's.
             let mut place_plan = plan_type_places(&mut cloud_data, Some(prev), repo_path);
+            type_compat_v2::pair_judge::carry_in(&mut cloud_data, Some(prev));
             protocol_infer.extend(place_plan.requests.iter().cloned());
 
             crate::phase_timing::mark(crate::phase_timing::Phase::Manifest);
@@ -14285,6 +14296,8 @@ fn build_cloud_data_from_mount_graph(
         type_queue_not_listed: None,
         type_places: None,
         type_places_not_listed: None,
+        pair_judgements: None,
+        pair_judgements_not_listed: None,
         capture_stub: None,
         external_call_candidates: None,
         sdk_surface: None,
@@ -18686,6 +18699,7 @@ async fn analyze_current_repo(
     // T3): the runner's file on a writing scan, else what the stored blob
     // kept.
     let mut place_plan = plan_type_places(&mut cloud_data, stored_places, repo_path);
+    type_compat_v2::pair_judge::carry_in(&mut cloud_data, stored_places);
     protocol_infer.extend(place_plan.requests.iter().cloned());
 
     crate::phase_timing::mark(crate::phase_timing::Phase::Manifest);
@@ -19120,7 +19134,14 @@ async fn main_side_findings(
         )
     });
     let sent = sidecar.map(|s| s.check_v2_sent());
-    let built = build_cross_repo_analyzer(peers, main_self, sidecar, settle).await;
+    let built = build_cross_repo_analyzer(
+        peers,
+        main_self,
+        sidecar,
+        settle,
+        type_compat_v2::pair_judge::PairSources::StoredFlags,
+    )
+    .await;
     if let (Some(sidecar), Some(sent)) = (sidecar, sent) {
         crate::pr_baseline::record_main_side_checks(sidecar.check_v2_sent() - sent);
     }
@@ -19149,7 +19170,17 @@ async fn build_cross_repo_analyzer(
     current_repos: Vec<CloudRepoData>,
     sidecar: Option<&TypeSidecar>,
     settle: Option<pair_settle::SettleFrom>,
+    pair_sources: type_compat_v2::pair_judge::PairSources,
 ) -> Result<(Analyzer, crate::local_mode::JoinTypeCheck), Box<dyn std::error::Error>> {
+    // The services whose sources this run holds, for the pair judge's apply.
+    let in_checkout: std::collections::BTreeSet<String> = current_repos
+        .iter()
+        .map(|repo| {
+            repo.service_name
+                .clone()
+                .unwrap_or_else(|| repo.repo_name.clone())
+        })
+        .collect();
     // Add the freshly-analyzed local services (one per service) to the mix
     all_repo_data.extend(current_repos);
     // 1. Merge configs using generic function. (The v1 merged-packages value
@@ -19199,7 +19230,16 @@ async fn build_cross_repo_analyzer(
         let (outcomes, state) = finish_type_check(|| {
             type_compat_v2::run_check(sidecar, &all_repo_data, &local_consumers, settle.as_ref())
         });
-        if let Some(outcomes) = outcomes {
+        if let Some(mut outcomes) = outcomes {
+            // The kept pair-judge answers, once, on the check's final
+            // outcomes (settled ones included) and before any reader.
+            let applied = type_compat_v2::pair_judge::apply_for_run(
+                &mut outcomes,
+                &all_repo_data,
+                &pair_sources,
+                &in_checkout,
+            );
+            analyzer.set_pair_judgement_records(applied.records);
             analyzer.set_pair_outcomes(outcomes);
         }
         // A memory death in the check ends a run told to stop on one; the
@@ -21633,6 +21673,8 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -22985,6 +23027,8 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: Some(crate::cloud_storage::CaptureStubArtifact {
                 artifact_version: 1,
                 package_name: "@carrick/acme-app".to_string(),
@@ -23278,6 +23322,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -23356,6 +23402,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -23466,6 +23514,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24401,6 +24451,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24484,6 +24536,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24580,6 +24634,8 @@ unfollowed_member_calls_total: 0,
                 type_queue_not_listed: None,
                 type_places: None,
                 type_places_not_listed: None,
+                pair_judgements: None,
+                pair_judgements_not_listed: None,
                 capture_stub: None,
                 external_call_candidates: None,
                 sdk_surface: None,
@@ -24685,6 +24741,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -24787,6 +24845,7 @@ unfollowed_member_calls_total: 0,
             consumer_surface_hash: None,
             left_to_consumer: false,
             decided_by_pr_diff: false,
+            judgement: None,
         }];
         crate::cloud_storage::attach_compat_verdicts(
             &mut payloads,
@@ -24938,6 +24997,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -25190,6 +25251,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -25354,6 +25417,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -25499,6 +25564,8 @@ unfollowed_member_calls_total: 0,
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -42774,6 +42841,8 @@ io.on("bare:in", (event) => {});
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,

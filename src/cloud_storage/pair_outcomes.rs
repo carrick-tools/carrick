@@ -106,6 +106,11 @@ pub fn attach_pair_outcomes(
             .unwrap_or_else(|| payload.repo_name.clone())
     };
     let ids: std::collections::HashSet<String> = payloads.iter().map(id).collect();
+    // The settle store keeps the compiler's verdict (D9): a pull request run
+    // re-applies the kept answers to it, so an answer whose packet went stale
+    // there cannot ride a settled verdict.
+    let views = crate::engine::type_compat_v2::pair_judge::compiler_views(outcomes);
+    let outcomes = views.as_deref().unwrap_or(outcomes);
     for payload in payloads.iter_mut() {
         let service = id(payload);
         let mut rows: Vec<StoredPairOutcome> = outcomes

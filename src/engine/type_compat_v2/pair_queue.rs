@@ -159,6 +159,9 @@ pub(crate) fn build(
     in_checkout: &BTreeSet<String>,
     repo_root: &Path,
 ) -> PairQueues {
+    // Listed by the compiler's verdict, never a model's (D9).
+    let views = super::pair_judge::compiler_views(outcomes);
+    let outcomes = views.as_deref().unwrap_or(outcomes);
     let mut queues = PairQueues::default();
     let mut spanner = pair_packet::Spanner::new(analysed, repo_root);
     let mut listed: BTreeMap<String, Vec<PairQueueEntry>> = BTreeMap::new();
@@ -552,6 +555,87 @@ export function createWidget(req: Request, res: Response) {\n\
             .take((end - start + 1) as usize)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// PJ-S2, on a real tree: an answer to the packet the queue listed
+    /// applies while the code it was asked about is unchanged (moved code
+    /// included), stops applying once the holder is edited, and a run with
+    /// no tree at all (stored flags) publishes what the writing run did.
+    #[test]
+    fn an_answer_to_the_listed_packet_applies_until_its_holder_changes() {
+        use super::super::pair_judge::{
+            self, AnswerCall, Answers, PairAnswer, SourceAccess, StoredPairJudgement,
+        };
+        let entry = fixture().only();
+        let answers = Answers {
+            by_service: [(
+                "orders-web".to_string(),
+                vec![StoredPairJudgement {
+                    service: None,
+                    pair_id: entry.pair_id.clone(),
+                    call: AnswerCall {
+                        file: entry.call.file.clone(),
+                        line: entry.call.line,
+                    },
+                    packet_sha256: entry.packet_sha256.clone(),
+                    stale_key: entry.stale_key.clone(),
+                    answer: PairAnswer::Compatible,
+                    reason: "the call sends what the handler reads".to_string(),
+                    fresh: false,
+                    held_back: false,
+                }],
+            )]
+            .into(),
+        };
+        let on_disk = |f: &Fixture| {
+            let mut outcomes = f.outcomes.clone();
+            let applied = pair_judge::apply(
+                &mut outcomes,
+                &answers,
+                &[&f.web, &f.api],
+                SourceAccess::Disk(f.dir.path()),
+                &both(),
+            );
+            (outcomes, applied)
+        };
+
+        let head = fixture();
+        let (published, written) = on_disk(&head);
+        assert_eq!(published[0].bucket, VerdictBucket::Compatible);
+        assert!(!published[0].resolved);
+
+        let moved = fixture_shifted(5);
+        assert_eq!(on_disk(&moved).0[0].bucket, VerdictBucket::Compatible);
+
+        let edited = fixture();
+        write(edited.dir.path(), CLIENT_FILE, &client("2"));
+        let (outcomes, _) = on_disk(&edited);
+        assert_eq!(outcomes[0].bucket, VerdictBucket::Unverifiable);
+        assert!(outcomes[0].judgement.is_none());
+
+        // The tree deleted: the records the head wrote, by stored flags.
+        let Fixture {
+            dir,
+            web,
+            api,
+            outcomes,
+        } = head;
+        drop(dir);
+        let mut main_side = outcomes;
+        pair_judge::apply(
+            &mut main_side,
+            &Answers {
+                by_service: [(
+                    "orders-web".to_string(),
+                    written.records["orders-web"].records.clone(),
+                )]
+                .into(),
+            },
+            &[&web, &api],
+            SourceAccess::StoredFlags,
+            &both(),
+        );
+        assert_eq!(format!("{main_side:?}"), format!("{published:?}"));
     }
 
     #[test]

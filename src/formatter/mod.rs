@@ -1627,6 +1627,7 @@ mod tests {
             unresolved_reason: None,
             notes: Vec::new(),
             producer_wider: false,
+            model: None,
         }
     }
 
@@ -1717,6 +1718,7 @@ mod tests {
             unresolved_reason: Some("the consumer type carries `any` at `<0>`".to_string()),
             notes: Vec::new(),
             producer_wider: false,
+            model: None,
         });
         let output = format_analysis_results(
             result_with_sdk(vec![edge], vec![]),

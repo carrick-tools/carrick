@@ -407,6 +407,7 @@ fn a_stale_side_stays_in_the_type_queue() {
         consumer_surface_hash: None,
         left_to_consumer: false,
         decided_by_pr_diff: false,
+        judgement: None,
     };
     let queues = super::super::type_queue::build(&[outcome], &[&audit], fx.root());
     let entry = &queues.by_service["audit"].entries[0];

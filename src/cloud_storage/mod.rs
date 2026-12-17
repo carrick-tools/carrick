@@ -428,6 +428,18 @@ pub struct DirectionVerdict {
     /// every other row is byte-identical to what the pre-#1516 scanner wrote.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub producer_wider: bool,
+    /// What a model reading both ends said of this direction, and what it
+    /// did to the verdict (contract F-V,
+    /// [`crate::engine::type_compat_v2::pair_judge`]). A `decided` verdict is
+    /// the model's, unsure: `resolved` is false. Absent on every direction no
+    /// answer reached, so those rows are byte-identical to before; an object
+    /// this build cannot read is no model.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::engine::type_compat_v2::pair_judge::read_model_leniently"
+    )]
+    pub model: Option<crate::engine::type_compat_v2::pair_judge::ModelVerdict>,
 }
 
 impl Ord for DirectionVerdict {
@@ -454,6 +466,7 @@ impl Ord for DirectionVerdict {
             &self.unresolved_reason,
             &self.notes,
             self.producer_wider,
+            &self.model,
         )
             .cmp(&(
                 rank(other.verdict),
@@ -462,6 +475,7 @@ impl Ord for DirectionVerdict {
                 &other.unresolved_reason,
                 &other.notes,
                 other.producer_wider,
+                &other.model,
             ))
     }
 }
@@ -926,6 +940,24 @@ pub struct CloudRepoData {
     /// How many answers the cap left out of `type_places`. Absent when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub type_places_not_listed: Option<u32>,
+    /// The kept pair-judge answers about this consumer's pairs (contract
+    /// F-A, [`crate::engine::type_compat_v2::pair_judge`]): each answer with
+    /// the packet hash it was given for, and whether it was about this scan's
+    /// code. Carried from scan to scan and read back by a pull request run.
+    /// At most [`crate::engine::type_compat_v2::pair_judge::MAX_PER_SERVICE`].
+    /// Additive and optional: absent on a service with none and on older
+    /// blobs; a record this build cannot read is dropped.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::engine::type_compat_v2::pair_judge::read_leniently"
+    )]
+    pub pair_judgements:
+        Option<Vec<crate::engine::type_compat_v2::pair_judge::StoredPairJudgement>>,
+    /// How many answers the cap left out of `pair_judgements`. Absent when
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_judgements_not_listed: Option<u32>,
     /// v2 capture stub package for this service ("tsc as the serializer"):
     /// the compiler-emitted declaration tree + pinned deps, captured at scan
     /// time and re-assembled into the synthetic check workspace at cross-repo
@@ -1413,6 +1445,8 @@ impl CloudRepoData {
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -2104,6 +2138,7 @@ pub(crate) fn direction_verdict(
         unresolved_reason: outcome.unresolved_reason.clone(),
         notes: outcome.notes.clone(),
         producer_wider: outcome.producer_wider,
+        model: outcome.model.clone(),
     }
 }
 
@@ -3184,6 +3219,8 @@ mod tests {
             type_queue_not_listed: None,
             type_places: None,
             type_places_not_listed: None,
+            pair_judgements: None,
+            pair_judgements_not_listed: None,
             capture_stub: None,
             external_call_candidates: None,
             sdk_surface: None,
@@ -3322,6 +3359,7 @@ mod tests {
             consumer_surface_hash: None,
             left_to_consumer: false,
             decided_by_pr_diff: false,
+            judgement: None,
         }
     }
 
@@ -4225,6 +4263,7 @@ mod tests {
             unresolved_reason: None,
             notes: Vec::new(),
             producer_wider,
+            model: None,
         }
     }
 
@@ -4431,6 +4470,7 @@ mod tests {
             unresolved_reason: None,
             notes: Vec::new(),
             producer_wider: false,
+            model: None,
         };
         for (first, second, wider) in [
             (

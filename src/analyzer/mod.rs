@@ -943,7 +943,7 @@ fn mismatch_type_labels(producer: SideLabel, consumer: SideLabel) -> (String, St
     (label(producer), label(consumer))
 }
 
-fn strip_ci_workspace_prefix(location: &str) -> &str {
+pub(crate) fn strip_ci_workspace_prefix(location: &str) -> &str {
     location
         .strip_prefix("/home/runner/work/")
         .and_then(|rest| rest.split_once('/'))
@@ -1091,6 +1091,11 @@ pub struct PairDirectionOutcome {
     /// return was read with no literal widened (carrick#1516). Set only on a
     /// `Compatible` direction.
     pub producer_wider: bool,
+    /// What a kept pair-judge answer said of THIS direction and did to it
+    /// (contract F-V). `None` unless every outcome publishing the
+    /// direction's verdict carries an answer, so a compiler finding is never
+    /// stated as a model's.
+    pub model: Option<crate::engine::type_compat_v2::pair_judge::ModelVerdict>,
 }
 
 /// Both directions of one edge's check. Either may be absent: the check files
@@ -1172,8 +1177,29 @@ impl PairDirections {
             (VerdictKey, crate::cloud_storage::ManifestTypeKind),
             PairDirectionOutcome,
         > = HashMap::new();
+        // Each direction's (verdict, model, decided by a model, diagnostic)
+        // per outcome, for the model fold below.
+        type Judged = (
+            TypeVerdict,
+            Option<crate::engine::type_compat_v2::pair_judge::ModelVerdict>,
+            bool,
+            Option<String>,
+        );
+        let mut judged: HashMap<(VerdictKey, crate::cloud_storage::ManifestTypeKind), Vec<Judged>> =
+            HashMap::new();
         for outcome in outcomes {
             let verdict = verdict_of_bucket(outcome.bucket);
+            judged
+                .entry((verdict_key_of_outcome(outcome), outcome.type_kind))
+                .or_default()
+                .push((
+                    verdict,
+                    outcome.judgement.as_ref().map(|j| j.model()),
+                    outcome.judgement.as_ref().is_some_and(|j| {
+                        j.effect == crate::engine::type_compat_v2::pair_judge::Effect::Decided
+                    }),
+                    outcome.diagnostic.clone().filter(|s| !s.is_empty()),
+                ));
             let entry = by_key
                 .entry((verdict_key_of_outcome(outcome), outcome.type_kind))
                 .or_insert_with(|| PairDirectionOutcome {
@@ -1183,6 +1209,7 @@ impl PairDirections {
                     unresolved_reason: None,
                     notes: Vec::new(),
                     producer_wider: false,
+                    model: None,
                 });
             entry.verdict = entry.verdict.combine(verdict);
             entry.notes.extend(outcome.notes.iter().cloned());
@@ -1208,9 +1235,38 @@ impl PairDirections {
         // worse-wins collapse could not happen this is already true; the guard
         // states it so no later edit can leave a reason on a verdict that does
         // not mean one.
-        for entry in by_key.values_mut() {
+        for (key, entry) in by_key.iter_mut() {
             if entry.verdict != TypeVerdict::Incompatible {
                 entry.reason = None;
+            }
+            // The direction states a model's answer only when every outcome
+            // publishing its verdict carries one: a compiler finding beside a
+            // model-decided sibling stays the compiler's. A mismatch's
+            // diagnostic is the compiler's when any sibling has one.
+            let publishing: Vec<&Judged> = judged
+                .get(key)
+                .into_iter()
+                .flatten()
+                .filter(|(verdict, ..)| *verdict == entry.verdict)
+                .collect();
+            // Among answers, `decided` is stated only when every publishing
+            // outcome's verdict is the model's: a compiler mismatch a model
+            // agreed with beside a decided sibling stays `agreed`.
+            if publishing.iter().all(|(_, model, ..)| model.is_some()) {
+                entry.model = publishing
+                    .iter()
+                    .find(|(_, _, decided, _)| !decided)
+                    .or(publishing.first())
+                    .and_then(|(_, model, ..)| model.clone());
+            }
+            if entry.verdict == TypeVerdict::Incompatible
+                && publishing.iter().any(|(_, _, decided, _)| *decided)
+                && let Some(found) = publishing
+                    .iter()
+                    .find(|(_, _, decided, diagnostic)| !decided && diagnostic.is_some())
+                    .and_then(|(.., diagnostic)| diagnostic.clone())
+            {
+                entry.reason = Some(found);
             }
             // Only a direction that agreed can have agreed on the narrower
             // type; a sibling that broke or compared nothing decides it.
@@ -1227,6 +1283,23 @@ impl PairDirections {
             by_key,
             edge_sources: HashMap::new(),
         }
+    }
+
+    /// Every direction's `model`, in no order. For tests.
+    #[cfg(test)]
+    pub(crate) fn models_for_tests(
+        &self,
+    ) -> Vec<crate::engine::type_compat_v2::pair_judge::ModelVerdict> {
+        self.by_key
+            .values()
+            .filter_map(|d| d.model.clone())
+            .collect()
+    }
+
+    /// Every direction's `reason`, in no order. For tests.
+    #[cfg(test)]
+    pub(crate) fn reasons_for_tests(&self) -> Vec<Option<String>> {
+        self.by_key.values().map(|d| d.reason.clone()).collect()
     }
 
     /// Set one edge's source, as [`Analyzer::pair_directions_with_sources`]
@@ -2042,6 +2115,11 @@ pub struct Analyzer {
     /// found (model-built index T3): a pair reading one is stated (R7).
     /// Keyed by service: an alias names a side only within its service.
     model_placed_sides: HashSet<(String, String)>,
+    /// Each service's kept pair-judge answers as this run's apply left them,
+    /// for the upload to write ([`crate::engine::type_compat_v2::pair_judge::attach`]).
+    /// Empty on a run that read no answers against its sources.
+    pair_judgement_records:
+        std::collections::BTreeMap<String, crate::engine::type_compat_v2::pair_judge::Kept>,
 }
 
 /// One structured type-compat outcome for a matched (producer, consumer,
@@ -2123,6 +2201,19 @@ pub struct PairCheckOutcome {
     /// so main had no break here (carrick#4670). Set only by
     /// [`read_undeclared_selections`] on a PR run; scan-local, never stored.
     pub decided_by_pr_diff: bool,
+    /// The kept pair-judge answer that applied to this outcome, with the
+    /// compiler's fields it replaced
+    /// ([`crate::engine::type_compat_v2::pair_judge::apply`]). `None` on
+    /// every outcome no answer reached.
+    pub judgement: Option<crate::engine::type_compat_v2::pair_judge::PairJudgement>,
+}
+
+/// Whether a model's answer is this outcome's published verdict (the unsure
+/// grade): its rows are then a candidate, as a model row's are (D3b).
+fn model_decided(outcome: &PairCheckOutcome) -> bool {
+    outcome.judgement.as_ref().is_some_and(|judgement| {
+        judgement.effect == crate::engine::type_compat_v2::pair_judge::Effect::Decided
+    })
 }
 
 /// The pairing a type-mismatch outcome is about (carrick-cloud#1369): the
@@ -2247,6 +2338,7 @@ impl Analyzer {
             pair_outcomes: None,
             type_manifests: Vec::new(),
             model_placed_sides: HashSet::new(),
+            pair_judgement_records: Default::default(),
         }
     }
 
@@ -2288,13 +2380,14 @@ impl Analyzer {
         for outcome in outcomes {
             let row = consumer_row_of(outcome, &consumer_rows);
             let input = format!(
-                "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{}",
+                "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{}\u{1f}{}",
                 outcome.pseudo_method,
                 outcome.identity,
                 outcome.producer_service,
                 outcome.consumer_service,
                 row.map(|row| (row.source, row.name_scope)),
                 self.reads_model_place(outcome),
+                model_decided(outcome),
             );
             let source = *memo
                 .entry(input)
@@ -2336,6 +2429,24 @@ impl Analyzer {
     pub fn set_pair_outcomes(&mut self, mut outcomes: Vec<PairCheckOutcome>) {
         read_undeclared_selections(&self.calls, &mut outcomes);
         self.pair_outcomes = Some(outcomes);
+    }
+
+    /// Keep the records this run's pair-judge apply left, for the upload.
+    pub(crate) fn set_pair_judgement_records(
+        &mut self,
+        records: std::collections::BTreeMap<
+            String,
+            crate::engine::type_compat_v2::pair_judge::Kept,
+        >,
+    ) {
+        self.pair_judgement_records = records;
+    }
+
+    /// The records [`Self::set_pair_judgement_records`] kept.
+    pub(crate) fn pair_judgement_records(
+        &self,
+    ) -> &std::collections::BTreeMap<String, crate::engine::type_compat_v2::pair_judge::Kept> {
+        &self.pair_judgement_records
     }
 
     /// The type check's outcomes, as stored. Empty when no check ran.
@@ -4396,7 +4507,7 @@ impl Analyzer {
                 sources.push(row.source);
                 // A side read at a place a model found is a stated type, as a
                 // model row is a stated row (R7).
-                if self.reads_model_place(outcome) {
+                if self.reads_model_place(outcome) || model_decided(outcome) {
                     sources.push(Some(
                         crate::agents::file_analyzer_agent::ResolutionSource::Model,
                     ));
@@ -7130,6 +7241,91 @@ mod tests {
         assert_eq!(*producer_provenance, EndpointProvenance::Mock);
     }
 
+    /// PJ-S2 test 6: a mismatch a model's answer decided is a `type_mismatch`
+    /// finding graded candidate and unresolved, here and on the stored
+    /// direction; one the model only agreed with stays the compiler's fact.
+    #[test]
+    fn a_model_decided_mismatch_is_a_candidate_and_an_agreed_one_a_fact() {
+        use crate::agents::file_analyzer_agent::ResolutionSource::LibraryClaim;
+        use crate::engine::type_compat_v2::pair_judge::{
+            CompilerVerdict, Effect, PairAnswer, PairJudgement,
+        };
+        use crate::findings::{EdgeSource, VerdictState};
+
+        let topic = || serde_json::json!({ "protocol": "pubsub", "topic": "jobs.done" });
+        let null = serde_json::json!({ "scope": "global", "namespace": null });
+        let with_rows = |outcome: PairCheckOutcome| {
+            let mut analyzer = analyzer_with_outcomes(vec![outcome]);
+            let mut topic_row =
+                peer_row(topic(), "src/subscribe.ts:7", "producer-svc", Some(&null));
+            topic_row.resolution_source = Some(LibraryClaim);
+            analyzer.endpoints.push(topic_row);
+            let mut call = peer_row(topic(), "src/client.ts:9", "consumer-svc", Some(&null));
+            call.resolution_source = Some(LibraryClaim);
+            analyzer.calls.push(call);
+            analyzer
+        };
+        let judged = |effect: Effect, resolved: bool| {
+            let mut row = outcome(
+                "PUBSUB",
+                "jobs.done",
+                "src/client.ts:9",
+                VerdictBucket::Incompatible,
+                Some("the model's sentence"),
+            );
+            row.resolved = resolved;
+            row.unresolved_reason = (!resolved).then(|| "unsure".to_string());
+            row.judgement = Some(PairJudgement {
+                answer: PairAnswer::Incompatible,
+                reason: "raw text".to_string(),
+                effect,
+                fresh: true,
+                compiler: CompilerVerdict {
+                    bucket: VerdictBucket::Unverifiable,
+                    gate: None,
+                    diagnostic: None,
+                    resolved: false,
+                    unresolved_reason: None,
+                    notes: Vec::new(),
+                    consumer_reads: Vec::new(),
+                },
+            });
+            row
+        };
+        let finding = |analyzer: &Analyzer| match analyzer.get_type_mismatch_findings().as_slice() {
+            [
+                Finding::TypeMismatch {
+                    edge_source,
+                    verdict_state,
+                    ..
+                },
+            ] => (*edge_source, *verdict_state),
+            other => panic!("expected one TypeMismatch finding, got {other:?}"),
+        };
+        let stored = |analyzer: &Analyzer| {
+            analyzer
+                .pair_directions_with_sources()
+                .edge_sources
+                .values()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+
+        let decided = with_rows(judged(Effect::Decided, false));
+        assert_eq!(
+            finding(&decided),
+            (Some(EdgeSource::Candidate), Some(VerdictState::Unresolved))
+        );
+        assert_eq!(stored(&decided), vec![Some(EdgeSource::Candidate)]);
+
+        let agreed = with_rows(judged(Effect::Agreed, true));
+        assert_eq!(
+            finding(&agreed),
+            (Some(EdgeSource::Fact), Some(VerdictState::Resolved))
+        );
+        assert_eq!(stored(&agreed), vec![Some(EdgeSource::Fact)]);
+    }
+
     /// Model-built index T3 (R7): a mismatch on a pair whose side was read at
     /// a place a model found is a stated finding, `candidate`, whatever the
     /// rows' sources, here and in every surface that reads the pair's
@@ -8449,6 +8645,7 @@ mod tests {
             consumer_surface_hash: None,
             left_to_consumer: false,
             decided_by_pr_diff: false,
+            judgement: None,
         }
     }
 

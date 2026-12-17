@@ -424,6 +424,9 @@ pub(crate) fn build(
     analysed: &[&CloudRepoData],
     repo_root: &Path,
 ) -> TypeQueues {
+    // The sides wait on the compiler's verdict, never a model's (D9).
+    let views = super::pair_judge::compiler_views(outcomes);
+    let outcomes = views.as_deref().unwrap_or(outcomes);
     let entries: HashMap<(&str, &str), (&CloudRepoData, &TypeManifestEntry)> = analysed
         .iter()
         .flat_map(|repo| {
@@ -671,6 +674,7 @@ pub(super) mod tests {
             consumer_surface_hash: None,
             left_to_consumer: false,
             decided_by_pr_diff: false,
+            judgement: None,
         }
     }
 
@@ -768,6 +772,47 @@ export function postAudit(req: Request, res: Response) {\n\
             ),
         ];
         (dir, audit, web, outcomes)
+    }
+
+    /// PJ-S2 test 4: the queue reads the compiler's verdict, so a kept answer
+    /// that decided a pair lists the same sides as no answer.
+    #[test]
+    fn a_kept_answer_leaves_the_queue_as_the_compiler_left_it() {
+        use super::super::pair_judge::{self, AnswerCall, PairAnswer, StoredPairJudgement};
+        let (dir, audit, web, outcomes) = fixture();
+        let without = build(&outcomes, &[&audit, &web], dir.path());
+        let mut judged = outcomes.clone();
+        let record = StoredPairJudgement {
+            service: None,
+            pair_id: crate::analyzer::type_pair_key(&judged[0]),
+            call: AnswerCall {
+                file: "web/src/a.ts".to_string(),
+                line: 3,
+            },
+            packet_sha256: "p".to_string(),
+            stale_key: "s".to_string(),
+            answer: PairAnswer::Compatible,
+            reason: "raw text".to_string(),
+            fresh: true,
+            held_back: false,
+        };
+        let answers = pair_judge::Answers {
+            by_service: [("web".to_string(), vec![record])].into(),
+        };
+        pair_judge::apply(
+            &mut judged,
+            &answers,
+            &[],
+            pair_judge::SourceAccess::StoredFlags,
+            &Default::default(),
+        );
+        assert_eq!(
+            judged[0].bucket,
+            crate::services::type_sidecar::VerdictBucket::Compatible
+        );
+        let with = build(&judged, &[&audit, &web], dir.path());
+        assert!(!without.by_service.is_empty());
+        assert_eq!(format!("{with:?}"), format!("{without:?}"));
     }
 
     #[test]
