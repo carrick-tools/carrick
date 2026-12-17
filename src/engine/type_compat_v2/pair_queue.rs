@@ -130,7 +130,8 @@ fn held_by_gate(outcome: &PairCheckOutcome) -> bool {
     )
 }
 
-/// The operation as the manifest names it (`http|POST|/widgets`).
+/// The operation as the manifest names it (`http|POST|/widgets`), or as
+/// `rpc|POST|/widgets.create` for a call that names a router procedure.
 fn operation_of(outcome: &PairCheckOutcome, consumer: &CloudRepoData) -> String {
     consumer
         .type_manifest
@@ -142,8 +143,23 @@ fn operation_of(outcome: &PairCheckOutcome, consumer: &CloudRepoData) -> String 
             "SOCKET" => format!("socket|{}", outcome.identity),
             "GRAPHQL" => format!("graphql|{}", outcome.identity),
             "PUBSUB" => format!("pubsub|{}", outcome.identity),
+            // A call that names a router procedure publishes no manifest
+            // entry; its pair carries the alias the procedure arm gave it.
+            method if names_procedure(outcome, consumer) => {
+                format!("rpc|{method}|{}", outcome.identity)
+            }
             method => format!("http|{method}|{}", outcome.identity),
         })
+}
+
+/// Whether the part's call names a router procedure: one of the consumer's
+/// procedure calls carries the alias the pair was built with.
+fn names_procedure(outcome: &PairCheckOutcome, consumer: &CloudRepoData) -> bool {
+    consumer.calls.iter().any(|call| {
+        call.procedure.is_some()
+            && super::procedure_call_alias(call, ".").as_deref()
+                == Some(outcome.consumer_alias.as_str())
+    })
 }
 
 fn cut_chars(text: &str) -> String {
@@ -333,6 +349,7 @@ mod tests {
     use super::super::type_queue::sha256_hex;
     use super::super::type_queue::tests::{http, manifest_entry, outcome, service};
     use super::*;
+    use crate::analyzer::ApiEndpointDetails;
     use crate::mount_graph::{HandlerSpan, MountGraph, ResolvedEndpoint};
 
     const CLIENT_FILE: &str = "src/clients/widgets.ts";
@@ -1096,5 +1113,296 @@ export const WidgetShape = schema.object({ id: schema.string() });\n",
             types.contains(&("src/types/widget.ts".to_string(), 5, 5)),
             "{types:?}"
         );
+    }
+
+    // --- every protocol: a message's receivers, a resolver, a procedure ---
+
+    /// A file of `len` comment lines with each `(line, text)` written in.
+    fn lines_with(len: usize, rows: &[(usize, &str)]) -> String {
+        let mut lines: Vec<String> = (1..=len).map(|n| format!("// line {n}")).collect();
+        for (at, text) in rows {
+            lines[at - 1] = text.to_string();
+        }
+        lines.join("\n") + "\n"
+    }
+
+    /// A served row of `key` registered at `location` (`file:line`).
+    fn served(key: &crate::operation::OperationKey, location: &str) -> ApiEndpointDetails {
+        ApiEndpointDetails {
+            key: key.clone(),
+            file_path: location.into(),
+            ..Default::default()
+        }
+    }
+
+    /// One sender (`jobs`) and one receiving service (`hub`): the sender's
+    /// call on line 11 of `SENDER_FILE`, the receiver's manifest entry at
+    /// `entry`, and a served row at each of `rows`.
+    fn message_fixture(
+        key: crate::operation::OperationKey,
+        pseudo_method: &str,
+        identity: &str,
+        files: &[(&str, String)],
+        entry: (&str, u32),
+        rows: &[&str],
+    ) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, text) in files {
+            write(dir.path(), file, text);
+        }
+        let key_json = serde_json::to_value(&key).unwrap();
+        let consumer = manifest_entry(
+            key_json.clone(),
+            "consumer",
+            "response",
+            "C_sent",
+            SENDER_FILE,
+            11,
+            serde_json::json!([]),
+        );
+        let producer = manifest_entry(
+            key_json,
+            "producer",
+            "response",
+            "P_expected",
+            entry.0,
+            entry.1,
+            serde_json::json!([]),
+        );
+        let jobs = service("jobs", vec![consumer], serde_json::json!({}));
+        let mut hub = service("hub", vec![producer], serde_json::json!({}));
+        hub.endpoints = rows.iter().map(|at| served(&key, at)).collect();
+        let mut o = outcome(
+            ("hub", "P_expected"),
+            ("jobs", "C_sent"),
+            (SENDER_FILE, 11),
+            "the receiver's type is unknown",
+        );
+        o.pseudo_method = pseudo_method.to_string();
+        o.identity = identity.to_string();
+        o.type_kind = crate::cloud_storage::ManifestTypeKind::Response;
+        Fixture {
+            dir,
+            web: jobs,
+            api: hub,
+            outcomes: vec![o],
+        }
+    }
+
+    const SENDER_FILE: &str = "src/jobs/notify.ts";
+
+    impl Fixture {
+        fn only_of(&self, service: &str) -> PairQueueEntry {
+            let mut queues = self.queue(&["jobs", "hub"].map(String::from).into());
+            let mut entries = queues
+                .by_service
+                .remove(service)
+                .map(|q| q.entries)
+                .unwrap_or_default();
+            assert_eq!(entries.len(), 1, "{queues:#?}");
+            entries.remove(0)
+        }
+    }
+
+    fn sender(line_11: &str) -> String {
+        lines_with(
+            20,
+            &[
+                (1, "import { bus } from '../bus';"),
+                (10, "export function announce(id: string) {"),
+                (11, line_11),
+                (12, "}"),
+            ],
+        )
+    }
+
+    /// A 300-line receiving file with a registration of `name` at each line.
+    fn receivers(name: &str, at: &[usize], how: &str) -> String {
+        let rows: Vec<(usize, String)> = at
+            .iter()
+            .flat_map(|&n| {
+                [
+                    (
+                        n,
+                        format!("{how}(\"{name}\", (event: {{ id: string }}) => {{"),
+                    ),
+                    (n + 1, format!("  record{n}(event.id);")),
+                    (n + 2, "});".to_string()),
+                ]
+            })
+            .collect();
+        let rows: Vec<(usize, &str)> = rows.iter().map(|(n, t)| (*n, t.as_str())).collect();
+        lines_with(300, &rows)
+    }
+
+    /// The tested pub/sub packets show every subscriber the receiving
+    /// service registers for the topic: two in one file and one in another.
+    #[test]
+    fn a_publish_shows_every_subscriber_the_receiving_service_registers() {
+        let key = crate::operation::OperationKey::pubsub("parcel.sent");
+        let f = message_fixture(
+            key,
+            "PUBSUB",
+            "parcel.sent",
+            &[
+                (SENDER_FILE, sender("  bus.emit(\"parcel.sent\", { id });")),
+                (
+                    "src/listeners/parcels.ts",
+                    receivers("parcel.sent", &[100, 200], "bus.on"),
+                ),
+                (
+                    "src/listeners/audit.ts",
+                    receivers("parcel.sent", &[50], "bus.on"),
+                ),
+            ],
+            ("src/listeners/parcels.ts", 100),
+            &[
+                "src/listeners/parcels.ts:100",
+                "src/listeners/parcels.ts:200",
+                "src/listeners/audit.ts:50",
+            ],
+        );
+        let e = f.only_of("jobs");
+        assert_eq!(e.pair.operation, "pubsub|parcel.sent");
+        assert_eq!(
+            spans_with(&e, "route"),
+            vec![
+                ("src/listeners/parcels.ts".to_string(), 100, 102),
+                ("src/listeners/audit.ts".to_string(), 50, 52),
+                ("src/listeners/parcels.ts".to_string(), 200, 202),
+            ]
+        );
+    }
+
+    /// One subscriber: the packet is the one the bench was graded on, so its
+    /// spans and hash do not move.
+    #[test]
+    fn a_topic_with_one_subscriber_keeps_its_one_route_span() {
+        let key = crate::operation::OperationKey::pubsub("parcel.sent");
+        let f = message_fixture(
+            key,
+            "PUBSUB",
+            "parcel.sent",
+            &[
+                (SENDER_FILE, sender("  bus.emit(\"parcel.sent\", { id });")),
+                (
+                    "src/listeners/parcels.ts",
+                    receivers("parcel.sent", &[100], "bus.on"),
+                ),
+            ],
+            ("src/listeners/parcels.ts", 100),
+            &["src/listeners/parcels.ts:100"],
+        );
+        let e = f.only_of("jobs");
+        assert_eq!(
+            spans_with(&e, "route"),
+            vec![("src/listeners/parcels.ts".to_string(), 100, 102)]
+        );
+    }
+
+    /// A socket event is a message too: every listener of the event, in the
+    /// direction it flows, in the receiving service.
+    #[test]
+    fn an_emit_shows_every_listener_of_the_event() {
+        let key = crate::operation::OperationKey::Socket {
+            event: "parcel:moved".to_string(),
+            direction: crate::operation::SocketDirection::ServerToClient,
+        };
+        let f = message_fixture(
+            key,
+            "SOCKET",
+            "SERVER->CLIENT|parcel:moved",
+            &[
+                (SENDER_FILE, sender("  io.emit(\"parcel:moved\", { id });")),
+                (
+                    "src/client/session.ts",
+                    receivers("parcel:moved", &[40, 260], "socket.on"),
+                ),
+            ],
+            ("src/client/session.ts", 40),
+            &["src/client/session.ts:40", "src/client/session.ts:260"],
+        );
+        let e = f.only_of("jobs");
+        assert_eq!(e.pair.operation, "socket|SERVER->CLIENT|parcel:moved");
+        assert_eq!(
+            spans_with(&e, "route"),
+            vec![
+                ("src/client/session.ts".to_string(), 40, 42),
+                ("src/client/session.ts".to_string(), 260, 262),
+            ]
+        );
+    }
+
+    /// A GraphQL operation's other end is its resolver, a property of a
+    /// resolver map in a file too long to show whole.
+    #[test]
+    fn a_graphql_operation_lists_the_resolver_it_reaches() {
+        let key = crate::operation::OperationKey::graphql(
+            crate::operation::GraphqlOperationKind::Query,
+            "order",
+        );
+        let resolvers = lines_with(
+            300,
+            &[
+                (119, "export const resolvers = {"),
+                (120, "  Query: {"),
+                (
+                    121,
+                    "    order: async (_parent: unknown, args: { id: string }) => {",
+                ),
+                (122, "      return findOrder(args.id);"),
+                (123, "    },"),
+                (124, "  },"),
+                (125, "};"),
+            ],
+        );
+        let f = message_fixture(
+            key,
+            "GRAPHQL",
+            "query|order",
+            &[
+                (
+                    SENDER_FILE,
+                    sender("  return client.query({ query: ORDER, variables: { id } });"),
+                ),
+                ("src/graph/resolvers.ts", resolvers),
+            ],
+            ("src/graph/resolvers.ts", 121),
+            &["src/graph/resolvers.ts:121"],
+        );
+        let e = f.only_of("jobs");
+        assert_eq!(e.pair.operation, "graphql|query|order");
+        assert_eq!(
+            spans_with(&e, "route"),
+            vec![("src/graph/resolvers.ts".to_string(), 121, 123)]
+        );
+    }
+
+    /// A call that names a router procedure is listed as `rpc`, so the runner
+    /// words it as a procedure and not as an HTTP route.
+    #[test]
+    fn a_procedure_call_is_listed_as_rpc() {
+        let mut f = fixture();
+        let call = ApiEndpointDetails {
+            key: crate::operation::OperationKey::http("POST", "/widgets"),
+            file_path: format!("{CLIENT_FILE}:14").into(),
+            procedure: Some(carrick_match::ProcedureKey {
+                path: "widgets.create".to_string(),
+                router: carrick_match::RouterId {
+                    repo: "shop".to_string(),
+                    file: "src/routes/widgets.ts".to_string(),
+                    binding: "router".to_string(),
+                },
+            }),
+            ..Default::default()
+        };
+        let alias = super::super::procedure_call_alias(&call, ".").unwrap();
+        f.web.calls.push(call);
+        f.web.type_manifest = Some(Vec::new());
+        f.outcomes[0].consumer_alias = alias;
+        let e = f.only();
+        assert_eq!(e.pair.operation, "rpc|POST|/widgets");
+        // An HTTP call with no procedure keeps its word.
+        assert_eq!(fixture().only().pair.operation, "http|POST|/widgets");
     }
 }

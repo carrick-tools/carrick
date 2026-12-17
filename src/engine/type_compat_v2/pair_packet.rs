@@ -28,6 +28,7 @@ use super::type_queue::{holder_definition, service_id};
 use crate::analyzer::PairCheckOutcome;
 use crate::cloud_storage::{CloudRepoData, ManifestTypeKind};
 use crate::import_bindings::BindingResolver;
+use crate::operation::OperationKey;
 use crate::workspace_resolver::WorkspaceIndex;
 
 /// The preimage tag of [`packet_sha256`].
@@ -728,6 +729,94 @@ impl Visit for PathFinder<'_> {
     }
 }
 
+/// Every call or property that holds a name, as a string literal or as the
+/// property's own key: (the name's line, the holder's first and last line).
+/// A topic, an event or a resolver field is registered this way.
+struct NameSites<'a> {
+    source_map: &'a SourceMap,
+    name: &'a str,
+    /// The open calls and properties, innermost last, as (first, last) line.
+    open: Vec<(u32, u32)>,
+    hits: Vec<(u32, (u32, u32))>,
+}
+
+impl NameSites<'_> {
+    fn line(&self, at: swc_common::BytePos) -> u32 {
+        self.source_map.lookup_char_pos(at).line as u32
+    }
+
+    fn found(&mut self, at: swc_common::BytePos) {
+        if let Some(&holder) = self.open.last() {
+            let line = self.line(at);
+            self.hits.push((line, holder));
+        }
+    }
+}
+
+impl Visit for NameSites<'_> {
+    fn visit_call_expr(&mut self, call: &CallExpr) {
+        // A member call opens at its method's name, as [`PathFinder`] reads it.
+        let head = match &call.callee {
+            Callee::Expr(callee) => match &**callee {
+                Expr::Member(MemberExpr {
+                    prop: MemberProp::Ident(name),
+                    ..
+                }) => name.span.lo,
+                _ => call.span.lo,
+            },
+            _ => call.span.lo,
+        };
+        self.open.push((self.line(head), self.line(call.span.hi)));
+        call.visit_children_with(self);
+        self.open.pop();
+    }
+
+    fn visit_key_value_prop(&mut self, prop: &KeyValueProp) {
+        let span = prop.span();
+        self.open.push((self.line(span.lo), self.line(span.hi)));
+        if prop_name(&prop.key).as_deref() == Some(self.name) {
+            self.found(span.lo);
+        }
+        prop.visit_children_with(self);
+        self.open.pop();
+    }
+
+    fn visit_str(&mut self, text: &Str) {
+        if text.value.to_string_lossy() == self.name {
+            self.found(text.span.lo);
+        }
+    }
+
+    fn visit_tpl(&mut self, tpl: &Tpl) {
+        if tpl.exprs.is_empty() && tpl.quasis.len() == 1 && &*tpl.quasis[0].raw == self.name {
+            self.found(tpl.span.lo);
+        }
+        tpl.visit_children_with(self);
+    }
+}
+
+/// The name an operation is registered under in source, for the protocols
+/// whose other end is found by its rows: the topic, the event, the field.
+/// `None` for HTTP, whose route is found by [`Spanner::route_of`] alone.
+fn registered_name(key: &OperationKey) -> Option<&str> {
+    match key {
+        OperationKey::Http { .. } => None,
+        OperationKey::Pubsub { topic } => Some(topic),
+        OperationKey::Socket { event, .. } => Some(event),
+        OperationKey::Graphql { field, .. } => Some(field),
+    }
+}
+
+/// A message (a pub/sub topic, or a socket event) reaches every receiver the
+/// service registers for it, so its packet shows each one, as the tested
+/// pub/sub packets did.
+fn is_message(key: &OperationKey) -> bool {
+    matches!(
+        key,
+        OperationKey::Pubsub { .. } | OperationKey::Socket { .. }
+    )
+}
+
 type Lines = Rc<Vec<String>>;
 
 /// Reads the files a packet is cut from, once each, under one repository
@@ -931,21 +1020,55 @@ impl<'a> Spanner<'a> {
             }
             spans.push(span);
         }
-        // The route.
-        let route = self
-            .route_of(producer, outcome)
-            .ok_or(NotListed::NoRouteSpan)?;
-        let (route_span, n) = self
-            .span(SpanRole::Route, &route, None, None)
-            .ok_or(NotListed::NoRouteSpan)?;
-        chars += n;
-        let route_text = self
-            .text(&route.file, route.start, route.end)
-            .unwrap_or_default();
-        spans.push(route_span);
+        // The route. A non-HTTP operation the route rules cannot place (a
+        // resolver in a map) is placed by its first served row.
+        let (key, rows) = self.operation_rows(producer, outcome);
+        let route = match self.route_of(producer, outcome) {
+            Some(route) => route,
+            None => rows
+                .iter()
+                .find_map(|(file, line, name)| self.registration_at(file, *line, name))
+                .ok_or(NotListed::NoRouteSpan)?,
+        };
+        let mut routes = vec![route];
+        // A message: every other receiver of it in the producer service, in
+        // file and line order, each shown once.
+        if key.as_ref().is_some_and(is_message) {
+            let mut others: Vec<Spot> = Vec::new();
+            for (file, line, name) in &rows {
+                let Some(spot) = self.registration_at(file, *line, name) else {
+                    continue;
+                };
+                let covered = routes
+                    .iter()
+                    .chain(others.iter())
+                    .any(|r| r.file == spot.file && r.start <= spot.start && spot.end <= r.end);
+                if !covered {
+                    others.push(spot);
+                }
+            }
+            others.sort_by(|a, b| (&a.file, a.start).cmp(&(&b.file, b.start)));
+            routes.extend(others);
+        }
+        let mut producer_texts: Vec<(String, String)> = Vec::new();
+        for (i, route) in routes.iter().enumerate() {
+            let Some((route_span, n)) = self.span(SpanRole::Route, route, None, None) else {
+                if i == 0 {
+                    return Err(NotListed::NoRouteSpan);
+                }
+                continue;
+            };
+            chars += n;
+            producer_texts.push((
+                route.file.clone(),
+                self.text(&route.file, route.start, route.end)
+                    .unwrap_or_default(),
+            ));
+            spans.push(route_span);
+        }
         // The types each end names.
         let consumer_types = self.types_for(&consumer_texts);
-        let producer_types = self.types_for(&[(route.file.clone(), route_text)]);
+        let producer_types = self.types_for(&producer_texts);
         let mut shown: HashSet<(String, u32)> = HashSet::new();
         for (side, found) in [
             (TypeSide::Consumer, consumer_types),
@@ -1128,6 +1251,86 @@ impl<'a> Spanner<'a> {
     }
 
     /// The code that registers the route, by the first rule that applies.
+    /// The operation's key, from the producer's manifest entry, and the rows
+    /// the producer service serves it at, as (file, line, registered name).
+    /// No rows for HTTP.
+    fn operation_rows(
+        &self,
+        producer: &CloudRepoData,
+        outcome: &PairCheckOutcome,
+    ) -> (Option<OperationKey>, Vec<(String, u32, String)>) {
+        let Some(key) = producer
+            .type_manifest
+            .iter()
+            .flatten()
+            .find(|e| e.type_alias == outcome.producer_alias)
+            .map(|e| e.key.clone())
+        else {
+            return (None, Vec::new());
+        };
+        let Some(name) = registered_name(&key).map(str::to_string) else {
+            return (Some(key), Vec::new());
+        };
+        let rows = producer
+            .endpoints
+            .iter()
+            .filter(|ep| ep.key == key)
+            .map(|ep| {
+                let (file, line) =
+                    crate::type_manifest::parse_file_location(&ep.file_path.to_string_lossy());
+                (self.relative(&file), line, name.clone())
+            })
+            .collect();
+        (Some(key), rows)
+    }
+
+    /// The lines that register `name` at a served row: the call or property
+    /// holding the name nearest the row's line (the tested pub/sub packets'
+    /// rule), else the function holding the line, cut to
+    /// [`MAX_PATH_CALL_LINES`].
+    fn registration_at(&mut self, file: &str, line: u32, name: &str) -> Option<Spot> {
+        let len = self.len(file);
+        if len == 0 || line == 0 || line > len {
+            return None;
+        }
+        let nearest = self.name_sites(file, name).and_then(|hits| {
+            hits.into_iter()
+                .min_by_key(|(at, _)| at.abs_diff(line))
+                .map(|(_, holder)| holder)
+        });
+        let (start, end) = nearest.or_else(|| self.enclosing(file, line))?;
+        Some(Spot {
+            file: file.to_string(),
+            start,
+            end: end.min(start + MAX_PATH_CALL_LINES - 1).min(len),
+            name: None,
+        })
+    }
+
+    /// Every place `file` holds `name` (see [`NameSites`]).
+    fn name_sites(&mut self, file: &str, name: &str) -> Option<Vec<(u32, (u32, u32))>> {
+        let text = self.lines(file)?.join("\n");
+        let source_map: Lrc<SourceMap> = Default::default();
+        let handler = Handler::with_emitter_writer(Box::new(std::io::sink()), None);
+        let p = Path::new(file);
+        let module = crate::parser::parse_source(
+            p,
+            FileName::Real(p.to_path_buf()),
+            text,
+            &source_map,
+            &handler,
+            None,
+        )?;
+        let mut sites = NameSites {
+            source_map: &source_map,
+            name,
+            open: Vec::new(),
+            hits: Vec::new(),
+        };
+        module.visit_with(&mut sites);
+        Some(sites.hits)
+    }
+
     fn route_of(&mut self, producer: &CloudRepoData, outcome: &PairCheckOutcome) -> Option<Spot> {
         let entry = producer
             .type_manifest
