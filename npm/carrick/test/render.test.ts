@@ -335,7 +335,7 @@ test("a mismatch a model decided reads as unsure, never as the compiler's typed 
     verdict: {
       state: "unresolved",
       result: "type_mismatch",
-      detail: "the compiler could not compare these types, so a model read the code at both ends and judged them; this is unsure, not a checked result",
+      detail: "the compiler could not compare these types, so a model read the code at both ends and gave this verdict, which the compiler did not check",
     },
     actual_type: "{ id: string }",
     expected_type: "{ id: number }",
