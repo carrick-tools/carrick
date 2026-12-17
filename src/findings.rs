@@ -446,6 +446,11 @@ pub enum Finding {
         /// it (carrick#4670). Scan-local, as `pair` is: never written to the
         /// wire. The only reader is [`crate::pr_baseline::mark_on_main`].
         decided_by_pr_diff: bool,
+        /// A model's answer is this mismatch's published verdict, so the
+        /// compiler did not check it (the pair judge's `Decided` effect).
+        /// Scan-local, as `pair` is: never written to the wire. The only
+        /// reader is the scan report, which labels the row as model-judged.
+        model_decided: bool,
         /// The pair's protocol, carried from the pair outcome
         /// (carrick#4770). A socket or pub/sub pair has no request or
         /// response half, so `direction` alone cannot say which side sends;
@@ -623,6 +628,7 @@ impl Finding {
             on_main: None,
             on_main_unknown: None,
             decided_by_pr_diff: false,
+            model_decided: false,
             protocol: None,
         }
     }
@@ -799,6 +805,26 @@ impl Finding {
             *decided_by_pr_diff = value;
         }
         self
+    }
+
+    /// State that a model's answer is this type mismatch's verdict. No-op for
+    /// every other kind.
+    pub fn with_model_decided(mut self, value: bool) -> Self {
+        if let Finding::TypeMismatch { model_decided, .. } = &mut self {
+            *model_decided = value;
+        }
+        self
+    }
+
+    /// Whether a model decided this type mismatch rather than the compiler.
+    pub fn model_decided(&self) -> bool {
+        matches!(
+            self,
+            Finding::TypeMismatch {
+                model_decided: true,
+                ..
+            }
+        )
     }
 
     /// State the protocol a type mismatch's pair speaks (carrick#4770). No-op
@@ -1086,6 +1112,8 @@ impl Serialize for Finding {
                 // Scan-local (carrick#4670): read only by the comparison with
                 // main, whose answer `on_main` already carries.
                 decided_by_pr_diff: _,
+                // Scan-local: read only by the scan report.
+                model_decided: _,
                 // Scan-local (carrick#4770): read only by the local join, to
                 // say which side of a message pair sends.
                 protocol: _,

@@ -145,6 +145,14 @@ pub fn format_analysis_results(
         output.push_str(&format_critical_section(&categorized.risks));
         output.push_str("\n\n");
     }
+    if !categorized.model_judged.is_empty() {
+        output.push_str(&format_model_judged_section(&categorized.model_judged));
+        output.push_str("\n\n");
+    }
+    if !categorized.unproven.is_empty() {
+        output.push_str(&format_unproven_section(&categorized.unproven));
+        output.push_str("\n\n");
+    }
     if !categorized.missing.is_empty() {
         output.push_str(&format_connectivity_section(
             &categorized.missing,
@@ -401,6 +409,20 @@ fn format_verdict(
             "**{} contract risk{}**",
             categorized.risks.len(),
             plural(categorized.risks.len())
+        ));
+    }
+    if !categorized.model_judged.is_empty() {
+        parts.push(format!(
+            "{} model-judged mismatch{}",
+            categorized.model_judged.len(),
+            mismatch_plural(categorized.model_judged.len())
+        ));
+    }
+    if !categorized.unproven.is_empty() {
+        parts.push(format!(
+            "{} unproven mismatch{}",
+            categorized.unproven.len(),
+            mismatch_plural(categorized.unproven.len())
         ));
     }
     if !categorized.missing.is_empty() {
@@ -942,6 +964,13 @@ struct EnvVarSuggestionGroup {
 struct CategorizedFindings<'a> {
     /// Contract risks: type mismatches and method mismatches.
     risks: Vec<&'a Finding>,
+    /// Mismatches `break_status()` marks `Candidate` that a model decided:
+    /// listed in their own group and never counted as contract risks
+    /// (carrick#5629).
+    model_judged: Vec<&'a Finding>,
+    /// The other `Candidate` mismatches: the compiler could not resolve a type
+    /// or a row rests on a model-stated edge. Own group, never counted.
+    unproven: Vec<&'a Finding>,
     /// Consumer calls with no producer.
     missing: Vec<&'a Finding>,
     /// Producers with no consumer.
@@ -982,6 +1011,8 @@ impl CategorizedFindings<'_> {
 
 fn categorize_findings(findings: &[Finding]) -> CategorizedFindings<'_> {
     let mut risks = Vec::new();
+    let mut model_judged = Vec::new();
+    let mut unproven = Vec::new();
     let mut missing = Vec::new();
     let mut orphaned = Vec::new();
     let mut env_var_calls = Vec::new();
@@ -993,11 +1024,16 @@ fn categorize_findings(findings: &[Finding]) -> CategorizedFindings<'_> {
 
     for finding in findings {
         match finding {
-            // The terminal lists every mismatch as a risk, whatever its
-            // certainty; only "not a break" would stay out of the list.
+            // One answerer: `break_status()`. A candidate is not proven and gets
+            // its own group; only "not a break" stays out of both lists.
             Finding::TypeMismatch { .. } | Finding::MethodMismatch { .. } => {
-                if finding.break_status() != BreakStatus::NotABreak {
-                    risks.push(finding);
+                match finding.break_status() {
+                    BreakStatus::NotABreak => {}
+                    BreakStatus::Candidate { .. } if finding.model_decided() => {
+                        model_judged.push(finding)
+                    }
+                    BreakStatus::Candidate { .. } => unproven.push(finding),
+                    _ => risks.push(finding),
                 }
             }
             Finding::MissingEndpoint { .. } => missing.push(finding),
@@ -1018,6 +1054,8 @@ fn categorize_findings(findings: &[Finding]) -> CategorizedFindings<'_> {
 
     CategorizedFindings {
         risks,
+        model_judged,
+        unproven,
         missing,
         orphaned,
         configuration: group_env_var_suggestions(&env_var_calls),
@@ -1065,14 +1103,44 @@ fn format_degraded_types_section(degraded: &[&Finding]) -> String {
 }
 
 fn format_critical_section(risks: &[&Finding]) -> String {
+    format_mismatch_table(
+        "Contract risks",
+        "A consumer call conflicts with the producer it targets in the index. These break the consumer at runtime.",
+        risks,
+    )
+}
+
+/// Mismatches a model decided, listed apart from the contract risks and left
+/// out of the headline count (carrick#5629).
+fn format_model_judged_section(rows: &[&Finding]) -> String {
+    format_mismatch_table(
+        "Model-judged mismatches",
+        "A model decided these are incompatible. The compiler did not check them, and they are not counted as contract risks.",
+        rows,
+    )
+}
+
+/// Candidate mismatches no model decided: not proven, so listed apart too.
+fn format_unproven_section(rows: &[&Finding]) -> String {
+    format_mismatch_table(
+        "Unproven mismatches",
+        "The compiler could not resolve a type on one side, so it did not check these. They are not counted as contract risks.",
+        rows,
+    )
+}
+
+fn mismatch_plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "es" }
+}
+
+fn format_mismatch_table(heading: &str, intro: &str, risks: &[&Finding]) -> String {
     let mut output = String::new();
     output.push_str(&format!(
-        "<details>\n<summary><strong>Contract risks ({})</strong></summary>\n\n",
+        "<details>\n<summary><strong>{} ({})</strong></summary>\n\n",
+        heading,
         risks.len()
     ));
-    output.push_str(
-        "> A consumer call conflicts with the producer it targets in the index. These break the consumer at runtime.\n\n",
-    );
+    output.push_str(&format!("> {}\n\n", intro));
     output.push_str("| Endpoint | Issue |\n| :--- | :--- |\n");
     for finding in risks {
         let (endpoint, detail) = match finding {
@@ -1573,7 +1641,7 @@ fn group_env_var_suggestions(findings: &[&Finding]) -> Vec<EnvVarSuggestionGroup
 mod tests {
     use super::*;
     use crate::findings::{
-        FileNotReadReason, Finding, PackageVersionRef, Removal, RemovedSide, tier,
+        FileNotReadReason, Finding, PackageVersionRef, Removal, RemovedSide, VerdictState, tier,
     };
     use crate::operation::EndpointProvenance;
 
@@ -1991,6 +2059,113 @@ mod tests {
         assert!(output.contains("Property 'role' is missing"));
         assert!(output.contains("> [!CAUTION]"));
         assert!(output.contains("<!-- CARRICK_ISSUE_COUNT:1 -->"));
+    }
+
+    const PINNED_REPORT_NO_UNSURE: &str = "<!-- CARRICK_OUTPUT_START -->\n<!-- CARRICK_ISSUE_COUNT:1 -->\n## 🪢 Carrick\n\n> [!CAUTION]\n> **1 contract risk** across 3 repos.\n\nIndexed **0 endpoints** and **0 cross-service calls**.\n\n<details>\n<summary><strong>Contract risks (1)</strong></summary>\n\n> A consumer call conflicts with the producer it targets in the index. These break the consumer at runtime.\n\n| Endpoint | Issue |\n| :--- | :--- |\n| `GET /api/users` | producer `UserResponse` vs consumer `User[]`: Property 'role' is missing |\n\n</details>\n\n<!-- CARRICK_OUTPUT_END -->\n";
+
+    fn model_judged_type_mismatch_finding() -> Finding {
+        Finding::type_mismatch(
+            "POST",
+            "/api/items",
+            None,
+            vec!["web/src/items.ts:8".to_string()],
+            "ItemBody",
+            "ItemInput",
+            "a model judged these incompatible",
+        )
+        .with_verdict_state(Some(VerdictState::Unresolved))
+        .with_model_decided(true)
+    }
+
+    fn unproven_type_mismatch_finding() -> Finding {
+        Finding::type_mismatch(
+            "PUT",
+            "/api/items",
+            None,
+            vec!["web/src/items.ts:9".to_string()],
+            "ItemBody",
+            "ItemInput",
+            "a type could not be resolved",
+        )
+        .with_verdict_state(Some(VerdictState::Unresolved))
+    }
+
+    /// carrick#5629: one proven and one model-judged mismatch. The headline and
+    /// "Contract risks" hold the proven row only; the model-judged row has its own
+    /// group.
+    #[test]
+    fn test_model_judged_mismatch_is_listed_apart_and_not_counted() {
+        let output = format_analysis_results(
+            result_with(vec![
+                type_mismatch_finding(),
+                model_judged_type_mismatch_finding(),
+            ]),
+            &topology_baseline(),
+            None,
+        );
+        assert!(output.contains("**1 contract risk**"));
+        assert!(output.contains("1 model-judged mismatch"));
+        assert!(output.contains("<!-- CARRICK_ISSUE_COUNT:1 -->"));
+        let risks_start = output.find("Contract risks (1)").unwrap();
+        let judged_start = output.find("Model-judged mismatches (1)").unwrap();
+        assert!(risks_start < judged_start);
+        let risks = &output[risks_start..judged_start];
+        assert!(risks.contains("GET /api/users"));
+        assert!(!risks.contains("POST /api/items"));
+        assert!(output[judged_start..].contains("POST /api/items"));
+    }
+
+    /// carrick#5629: a result with only a model-judged mismatch has no contract
+    /// risk headline and no issue count.
+    #[test]
+    fn test_only_model_judged_mismatch_has_no_contract_risk_count() {
+        let output = format_analysis_results(
+            result_with(vec![model_judged_type_mismatch_finding()]),
+            &topology_baseline(),
+            None,
+        );
+        assert!(!output.contains("**1 contract risk"));
+        assert!(!output.contains("Contract risks ("));
+        assert!(!output.contains("[!CAUTION]"));
+        assert!(output.contains("<!-- CARRICK_ISSUE_COUNT:0 -->"));
+        assert!(output.contains("Model-judged mismatches (1)"));
+        assert!(!output.contains("nsure"));
+    }
+
+    /// A candidate no model decided has its own group and says why.
+    #[test]
+    fn test_unproven_mismatch_is_listed_apart_and_not_counted() {
+        let output = format_analysis_results(
+            result_with(vec![
+                type_mismatch_finding(),
+                model_judged_type_mismatch_finding(),
+                unproven_type_mismatch_finding(),
+            ]),
+            &topology_baseline(),
+            None,
+        );
+        assert!(output.contains("**1 contract risk**"));
+        assert!(output.contains("<!-- CARRICK_ISSUE_COUNT:1 -->"));
+        let unproven = &output[output.find("Unproven mismatches (1)").unwrap()..];
+        assert!(unproven.contains("The compiler could not resolve a type"));
+        assert!(unproven.contains("PUT /api/items"));
+        assert!(!unproven.contains("POST /api/items"));
+        assert!(!output.contains("nsure"));
+    }
+
+    /// carrick#5629: the report for a result with no candidate finding stays as
+    /// it was, byte for byte.
+    #[test]
+    fn test_report_without_candidate_finding_is_unchanged() {
+        let output = format_analysis_results(
+            result_with(vec![type_mismatch_finding()]),
+            &topology_baseline(),
+            None,
+        );
+        assert!(
+            !output.contains("Model-judged mismatches") && !output.contains("Unproven mismatches")
+        );
+        assert_eq!(output, PINNED_REPORT_NO_UNSURE);
     }
 
     #[test]

@@ -4372,6 +4372,7 @@ impl Analyzer {
                 .with_pair(Some(type_pair_key(outcome)))
                 // A break the PR's own schema diff proves (carrick#4670).
                 .with_decided_by_pr_diff(outcome.decided_by_pr_diff)
+                .with_model_decided(model_decided(outcome))
             })
             .collect()
     }
