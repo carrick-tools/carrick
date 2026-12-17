@@ -76,6 +76,16 @@ miss moves the declaration in the same PR. A seed is removed only by
   neither, so a commit main made in `ops` alone moves nothing `api` or `web`
   reads. Its seeds' `main_moves` edit `ops/src/report.ts` and nothing else.
 
+- `till-desk` (carrick#5630) is two services in one repo, with a store of
+  its own: `api` serves three `GET` routes (`tills`, `shifts`, `drawers`) by
+  file name, and `web` calls each through `send` in its own client class.
+  `tills` is a mismatch the compiler finds (`float` is a number on one side and
+  text on the other); `shifts` and `drawers` return parsed stored text, so the
+  compiler cannot compare them. Main's index holds a pair answer for each
+  (`base_pair_answers`): compatible on `tills` (held back), compatible on
+  `shifts`, incompatible on `drawers`. Both ends sit in one checkout because
+  a pair with an end in another checkout is never asked about.
+
 This tree is an answer key. Do not edit it, or a seed's edit, to make a run
 pass. A seed that fails today is `#[ignore]` with the issue that fixes it; that
 issue removes the ignore.
@@ -148,6 +158,10 @@ seed that is dark today. "Ignored" names the issues it waits on.
 | `socket-event-added` | a new `order:note` listener that relays to every client | as above for the old events; the relay's emit is one gap (`missing_endpoint`), as in `socket-emit-rename`; delta new listener | passes (carrick#3172) |
 | `pubsub-subscriber-field-added` | the subscriber's `PaymentSettled` gains optional `currency` (the answer's lines move) | as above | passes (carrick#3172) |
 | `queue-job-renamed` (`jobs-sender`) | `new Queue("welcome-mail")` to `"welcome-email"` (`src/mail.ts:3`); the worker still listens on the old name | `removed_still_called` `PUBSUB welcome-mail`; the payload carries the `missing_endpoint` at `src/mail.ts:10` | scanner stages right; shown waits on carrick-cloud#2829, #3438 |
+| `pair-answer-held-back-call-edited` (`till-desk`) | a line added in the function of the `tills` call | the stale answer keeps the mismatch held back; the only mismatch finding is main's `drawers` one, on main and unsure | passes |
+| `pair-answer-compatible-call-edited` (`till-desk`) | a line added in the function of the `shifts` call | the part is open again; no break | passes |
+| `pair-answer-incompatible-call-edited` (`till-desk`) | a line added in the function of the `drawers` call | the part is open again; as observed on 17 Dec: no finding names main's mismatch, one pair left uncompared, no "Checked" line; not `quiet` until that outcome is ruled | passes; the observed outcome waits on a read |
+| `pair-answer-untouched` (`till-desk`) | adds `docs/tills.md` | no row differs from main | passes |
 | `queue-payload-field-removed` (`jobs-sender`) | `.add` drops `locale` from its payload (`src/mail.ts:10`), which the worker reads | `type_mismatch` `PUBSUB welcome-mail` at `src/mail.ts:10` | passes (the send's payload entry is typed at its request slot) |
 | `graphql-document-import-absent-root-rename` | `orderSummary` to `orderSummaries` (`src/summary.graphql`, `src/summary.ts`, the answer); `storefront`'s only consumer, `src/order-summary.ts`, passes `OrderSummaryDocument` from a generated module that is not in the tree (carrick#4642) | `missing_endpoint` `QUERY orderSummary` at `src/order-summary.ts:5`, not at its `.gql` file; delta | passes |
 | `graphql-printed-schema-field-removed-untyped-call` (`parcel-desk`) | `total` dropped from the printed schema and the code that serves it (`api/dist/schema.graphql`, `api/src/server.ts`, the answer's lines 39 and 30); `desk-web`'s call passes `ConsignmentDocument` from a module that is not in the tree | `type_mismatch` `QUERY consignment` at `web/src/pages/ConsignmentPage.tsx:5` (the call, not the `.gql` file), `resolved`, `edge_source: fact`; `on_main: false`, `break: certain` (carrick#4670); no delta row | passes; shown waits on carrick-cloud#2829 |

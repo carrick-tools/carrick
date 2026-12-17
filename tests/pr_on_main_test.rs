@@ -2601,6 +2601,8 @@ struct MainSnapshot {
     desk_reach: ReachObjects,
     fleet_rows: Vec<CloudRepoData>,
     fleet_reach: ReachObjects,
+    till_rows: Vec<CloudRepoData>,
+    till_reach: ReachObjects,
 }
 
 static MAIN: tokio::sync::OnceCell<MainSnapshot> = tokio::sync::OnceCell::const_new();
@@ -2644,7 +2646,9 @@ impl MainSnapshot {
             "desk_rows": self.desk_rows,
             "desk_reach": reach(&self.desk_reach),
             "fleet_rows": self.fleet_rows,
+            "till_rows": self.till_rows,
             "fleet_reach": reach(&self.fleet_reach),
+            "till_reach": reach(&self.till_reach),
         })
     }
 }
@@ -2653,6 +2657,112 @@ impl MainSnapshot {
 async fn scan_seed_repo(store: &Store, repo: &Path) {
     let _cassettes = Cassettes::from(&seed_cassettes(repo));
     scan(store, repo).await;
+}
+
+/// The pair answers seed `name`'s base index holds (`base_pair_answers`,
+/// carrick#5630), or none.
+fn base_pair_answers(name: &str) -> Vec<serde_json::Value> {
+    seed_entry(name)["base_pair_answers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The pair answers main's index of `repo` holds: the one list every live
+/// seed of that repo names, since main is scanned once per store here (the
+/// PR-accuracy instrument answers each seed's base on its own).
+fn store_pair_answers(repo: &str) -> Vec<serde_json::Value> {
+    let lists: Vec<Vec<serde_json::Value>> = seed_manifest()["seeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|seed| seed["repo"] == repo && !seed_stages::is_retired(seed))
+        .map(|seed| base_pair_answers(seed["name"].as_str().unwrap()))
+        .collect();
+    let first = lists.first().cloned().unwrap_or_default();
+    assert!(
+        lists.iter().all(|list| *list == first),
+        "every seed of {repo} names the same base_pair_answers"
+    );
+    first
+}
+
+/// The runner's answers file for `answers`, each bound to the one entry of
+/// the pair queue `queue` with its call (`<file>:<line>`) and part, which
+/// gives its service, pair id and both hashes, as a questions run's runner
+/// binds a model's answer to the part it asked about.
+fn pair_answers_file(
+    queue: &serde_json::Value,
+    answers: &[serde_json::Value],
+) -> serde_json::Value {
+    let entries = queue["pair_queue"].as_array().cloned().unwrap_or_default();
+    let records: Vec<serde_json::Value> = answers
+        .iter()
+        .map(|answer| {
+            let hits: Vec<&serde_json::Value> = entries
+                .iter()
+                .filter(|e| {
+                    format!(
+                        "{}:{}",
+                        e["call"]["file"].as_str().unwrap(),
+                        e["call"]["line"]
+                    ) == answer["call"].as_str().unwrap()
+                        && e["pair"]["part"] == answer["part"]
+                })
+                .collect();
+            assert_eq!(
+                hits.len(),
+                1,
+                "{answer} binds to one pair queue entry: {queue:#}"
+            );
+            let e = hits[0];
+            serde_json::json!({
+                "service": e["service"], "pair_id": e["pair_id"], "call": e["call"],
+                "packet_sha256": e["packet_sha256"], "stale_key": e["stale_key"],
+                "answer": answer["answer"], "reason": answer["reason"],
+            })
+        })
+        .collect();
+    serde_json::json!({"version": "carrick.type-places/1", "places": [], "pair_judgements": records})
+}
+
+/// Scan `repo` into `store` as a questions run does when `answers` is not
+/// empty: scan 1 writes the pair queue (into a store of its own), the
+/// answers are bound to its entries, and scan 2 reads them from the answers
+/// file. Every answer must be kept fresh on its consumer's row.
+async fn scan_answered_seed_repo(store: &Store, repo: &Path, answers: &[serde_json::Value]) {
+    if answers.is_empty() {
+        scan_seed_repo(store, repo).await;
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let queue_path = dir.path().join("question-queue.json");
+    {
+        let _out = EnvVar::set("CARRICK_QUESTION_QUEUE_OUT", &queue_path.to_string_lossy());
+        scan_seed_repo(&Store::default(), repo).await;
+    }
+    let queue: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&queue_path).unwrap()).unwrap();
+    let file = pair_answers_file(&queue, answers);
+    let answers_path = dir.path().join("answers.json");
+    std::fs::write(&answers_path, file.to_string()).unwrap();
+    {
+        let _answers = EnvVar::set("CARRICK_TYPE_PLACES", &answers_path.to_string_lossy());
+        scan_seed_repo(store, repo).await;
+    }
+    let rows = serde_json::to_value(store.repos.lock().unwrap().clone()).unwrap();
+    for record in file["pair_judgements"].as_array().unwrap() {
+        assert!(
+            rows.as_array().unwrap().iter().any(|row| {
+                row["service_name"] == record["service"]
+                    && row["pair_judgements"].as_array().is_some_and(|kept| {
+                        kept.iter()
+                            .any(|k| k["pair_id"] == record["pair_id"] && k["fresh"] == true)
+                    })
+            }),
+            "the base kept no fresh answer for {record}"
+        );
+    }
 }
 
 /// Seed main's trees under `trees` and scan them into the three stores.
@@ -2692,6 +2802,9 @@ async fn build_snapshot(trees: &Path) -> MainSnapshot {
     let fleet = seed_repo(trees, "fleet-desk");
     let fleet_store = Store::default();
     scan_seed_repo(&fleet_store, &fleet).await;
+    let till = seed_repo(trees, "till-desk");
+    let till_store = Store::default();
+    scan_answered_seed_repo(&till_store, &till, &store_pair_answers("till-desk")).await;
     MainSnapshot {
         trees: unlinked(trees),
         shared_rows: shared.repos.lock().unwrap().clone(),
@@ -2710,6 +2823,8 @@ async fn build_snapshot(trees: &Path) -> MainSnapshot {
         desk_reach: desk_store.type_reach.lock().unwrap().clone(),
         fleet_rows: fleet_store.repos.lock().unwrap().clone(),
         fleet_reach: fleet_store.type_reach.lock().unwrap().clone(),
+        till_rows: till_store.repos.lock().unwrap().clone(),
+        till_reach: till_store.type_reach.lock().unwrap().clone(),
     }
 }
 
@@ -2763,6 +2878,8 @@ fn read_snapshot(dir: &Path) -> MainSnapshot {
         desk_reach: reach("desk_reach"),
         fleet_rows: rows("fleet_rows"),
         fleet_reach: reach("fleet_reach"),
+        till_rows: rows("till_rows"),
+        till_reach: reach("till_reach"),
     }
 }
 
@@ -2876,6 +2993,7 @@ async fn snapshot_from_cache_equals_fresh_scan() {
         .chain(&cached.parcel_rows)
         .chain(&cached.desk_rows)
         .chain(&cached.fleet_rows)
+        .chain(&cached.till_rows)
     {
         assert_eq!(
             head(&cached.trees.join(&row.repo_name)),
@@ -3075,6 +3193,7 @@ async fn seed_payload_from(
         "parcel-desk" => (&main.parcel_rows, &main.parcel_reach),
         "desk-api" | "desk-web" => (&main.desk_rows, &main.desk_reach),
         "fleet-desk" => (&main.fleet_rows, &main.fleet_reach),
+        "till-desk" => (&main.till_rows, &main.till_reach),
         _ => (&main.shared_rows, &main.shared_reach),
     };
     let store = Store {
@@ -3749,6 +3868,223 @@ async fn seed_non_code_edit() {
     let payload = manifest_seed_payload("non-code-edit").await;
     assert_manifest_delta(&payload, "non-code-edit");
     assert!(findings_of(&payload).is_empty(), "{payload:#}");
+}
+
+// ---- Pair answers on main (till-desk, carrick#5630) -------------------
+//
+// Main's index of `till-desk` holds three pair answers (`base_pair_answers`):
+// a compatible on the compiler's one mismatch (`tills`, held back), a
+// compatible on a part the compiler could not compare (`shifts`, decided
+// compatible) and an incompatible on another (`drawers`, decided
+// incompatible, the unsure grade). Each head edits one call's function, so
+// that answer goes stale on the head.
+
+/// The `type_mismatch` findings of a PR result: path, `on_main`, `edge_source`.
+fn till_mismatches(
+    payload: &serde_json::Value,
+) -> Vec<(String, serde_json::Value, serde_json::Value)> {
+    findings_of(payload)
+        .iter()
+        .filter(|f| f["kind"] == "type_mismatch")
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap_or_default().to_string(),
+                f["on_main"].clone(),
+                f["edge_source"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// The model's unsure mismatch main already holds: on main, never a fact.
+fn drawers_on_main() -> (String, serde_json::Value, serde_json::Value) {
+    (
+        "/api/v1/drawers/:drawerId".to_string(),
+        serde_json::json!(true),
+        serde_json::json!("candidate"),
+    )
+}
+
+/// Main's index holds each answer fresh, `held_back` only on the one that
+/// held the compiler's mismatch back, and the published verdict of each.
+#[tokio::test]
+async fn the_till_base_holds_its_pair_answers() {
+    let _serial = SERIAL.lock().await;
+    let main = main_snapshot().await;
+    let rows = serde_json::to_value(&main.till_rows).unwrap();
+    let web = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["service_name"] == "web")
+        .expect("a web row");
+    let mut kept: Vec<(String, bool, bool, String)> = web["pair_judgements"]
+        .as_array()
+        .expect("kept answers")
+        .iter()
+        .map(|r| {
+            (
+                r["call"]["file"].as_str().unwrap().to_string(),
+                r["fresh"] == true,
+                r["held_back"] == true,
+                r["answer"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    kept.sort();
+    assert_eq!(
+        kept,
+        vec![
+            (
+                "web/src/drawers-client.ts".into(),
+                true,
+                false,
+                "incompatible".into()
+            ),
+            (
+                "web/src/shifts-client.ts".into(),
+                true,
+                false,
+                "compatible".into()
+            ),
+            (
+                "web/src/tills-client.ts".into(),
+                true,
+                true,
+                "compatible".into()
+            ),
+        ]
+    );
+    let mut published: Vec<(String, String, String)> = web["compat_verdicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["producer_key"].as_str().unwrap().to_string(),
+                v["response"]["verdict"].as_str().unwrap().to_string(),
+                v["response"]["model"]["effect"]
+                    .as_str()
+                    .unwrap_or("none")
+                    .to_string(),
+            )
+        })
+        .collect();
+    published.sort();
+    assert_eq!(
+        published,
+        vec![
+            (
+                "http|GET|/api/v1/drawers/:drawerId".into(),
+                "incompatible".into(),
+                "decided".into()
+            ),
+            (
+                "http|GET|/api/v1/shifts/:shiftId".into(),
+                "compatible".into(),
+                "decided".into()
+            ),
+            (
+                "http|GET|/api/v1/tills/:tillId".into(),
+                "unverifiable".into(),
+                "held_back".into()
+            ),
+        ]
+    );
+}
+
+/// Head 1: a line added in the function of the held-back call. The stale
+/// answer keeps the mismatch held back (`model_read_stale`), so the compiler's
+/// mismatch is no finding, and nothing new is stated against main.
+#[tokio::test]
+async fn seed_pair_answer_held_back_call_edited() {
+    let _serial = SERIAL.lock().await;
+    let payload = manifest_seed_payload("pair-answer-held-back-call-edited").await;
+    assert_eq!(
+        till_mismatches(&payload),
+        vec![drawers_on_main()],
+        "{payload:#}"
+    );
+}
+
+/// The type verdict the PR result states for each operation (`verified`).
+fn till_verified(payload: &serde_json::Value) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = payload["verified"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            (
+                v["path"].as_str().unwrap().to_string(),
+                v["type_verdict"].as_str().unwrap_or("none").to_string(),
+            )
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// Head 2: a line added in the function of the call the model decided
+/// compatible. The stale answer decides nothing: the part is open again, and
+/// no break is stated. (`verified` reads an unresolved compatible as
+/// `unverifiable` too, so the row alone cannot tell open from decided; the
+/// head's `pair judge:` log line, "1 stale unused", does.)
+#[tokio::test]
+async fn seed_pair_answer_compatible_call_edited() {
+    let _serial = SERIAL.lock().await;
+    let payload = manifest_seed_payload("pair-answer-compatible-call-edited").await;
+    assert_eq!(
+        till_mismatches(&payload),
+        vec![drawers_on_main()],
+        "{payload:#}"
+    );
+    assert_eq!(
+        payload["checked"]["pairs"]["unverifiable"], 2,
+        "{payload:#}"
+    );
+}
+
+/// Head 3: a line added in the function of the call the model decided
+/// incompatible. The part is open again on the head. What the run states about
+/// the mismatch main held is pinned as first observed on the replay box
+/// (carrick#5630, for the orchestrator's read): no finding names it (the head
+/// has no mismatch, so main's side is never read), and main's unsure verdict
+/// counts as one comparison main made that this run did not
+/// (`pairs_left_uncompared`).
+#[tokio::test]
+async fn seed_pair_answer_incompatible_call_edited() {
+    let _serial = SERIAL.lock().await;
+    let payload = manifest_seed_payload("pair-answer-incompatible-call-edited").await;
+    assert_eq!(till_mismatches(&payload), Vec::new(), "{payload:#}");
+    assert_eq!(
+        till_verified(&payload),
+        vec![
+            ("/api/v1/drawers/:drawerId".into(), "unverifiable".into()),
+            ("/api/v1/shifts/:shiftId".into(), "unverifiable".into()),
+            ("/api/v1/tills/:tillId".into(), "unverifiable".into()),
+        ],
+        "{payload:#}"
+    );
+    assert_eq!(
+        payload["checked"]["pairs_left_uncompared"], 1,
+        "{payload:#}"
+    );
+}
+
+/// Head 4: a PR that touches no code. No row differs from main.
+#[tokio::test]
+async fn seed_pair_answer_untouched() {
+    let _serial = SERIAL.lock().await;
+    let payload = manifest_seed_payload("pair-answer-untouched").await;
+    assert_eq!(
+        till_mismatches(&payload),
+        vec![drawers_on_main()],
+        "{payload:#}"
+    );
+    assert_eq!(
+        payload["checked"]["pairs"]["incompatible"], 1,
+        "{payload:#}"
+    );
 }
 
 // ---- Prefixes and procedure routers (rpc-api) -------------------------
