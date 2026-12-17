@@ -17193,13 +17193,18 @@ fn build_type_manifest_entries(
         // Key on the canonical path computed once at mount-graph build time, so
         // the manifest join key is byte-identical to the projection key.
         let path = call.canonical_path.clone();
-        // Only anchor types for a BARE route (internal/declared or relative
-        // target). An external or unclassified call keeps its raw `${HOST}/path`
-        // / full-URL canonical form: it has no internal producer to match, so a
-        // type anchor would be unused. Mirrors main, where the raw projection
-        // key never joined an external call's `extract_path`-keyed manifest
-        // entry.
-        if !path.starts_with('/') {
+        // Anchor types for a bare route, and for a call whose key keeps a
+        // literal `http(s)://` host this service does not declare external.
+        // Another repo's carrick.json may declare that host internal, and the
+        // join then pairs the call by its path (carrick#3441); the key keeps
+        // the host because this scan cannot know that (D5 there). Without an
+        // entry here such a pair has no consumer type (carrick#5658). An
+        // unread `${HOST}/path` base has no host to place and stays out.
+        if !path.starts_with('/')
+            && normalizer
+                .absolute_host(&path)
+                .is_none_or(|host| normalizer.is_external_host(&host))
+        {
             continue;
         }
         let key = OperationKey::http(&method, path);
@@ -23720,6 +23725,73 @@ unfollowed_member_calls_total: 0,
             consumer_paths.contains(&"/api/notifications/status"),
             "expected normalized notification path, got {:?}",
             consumer_paths
+        );
+    }
+
+    /// carrick#5658: a call whose key keeps a literal host gets its consumer
+    /// entries, keyed with the host: another repo may declare that host
+    /// internal, and the join then pairs it by its path (carrick#3441). A
+    /// host this service declares external, and an unread `${HOST}` base,
+    /// get none.
+    #[test]
+    fn a_call_keyed_with_a_literal_host_gets_consumer_entries() {
+        let config = Config {
+            external_domains: ["https://registry.example".to_string()]
+                .into_iter()
+                .collect(),
+            ..Config::default()
+        };
+        let normalizer = UrlNormalizer::new(&config);
+        let mk_call = |target: &str, file: &str| crate::mount_graph::DataFetchingCall {
+            procedure: None,
+            method: "POST".to_string(),
+            canonical_path: normalizer.consumer_call_path_read(target),
+            target_url: target.to_string(),
+            client: "fetch".to_string(),
+            file_location: file.to_string(),
+            call_kind: None,
+            repo_name: None,
+            service_name: None,
+            host: None,
+            line: None,
+            base: None,
+            consumers_not_resolved: None,
+            resolution_source: None,
+            dispatch: None,
+            role: None,
+            reaches_request: None,
+            library_semantics: Vec::new(),
+            own_route: false,
+            static_asset: None,
+            claim: None,
+        };
+        let mut mount_graph = MountGraph::new();
+        mount_graph.data_calls = vec![
+            mk_call(
+                "https://app.ledger.example/oauth/register",
+                "src/oauth.ts:129",
+            ),
+            mk_call("https://registry.example/-/package/x", "src/update.ts:15"),
+            mk_call("`${API_BASE}/types/check`", "src/run.ts:665"),
+        ];
+
+        let entries = build_type_manifest_entries(&mount_graph, &config, ".");
+        let consumer: Vec<(&str, &str)> = entries
+            .iter()
+            .filter(|e| e.role == ManifestRole::Consumer)
+            .filter_map(|e| {
+                e.key
+                    .as_http()
+                    .map(|(_, path)| (e.file_path.as_str(), path))
+            })
+            .collect();
+        assert_eq!(
+            consumer,
+            vec![
+                ("src/oauth.ts", "https://app.ledger.example/oauth/register"),
+                ("src/oauth.ts", "https://app.ledger.example/oauth/register"),
+            ],
+            "one request and one response entry, for the literal host only"
         );
     }
 

@@ -2040,6 +2040,7 @@ pub(crate) fn build_check_pairs(all_repo_data: &[CloudRepoData]) -> Vec<BuiltPai
     let graph = crate::mount_graph::MountGraph::merge_from_repos(all_repo_data);
     let routes = graph.get_resolved_endpoints();
     let http_pool = graph.http_pairing_pool();
+    let internal_domains = project_internal_domains(all_repo_data);
     let mut entries_at: HashMap<(&str, String, u32, String, &str), Vec<&ServiceEntry>> =
         HashMap::new();
     // Exact-key protocols: one pool row per producer entry, in entry order.
@@ -2132,6 +2133,12 @@ pub(crate) fn build_check_pairs(all_repo_data: &[CloudRepoData]) -> Vec<BuiltPai
         // Catch-all routes whose wildcard covers a literal segment of the
         // call: the edge stays, the type is not theirs to answer (carrick#4186).
         let mut absorbed: Vec<&str> = Vec::new();
+        // A literal host any service declares internal is this system's own:
+        // the call pairs by its path, as the analyzer's join and the cloud's
+        // readers pair it (carrick#3441, carrick#5658). The entry keeps the
+        // host; only the pairing reads the route.
+        let path = &carrick_match::internal_origin_path(path, internal_domains.clone())
+            .unwrap_or_else(|| path.clone());
         for case in cases {
             let pairing = http_pool.pair(&carrick_match::Call {
                 service: consumer.service_id.to_string(),
@@ -2258,6 +2265,24 @@ pub(crate) fn build_check_pairs(all_repo_data: &[CloudRepoData]) -> Vec<BuiltPai
     pairs.dedup_by(|a, b| a.spec.pair_key == b.spec.pair_key);
     super::pair_settle::stamp_surface_hashes(&mut pairs, all_repo_data);
     pairs
+}
+
+/// Every `internalDomains` entry in the project's carrick.json files, read off
+/// each repo's stored `config_json`: the project-wide list the join pairs a
+/// literal host by (carrick#3441 D3).
+fn project_internal_domains(all_repo_data: &[CloudRepoData]) -> Vec<String> {
+    let mut domains: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for repo in all_repo_data {
+        let Some(config) = repo
+            .config_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<crate::config::Config>(json).ok())
+        else {
+            continue;
+        };
+        domains.extend(config.internal_domains);
+    }
+    domains.into_iter().collect()
 }
 
 /// The wire protocol an operation travels over.
@@ -11244,6 +11269,65 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
                 "{route} serves {call}"
             );
         }
+    }
+
+    /// carrick#5658: a call keyed with a literal host that ANOTHER repo's
+    /// carrick.json declares internal pairs by its path (carrick#3441 D2/D3),
+    /// as the analyzer's join pairs it. The entry keeps its host. An
+    /// undeclared host stays a third party and builds no pair.
+    #[test]
+    fn build_pairs_a_host_another_repo_declares_internal_pairs_by_its_path() {
+        let pairs_for = |call_path: &str| {
+            let mut api = repo(
+                "api",
+                None,
+                vec![entry(
+                    OperationKey::http("POST", "/oauth/register"),
+                    ManifestRole::Producer,
+                    ManifestTypeKind::Response,
+                    "P_register",
+                    "src/register.ts",
+                    4,
+                    ManifestTypeState::Explicit,
+                )],
+                Some(fake_artifact()),
+            );
+            api.config_json =
+                Some(r#"{"internalDomains":["https://app.ledger.example"]}"#.to_string());
+            build_check_pairs(&[
+                api,
+                repo(
+                    "cli",
+                    None,
+                    vec![entry(
+                        OperationKey::http("POST", call_path),
+                        ManifestRole::Consumer,
+                        ManifestTypeKind::Response,
+                        "C_register",
+                        "src/oauth.ts",
+                        129,
+                        ManifestTypeState::Explicit,
+                    )],
+                    Some(fake_artifact()),
+                ),
+            ])
+            .into_iter()
+            .map(|pair| (pair.producer_alias, pair.consumer_alias, pair.identity))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pairs_for("https://app.ledger.example/oauth/register"),
+            vec![(
+                "P_register".to_string(),
+                "C_register".to_string(),
+                "/oauth/register".to_string()
+            )],
+            "a declared-internal host pairs by its path"
+        );
+        assert!(
+            pairs_for("https://api.mailer.example/oauth/register").is_empty(),
+            "an undeclared host is a third party"
+        );
     }
 
     /// Routes the pairing pool says a call does not reach, or reaches
