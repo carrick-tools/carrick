@@ -7833,6 +7833,7 @@ async fn analyze_current_repo_incremental(
                 &site_fold,
                 &typed_leaves,
                 repo_path,
+                &UrlNormalizer::new(config),
             );
             stamp_fact_through_symbols(
                 &mut manifest_entries,
@@ -7916,6 +7917,7 @@ async fn analyze_current_repo_incremental(
                 &typed_leaves,
                 repo_path,
                 &results,
+                &UrlNormalizer::new(config),
             ));
             // A route the trace wrote has no model row to ask for its
             // response (carrick#4071).
@@ -13573,6 +13575,7 @@ fn apply_site_fold_to_manifest(
     fold: &crate::site_rows::SiteFold,
     leaves: &[&crate::call_through::LeafCall],
     repo_path: &str,
+    normalizer: &UrlNormalizer,
 ) {
     for leaf in leaves {
         let key = leaf.provisional_key();
@@ -13600,7 +13603,7 @@ fn apply_site_fold_to_manifest(
         let site_id = site_row_site_id(row, repo_path);
         match &row.key {
             OperationKey::Http { path, .. } => {
-                if path.starts_with('/') || row.is_fact_through_call() {
+                if normalizer.anchors_call_type(path) || row.is_fact_through_call() {
                     add_manifest_pair(
                         entries,
                         row.key.clone(),
@@ -13641,6 +13644,7 @@ fn site_infer_requests(
     leaves: &[&crate::call_through::LeafCall],
     repo_path: &str,
     results: &crate::result_shapes::ResultIndex,
+    normalizer: &UrlNormalizer,
 ) -> Vec<crate::services::type_sidecar::InferRequestItem> {
     use crate::services::type_sidecar::InferRequestItem;
     use crate::site_rows::RowSide;
@@ -13718,7 +13722,7 @@ fn site_infer_requests(
         let anchors = &row.anchors;
         match (&row.key, row.side) {
             (OperationKey::Http { path, .. }, RowSide::Call)
-                if path.starts_with('/') || row.is_fact_through_call() =>
+                if normalizer.anchors_call_type(path) || row.is_fact_through_call() =>
             {
                 // Asked as a request body, as the payload slot asks it
                 // (`site_payloads`): the sidecar reads `JSON.stringify(x)` as
@@ -17214,18 +17218,10 @@ fn build_type_manifest_entries(
         // Key on the canonical path computed once at mount-graph build time, so
         // the manifest join key is byte-identical to the projection key.
         let path = call.canonical_path.clone();
-        // Anchor types for a bare route, and for a call whose key keeps a
-        // literal `http(s)://` host this service does not declare external.
-        // Another repo's carrick.json may declare that host internal, and the
-        // join then pairs the call by its path (carrick#3441); the key keeps
-        // the host because this scan cannot know that (D5 there). Without an
-        // entry here such a pair has no consumer type (carrick#5658). An
-        // unread `${HOST}/path` base has no host to place and stays out.
-        if !path.starts_with('/')
-            && normalizer
-                .absolute_host(&path)
-                .is_none_or(|host| normalizer.is_external_host(&host))
-        {
+        // A bare route, or a literal host another repo may declare internal
+        // (carrick#5658). An external or unread base keeps no type anchor:
+        // it has no producer in this system to match.
+        if !normalizer.anchors_call_type(&path) {
             continue;
         }
         let key = OperationKey::http(&method, path);
@@ -18625,7 +18621,13 @@ async fn analyze_current_repo(
         &library_sites,
         repo_path,
     );
-    apply_site_fold_to_manifest(&mut manifest_entries, &site_fold, &typed_leaves, repo_path);
+    apply_site_fold_to_manifest(
+        &mut manifest_entries,
+        &site_fold,
+        &typed_leaves,
+        repo_path,
+        &UrlNormalizer::new(config),
+    );
     stamp_fact_through_symbols(
         &mut manifest_entries,
         &site_fold,
@@ -18710,6 +18712,7 @@ async fn analyze_current_repo(
         &typed_leaves,
         repo_path,
         &results,
+        &UrlNormalizer::new(config),
     ));
     // A route the trace wrote has no model row to ask for its response
     // (carrick#4071).
@@ -35854,6 +35857,59 @@ unfollowed_member_calls_total: 0,
         }
     }
 
+    /// carrick#5658: a stated request row keyed with a literal host gets its
+    /// consumer entries and is asked for its types, as a model or base row
+    /// is; a host the service declares external gets neither.
+    #[test]
+    fn a_site_row_keyed_with_a_literal_host_is_anchored() {
+        use crate::site_rows::RowSide;
+        let config = Config {
+            external_domains: ["https://registry.example".to_string()]
+                .into_iter()
+                .collect(),
+            ..Config::default()
+        };
+        let normalizer = UrlNormalizer::new(&config);
+        let ours = site_row(
+            "src/oauth.ts",
+            OperationKey::http("POST", "https://app.ledger.example/oauth/register"),
+            RowSide::Call,
+            true,
+        );
+        let theirs = site_row(
+            "src/update.ts",
+            OperationKey::http("POST", "https://registry.example/-/package/x"),
+            RowSide::Call,
+            true,
+        );
+        let fold = crate::site_rows::SiteFold {
+            stated: vec![ours, theirs],
+            ..Default::default()
+        };
+        let mut entries = Vec::new();
+        apply_site_fold_to_manifest(&mut entries, &fold, &[], "/repo", &normalizer);
+        let files: BTreeSet<&str> = entries.iter().map(|e| e.file_path.as_str()).collect();
+        assert_eq!(files, BTreeSet::from(["src/oauth.ts"]), "{entries:?}");
+        assert_eq!(entries.len(), 2, "a request and a response entry");
+        let asked = site_infer_requests(
+            &fold,
+            &[],
+            "/repo",
+            &crate::result_shapes::ResultIndex::default(),
+            &normalizer,
+        );
+        assert!(
+            !asked.is_empty(),
+            "the host-keyed row is asked for its types"
+        );
+        assert!(
+            asked
+                .iter()
+                .all(|request| request.file_path.ends_with("src/oauth.ts")),
+            "{asked:?}"
+        );
+    }
+
     /// carrick#2439 / carrick#2472 C3: a reader row the fold replaced leaves
     /// no manifest entry, and each site row stated is anchored where its
     /// record says: a send's payload expression, an HTTP request's result at
@@ -35905,7 +35961,13 @@ unfollowed_member_calls_total: 0,
             None,
             Some("x"),
         );
-        apply_site_fold_to_manifest(&mut entries, &fold, &[], "/repo");
+        apply_site_fold_to_manifest(
+            &mut entries,
+            &fold,
+            &[],
+            "/repo",
+            &UrlNormalizer::new(&Config::default()),
+        );
         let keyed: Vec<(String, ManifestRole, ManifestTypeKind)> = entries
             .iter()
             .map(|entry| (entry.key.canonical(), entry.role, entry.type_kind))
@@ -35946,6 +36008,7 @@ unfollowed_member_calls_total: 0,
             &[],
             "/repo",
             &crate::result_shapes::ResultIndex::default(),
+            &UrlNormalizer::new(&Config::default()),
         );
         let aliases: HashSet<&str> = entries
             .iter()
@@ -36041,7 +36104,13 @@ unfollowed_member_calls_total: 0,
         );
         let fold = fold_of(vec![labelled, other_call, publish]);
         let index = ResultIndex::labelled("src/client.ts", (100, 130), member.clone());
-        let requests = site_infer_requests(&fold, &[], "/repo", &index);
+        let requests = site_infer_requests(
+            &fold,
+            &[],
+            "/repo",
+            &index,
+            &UrlNormalizer::new(&Config::default()),
+        );
         let carrying: Vec<(&str, InferKind)> = requests
             .iter()
             .filter(|request| request.result.is_some())
@@ -36061,12 +36130,24 @@ unfollowed_member_calls_total: 0,
         // The same span in another file names another call.
         let elsewhere = ResultIndex::labelled("src/else.ts", (100, 130), member);
         assert!(
-            site_infer_requests(&fold, &[], "/repo", &elsewhere)
-                .iter()
-                .all(|request| request.result.is_none())
+            site_infer_requests(
+                &fold,
+                &[],
+                "/repo",
+                &elsewhere,
+                &UrlNormalizer::new(&Config::default())
+            )
+            .iter()
+            .all(|request| request.result.is_none())
         );
         // No labels: byte-identical to the requests with the label stripped.
-        let bare = site_infer_requests(&fold, &[], "/repo", &ResultIndex::default());
+        let bare = site_infer_requests(
+            &fold,
+            &[],
+            "/repo",
+            &ResultIndex::default(),
+            &UrlNormalizer::new(&Config::default()),
+        );
         let strip = |items: &[crate::services::type_sidecar::InferRequestItem]| {
             items
                 .iter()
@@ -36118,7 +36199,13 @@ unfollowed_member_calls_total: 0,
             ..Default::default()
         };
         // No file is on disk: the spans are read as ASCII past SWC's base.
-        let requests = site_infer_requests(&fold, &[], "/repo", &ResultIndex::default());
+        let requests = site_infer_requests(
+            &fold,
+            &[],
+            "/repo",
+            &ResultIndex::default(),
+            &UrlNormalizer::new(&Config::default()),
+        );
         type Through = Option<(String, u32, u32)>;
         let results: Vec<(&str, Through)> = requests
             .iter()

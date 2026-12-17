@@ -509,6 +509,19 @@ impl UrlNormalizer {
         Self::host_matches_domains(host, &self.external_domains)
     }
 
+    /// Whether a consumer call keyed `canonical_path` gets a type anchor: a
+    /// bare route, or a literal `http(s)://` host this service does not
+    /// declare external. Another repo's carrick.json may declare that host
+    /// internal, and the join then pairs the call by its path (carrick#3441);
+    /// the key keeps the host because this scan cannot know that. An unread
+    /// `${HOST}/path` base has no host to place (carrick#5658).
+    pub fn anchors_call_type(&self, canonical_path: &str) -> bool {
+        canonical_path.starts_with('/')
+            || self
+                .absolute_host(canonical_path)
+                .is_some_and(|host| !self.is_external_host(&host))
+    }
+
     /// The literal hostname a target carries when it is written as an absolute
     /// URL, or `None` when it carries none.
     ///
