@@ -1311,14 +1311,21 @@ pub(super) fn judge(
             )
         });
         // Not this work's when the index already held the same row of this
-        // file with a mismatch: it was there before the change began.
+        // file with a mismatch: it was there before the change began. A stored
+        // mismatch that was only unsure (`state` "unresolved": the compiler
+        // could not resolve it, or a model decided it, PJ-S3) is main's guess,
+        // not main's proof: it counts only for a head mismatch that is itself
+        // unsure, the rule `mark_on_main` applies to a pull request (#5626).
+        let head_unsure =
+            fact_inputs.is_some_and(|(_, unresolved)| unresolved) || verdict.state == "unresolved";
         let already = indexed_rows(before, repo, &operation.file).any(|old| {
             same_operation(old, operation, strict)
-                && old
-                    .verdict
-                    .as_ref()
-                    .and_then(|verdict| verdict.result.as_deref())
-                    .is_some_and(|result| matches!(result, "type_mismatch" | "method_mismatch"))
+                && old.verdict.as_ref().is_some_and(|stored| {
+                    matches!(
+                        stored.result.as_deref(),
+                        Some("type_mismatch" | "method_mismatch")
+                    ) && (head_unsure || stored.state != "unresolved")
+                })
         });
         // A row outside the change is the work's only if the index held the
         // same row, at the same line, with a pair that agreed (rules 3 to 6).
@@ -2966,6 +2973,29 @@ mod tests {
         before: &str,
         same_build: bool,
     ) -> Problem {
+        judged_states(
+            key,
+            method,
+            path,
+            edge_source,
+            (before, "resolved"),
+            "resolved",
+            same_build,
+        )
+    }
+
+    /// [`judged_mismatch`] with the stored verdict's `state` named: the index
+    /// held `before` as (result, state), and the rebuilt row and its finding
+    /// carry `head_state` (`unresolved` for an unsure mismatch).
+    fn judged_states(
+        key: &str,
+        method: &str,
+        path: &str,
+        edge_source: Option<&str>,
+        (before, before_state): (&str, &str),
+        head_state: &str,
+        same_build: bool,
+    ) -> Problem {
         let row = |verdict: serde_json::Value| {
             serde_json::json!({
                 "kind": "call", "service": "web", "key": key, "dispatch": null,
@@ -2976,10 +3006,10 @@ mod tests {
             })
         };
         let before = index_of(vec![row(
-            serde_json::json!({"state": "resolved", "result": before, "detail": ""}),
+            serde_json::json!({"state": before_state, "result": before, "detail": ""}),
         )]);
         let rebuilt = index_of(vec![row(
-            serde_json::json!({"state": "resolved", "result": "type_mismatch", "detail": "differs"}),
+            serde_json::json!({"state": head_state, "result": "type_mismatch", "detail": "differs"}),
         )]);
         let join: super::super::LocalJoin = serde_json::from_value(serde_json::json!({
             "scanner_version": "0",
@@ -2992,7 +3022,7 @@ mod tests {
             "findings": [{
                 "kind": "type_mismatch", "service": "web", "method": method, "path": path,
                 "call_sites": ["client.ts:10"], "detail": "differs",
-                "verdict_state": null, "direction": null, "expected_type": null,
+                "verdict_state": head_state, "direction": null, "expected_type": null,
                 "actual_type": null, "edge_source": edge_source
             }],
             "type_check": {"state": "ran"}
@@ -3012,6 +3042,73 @@ mod tests {
         );
         assert_eq!(judged.problems.len(), 1, "{:?}", judged.problems);
         judged.problems[0].clone()
+    }
+
+    /// An unsure mismatch in the index (`state` "unresolved") dates only a head
+    /// mismatch that is itself unsure (#5627, as `mark_on_main` does for a
+    /// pull request); a proven one dates a proven one as it always did.
+    #[test]
+    fn an_unsure_stored_mismatch_does_not_date_a_proven_head_one() {
+        let proven_head = judged_states(
+            "http|GET|/a",
+            "GET",
+            "/a",
+            Some("fact"),
+            ("type_mismatch", "unresolved"),
+            "resolved",
+            true,
+        );
+        assert!(
+            !proven_head.already_indexed && proven_head.fails,
+            "{proven_head:?}"
+        );
+    }
+
+    #[test]
+    fn an_unsure_stored_mismatch_dates_an_unsure_head_one() {
+        let unsure = judged_states(
+            "http|GET|/a",
+            "GET",
+            "/a",
+            Some("fact"),
+            ("type_mismatch", "unresolved"),
+            "unresolved",
+            true,
+        );
+        assert!(unsure.already_indexed && !unsure.fails, "{unsure:?}");
+    }
+
+    #[test]
+    fn a_proven_stored_mismatch_dates_a_proven_head_one() {
+        let proven = judged_states(
+            "http|GET|/a",
+            "GET",
+            "/a",
+            Some("fact"),
+            ("type_mismatch", "resolved"),
+            "resolved",
+            true,
+        );
+        assert!(proven.already_indexed && !proven.fails, "{proven:?}");
+    }
+
+    /// A mismatch a model decided (unsure, `candidate`) that the base index
+    /// already holds is never this change's new problem (PJ-S3).
+    #[test]
+    fn a_model_decided_mismatch_already_in_the_base_is_not_new() {
+        let held = judged_states(
+            "http|GET|/a",
+            "GET",
+            "/a",
+            Some("candidate"),
+            ("type_mismatch", "unresolved"),
+            "unresolved",
+            true,
+        );
+        assert!(
+            held.already_indexed && !held.fails && !held.stated,
+            "{held:?}"
+        );
     }
 
     /// Two dispatch cases of one call at one line, `client.ts:10`: the index
