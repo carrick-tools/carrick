@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.219](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.218...carrick-v0.3.219) (2026-12-17)
+
+
+### Bug Fixes
+
+* **pr:** a removal an unread registration may serve is not marked as the PR's ([#3224](https://github.com/carrick-tools/carrick/issues/3224)) ([#5643](https://github.com/carrick-tools/carrick/issues/5643)) ([ee18e54](https://github.com/carrick-tools/carrick/commit/ee18e54cf8ccbaecd543fc317f92ca5cc5efb810))
+
 ## [0.3.218](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.217...carrick-v0.3.218) (2026-12-17)
 
 
