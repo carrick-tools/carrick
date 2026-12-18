@@ -48,7 +48,7 @@ describe('loadTsrsAddon', () => {
   it('loads the built addon when CI names one', { skip: !process.env[TSRS_ADDON_ENV] }, () => {
     const status = loadTsrsAddon(process.env[TSRS_ADDON_ENV]);
     assert.strictEqual(status.available, true);
-    if (status.available) assert.match(status.version, /\+tsrs\.7\.1\.0-rc\.3$/);
+    if (status.available) assert.match(status.version, /\+tsrs\.7\.1\.0-rc\.5$/);
   });
 });
 
