@@ -1,0 +1,90 @@
+# MEASUREMENT ONLY (carrick#5451, M2): does the tsrs addon build, load and pass
+# the parity fixture on the two platforms the addon does not ship on yet
+# (darwin-x64, win32-x64)? Lives on the scratch branch measure/tsrs-rc5 only;
+# never merged. Kept apart from build.yml so a failing carrick binary build on a
+# platform cannot hide the addon's own result.
+name: measure addon platforms
+
+on:
+  push:
+    branches: [measure/tsrs-rc3-ctl]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  addon:
+    name: addon (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            lib: libtsrs_bridge.dylib
+          - platform: win32-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            lib: tsrs_bridge.dll
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Runner
+        run: |
+          uname -a || true
+          echo "arch: $(uname -m)"
+
+      - name: Install Rust 1.100
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: "1.100"
+          targets: ${{ matrix.target }}
+
+      # The shipping flags (build-addon/action.yml): release, addon + mimalloc.
+      - name: Build the addon (release, shipping features)
+        id: build
+        working-directory: crates/tsrs-bridge
+        env:
+          TARGET: ${{ matrix.target }}
+          LIB: ${{ matrix.lib }}
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          rustc +1.100 --version
+          cargo +1.100 build --release --locked --features addon,mimalloc --target "$TARGET"
+          echo "build seconds: $(( $(date +%s) - start ))"
+          out="$RUNNER_TEMP/carrick-tsrs.node"
+          cp "target/$TARGET/release/$LIB" "$out"
+          ls -l "$out"
+          echo "path=$out" >> "$GITHUB_OUTPUT"
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: The addon loads and names its pin
+        env:
+          ADDON: ${{ steps.build.outputs.path }}
+        run: |
+          set -euo pipefail
+          node -e 'const m={exports:{}};process.dlopen(m,require("node:path").resolve(process.argv[1]));console.log("addon version:", m.exports.version())' "$ADDON"
+
+      - name: Install Deno for the parity test's Deno project
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: "2.9.4"
+
+      - name: Answers on tsrs equal TypeScript 6's (the CI parity set)
+        working-directory: src/sidecar
+        env:
+          CARRICK_TSRS_ADDON: ${{ steps.build.outputs.path }}
+        run: |
+          npm ci && npm run build
+          node --test dist/test/deno-project-tsrs-parity.test.js dist/test/non-deno-project-tsrs-all.test.js dist/test/deno-project-tsrs-shadow.test.js dist/test/tsrs-infer-shadow.test.js dist/test/tsrs-addon.test.js dist/test/tsrs-definitions.test.js dist/test/tsrs-member-order.test.js
