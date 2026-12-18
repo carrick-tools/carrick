@@ -589,7 +589,7 @@ which would have broken the `--noCheck` capture emit) was fixed in May 2025
 and is not a blocker.
 
 **The judge runs on TypeScript 7 (2026-10-27).** The check phase's `tsc` is
-TypeScript 7.0.2's native compiler, installed under the alias
+TypeScript 7.1.2's native compiler, installed under the alias
 `typescript-native` beside the TypeScript 6.0.2 that capture, inference and
 the probe walk read through ts-morph. The sidecar runs the host's native
 executable from the compiler's platform package

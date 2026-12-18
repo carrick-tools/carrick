@@ -826,7 +826,7 @@ export interface CheckResult {
   install_ok: boolean;
   /** The judge compiler's version. */
   ts_version: string;
-  /** Which compiler judged, in words: `TypeScript 7.0.2 (native)`, or
+  /** Which compiler judged, in words: `TypeScript 7.1.2 (native)`, or
    * `TypeScript 6.0.2 (native compiler not installed)` where the host's
    * native executable is missing. */
   judge: string;
