@@ -544,8 +544,8 @@ describe('check_v2 core: four buckets + determinism (real pnpm + tsc)', () => {
     const six = await runCheck({ stubs, pairs: PAIRS, tscPath: ts6 });
     const seven = await runCheck({ stubs, pairs: PAIRS });
     assert.strictEqual(six.ts_version, '6.0.2');
-    assert.strictEqual(seven.ts_version, '7.0.2');
-    assert.strictEqual(seven.judge, 'TypeScript 7.0.2 (native)');
+    assert.strictEqual(seven.ts_version, '7.1.2');
+    assert.strictEqual(seven.judge, 'TypeScript 7.1.2 (native)');
     const sixBy = byKey(six.verdicts);
     const sevenBy = byKey(seven.verdicts);
     assert.deepStrictEqual([...sevenBy.keys()].sort(), [...sixBy.keys()].sort());

@@ -267,7 +267,8 @@ describe('a too-deep type: the held form speaks, and the declared line never cle
       assert.ok(v, `verdict for ${c.key}`);
       assert.strictEqual(v.bucket, c.bucket, JSON.stringify(v));
       const errors = tscErrors(heldSource(c).replace('type S = ', `${DOC}\ntype S = `));
-      assert.ok(errors.some((e) => /TS2589/.test(e)), JSON.stringify(errors));
+      // 7.1 renames the too-deep code TS2589 to TS5114; the held form speaks either way (carrick#4691, carrick#4726, open, unchanged).
+      assert.ok(errors.some((e) => /TS2589|TS5114/.test(e)), JSON.stringify(errors));
     });
   }
 });
