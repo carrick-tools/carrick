@@ -113,7 +113,7 @@ jobs:
             partitioned: --test call_through_rows_test
             partition: slice:3/3
             targets: >-
-              --test spread_parameter_body_test --test object_key_url_wrapper_test --test url_local_base_test --test composed_strings_test --test incremental_raw_cache_test --test alias_shaped_type_imports_test --test const_asserted_table_types_test --test span_locator_units_test --test dispatch_resume_test --test class_client_construction_test --test wrapper_caller_stops_test --test wrapper_url_through_helper_test --test new_url_through_wrapper_test --test model_row_runtime_base_test --test url_to_string_choices_test --test url_text_appends_test --test wrapper_sibling_callers_test --test site_places_test --test producer_value_spans_test
+              --test spread_parameter_body_test --test object_key_url_wrapper_test --test url_local_base_test --test composed_strings_test --test incremental_raw_cache_test --test alias_shaped_type_imports_test --test const_asserted_table_types_test --test span_locator_units_test --test class_client_construction_test --test wrapper_caller_stops_test --test wrapper_url_through_helper_test --test new_url_through_wrapper_test --test model_row_runtime_base_test --test url_to_string_choices_test --test url_text_appends_test --test wrapper_sibling_callers_test --test site_places_test --test producer_value_spans_test
           - shard: n6
             runner: nextest
             partitioned: --test call_through_rows_test
@@ -133,7 +133,7 @@ jobs:
             partitioned: --test local_mode_test
             partition: slice:4/4
             targets: >-
-              --test sidecar_integration_test --test position_rows_test --test action_install_test --test graphql_code_first_response_types_test --test route_request_anchor_test --test anchor_outside_handler_test --test machinery_by_origin_test --test model_symbol_not_a_type_test --test open_type_param_state_test --test loop_route_types_test --test no_payload_registration_line_test --test env_var_template_call_segment_test --test commonjs_require_callers_test --test eval_xrepo --test bundle_row_id_golden_test --test derive_matches_scan_test --test derive_reach_units_test --test stated_route_response_test
+              --test sidecar_integration_test --test position_rows_test --test action_install_test --test graphql_code_first_response_types_test --test route_request_anchor_test --test anchor_outside_handler_test --test machinery_by_origin_test --test model_symbol_not_a_type_test --test open_type_param_state_test --test loop_route_types_test --test no_payload_registration_line_test --test env_var_template_call_segment_test --test commonjs_require_callers_test --test eval_xrepo --test derive_matches_scan_test --test derive_reach_units_test --test stated_route_response_test
           - shard: pr-1
             runner: nextest
             partitioned: --test pr_on_main_test

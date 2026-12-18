@@ -57,8 +57,6 @@ pub const ENV: &str = "CARRICK_ANSWERS_AHEAD";
 /// Whether this run asks the file reader ahead.
 pub(super) fn requested() -> bool {
     std::env::var(ENV).ok().as_deref().map(str::trim) != Some("0")
-        && !crate::analysis_channel::dispatching()
-        && crate::analysis_channel::answers().is_none()
         && !crate::local_mode::no_model()
         && !crate::local_mode::reader_off()
 }

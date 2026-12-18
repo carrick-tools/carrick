@@ -106,24 +106,6 @@ pub struct ErrorOutput {
     /// show a human why there is no answer should never have to reconstruct
     /// one from an enum value (carrick#1009).
     pub message: String,
-    /// A scan building the index the caller asked for, when one is running.
-    /// "There is no index" and "one is being built right now" are different
-    /// answers, and a reader given only the first starts a second scan
-    /// (carrick#992).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub running_scans: Vec<super::scan_state::ScanState>,
-    /// What the last scan of this workspace reported, for a reader parsing
-    /// `--json`. Carried on the error body too, because a run killed before
-    /// it wrote an index still uploaded the repos it got through
-    /// (carrick#995). Nothing rendered here says anything about it: our
-    /// inference cost is ours (carrick#1236).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_scan: Option<crate::scan_spend::RunSpend>,
-    /// The same as [`StatusOutput::analysing`], carried on the error body too:
-    /// "there is no index" and "the analysis that builds it is running in the
-    /// cloud" are different answers (carrick#1229).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub analysing: Vec<String>,
     /// The same as [`StatusOutput::kept_back`], carried on a `not_indexed`
     /// body too: a hosted read that could read no repo in records why each
     /// one was not, and "run `carrick refresh`" alone would send the reader
@@ -141,21 +123,8 @@ impl ErrorOutput {
             schema: schema.to_string(),
             error: failure.error.wire().to_string(),
             message: failure.message().to_string(),
-            running_scans: Vec::new(),
-            analysing: Vec::new(),
-            last_scan: None,
             kept_back: Vec::new(),
         }
-    }
-
-    pub fn with_scans(mut self, scans: Vec<super::scan_state::ScanState>) -> Self {
-        self.running_scans = scans;
-        self
-    }
-
-    pub fn with_last_scan(mut self, last_scan: Option<crate::scan_spend::RunSpend>) -> Self {
-        self.last_scan = last_scan;
-        self
     }
 }
 
@@ -1221,21 +1190,6 @@ pub struct StatusOutput {
     /// One entry per indexed repo, whatever its services hold.
     #[serde(default)]
     pub repos: Vec<StatusRepo>,
-    /// Scans running right now, or stopped without finishing. Empty in the
-    /// ordinary case; this is what a detached `carrick index` is
-    /// visible through while it runs (carrick#992).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub running_scans: Vec<super::scan_state::ScanState>,
-    /// What the last scan of this workspace reported, one entry per repo it
-    /// scanned (carrick#995). Absent until one has run, and read by whoever
-    /// parses `--json`; the human render states none of it (carrick#1236).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_scan: Option<crate::scan_spend::RunSpend>,
-    /// Analysis Carrick Cloud is doing for this workspace right now, one entry
-    /// per repo handed over (carrick#1229). Empty in the ordinary case, and
-    /// the only part of any read command that touches the network.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub analysing: Vec<String>,
     pub services: Vec<StatusService>,
     /// Each repo whose local copy is kept back from the hosted index, with the
     /// one sentence that says so and what to do (`kept_line` of
@@ -1254,30 +1208,11 @@ impl StatusOutput {
     /// every other local answer.
     pub fn render(&self) -> String {
         let mut out = String::new();
-        // First, because it is the only line about right now: everything below
-        // it describes the index as it was when the last build finished.
-        let index_dir = std::path::Path::new(&self.workspace).join(super::workspace::INDEX_DIR);
-        for line in super::scan_state::status_lines(&self.running_scans, &index_dir) {
-            out.push_str(&line);
-            out.push('\n');
-        }
-        if !self.running_scans.is_empty() {
-            out.push('\n');
-        }
-        // Above the index for the same reason: an analysis in flight is about
-        // now, and the index below it is about the last build that finished.
-        for line in &self.analysing {
-            out.push_str(line);
-            out.push('\n');
-        }
-        if !self.analysing.is_empty() {
-            out.push('\n');
-        }
         out.push_str(&format!(
             "{} — {} service(s), indexed at {} by carrick {}\n\n",
             self.workspace,
             self.services.len(),
-            super::scan_state::local_time_label(&self.indexed_at),
+            super::time_label::local_time_label(&self.indexed_at),
             self.scanner_version
         ));
         for service in &self.services {
@@ -1375,7 +1310,6 @@ mod tests {
             skipped: skipped.map(str::to_string),
             pairs: 4,
             judged: 3,
-            not_stored: Vec::new(),
         };
         let ran = TypeCheckState::from(&summary(None));
         assert_eq!(
@@ -2132,7 +2066,6 @@ mod hosted_wire_tests {
     fn status_output() -> StatusOutput {
         StatusOutput {
             kept_back: Vec::new(),
-            analysing: Vec::new(),
             repos_detected_by: None,
             repos_added: Vec::new(),
             repos_excluded: Vec::new(),
@@ -2141,8 +2074,6 @@ mod hosted_wire_tests {
             workspace: "/repos".to_string(),
             indexed_at: "2026-09-12T10:00:00Z".to_string(),
             scanner_version: "test".to_string(),
-            running_scans: Vec::new(),
-            last_scan: None,
             type_check: None,
             repos: vec![StatusRepo {
                 repo: "/repos/monorepo".to_string(),
@@ -2221,68 +2152,6 @@ mod hosted_wire_tests {
             "{text}"
         );
         assert!(!status_output().render().contains("not replayed"));
-    }
-
-    /// A spend on the output changes nothing a person reads. What a run costs
-    /// us is our figure, never a line in a customer's terminal (carrick#1236);
-    /// the receipt is on `--json` for whoever parses it.
-    #[test]
-    fn the_status_render_says_nothing_about_what_a_scan_cost() {
-        let mut spend = crate::scan_spend::RunSpend::default();
-        spend.record(
-            "api",
-            crate::scan_spend::ScanSpend {
-                schema: crate::scan_spend::SCHEMA.to_string(),
-                scan_id: "scan_01J".to_string(),
-                first_index: true,
-                priced: true,
-                usd: Some(4.32),
-                first_index_ceiling_usd: Some(15.0),
-                first_index_remaining_usd: Some(10.68),
-                monthly_allowance_usd: Some(10.0),
-                monthly_remaining_usd: Some(10.0),
-                ..Default::default()
-            },
-        );
-        let mut output = status_output();
-        let bare = output.render();
-        output.last_scan = Some(spend);
-
-        let text = output.render();
-        assert_eq!(text, bare, "a spend must not add a line");
-        for banned in ["US$", "4.32", "allowance", "ceiling", "paid"] {
-            assert!(!text.contains(banned), "{banned} in {text}");
-        }
-    }
-
-    /// The receipt rides the error body too. A first paid run killed before it
-    /// wrote an index still spent the money, and this is the only answer that
-    /// can say so.
-    #[test]
-    fn an_unindexed_workspace_still_reports_what_its_scan_cost() {
-        let mut spend = crate::scan_spend::RunSpend::default();
-        spend.record(
-            "api",
-            crate::scan_spend::ScanSpend {
-                schema: crate::scan_spend::SCHEMA.to_string(),
-                priced: true,
-                usd: Some(4.32),
-                ..Default::default()
-            },
-        );
-        let body = ErrorOutput::new(&ReadFailure::new(ReadError::NotIndexed), STATUS_SCHEMA)
-            .with_scans(Vec::new())
-            .with_last_scan(Some(spend));
-        let json = serde_json::to_value(&body).unwrap();
-        assert_eq!(json["last_scan"]["scans"][0]["repo"], "api");
-        assert_eq!(json["last_scan"]["scans"][0]["spend"]["usd"], 4.32);
-        // And absent entirely when there is none, rather than null.
-        let empty = serde_json::to_value(ErrorOutput::new(
-            &ReadFailure::new(ReadError::NotIndexed),
-            STATUS_SCHEMA,
-        ))
-        .unwrap();
-        assert!(empty.get("last_scan").is_none(), "{empty}");
     }
 
     /// The refusal every scanner release creates for every existing

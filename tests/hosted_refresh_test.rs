@@ -5,7 +5,10 @@
 //!
 //! Offline: the hosted index is a synthetic snapshot under the synthetic
 //! credential, the network is a refused loopback proxy, and the blobs in it
-//! come from the hidden facts-only build the offline tests use.
+//! come from the cloud runner's scan, run offline.
+#[path = "support/hosted_index.rs"]
+mod hosted_index;
+
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -31,7 +34,7 @@ fn git(path: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().into()
 }
 
-fn spawn(root: &Path, args: &[&str], token: Option<&str>, local_index: bool) -> Output {
+fn spawn(root: &Path, args: &[&str], token: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_carrick"));
     command
         .args(args)
@@ -50,9 +53,6 @@ fn spawn(root: &Path, args: &[&str], token: Option<&str>, local_index: bool) -> 
     if let Some(token) = token {
         command.env("CARRICK_TOKEN", token);
     }
-    if local_index {
-        command.env("CARRICK_INTERNAL_SCAN", "1");
-    }
     command.output().unwrap()
 }
 
@@ -61,7 +61,7 @@ fn stderr(output: &Output) -> String {
 }
 
 fn refresh(root: &Path, token: Option<&str>) -> String {
-    let output = spawn(root, &["refresh", "--workspace", "."], token, false);
+    let output = spawn(root, &["refresh", "--workspace", "."], token);
     assert!(output.status.success(), "refresh: {}", stderr(&output));
     stderr(&output)
 }
@@ -128,15 +128,19 @@ fn local_blobs(root: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// What the cloud would serve for these repos: each one's blob as a scan of
-/// this checkout writes it. Built with the hidden facts-only build, then every
-/// trace of that build is removed, so the machine starts with no copy.
+/// What the cloud would serve for these repos: each one's blob as the cloud
+/// runner's scan of this checkout writes it, into a store of its own, so the
+/// machine starts with no copy.
 fn hosted_blobs(root: &Path) -> Vec<Value> {
-    let output = spawn(root, &["__local-index", "--workspace", "."], None, true);
-    assert!(output.status.success(), "{}", stderr(&output));
-    let blobs = local_blobs(root);
-    std::fs::remove_dir_all(root.join(".carrick")).unwrap();
-    blobs
+    let base = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_carrick"));
+        command.current_dir(root).env("CARRICK_MOCK_ALL", "1");
+        command
+    };
+    hosted_index::workspace_repos(root)
+        .iter()
+        .flat_map(|repo| hosted_index::runner_blobs(repo, &base, false))
+        .collect()
 }
 
 /// The synthetic snapshot of the hosted index holding `blobs`, under the
@@ -361,27 +365,6 @@ fn a_whole_read_keeps_the_last_copy_of_a_repo_it_cannot_read() {
     assert_eq!(services_of(root, "audit"), 0);
 }
 
-/// A copy this machine holds that was not read from the hosted index (one an
-/// older Carrick built here) cannot be moved: `refresh` falls back to reading
-/// the hosted index in whole, and the scanned copy is replaced, never kept.
-#[test]
-fn a_copy_the_move_cannot_carry_falls_back_to_a_whole_read() {
-    let temp = workspace(&["orders"]);
-    let root = temp.path();
-    let mut hosted = hosted_blobs(root);
-    let built = spawn(root, &["__local-index", "--workspace", "."], None, true);
-    assert!(built.status.success(), "{}", stderr(&built));
-    hosted[0]["cached_detection"]["notes"] = json!("hosted detection marker");
-    save_snapshot(root, &["orders"], &hosted);
-
-    let said = refresh(root, Some(TOKEN));
-    assert!(said.contains("reading the hosted index"), "{said}");
-    assert_eq!(
-        local_blobs(root)[0]["cached_detection"]["notes"],
-        "hosted detection marker"
-    );
-}
-
 /// carrick#5321 audit (a): after a sign-in to another account (or a snapshot
 /// this build cannot parse) the snapshot on disk is not one the move can
 /// start from. `refresh` used to answer "holds no hosted index to move" on
@@ -399,7 +382,6 @@ fn a_snapshot_of_another_sign_in_falls_back_to_a_whole_read() {
         root,
         &["refresh", "--workspace", "."],
         Some("another-account-token"),
-        false,
     );
     let said = stderr(&output);
     assert!(!said.contains("no hosted index to move"), "{said}");
@@ -436,12 +418,7 @@ fn status_says_why_nothing_was_read_in_and_what_to_do() {
     save_snapshot(root, &["orders"], &hosted);
     refresh(root, Some(TOKEN));
 
-    let output = spawn(
-        root,
-        &["status", "--workspace", ".", "--json"],
-        Some(TOKEN),
-        false,
-    );
+    let output = spawn(root, &["status", "--workspace", ".", "--json"], Some(TOKEN));
     let body: Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stdout)));
     assert_eq!(body["error"], "not_indexed", "{body:#}");
@@ -458,24 +435,4 @@ fn status_says_why_nothing_was_read_in_and_what_to_do() {
     let message = body["message"].as_str().unwrap();
     assert!(message.contains("`git pull`"), "{message}");
     assert!(!message.contains("carrick init"), "{message}");
-}
-
-/// The facts-only build is for the machines that build the index: without
-/// the internal variable it refuses with the gate's own line (not the
-/// unknown-command line a binary without it would give) and leaves no
-/// `.carrick` at all. With it, the same command builds: `hosted_blobs` above
-/// is the control, run in every other test here.
-#[test]
-fn the_local_index_build_is_refused_outside_the_tests() {
-    let temp = workspace(&["orders"]);
-    let root = temp.path();
-    let output = spawn(root, &["__local-index", "--workspace", "."], None, false);
-    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert_eq!(
-        stderr(&output).trim_end(),
-        "carrick __local-index: Carrick builds your index in the cloud and does not scan this \
-         machine. Run `carrick refresh` to download it."
-    );
-    assert!(!root.join(".carrick").exists(), "nothing written");
-    assert!(!hosted_blobs(root).is_empty(), "the control builds");
 }

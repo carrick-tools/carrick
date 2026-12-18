@@ -1,7 +1,6 @@
 pub mod address;
 pub mod agent_service;
 pub mod agents;
-pub mod analysis_channel;
 pub mod analysis_job;
 pub mod analyzer;
 pub mod app_context;
@@ -91,7 +90,6 @@ pub mod result_shapes;
 pub mod retry_budget;
 pub mod return_flow;
 pub mod scan_health;
-pub mod scan_spend;
 pub mod scan_stage;
 pub mod scan_timing;
 pub mod sdk_edges;

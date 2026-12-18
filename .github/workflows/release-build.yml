@@ -36,8 +36,8 @@ permissions:
 # carries the same value.
 env:
   GLIBC_FLOOR: "2.28"
-  # The smoke runs `carrick index`, which only builds where this is set
-  # (src/internal_scan.rs, carrick#5321).
+  # The smoke scans each fixture repo the way the cloud runner does, which
+  # runs only where this is set (src/internal_scan.rs, carrick#5321).
   CARRICK_INTERNAL_SCAN: "1"
 
 concurrency:
@@ -195,12 +195,18 @@ jobs:
           printf '{ "repos": ["./catalog-web", "./inventory-svc"] }\n' \
             > "$WS/carrick-workspace.json"
 
-      - name: The CLI answers index, doctor and check inside a budget
+      - name: The CLI answers refresh, doctor and check inside a budget
         working-directory: ${{ runner.temp }}/smoke
         env:
           CARRICK_MOCK_ALL: "true"
           CARRICK_BIN: ${{ github.workspace }}/target/x86_64-unknown-linux-gnu/release/carrick
           XDG_CONFIG_HOME: ${{ runner.temp }}/config
+          # The hosted index below is a synthetic snapshot under a synthetic
+          # credential, so every request is sent to a refused loopback proxy:
+          # nothing reaches Carrick Cloud.
+          HTTPS_PROXY: http://127.0.0.1:1
+          ALL_PROXY: http://127.0.0.1:1
+          NO_PROXY: ""
           # Which half of `--recheck` runs is decided here rather than by how
           # loaded the runner is; the wall clock below is the cap that counts.
           CARRICK_RECHECK_BUDGET_MS: "600000"
@@ -247,8 +253,83 @@ jobs:
             fi
           }
 
-          budget 240 index zero carrick index --workspace .
-          cat "$RUNNER_TEMP/index.out"
+          # A machine gets its index only as the hosted copy (carrick#5324).
+          # So each repo is scanned the way the cloud runner scans it,
+          # offline into a store of its own, the blobs are served back as a
+          # hosted snapshot under a synthetic credential, and `carrick
+          # refresh` reads them in. Nothing here scans this workspace as a
+          # developer's machine would.
+          TOKEN=synthetic-smoke-reader
+          STORE="$RUNNER_TEMP/store"
+          VERSION=$("$CARRICK_BIN" --version | awk '{print $NF}')
+          for repo in catalog-web inventory-svc; do
+            git -C "$repo" remote add origin "https://github.com/example/$repo.git"
+            mkdir -p "$STORE/$repo"
+            # Without the runner's own CI variables: a scan that sees
+            # GITHUB_SHA and GITHUB_REPOSITORY writes its blob at that commit,
+            # under that name, and refresh reads none of it.
+            CARRICK_NO_MODEL=1 CARRICK_SKIP_INTENTS=1 \
+              CARRICK_LOCAL_STORAGE_DIR="$STORE/$repo" CARRICK_LOCAL_STORAGE_ISOLATE=1 \
+              budget 240 "scan-$repo" zero env \
+                -u GITHUB_REPOSITORY -u GITHUB_REF -u GITHUB_EVENT_NAME -u GITHUB_SHA \
+                -u GITHUB_RUN_ID -u GITHUB_ACTIONS -u GITHUB_WORKSPACE -u GITHUB_EVENT_PATH \
+                -u CI -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+                "$CARRICK_BIN" "./$repo"
+          done
+          mkdir -p "$XDG_CONFIG_HOME/carrick" .carrick/hosted
+          printf '{"api_base":"https://api.carrick.tools","token":"%s","workspace_slug":null,"obtained_at":""}\n' \
+            "$TOKEN" > "$XDG_CONFIG_HOME/carrick/credentials.json"
+          chmod 600 "$XDG_CONFIG_HOME/carrick/credentials.json"
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const crypto = require("crypto");
+            const [store, token, version] = process.argv.slice(1);
+            const blobs = [];
+            for (const repo of fs.readdirSync(store).sort()) {
+              for (const file of fs.readdirSync(path.join(store, repo)).sort()) {
+                if (!file.endsWith(".json")) continue;
+                const blob = JSON.parse(fs.readFileSync(path.join(store, repo, file), "utf8"));
+                if (blob.repo_name) blobs.push(blob);
+              }
+            }
+            const names = ["catalog-web", "inventory-svc"];
+            const at = "2026-12-01T10:00:00Z";
+            const snapshot = {
+              identity: crypto.createHash("sha256").update("https://api.carrick.tools\0" + token).digest("hex"),
+              checked_at: at,
+              resolution: {
+                schema: "carrick.resolve-repos/0",
+                workspace: { slug: "fixture", billing_tier: "free", installed: true },
+                repos: names.map((name) => ({
+                  full_name: `example/${name}`,
+                  connected: true,
+                  project_id: "project-1",
+                  project_slug: "fixture",
+                  services: blobs
+                    .filter((blob) => blob.repo_name === name)
+                    .map((blob) => ({
+                      service: blob.service_name ?? name,
+                      hash: blob.commit_hash,
+                      updated_at: at,
+                      scanner_version: version,
+                    })),
+                })),
+                project_repos: [{ project_slug: "fixture", repos: names.map((name) => `example/${name}`) }],
+              },
+              projects: { "project-1": blobs },
+            };
+            console.log(`hosted snapshot: ${blobs.length} blob(s)`);
+            if (blobs.length === 0) {
+              console.log("::error::the runner scans wrote no blob, so there is no hosted index to read");
+              process.exit(1);
+            }
+            fs.writeFileSync(".carrick/hosted/snapshot.json", JSON.stringify(snapshot));
+          ' "$STORE" "$TOKEN" "$VERSION"
+
+          CARRICK_TOKEN="$TOKEN" budget 240 refresh zero \
+            env -u CARRICK_MOCK_ALL carrick refresh --workspace .
+          cat "$RUNNER_TEMP/refresh.out"
 
           budget 120 status zero carrick status --json
           # The hosted half of what `doctor` reports, read from the same place

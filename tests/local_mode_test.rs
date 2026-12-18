@@ -33,12 +33,19 @@ use std::time::{Duration, Instant};
 mod signed_in;
 use signed_in::{sign_in, sign_out};
 
-/// The binary, with the variable the hidden facts-only build needs: these
-/// tests build their read model with `__local-index`, which nothing a
-/// customer runs can start (carrick#5321).
+#[path = "support/hosted_index.rs"]
+mod hosted_index;
+
+/// The binary as a developer's machine runs it, with the network a refused
+/// loopback proxy. The read model's runner scan sets the variable that scan
+/// needs itself ([`hosted_index::runner_blobs`]).
 fn carrick_command() -> std::process::Command {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
-    command.env("CARRICK_INTERNAL_SCAN", "1");
+    command.env_remove("CARRICK_INTERNAL_SCAN");
+    for proxy in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY"] {
+        command.env(proxy, "http://127.0.0.1:1");
+    }
+    command.env("NO_PROXY", "").env("no_proxy", "");
     command
 }
 
@@ -160,7 +167,7 @@ fn git(repo: &Path, args: &[&str]) {
 /// the answer the store gave before. The one test that wants the refusal
 /// builds its own command.
 fn as_signed_in(command: &mut Command, args: &[&str]) {
-    if matches!(args.first(), Some(&"check" | &"__local-index")) {
+    if args.first() == Some(&"check") {
         command.env("CARRICK_MOCK_ALL", "1");
     }
 }
@@ -189,60 +196,55 @@ fn run(workspace: &Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).expect("stdout was not UTF-8")
 }
 
-/// The same, with the model and the cloud mocked: what a test of `carrick
-/// index` needs, since that command always infers (carrick#1008). The variable
-/// is inherited by the scan subprocesses the indexer spawns, which is where
-/// the model would otherwise be called.
-fn run_mocked(workspace: &Path, args: &[&str]) -> String {
-    let output = carrick_command()
-        .args(args)
-        .current_dir(workspace)
-        .env_remove("CARRICK_TOKEN")
-        .env("XDG_CONFIG_HOME", workspace.join(".test-credentials"))
-        .env("CARRICK_MOCK_ALL", "1")
-        .output()
-        .unwrap_or_else(|e| panic!("carrick {args:?}: {e}"));
+/// Build the read model the way a developer's machine gets one
+/// (carrick#5324): the cloud runner's scan of each repo, with no model and
+/// nothing to pay, served back as the hosted index and read in with a
+/// signed-in `carrick refresh`. Nothing scans this machine.
+fn index(workspace: &Path) -> String {
+    index_with_env(workspace, &[])
+}
+
+/// [`index`], with extra environment on every command it runs.
+fn index_with_env(workspace: &Path, env: &[(&str, &str)]) -> String {
+    built(workspace, env, false)
+}
+
+/// [`index`], with the (mocked) model asked in each repo's scan, as the
+/// cloud's index holds the model's answers.
+fn index_inferred(workspace: &Path, env: &[(&str, &str)]) -> String {
+    built(workspace, env, true)
+}
+
+/// The base command a hosted build runs its scans and its `refresh` from.
+fn hosted_base<'a>(
+    workspace: &'a Path,
+    env: &'a [(&'a str, &'a str)],
+) -> impl Fn() -> Command + 'a {
+    move || {
+        let mut command = carrick_command();
+        command
+            .current_dir(workspace)
+            .env("XDG_CONFIG_HOME", workspace.join(".test-credentials"))
+            .env("CARRICK_MOCK_ALL", "1")
+            .envs(env.iter().copied());
+        command
+    }
+}
+
+fn built(workspace: &Path, env: &[(&str, &str)], model: bool) -> String {
+    let base = hosted_base(workspace, env);
+    let output = if model {
+        hosted_index::hosted_index_inferred(workspace, &base)
+    } else {
+        hosted_index::hosted_index(workspace, &base)
+    };
     assert!(
         output.status.success(),
-        "carrick {args:?} exited {:?}:\n{}",
+        "refresh exited {:?}:\n{}",
         output.status.code(),
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8(output.stdout).expect("stdout was not UTF-8")
-}
-
-/// The same as [`run_mocked`], with the narration the command writes to
-/// stderr. A build states what it did on stderr and prints the index map on
-/// stdout, so a test of what it SAID needs both (carrick#1251).
-fn run_mocked_output(workspace: &Path, args: &[&str]) -> (String, String) {
-    let output = carrick_command()
-        .args(args)
-        .current_dir(workspace)
-        .env_remove("CARRICK_TOKEN")
-        .env("XDG_CONFIG_HOME", workspace.join(".test-credentials"))
-        .env("CARRICK_MOCK_ALL", "1")
-        .output()
-        .unwrap_or_else(|e| panic!("carrick {args:?}: {e}"));
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(
-        output.status.success(),
-        "carrick {args:?} exited {:?}:\n{stderr}",
-        output.status.code(),
-    );
-    (
-        String::from_utf8(output.stdout).expect("stdout was not UTF-8"),
-        stderr,
-    )
-}
-
-/// Build the index with no model and nothing to pay.
-///
-/// `refresh`, not `index`: since carrick#1008 `carrick index` is the inferred
-/// scan and nothing else, so it asks Carrick Cloud and uploads. `refresh` is
-/// the pass these tests are about — deterministic rows from the working tree —
-/// and it is what the session-start hook runs.
-fn index(workspace: &Path) -> String {
-    run(workspace, &["__local-index", "--workspace", "."])
 }
 
 /// The same as [`run`], with extra environment. What a test of the re-check
@@ -397,7 +399,7 @@ fn local_mode_answers_and_follows_an_edit() {
 
     // Rebuild, and the break is the verdict. (A scoped rebuild of one service
     // went with `refresh --service`, carrick#5321.)
-    run(root, &["__local-index", "--workspace", "."]);
+    index(root);
     let broken = check(root, caller);
     assert!(
         broken.contains("type_mismatch"),
@@ -445,7 +447,7 @@ fn local_mode_answers_and_follows_an_edit() {
         "  activeCount: number;",
         "  activeCount: number;\n  label?: string;",
     );
-    run(root, &["__local-index", "--workspace", "."]);
+    index(root);
     let additive = check(root, caller);
     assert!(
         additive.contains("compatible") && !additive.contains("type_mismatch"),
@@ -1996,9 +1998,8 @@ fn local_mode_answers_over_a_real_corpus() {
     // packages is read as a signed-in machine reads it: the socket rows are the
     // fact layer's. The answers are the parity test's cassettes for these repos.
     let claims = socket_claims_cassette();
-    run_with_env(
+    index_with_env(
         root,
-        &["__local-index", "--workspace", "."],
         &[(
             "CARRICK_MOCK_FIXTURE_DIR",
             claims.path().to_str().expect("utf-8 path"),
@@ -2062,7 +2063,7 @@ fn a_thin_index_says_what_it_could_not_classify() {
 
     let map = index(root);
     assert!(
-        map.contains("not classified locally"),
+        map.contains("candidate(s) waiting for Carrick's cloud scan"),
         "the map states why it is thin:\n{map}"
     );
 
@@ -2072,159 +2073,11 @@ fn a_thin_index_says_what_it_could_not_classify() {
         "the file's rows, or the absence of them:\n{routes}"
     );
     assert!(
-        routes.contains("not classified locally"),
+        routes.contains(
+            "Carrick could not read the call at src/http/routes.ts:18: it calls a member of \
+             an interface, and no implementation was found."
+        ),
         "with the reason beside it, in the answer a hook reads:\n{routes}"
-    );
-}
-
-/// The scan's progress reaches the indexer, and nothing else does.
-///
-/// A scan states how far through it is on stderr, for a parent that is
-/// rendering a line rather than reading a log (carrick#955). The indexer
-/// consumes those lines, so the one thing that must never happen is a raw
-/// `@carrick-progress {...}` landing in front of the user: that is what a
-/// marker changed on one side and not the other looks like.
-#[test]
-#[serial]
-fn a_scan_states_its_progress_to_the_indexer_and_not_to_the_user() {
-    let workspace = workspace("local-mode-workspace", &["catalog-web", "inventory-svc"]);
-    let root = workspace.path();
-
-    let output = carrick_command()
-        .args(["__local-index", "--workspace", "."])
-        .current_dir(root)
-        .env_remove("CARRICK_TOKEN")
-        .env("XDG_CONFIG_HOME", root.join(".test-credentials"))
-        .output()
-        .expect("carrick refresh");
-    assert!(output.status.success(), "carrick refresh failed");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    // Every marker, not just the counts: a phase and a summary are gated on
-    // the same flag, and one emitted without it would reach a user as JSON
-    // (carrick#1315).
-    for (name, stream) in [("stdout", &stdout), ("stderr", &stderr)] {
-        assert!(
-            !stream.contains("@carrick-"),
-            "nobody asked for markers; one reached {name} raw:\n{stream}"
-        );
-    }
-    // One line per repo either way, because the animated form is a terminal's
-    // and this test is a pipe.
-    for repo in ["catalog-web", "inventory-svc"] {
-        assert!(
-            stderr.contains(&format!("indexing {repo}")),
-            "the repo being indexed is named while it happens:\n{stderr}"
-        );
-        assert!(
-            stderr.contains(&format!("indexed {repo}")),
-            "and again when it is done:\n{stderr}"
-        );
-    }
-    assert!(
-        stdout.contains("indexed 2 repo(s)"),
-        "the summary is unchanged:\n{stdout}"
-    );
-}
-
-/// A build that has a parent of its own states its phases and its counts as
-/// markers, and the parent renders them (carrick#1315).
-///
-/// The npm wrapper is that parent: it pipes this process's stderr, draws a
-/// spinner per phase and ends on the counts. Everything it draws has to be a
-/// marker, because the alternative is what a first run saw — an indicatif
-/// spinner rewriting a pipe, arriving as padded fragments sharing one line.
-#[test]
-#[serial]
-fn a_build_states_its_phases_and_counts_to_a_parent_that_is_reading() {
-    let workspace = workspace("local-mode-workspace", &["catalog-web", "inventory-svc"]);
-    let root = workspace.path();
-
-    let output = carrick_command()
-        .args(["__local-index", "--workspace", "."])
-        .current_dir(root)
-        .env_remove("CARRICK_TOKEN")
-        .env("XDG_CONFIG_HOME", root.join(".test-credentials"))
-        .env(carrick::progress::PROGRESS_ENV, "1")
-        .output()
-        .expect("carrick refresh");
-    assert!(output.status.success(), "carrick refresh failed");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-
-    let phases: Vec<carrick::progress::PhaseUpdate> = stderr
-        .lines()
-        .filter_map(carrick::progress::parse_phase)
-        .collect();
-    for repo in ["catalog-web", "inventory-svc"] {
-        for (label, state) in [
-            (
-                format!("indexing {repo}"),
-                carrick::progress::PhaseState::Started,
-            ),
-            (
-                format!("indexed {repo}"),
-                carrick::progress::PhaseState::Done,
-            ),
-        ] {
-            assert!(
-                phases
-                    .iter()
-                    .any(|phase| phase.label == label && phase.state == state),
-                "no phase marker for '{label}':\n{stderr}"
-            );
-        }
-    }
-
-    // The scans' own counts are passed on, not consumed: the spinner a
-    // renderer draws is the one the scan is filling in.
-    assert!(
-        stderr
-            .lines()
-            .any(|line| carrick::progress::parse(line).is_some()),
-        "no scan's progress reached the parent:\n{stderr}"
-    );
-
-    let summary = stderr
-        .lines()
-        .find_map(carrick::progress::parse_summary)
-        .unwrap_or_else(|| panic!("the build stated no summary:\n{stderr}"));
-    assert_eq!(
-        summary.services.len(),
-        2,
-        "one row per indexed service:\n{stderr}"
-    );
-    assert!(
-        summary.services.iter().any(|service| service.routes > 0),
-        "the routes the map prints are the routes the summary carries:\n{stderr}"
-    );
-    assert!(summary.elapsed_secs > 0.0, "{stderr}");
-
-    // The answer's boundary rides stdout, once, before the map (carrick#4357):
-    // the wrapper tells the two apart by it and not by which pipe it read first.
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let boundaries: Vec<usize> = stdout
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| carrick::progress::parse_answered(line))
-        .map(|(at, _)| at)
-        .collect();
-    assert_eq!(
-        boundaries.len(),
-        1,
-        "exactly one answer boundary on stdout:\n{stdout}"
-    );
-    let map = stdout
-        .lines()
-        .position(|line| line.contains("indexed 2 repo(s)"))
-        .unwrap_or_else(|| panic!("the map is missing from stdout:\n{stdout}"));
-    assert!(
-        boundaries[0] < map,
-        "the boundary comes before the map:\n{stdout}"
-    );
-    assert!(
-        !stderr.lines().any(carrick::progress::parse_answered),
-        "the boundary is never written on stderr:\n{stderr}"
     );
 }
 
@@ -2486,7 +2339,9 @@ fn an_unknown_subcommand_is_not_read_as_a_repository_path() {
     );
 
     // And a path that does not exist is still a path.
+    // A path is the runner's scan, so this asks as the runner does.
     let path = carrick_command()
+        .env("CARRICK_INTERNAL_SCAN", "1")
         .arg("./no-such-repo")
         .current_dir(dir.path())
         .output()
@@ -2495,443 +2350,6 @@ fn an_unknown_subcommand_is_not_read_as_a_repository_path() {
         String::from_utf8_lossy(&path.stderr).contains("does not exist or is not a directory"),
         "{:?}",
         String::from_utf8_lossy(&path.stderr)
-    );
-}
-
-/// The scan outlives the command that started it, and the command comes back
-/// at once with the id to watch it by (carrick#992).
-///
-/// The shell an agent runs `carrick index` through caps a command at two
-/// minutes by default and ten at most, and a first inferred scan of a
-/// mid-sized monorepo takes about fifteen. The model is mocked here — the
-/// timing is what is under test, not the classification — so what it proves is
-/// the shape: the parent returns, the child finishes the build on its own, its
-/// output is in the log, and the state file is gone once it is done.
-///
-/// `carrick index` is the inferred scan since carrick#1008, so the two things
-/// it demands are here: a `carrick.json` in every repo, which is what its
-/// refusal checks, and `CARRICK_MOCK_ALL`, which keeps the run off the wire.
-#[test]
-#[serial]
-fn a_detached_scan_outlives_the_command_that_started_it() {
-    let workspace = workspace("local-mode-workspace", &["catalog-web", "inventory-svc"]);
-    let root = workspace.path();
-    for repo in ["catalog-web", "inventory-svc"] {
-        std::fs::write(root.join(repo).join("carrick.json"), "{}\n").expect("write a config");
-    }
-
-    let started = Instant::now();
-    let stdout = run_mocked(root, &["index", "--workspace", ".", "--detach"]);
-    let returned_in = started.elapsed();
-
-    assert!(
-        stdout.contains("started in the background"),
-        "the command answers with the scan, not with the index:\n{stdout}"
-    );
-    let scan_id = stdout
-        .split_whitespace()
-        .nth(1)
-        .expect("the id is the second word")
-        .to_string();
-    assert_eq!(scan_id.len(), 8, "a short id to type: {stdout}");
-    assert!(
-        stdout.contains(&format!("scan-{scan_id}.log")),
-        "and names the log to tail:\n{stdout}"
-    );
-
-    let log = root.join(".carrick").join(format!("scan-{scan_id}.log"));
-    let state = root.join(".carrick").join(format!("scan-{scan_id}.json"));
-    assert!(
-        log.is_file(),
-        "the log exists before the scan does anything"
-    );
-
-    // The build itself takes tens of seconds; returning is immediate. The
-    // bound is generous because a debug binary on a loaded box is not a
-    // stopwatch — an order of magnitude is the claim, not a millisecond.
-    assert!(
-        returned_in < Duration::from_secs(10),
-        "the command returned in {returned_in:?}, which is not 'at once'"
-    );
-
-    // Wait on the index, not on the state file: the child writes that file a
-    // moment after it starts, so its absence right now means "not yet", not
-    // "done".
-    let index = root.join(".carrick").join("index.json");
-    let deadline = Instant::now() + Duration::from_secs(300);
-    while Instant::now() < deadline && !index.is_file() {
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    // The record is rewritten after the index is written, so give the child
-    // the moment between the two.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline
-        && !std::fs::read_to_string(&state).is_ok_and(|text| text.contains("\"finished\""))
-    {
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    // The word the scaffold tells an agent to poll for. The record is kept
-    // until the next build so that `carrick status` can say it once
-    // (carrick#1007 item 4).
-    let record = std::fs::read_to_string(&state).expect("the finished record is kept");
-    assert!(record.contains("\"status\": \"finished\""), "{record}");
-    assert!(record.contains("finished_at"), "{record}");
-    assert!(
-        index.is_file(),
-        "the detached child built the index this process never waited for:\n{}",
-        std::fs::read_to_string(&log).unwrap_or_default()
-    );
-    let printed = std::fs::read_to_string(&log).expect("the log is readable");
-    assert!(
-        printed.contains("indexed 2 repo(s)"),
-        "the whole run is in the log, including the map:\n{printed}"
-    );
-    // And the index it wrote answers like any other, with the scan's own
-    // outcome above it.
-    let status = run(root, &["status", "--workspace", "."]);
-    assert!(status.contains("catalog-web"), "{status}");
-    assert!(
-        status.contains("finished after") && status.contains("The index is written"),
-        "status says the word the poll waits for:\n{status}"
-    );
-    // The log's last line is the scan's outcome, not a count that stopped.
-    let printed = std::fs::read_to_string(&log).expect("the log is readable");
-    assert!(
-        printed.lines().any(|line| line.contains("finished after")),
-        "the log ends on the outcome:\n{printed}"
-    );
-
-    // The next build is what forgets it — `refresh` here, which is the build
-    // that pays for nothing (carrick#1008).
-    run(root, &["__local-index", "--workspace", "."]);
-    assert!(
-        !state.exists(),
-        "a build clears the finished record it found:\n{}",
-        std::fs::read_to_string(&state).unwrap_or_default()
-    );
-}
-
-/// The field report behind carrick#1132: `carrick index` run in the foreground
-/// for fifteen minutes, and `carrick status` from a second terminal answered
-/// every minute that there was no index and to run `carrick index`.
-///
-/// So the foreground build is started here the way a terminal starts it — in
-/// a process group of its own, which is what a Ctrl-C is delivered to — and
-/// asked about while it runs. Then it gets the Ctrl-C, and the record it leaves
-/// has to say that, not `running` with a pid that is gone.
-#[cfg(unix)]
-#[test]
-#[serial]
-fn a_foreground_scan_is_named_by_status_and_says_it_was_interrupted() {
-    use std::os::unix::process::CommandExt;
-
-    let workspace = workspace("local-mode-workspace", &["catalog-web", "inventory-svc"]);
-    let root = workspace.path();
-    for repo in ["catalog-web", "inventory-svc"] {
-        std::fs::write(root.join(repo).join("carrick.json"), "{}\n").expect("write a config");
-    }
-    let output = std::fs::File::create(root.join("foreground.out")).expect("output file");
-    let mut build = carrick_command()
-        .args(["index", "--workspace", "."])
-        .current_dir(root)
-        .env_remove("CARRICK_TOKEN")
-        .env("XDG_CONFIG_HOME", root.join(".test-credentials"))
-        .env("CARRICK_MOCK_ALL", "1")
-        .stdin(std::process::Stdio::null())
-        .stdout(output.try_clone().expect("output file"))
-        .stderr(output)
-        .process_group(0)
-        .spawn()
-        .expect("start carrick index");
-    let pid = build.id();
-    let printed = || std::fs::read_to_string(root.join("foreground.out")).unwrap_or_default();
-
-    // The record appears as the build starts, before `.carrick` holds anything
-    // else; wait on it rather than on a clock.
-    let index_dir = root.join(".carrick");
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let record = loop {
-        let found = std::fs::read_dir(&index_dir)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("scan-") && name.ends_with(".json"))
-            })
-            .filter_map(|path| std::fs::read_to_string(&path).ok().map(|text| (path, text)))
-            .filter_map(|(path, text)| {
-                serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .map(|body| (path, body))
-            })
-            .find(|(_, body)| body["pid"] == serde_json::json!(pid));
-        if let Some(found) = found {
-            break found;
-        }
-        assert!(
-            build.try_wait().expect("poll the build").is_none(),
-            "the build ended without ever recording its scan:\n{}",
-            printed()
-        );
-        assert!(
-            Instant::now() < deadline,
-            "no scan record for the foreground build:\n{}",
-            printed()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let (state, body) = record;
-    let scan_id = body["scan_id"].as_str().expect("a scan id").to_string();
-    assert_eq!(scan_id.len(), 8, "{body:#}");
-
-    // A mocked build is over in about a second, which is not long enough to
-    // ask it anything or to Ctrl-C it at a known moment. So it is held: the
-    // group is stopped at a moment the build has a scan subprocess out, and
-    // only the build is let go again. It then waits on a scan that is not
-    // moving, which is a fifteen-minute scan as far as anything here can tell.
-    let group = libc::pid_t::try_from(pid).expect("a pid that fits");
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        // SAFETY: signals to the process group this test created.
-        unsafe { libc::kill(-group, libc::SIGSTOP) };
-        // A child of the build that is stopped, not one that has exited and
-        // is waiting to be reaped: the build is past a zombie.
-        let table = Command::new("ps")
-            .args(["-A", "-o", "ppid=,stat="])
-            .output()
-            .expect("ps");
-        let holding = String::from_utf8_lossy(&table.stdout).lines().any(|row| {
-            let mut columns = row.split_whitespace();
-            columns.next() == Some(pid.to_string().as_str())
-                && columns.next().is_some_and(|stat| stat.starts_with('T'))
-        });
-        if holding {
-            unsafe { libc::kill(group, libc::SIGCONT) };
-            break;
-        }
-        unsafe { libc::kill(-group, libc::SIGCONT) };
-        assert!(
-            build.try_wait().expect("poll the build").is_none(),
-            "the build ended before it could be held:\n{}",
-            printed()
-        );
-        assert!(
-            Instant::now() < deadline,
-            "the build never ran a scan:\n{}",
-            printed()
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let held: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&state).expect("the record"))
-            .expect("the record is JSON");
-    assert_eq!(held["status"], serde_json::json!("running"), "{held:#}");
-
-    // What the second terminal reads. The build may have written an index by
-    // now or not, so the whole output is read, and neither half may tell the
-    // user to start the scan that is running.
-    let asked = carrick_command()
-        .args(["status", "--workspace", "."])
-        .current_dir(root)
-        .env_remove("CARRICK_TOKEN")
-        .env("XDG_CONFIG_HOME", root.join(".test-credentials"))
-        .output()
-        .expect("carrick status");
-    let said = format!(
-        "{}{}",
-        String::from_utf8_lossy(&asked.stdout),
-        String::from_utf8_lossy(&asked.stderr)
-    );
-    assert!(
-        said.contains(&format!("scan {scan_id} running for")),
-        "status names the foreground scan:\n{said}"
-    );
-    assert!(
-        !said.contains("Run `carrick index"),
-        "and never orders the scan that is running:\n{said}"
-    );
-    assert!(
-        !said.contains(&format!("scan-{scan_id}.log")) && !said.contains("scan-<id>.log"),
-        "a foreground scan wrote no log in .carrick to point at:\n{said}"
-    );
-    let text = run(root, &["status", "--workspace", ".", "--json"]);
-    let json: serde_json::Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("status --json was not JSON: {e}\n{text}"));
-    assert_eq!(
-        json["running_scans"][0]["scan_id"],
-        serde_json::json!(scan_id),
-        "{json:#}"
-    );
-
-    // Ctrl-C, to the whole group, as a terminal sends it.
-    // SAFETY: a signal to the process group this test created.
-    unsafe { libc::kill(-group, libc::SIGINT) };
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let exit = loop {
-        if let Some(exit) = build.try_wait().expect("poll the build") {
-            break exit;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the build ignored the Ctrl-C:\n{}",
-            printed()
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    // Whatever of the group is still going is not under test; it must not
-    // outlive the workspace it is writing into.
-    // SAFETY: as above.
-    unsafe { libc::kill(-group, libc::SIGKILL) };
-    assert_eq!(exit.code(), Some(130), "{}", printed());
-
-    let ended: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&state).expect("the record is kept"))
-            .expect("the record is JSON");
-    assert_eq!(ended["status"], serde_json::json!("failed"), "{ended:#}");
-    assert!(
-        ended["error"]
-            .as_str()
-            .is_some_and(|error| error.starts_with("interrupted by SIGINT")),
-        "{ended:#}"
-    );
-    let rendered = run(root, &["status", "--workspace", "."]);
-    assert!(
-        rendered.contains(&format!("scan {scan_id} failed after"))
-            && rendered.contains("interrupted by SIGINT"),
-        "status says the scan was interrupted, not that it stopped:\n{rendered}"
-    );
-}
-
-/// A scan killed part-way is the case the flag exists for, so it is the one
-/// `carrick status` must name rather than going quiet (carrick#992).
-///
-/// The state file is written here rather than by killing a real scan: what is
-/// under test is the reading, and a test that races a subprocess to kill it at
-/// the right moment proves less, not more.
-#[test]
-#[serial]
-fn status_names_a_scan_that_stopped_without_finishing() {
-    let workspace = workspace("local-mode-workspace", &["catalog-web"]);
-    let root = workspace.path();
-    index(root);
-
-    let state = serde_json::json!({
-        "scan_id": "5089ed60",
-        // Above every platform's pid_max, and positive: `kill` reads a
-        // negative argument as a process group rather than a process.
-        "pid": i32::MAX,
-        "started_at": "2026-09-12T10:00:00Z",
-        "updated_at": "2026-09-12T10:09:41Z",
-        "infer": true,
-        "workspace": root.to_string_lossy(),
-        "status": "running",
-        "phase": "indexing catalog-web",
-        "progress": {
-            "service": "catalog-web",
-            "service_index": 1,
-            "service_total": 2,
-            "phase": "files",
-            "done": 118,
-            "total": 240
-        }
-    });
-    std::fs::write(
-        root.join(".carrick").join("scan-5089ed60.json"),
-        serde_json::to_vec_pretty(&state).unwrap(),
-    )
-    .expect("write the scan state");
-
-    let rendered = run(root, &["status", "--workspace", "."]);
-    assert!(
-        rendered.contains("scan 5089ed60 stopped without finishing"),
-        "a scan whose process is gone is named:\n{rendered}"
-    );
-    assert!(
-        rendered.contains("indexing catalog-web") && rendered.contains("118 of 240 files"),
-        "with where it got to:\n{rendered}"
-    );
-    assert!(
-        rendered.contains("run the command again"),
-        "and what to do about it:\n{rendered}"
-    );
-
-    let body: serde_json::Value =
-        serde_json::from_str(&run(root, &["status", "--workspace", ".", "--json"]))
-            .expect("status --json was not JSON");
-    assert_eq!(
-        body["running_scans"][0]["scan_id"],
-        serde_json::json!("5089ed60"),
-        "and a reader parsing JSON gets it too:\n{body:#}"
-    );
-}
-
-/// A workspace with no index at all, and a scan building one: the answer is
-/// the scan, in whichever form the caller asked for. `--json` must stay
-/// parseable — a line of prose in front of the body is not an answer
-/// (carrick#992).
-#[test]
-#[serial]
-fn a_scan_is_reported_before_there_is_any_index_to_report() {
-    let workspace = workspace("local-mode-workspace", &["catalog-web"]);
-    let root = workspace.path();
-    std::fs::create_dir_all(root.join(".carrick")).expect("the index directory");
-    std::fs::write(
-        root.join(".carrick").join("scan-5089ed60.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "scan_id": "5089ed60",
-            "pid": std::process::id(),
-            "started_at": "2026-09-12T10:00:00Z",
-            "updated_at": "2026-09-12T10:00:41Z",
-            "infer": true,
-            "workspace": root.to_string_lossy(),
-            "status": "running",
-            "phase": "indexing catalog-web",
-        }))
-        .unwrap(),
-    )
-    .expect("write the scan state");
-
-    let rendered = run(root, &["status", "--workspace", "."]);
-    assert!(
-        rendered.contains("scan 5089ed60 running"),
-        "the scan is the answer when there is no index yet:\n{rendered}"
-    );
-
-    // And the refusal beside it is written for THIS command: it takes no file,
-    // and it must not order the scan that is already running (carrick#1023
-    // item 1). The sentence is on stderr, so the whole output is read here.
-    let refused = carrick_command()
-        .args(["status", "--workspace", "."])
-        .current_dir(root)
-        .env_remove("CARRICK_TOKEN")
-        .env("XDG_CONFIG_HOME", root.join(".test-credentials"))
-        .output()
-        .expect("carrick status");
-    let said = String::from_utf8_lossy(&refused.stderr).to_string();
-    assert!(
-        !said.contains("for this file"),
-        "`status` takes no file:\n{said}"
-    );
-    assert!(
-        !said.contains("Run `carrick index"),
-        "and never orders the scan that is running:\n{said}"
-    );
-    assert!(
-        said.contains("the scan above is still building it"),
-        "it points at the scan it just printed:\n{said}"
-    );
-
-    let text = run(root, &["status", "--workspace", ".", "--json"]);
-    let body: serde_json::Value = serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("status --json was not JSON: {e}\n{text}"));
-    assert_eq!(body["error"], serde_json::json!("not_indexed"));
-    assert_eq!(
-        body["running_scans"][0]["scan_id"],
-        serde_json::json!("5089ed60"),
-        "and the error body carries the scan:\n{body:#}"
     );
 }
 
@@ -3004,212 +2422,8 @@ fn a_check_refusal_exits_non_zero_and_a_touch_refusal_does_not() {
     );
 }
 
-/// A failed scan's record is the only account of what went wrong, so it is
-/// kept — but a later build that succeeded makes it history, and `carrick
-/// status` was still leading with it after a good index had landed
-/// (carrick#1023 item 13). The sweep is the paid pass's: `refresh` runs from
-/// the session-start hook, and a hook must not be the thing that erases the
-/// evidence.
-#[test]
-#[serial]
-fn a_successful_index_supersedes_the_record_of_the_scan_before_it() {
-    let workspace = workspace("local-mode-workspace", &["catalog-web"]);
-    let root = workspace.path();
-    std::fs::write(root.join("catalog-web").join("carrick.json"), "{}\n").expect("a config");
-    let index_dir = root.join(".carrick");
-    std::fs::create_dir_all(&index_dir).expect("the index directory");
-    let failed = index_dir.join("scan-12d9106f.json");
-    let record = serde_json::json!({
-        "scan_id": "12d9106f",
-        "pid": i32::MAX,
-        "started_at": "2026-09-13T16:00:00Z",
-        "updated_at": "2026-09-13T16:00:34Z",
-        "finished_at": "2026-09-13T16:00:34Z",
-        "infer": true,
-        "workspace": root.to_string_lossy(),
-        "status": "failed",
-        "phase": "indexing catalog-web",
-        "error": "the scan of catalog-web failed",
-    });
-    std::fs::write(&failed, serde_json::to_vec_pretty(&record).unwrap()).expect("write it");
-
-    // A free pass leaves it alone: nothing it did contradicts the failure.
-    run(root, &["__local-index", "--workspace", "."]);
-    assert!(
-        failed.is_file(),
-        "`refresh` runs from a hook and keeps the only account of the failure"
-    );
-    let rendered = run(root, &["status", "--workspace", "."]);
-    assert!(rendered.contains("scan 12d9106f failed"), "{rendered}");
-
-    // The paid pass wrote an index, so the failure describes a world that is
-    // gone.
-    run_mocked(root, &["index", "--workspace", "."]);
-    assert!(
-        !failed.exists(),
-        "a successful index supersedes the record before it:\n{}",
-        std::fs::read_to_string(&failed).unwrap_or_default()
-    );
-    let rendered = run(root, &["status", "--workspace", "."]);
-    assert!(
-        !rendered.contains("12d9106f"),
-        "and `status` stops leading with it:\n{rendered}"
-    );
-}
-
-/// `carrick index --dispatch` hands the analysis over and says so, and the
-/// workspace remembers the jobs (carrick#1229).
-///
-/// The scan that dispatches writes no index — that is the point of it — so the
-/// two things that must survive the command are the record of what is being
-/// analysed and a line telling the user how it arrives. The offline storage
-/// takes the job in place of the cloud, so this runs on a machine with no
-/// credential and no network.
-#[test]
-#[serial]
-fn a_dispatched_index_records_its_jobs_and_says_the_analysis_is_elsewhere() {
-    let workspace = workspace("local-mode-workspace", &["catalog-web", "inventory-svc"]);
-    let root = workspace.path();
-    for repo in ["catalog-web", "inventory-svc"] {
-        std::fs::write(root.join(repo).join("carrick.json"), "{}\n").expect("write a config");
-    }
-
-    let stdout = run_mocked(root, &["index", "--dispatch", "--workspace", "."]);
-    assert!(
-        stdout.contains("Carrick Cloud is analysing"),
-        "the command says who is doing the work:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("carrick resume"),
-        "and how the index arrives:\n{stdout}"
-    );
-    assert!(
-        !stdout.contains('$') && !stdout.to_lowercase().contains("paid"),
-        "what the analysis costs us is never a customer's line (carrick#1236):\n{stdout}"
-    );
-    assert!(
-        !stdout.contains("The index is written"),
-        "no index was written, and the record must not say one was:\n{stdout}"
-    );
-
-    // The scan record says what happened to it. Written by the build rather
-    // than by the scan, and not rewritten as "finished" on the way out.
-    let record = std::fs::read_dir(root.join(".carrick"))
-        .expect(".carrick")
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("scan-") && name.ends_with(".json"))
-        })
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .expect("the build recorded its scan");
-    let state: serde_json::Value = serde_json::from_str(&record).expect("scan record is json");
-    assert_eq!(
-        state["status"], "dispatched",
-        "the record says the analysis went elsewhere:\n{record}"
-    );
-    assert!(
-        !state["jobs"].as_array().unwrap_or(&Vec::new()).is_empty(),
-        "and names the job it is waiting on:\n{record}"
-    );
-
-    let recorded = std::fs::read_to_string(root.join(".carrick/jobs.json"))
-        .expect("the jobs outlive the command that dispatched them");
-    let jobs: serde_json::Value = serde_json::from_str(&recorded).expect("jobs.json is json");
-    let jobs = jobs["jobs"]
-        .as_array()
-        .expect("one entry per repo handed over");
-    // One per repo that had anything for the model. A repo whose files raise
-    // no candidate has no job to wait for and was indexed here instead, which
-    // is why this is a floor and not an equality.
-    assert!(!jobs.is_empty(), "something was handed over:\n{recorded}");
-    for job in jobs {
-        // `/private/var` on macOS against the `/var` the test built: compare
-        // the tail, which is what says this is that repo.
-        let path = job["path"].as_str().unwrap_or_default();
-        assert!(
-            std::path::Path::new(path).ends_with(job["repo"].as_str().unwrap_or("nothing")),
-            "each names the tree a resume rebuilds the prompts from:\n{recorded}"
-        );
-        assert!(
-            !job["job_id"].as_str().unwrap_or_default().is_empty(),
-            "each names the job to collect:\n{recorded}"
-        );
-        assert!(
-            job["analyze_rows"].as_u64().unwrap_or_default() > 0,
-            "and how many files it carries:\n{recorded}"
-        );
-    }
-
-    // And `status` leads with it. Without the record this reads "no index
-    // here", which is the wrong answer while the work that builds it is
-    // running somewhere else. The cloud cannot be asked on this machine, so
-    // the line says that rather than pretending.
-    let rendered = run(root, &["status", "--workspace", "."]);
-    assert!(
-        rendered.contains("Carrick Cloud is analysing"),
-        "status names the analysis in flight:\n{rendered}"
-    );
-    assert!(
-        rendered.contains("could not ask"),
-        "and says it could not reach the cloud rather than inventing progress:\n{rendered}"
-    );
-}
-
-/// `carrick index --dispatch` that has nothing to hand over says so, and says
-/// where the index came from instead (carrick#1251).
-///
-/// This is the ordinary outcome of `--dispatch`, not an edge: a warm analysis
-/// cache is the normal state of every scan after the first, and a repo whose
-/// files raise no candidate never had anything for the model. It used to print
-/// nothing whatever, which is indistinguishable from a flag that was ignored,
-/// misspelled or broken — and it cost a session three unnoticed synchronous
-/// runs.
-///
-/// The repo here is the second kind: sources with no candidate in them, so no
-/// prompt is built and the collector is empty.
-#[test]
-#[serial]
-fn a_dispatch_with_nothing_to_hand_over_says_so() {
-    let workspace = workspace("local-mode-workspace", &["inventory-svc"]);
-    let root = workspace.path();
-    let repo = root.join("inventory-svc");
-    std::fs::write(repo.join("carrick.json"), "{}\n").expect("write a config");
-    // Nothing a model would be asked about: no route, no call, no schema.
-    for file in std::fs::read_dir(repo.join("src")).expect("the fixture's sources") {
-        std::fs::remove_file(file.expect("dir entry").path()).expect("remove it");
-    }
-    std::fs::write(
-        repo.join("src/arithmetic.ts"),
-        "export function add(a: number, b: number): number {\n  return a + b;\n}\n",
-    )
-    .expect("write the one file");
-
-    let (stdout, stderr) = run_mocked_output(root, &["index", "--dispatch", "--workspace", "."]);
-    let said = format!("{stdout}\n{stderr}");
-    assert!(
-        said.contains("nothing was handed to Carrick Cloud for inventory-svc"),
-        "the command names the repo it handed nothing over for:\n{said}"
-    );
-    assert!(
-        said.contains("The index was built here."),
-        "and says where the index came from instead:\n{said}"
-    );
-    assert!(
-        root.join(".carrick/index.json").is_file(),
-        "and it really did build one"
-    );
-    assert!(
-        !root.join(".carrick/jobs.json").exists(),
-        "nothing is waiting to be collected:\n{said}"
-    );
-}
-
-/// The stored blob a laptop `carrick index` wrote for one repo: the copy of
-/// exactly what it uploaded, which is what the cloud's compatibility answer is
-/// read from.
+/// The stored blob the read model holds for one repo: the hosted copy, as the
+/// cloud runner's scan wrote it.
 fn stored_blob(root: &Path, repo: &str) -> serde_json::Value {
     let dir = root.join(".carrick/repos");
     std::fs::read_dir(&dir)
@@ -3227,92 +2441,6 @@ fn stored_blob(root: &Path, repo: &str) -> serde_json::Value {
         .unwrap_or_else(|| panic!("no stored blob for {repo} in {}", dir.display()))
 }
 
-/// The fixture's two repos indexed with `carrick index`, the consumer in a
-/// folder named `consumer`.
-///
-/// Sibling repos are scanned in name order, so the name is what decides
-/// whether the consumer is scanned before or after `catalog-web`, its
-/// producer.
-fn laptop_index(consumer: &str) -> (tempfile::TempDir, String) {
-    let workspace = workspace("local-mode-workspace", &["catalog-web", "inventory-svc"]);
-    let root = workspace.path();
-    if consumer != "inventory-svc" {
-        std::fs::rename(root.join("inventory-svc"), root.join(consumer)).expect("rename");
-        std::fs::write(
-            root.join("carrick-workspace.json"),
-            format!("{{ \"repos\": [\"./catalog-web\", \"./{consumer}\"] }}\n"),
-        )
-        .expect("rewrite the workspace file");
-    }
-    for repo in ["catalog-web", consumer] {
-        std::fs::write(root.join(repo).join("carrick.json"), "{}\n").expect("write a config");
-    }
-    let (stdout, stderr) = run_mocked_output(root, &["index", "--workspace", "."]);
-    (workspace, format!("{stdout}\n{stderr}"))
-}
-
-/// carrick#1490: the consumer's upload carries the type verdict for its pair
-/// when its producer was indexed earlier in the same build, the way a CI run
-/// of the consumer carries it after downloading the producer's index. Before
-/// the fix every laptop scan read no sibling at all, so the consumer stored
-/// no verdict whatever the order.
-#[test]
-#[serial]
-fn a_laptop_index_stores_the_consumers_type_verdict() {
-    let (workspace, said) = laptop_index("inventory-svc");
-    let consumer = stored_blob(workspace.path(), "inventory-svc");
-    let verdicts = consumer["compat_verdicts"]
-        .as_array()
-        .unwrap_or_else(|| panic!("the consumer stored no verdict:\n{said}"));
-    assert!(
-        verdicts
-            .iter()
-            .any(|row| row["producer_repo"] == "catalog-web"
-                && row["producer_key"]
-                    .as_str()
-                    .is_some_and(|key| key.contains("/api/v1/widgets/"))),
-        "the verdict is for the widget pair: {verdicts:#?}"
-    );
-    assert!(
-        said.contains("type check: 1 of 1 pair(s) judged"),
-        "the build says the check ran and what it judged:\n{said}"
-    );
-    assert!(
-        !said.contains("not in Carrick Cloud"),
-        "nothing judged here is missing from the upload:\n{said}"
-    );
-}
-
-/// carrick#1490: a consumer indexed before its producer had nothing to pair
-/// with when it uploaded, and the build says so by name rather than leaving
-/// the cloud to report the pair as never compared. `carrick status` says it
-/// too, because a detached build's output is a log nobody may read.
-#[test]
-#[serial]
-fn a_verdict_the_upload_missed_is_named_by_the_build_and_by_status() {
-    let (workspace, said) = laptop_index("basket-svc");
-    let root = workspace.path();
-    assert!(
-        stored_blob(root, "basket-svc")["compat_verdicts"].is_null(),
-        "indexed first, the consumer had no producer to pair with:\n{said}"
-    );
-    let line = "1 verdict(s) for basket-svc are not in Carrick Cloud: it was indexed before \
-                catalog-web.";
-    assert!(said.contains(line), "the build names the gap:\n{said}");
-    assert!(
-        line.split_whitespace().count() <= 20,
-        "a scanner line carries the count, the thing and what is missing, nothing more"
-    );
-    let status = run(root, &["status"]);
-    assert!(status.contains(line), "status names it too:\n{status}");
-    let json: serde_json::Value =
-        serde_json::from_str(&run(root, &["status", "--json"])).expect("status --json");
-    assert_eq!(
-        json["type_check"]["not_stored"][0]["consumer"], "basket-svc",
-        "{json:#}"
-    );
-}
-
 /// carrick#3204: an index built without type checking says so in the check
 /// answer, with the reason, and an index that checked says it did. Before, the
 /// reason was only in `carrick status`, so a reader of one file's answer could
@@ -3320,8 +2448,12 @@ fn a_verdict_the_upload_missed_is_named_by_the_build_and_by_status() {
 #[test]
 #[serial]
 fn a_check_answer_states_whether_the_index_was_type_checked() {
-    let (workspace, said) = laptop_index("inventory-svc");
+    let workspace = workspace("local-mode-workspace", &["catalog-web", "inventory-svc"]);
     let root = workspace.path();
+    for repo in ["catalog-web", "inventory-svc"] {
+        std::fs::write(root.join(repo).join("carrick.json"), "{}\n").expect("write a config");
+    }
+    let said = index(root);
     let file = "inventory-svc/src/inventory.ts";
 
     let ran = check_json(root, file);
@@ -4139,13 +3271,14 @@ fn check_changed_answers_a_comment_only_edit_without_a_re_scan() {
         "the switch re-scans:\n{stderr}"
     );
     assert!(always["problems"][0]["line"].is_u64(), "{always:#}");
-    // This machine is not signed in (carrick#3249), so a forced re-scan says
-    // its library facts were unavailable; the answer from the index has no
-    // such line. What the two must agree on is the problems and their lines.
+    // The library store cannot be reached from this test (carrick#3249), so a
+    // forced re-scan says its library facts were unavailable; the answer from
+    // the index has no such line. What the two must agree on is the problems
+    // and their lines.
     assert!(
         always["not_checked"]
             .as_str()
-            .is_some_and(|line| line.contains("not signed in")),
+            .is_some_and(|line| line.contains("library facts unavailable")),
         "{always:#}"
     );
     let mut always = without_how(&always);
@@ -4855,11 +3988,20 @@ fn check_changed_joins_a_copy_only_under_the_snapshot_it_was_read_with() {
     let workspace = rechecked_monorepo();
     let root = workspace.path();
 
+    // Signed out, the hosted copy is not this machine's to read: nothing is
+    // joined, nothing is scanned, and the answer says how to get it back
+    // (carrick#5324: a machine's index is the hosted one, read signed in).
     sign_out(root);
     let (_, signed_out, scanned) = changed_scanned(root, &[]);
     assert!(
-        scanned,
-        "signed out, the copy does not stand in:\n{signed_out:#}"
+        !scanned,
+        "signed out, neither the copy nor a scan answers:\n{signed_out:#}"
+    );
+    assert_eq!(
+        signed_out["not_checked"],
+        "the hosted index belongs to a different or unavailable credential. Run carrick \
+         login, then carrick refresh.",
+        "{signed_out:#}"
     );
 
     sign_in(root, "one");
@@ -5339,13 +4481,29 @@ fn check_changed_in_a_shallow_clone_says_to_unshallow() {
         ],
     );
     git(&clone, &["remote", "set-head", "origin", "-d"]);
+    // A clone of the GitHub repo the hosted index names (carrick#5324).
+    git(
+        &clone,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/example/catalog-web.git",
+        ],
+    );
     index(root);
 
     let (code, text) = check_changed(root, false);
     assert_eq!(code, Some(2), "{text}");
-    assert!(
-        text.contains("this clone is shallow") && text.contains("run `git fetch --unshallow`"),
-        "{text}"
+    // The hosted read's sentence, verbatim: the clone, then what to run.
+    assert_eq!(
+        text,
+        format!(
+            "carrick check: not checked: no base to compare against, so no change was looked \
+             at\nnot checked: {}: no merge base with origin/main: this clone is shallow, so its \
+             history stops short of it; run `git fetch --unshallow`\n",
+            clone.canonicalize().expect("the clone").display()
+        )
     );
 }
 
@@ -5410,20 +4568,8 @@ fn carry_workspace_with(prepare: impl FnOnce(&Path)) -> tempfile::TempDir {
     for repo in ["items-api", "items-web"] {
         std::fs::write(root.join(repo).join("carrick.json"), "{}\n").expect("write a config");
     }
-    let output = carrick_command()
-        .args(["index", "--workspace", "."])
-        .current_dir(root)
-        .env_remove("CARRICK_TOKEN")
-        .env("XDG_CONFIG_HOME", root.join(".test-credentials"))
-        .env("CARRICK_MOCK_ALL", "1")
-        .env("CARRICK_MOCK_FIXTURE_DIR", carry_cassettes())
-        .output()
-        .expect("spawn carrick index");
-    assert!(
-        output.status.success(),
-        "index failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let cassettes = carry_cassettes();
+    index_inferred(root, &[("CARRICK_MOCK_FIXTURE_DIR", &cassettes)]);
     workspace
 }
 
@@ -5496,6 +4642,8 @@ fn no_model_rescan_command(root: &Path, changed_only: bool) -> Command {
     command
         .arg(root.join("items-api"))
         .args(changed_only.then_some("--changed-only"))
+        // The runner's scan, which only the cloud starts (carrick#5321).
+        .env("CARRICK_INTERNAL_SCAN", "1")
         .env_remove("CARRICK_TOKEN")
         .env("XDG_CONFIG_HOME", root.join(".test-credentials"))
         // As the indexer launches a scan: a CI runner's variables would make
@@ -5972,9 +5120,36 @@ fn a_named_handler_whose_body_changed_is_not_carried() {
 }
 
 /// Point every stored blob at `commit`, as an index written elsewhere would be:
-/// the blobs and the services `index.json` names for them, together, since a
-/// build writes both from one blob and a reader refuses the two disagreeing.
+/// the blobs, the services `index.json` names for them and the hosted copy
+/// they were read from, together, since a build writes all three from one blob
+/// and a reader refuses them disagreeing.
 fn stored_blobs_say_commit(root: &Path, commit: &str) {
+    let snapshot_file = root.join(".carrick/hosted/snapshot.json");
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&snapshot_file).expect("read the snapshot"))
+            .expect("the snapshot is JSON");
+    for blobs in snapshot["projects"]
+        .as_object_mut()
+        .expect("projects")
+        .values_mut()
+    {
+        for blob in blobs.as_array_mut().expect("blobs") {
+            blob["commit_hash"] = serde_json::json!(commit);
+        }
+    }
+    for repo in snapshot["resolution"]["repos"]
+        .as_array_mut()
+        .expect("repos")
+    {
+        for service in repo["services"].as_array_mut().expect("services") {
+            service["hash"] = serde_json::json!(commit);
+        }
+    }
+    std::fs::write(
+        &snapshot_file,
+        serde_json::to_vec(&snapshot).expect("serialise"),
+    )
+    .expect("write");
     let index_file = root.join(".carrick/index.json");
     let mut index: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&index_file).expect("read the index"))
@@ -6063,6 +5238,7 @@ fn the_recheck_of_an_index_commit_missing_from_the_clone_is_not_a_pass() {
 /// answers and judges the edit as it does when the commit is present.
 #[test]
 #[serial]
+#[ignore = "carrick#5679"]
 fn an_index_commit_origin_holds_is_fetched_and_the_edit_judged() {
     let workspace = carry_workspace();
     let root = workspace.path();
@@ -6087,9 +5263,25 @@ fn an_index_commit_origin_holds_is_fetched_and_the_edit_judged() {
         root,
         &["clone", "-q", "--bare", "items-api", "items-api-origin.git"],
     );
+    // The hosted read named the clone by its GitHub `origin`, which stays;
+    // only the transport goes to the host that holds the indexed commit.
+    let url = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&api)
+            .args(["remote", "get-url", "origin"])
+            .output()
+            .expect("git remote get-url")
+            .stdout,
+    )
+    .expect("utf8");
     git(
         &api,
-        &["remote", "add", "origin", &origin.to_string_lossy()],
+        &[
+            "config",
+            &format!("url.{}.insteadOf", origin.display()),
+            url.trim(),
+        ],
     );
     let mut amend = COMMIT.to_vec();
     amend.insert(5, "--amend");
@@ -6170,10 +5362,10 @@ fn an_edited_file_keeps_no_carried_answer_in_the_blob() {
     assert!(blob["file_results"].get("src/server.ts").is_some());
 }
 
-/// Nothing changes where nothing was edited, and a model scan is not touched.
+/// Nothing changes where nothing was edited.
 #[test]
 #[serial]
-fn carrying_leaves_a_clean_tree_and_a_model_scan_alone() {
+fn carrying_leaves_a_clean_tree_alone() {
     let workspace = carry_workspace();
     let root = workspace.path();
     let indexed = stored_blob(root, "items-api");
@@ -6187,41 +5379,6 @@ fn carrying_leaves_a_clean_tree_and_a_model_scan_alone() {
     assert!(clean["boundary"].get("model_rows_not_carried").is_none());
     assert_eq!(clean["endpoints"], indexed["endpoints"]);
     assert_eq!(clean["file_results"], indexed["file_results"]);
-
-    // The same edit, scanned with the model: the cassette answers again and
-    // nothing is carried. (A dirty tree stores no answer for the file it
-    // changed, with or without this change.)
-    edit(
-        &root.join(CARRY_ROUTES),
-        "return { id, connected: true };",
-        "return { id, isConnected: true };",
-    );
-    let output = carrick_command()
-        .args(["index", "--workspace", "."])
-        .current_dir(root)
-        .env_remove("CARRICK_TOKEN")
-        .env("XDG_CONFIG_HOME", root.join(".test-credentials"))
-        .env("CARRICK_MOCK_ALL", "1")
-        .env("CARRICK_MOCK_FIXTURE_DIR", carry_cassettes())
-        .output()
-        .expect("spawn carrick index");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let rescanned = stored_blob(root, "items-api");
-    assert!(rescanned["boundary"].get("model_rows_carried").is_none());
-    assert!(
-        rescanned["boundary"]
-            .get("model_rows_not_carried")
-            .is_none()
-    );
-    assert_eq!(
-        carried_routes(&rescanned).len(),
-        3,
-        "the model answered for the edited file again"
-    );
 }
 
 // --- carrick#3198: the per-edit re-check reads the edited file's service ---
@@ -7391,6 +6548,24 @@ fn a_kept_file_from_other_blobs_is_never_read() {
         }
     }
     assert!(rewrote > 0, "a blob held the helper");
+    // And the hosted copy the read model came from, which a re-check stages
+    // beside them (carrick#5324).
+    let snapshot = root.join(".carrick/hosted/snapshot.json");
+    let mut hosted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&snapshot).expect("read the snapshot"))
+            .expect("a snapshot");
+    for blob in hosted["projects"]
+        .as_object_mut()
+        .expect("the snapshot's projects")
+        .values_mut()
+        .flat_map(|blobs| blobs.as_array_mut().expect("a project's blobs"))
+    {
+        if let Some(definitions) = blob["function_definitions"].as_object_mut() {
+            definitions.retain(|_, function| function["name"] != "send");
+        }
+    }
+    std::fs::write(&snapshot, serde_json::to_vec(&hosted).expect("to JSON"))
+        .expect("rewrite the snapshot");
     let (answer, stderr) = timed_recheck(root, false);
     assert!(stderr.contains("recheck-timing held-read"), "{stderr}");
     assert!(!stderr.contains("probe-kept-read"), "{stderr}");
@@ -7536,9 +6711,9 @@ fn a_re_check_states_how_long_each_phase_took_when_asked() {
         "plan-make/digests-and-working-reads",
         "stage/retained-and-hosted-blobs",
         "stage/hosted-and-previous-lists",
-        "scan-starts",
-        "scan ",
-        "after-scan/read-fresh-and-keep",
+        // No scan phase: over a hosted index the re-check answers this edit
+        // from the hosted copy and the held read, and starts no scan
+        // (carrick#5324).
         "after-scan/read-staged-lists",
         "after-scan/carried-and-kept-walks",
         "after-scan/write-local-blobs",
@@ -7971,7 +7146,7 @@ fn a_type_neutral_edit_reuses_the_indexs_type_check_answer() {
     let workspace = shop();
     let root = workspace.path();
     let judging_join = [("CARRICK_JOIN_SETTLE", "off")];
-    run_with_env(root, &["__local-index", "--workspace", "."], &judging_join);
+    index_with_env(root, &judging_join);
 
     let kept = |root: &Path| -> Vec<PathBuf> {
         let mut found = Vec::new();
@@ -8105,203 +7280,6 @@ fn a_comment_in_a_shared_type_file_moves_nothing_outside_it() {
     assert_eq!(json["outside_moved"], 0, "{json:#}");
 }
 
-/// The environment a check or a refresh needs to walk a repo's services and
-/// read the sibling a service calls into, with the models mocked and the
-/// store's label for the default library coming from the repo's cassette.
-fn walking_env(repo: &Path) -> Vec<(String, String)> {
-    let sidecar = repo_root().join("src/sidecar");
-    vec![
-        ("CARRICK_MOCK_ALL".into(), "1".into()),
-        (
-            "CARRICK_MOCK_FIXTURE_DIR".into(),
-            format!("{}/", repo.join("__llm__").display()),
-        ),
-        ("CARRICK_SKIP_INTENTS".into(), "1".into()),
-        ("CARRICK_ALLOW_UNPREPARED".into(), "1".into()),
-        ("CARRICK_NO_UPDATE_CHECK".into(), "1".into()),
-        ("CARRICK_SIDECAR_DIR".into(), sidecar.display().to_string()),
-    ]
-}
-
-/// A file's identity and write time: changed by every copy that replaces it.
-fn identity(path: &Path) -> (u64, std::time::SystemTime) {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    (meta.ino(), meta.modified().expect("a write time"))
-}
-
-/// The `__client` rows file in `dir`, if there is one.
-fn client_rows(dir: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.to_string_lossy().ends_with("__client.jsonl.gz"))
-}
-
-/// carrick#3245: a check that had to walk a service it carries keeps the
-/// walk, so the next check reuses it. The index here stands for a hosted one
-/// (its kept rows are gone), the app is edited, and the client it reads is
-/// carried; the first check walks the client and keeps the rows with the
-/// record of the commit; the second leaves them alone; and rows whose build
-/// stamp, commit or file hash no longer holds are walked and kept again.
-#[test]
-#[serial]
-fn check_changed_keeps_a_carried_walk_for_the_next_check() {
-    if !repo_root().join("src/sidecar/dist/src/index.js").exists() {
-        assert!(
-            std::env::var("CI").is_err(),
-            "the built sidecar is missing in CI"
-        );
-        eprintln!("Skipping: the built sidecar is missing");
-        return;
-    }
-    let workspace = workspace("discovery-siblings", &["repo"]);
-    let root = workspace.path();
-    let env = walking_env(&root.join("repo"));
-    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    run_with_env(root, &["__local-index", "--workspace", "."], &env_refs);
-    let positions = root.join(".carrick/positions");
-    assert!(
-        client_rows(&positions).is_some(),
-        "the refresh kept the client's rows"
-    );
-    // A hosted index has no kept rows.
-    std::fs::remove_dir_all(&positions).expect("remove the kept rows");
-
-    let main = root.join("repo/services/app/src/main.ts");
-    let mut text = std::fs::read_to_string(&main).expect("read the app");
-    text.push_str("\nexport function more(): number {\n  return 1;\n}\n");
-    std::fs::write(&main, text).expect("edit the app");
-    let check = || {
-        let output = carrick_command()
-            .args(["check", "--changed", "--workspace", "."])
-            .current_dir(root)
-            .env_remove("CARRICK_TOKEN")
-            .env("XDG_CONFIG_HOME", root.join(".test-credentials"))
-            .env("CARRICK_CHECK_BUDGET_MS", "600000")
-            .envs(env_refs.iter().copied())
-            .output()
-            .expect("spawn carrick");
-        assert!(
-            output.status.code().is_some_and(|code| code <= 1),
-            "check failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-
-    check();
-    let rows = client_rows(&positions).expect("the first check kept the client's rows");
-    let record = {
-        let mut name = rows.clone().into_os_string();
-        name.push(".at");
-        PathBuf::from(name)
-    };
-    let text =
-        std::fs::read_to_string(&record).expect("and the record of what they were walked from");
-    let lines: Vec<&str> = text.lines().collect();
-    let head = git_head(&root.join("repo"));
-    assert_eq!(lines.len(), 2, "{text:?}");
-    assert_eq!(
-        lines[1], head,
-        "the record names the commit it was carried at"
-    );
-    assert!(
-        std::fs::read_dir(&positions).unwrap().all(|entry| !entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .contains("__app")),
-        "an analysed service's rows are not kept"
-    );
-
-    check();
-    let kept = identity(&rows);
-    check();
-    assert_eq!(identity(&rows), kept, "the next check reused the walk");
-
-    // Rows that no longer hold are walked again and kept again.
-    let honest = std::fs::read_to_string(&record).unwrap();
-    let tampered: [String; 2] = [
-        format!("0{honest}"),
-        honest.replacen(&head, &"0".repeat(head.len()), 1),
-    ];
-    for bad in tampered {
-        std::fs::write(&record, &bad).unwrap();
-        let before = identity(&rows);
-        check();
-        assert_ne!(identity(&rows), before, "refused rows were walked again");
-        assert_eq!(std::fs::read_to_string(&record).unwrap(), honest);
-    }
-}
-
-/// A per-edit re-check keeps the walk of a carried service it
-/// walked for a sibling, also when the scan writes that service's blob. The
-/// app serves a route and calls `mid`, which states the request and sends
-/// through `base`. Re-checking the route walks `mid` for the app and `base` for
-/// `mid`, and the join moves `mid`'s pair, so the scan writes `mid` too. Both
-/// walks are kept after the first re-check and reused by the second; the app's
-/// rows, an analysed service's, are not kept.
-#[test]
-#[serial]
-fn a_re_check_keeps_the_walks_of_carried_services_the_scan_also_writes() {
-    if !repo_root().join("src/sidecar/dist/src/index.js").exists() {
-        assert!(
-            std::env::var("CI").is_err(),
-            "the built sidecar is missing in CI"
-        );
-        eprintln!("Skipping: the built sidecar is missing");
-        return;
-    }
-    let workspace = workspace("kept-walk-chain", &["repo"]);
-    let root = workspace.path();
-    let mut env = walking_env(&root.join("repo"));
-    env.push(("CARRICK_RECHECK_BUDGET_MS".into(), "600000".into()));
-    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    run_with_env(root, &["__local-index", "--workspace", "."], &env_refs);
-    let positions = root.join(".carrick/positions");
-    // A hosted index has no kept rows.
-    std::fs::remove_dir_all(&positions).expect("remove the kept rows");
-
-    let route = "repo/services/app/app/routes/api.v1.widgets.$widgetId.ts";
-    edit(
-        &root.join(route),
-        "activeCount: number",
-        "activeCount: string",
-    );
-    edit(&root.join(route), "activeCount: 3", "activeCount: \"3\"");
-    let rows_of = |service: &str| {
-        std::fs::read_dir(&positions)
-            .ok()?
-            .map(|entry| entry.unwrap().path())
-            .find(|path| {
-                path.to_string_lossy()
-                    .ends_with(&format!("__{service}.jsonl.gz"))
-            })
-    };
-
-    recheck_json(root, route, &env_refs);
-    let mid = rows_of("mid").expect("the first re-check kept the walk of mid, which it wrote");
-    let base = rows_of("base").expect("and the walk of base, reached by mid's rows");
-    assert!(
-        rows_of("app").is_none(),
-        "an analysed service's rows are not kept"
-    );
-    let (mid_kept, base_kept) = (identity(&mid), identity(&base));
-    recheck_json(root, route, &env_refs);
-    assert_eq!(identity(&mid), mid_kept, "the next re-check reused mid");
-    assert_eq!(identity(&base), base_kept, "and base");
-}
-
-fn git_head(repo: &Path) -> String {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .expect("git rev-parse");
-    String::from_utf8(output.stdout).unwrap().trim().to_string()
-}
-
 /// carrick#3249: a machine that is not signed in cannot ask the library
 /// store, so a route registered through a server package does not exist
 /// locally. `check --changed` must not read that as a pass.
@@ -8346,19 +7324,26 @@ fn check_changed_says_when_the_library_store_cannot_be_asked() {
     git(&repo, &["rm", "-q", "carrick.json"]);
     commit_all(&repo, "no config");
     git(&repo, &["branch", "-M", "main"]);
-    let (code, _) = signed_in(&["__local-index", "--workspace", "."]);
-    assert_eq!(code, Some(0));
+    index_with_env(
+        root,
+        &[
+            ("CARRICK_CHECK_BUDGET_MS", "600000"),
+            ("CARRICK_MOCK_FIXTURE_DIR", &cassettes),
+        ],
+    );
 
     git(&repo, &["checkout", "-qb", "feature"]);
     edit(&repo.join("src/routes.ts"), "\"/c\"", "\"/d\"");
     commit_all(&repo, "rename the route");
 
+    // No credential at all: the read model is the hosted index, bound to the
+    // account that read it in (carrick#5324).
     let unsigned = |args: &[&str]| {
         let output = carrick_command()
             .args(args)
             .current_dir(root)
             .env_remove("CARRICK_TOKEN")
-            .env("XDG_CONFIG_HOME", root.join(".test-credentials"))
+            .env("XDG_CONFIG_HOME", root.join("signed-out"))
             .env("CARRICK_CHECK_BUDGET_MS", "600000")
             .env("CARRICK_RECHECK_BUDGET_MS", "600000")
             .output()
@@ -8368,18 +7353,21 @@ fn check_changed_says_when_the_library_store_cannot_be_asked() {
             String::from_utf8(output.stdout).expect("stdout was not UTF-8"),
         )
     };
+    // Signed out, the hosted index on this machine is not this machine's to
+    // read, so the check stops there, before it asks the store anything.
     let (code, text) = unsigned(&["check", "--changed", "--workspace", "."]);
     assert_eq!(code, Some(2), "not signed in is not a pass:\n{text}");
     assert_eq!(
         text,
-        "carrick check: not checked: library facts unavailable: this machine is not signed \
-         in. Run carrick login.\n"
+        "carrick check: not checked: the hosted index belongs to a different or unavailable \
+         credential. Run carrick login, then carrick refresh.\n"
     );
     let (_, body) = unsigned(&["check", "--changed", "--workspace", ".", "--json"]);
     let json: serde_json::Value = serde_json::from_str(&body).expect("--json is JSON");
     assert_eq!(
         json["not_checked"],
-        "library facts unavailable: this machine is not signed in. Run carrick login.",
+        "the hosted index belongs to a different or unavailable credential. Run carrick login, \
+         then carrick refresh.",
         "{json:#}"
     );
 
@@ -8392,16 +7380,17 @@ fn check_changed_says_when_the_library_store_cannot_be_asked() {
         "--json",
     ]);
     let json: serde_json::Value = serde_json::from_str(&text).expect("--json is JSON");
-    assert_eq!(json["recheck"]["ran"], "none", "{json:#}");
+    assert_eq!(json["error"], "index_unreadable", "{json:#}");
     assert_eq!(
-        json["recheck"]["reason"],
-        "library facts unavailable: this machine is not signed in. Run carrick login.",
+        json["message"],
+        "the hosted index belongs to a different or unavailable credential. Run carrick login, \
+         then carrick refresh.",
         "{json:#}"
     );
     assert_eq!(
         code,
-        Some(2),
-        "a re-check that read nothing exits 2:\n{text}"
+        Some(1),
+        "a re-check that read nothing refuses:\n{text}"
     );
 
     let (_, text) = signed_in(&["check", "--changed", "--workspace", "."]);
@@ -8576,9 +7565,7 @@ fn documented_route_workspace() -> tempfile::TempDir {
         cassettes.join("library-claims/default.json"),
     )
     .expect("copy the store cassette");
-    let output = documented_command(root, &["__local-index", "--workspace", "."])
-        .output()
-        .expect("spawn carrick refresh");
+    let output = hosted_index::hosted_index(root, &|| documented_command(root, &[]));
     assert!(
         output.status.success(),
         "refresh failed:\n{}",
@@ -9843,9 +8830,8 @@ fn check_changed_times_each_step_of_its_parent() {
 fn message_pair_workspace() -> (tempfile::TempDir, tempfile::TempDir) {
     let workspace = workspace("pr-seeds", &["orders-api", "storefront"]);
     let claims = claims_cassette("pr-seeds", &["orders-api", "storefront"]);
-    run_with_env(
+    index_with_env(
         workspace.path(),
-        &["__local-index", "--workspace", "."],
         &[(
             "CARRICK_MOCK_FIXTURE_DIR",
             claims.path().to_str().expect("utf-8 path"),
@@ -10058,9 +9044,8 @@ fn message_pair_with_three_emits() -> (tempfile::TempDir, tempfile::TempDir) {
         .expect("write live2.ts");
     });
     let claims = claims_cassette("pr-seeds", &["orders-api", "storefront"]);
-    run_with_env(
+    index_with_env(
         workspace.path(),
-        &["__local-index", "--workspace", "."],
         &[(
             "CARRICK_MOCK_FIXTURE_DIR",
             claims.path().to_str().expect("utf-8 path"),

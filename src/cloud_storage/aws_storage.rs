@@ -1,8 +1,8 @@
 use crate::agent_service::is_oidc_rejection;
 use crate::cloud_storage::{
-    CloudRepoData, CloudStorage, JobSubmission, PositionRowsObject, PositionRowsRef, RunContext,
-    RunStart, StorageError, TypeReachObject, TypeReachRecord, TypeReachRef, UnanalysedFile,
-    UploadOutcome, decode_type_reach, position_rows_match,
+    CloudRepoData, CloudStorage, PositionRowsObject, PositionRowsRef, RunContext, RunStart,
+    StorageError, TypeReachObject, TypeReachRecord, TypeReachRef, UnanalysedFile, UploadOutcome,
+    decode_type_reach, position_rows_match,
 };
 use crate::credentials::CloudAuth;
 use crate::oidc::OidcProvider;
@@ -532,11 +532,6 @@ pub struct AwsStorage {
     /// that predates the flag, where the engine closes a partial run with
     /// `scan-failed` instead.
     accepts_pending_services: std::sync::atomic::AtomicBool,
-    /// `start-scan` answered `accepts_analysis_job`: this cloud takes a whole
-    /// scan's prompts as one job and answers them on its own time
-    /// (carrick#1229). False on every cloud deployed before it, which is what
-    /// keeps a scanner that can dispatch working against one that cannot.
-    accepts_analysis_job: std::sync::atomic::AtomicBool,
     /// The services this run leaves pending, set by the engine before the
     /// uploads through [`CloudStorage::name_pending_on_final_write`] and sent
     /// only on the write marked final.
@@ -781,10 +776,6 @@ struct StartScanResponse {
     /// what the default reads as.
     #[serde(default)]
     accepts_pending_services: bool,
-    /// Additive on the `/0` tag, like the field above: absent means a cloud
-    /// that does not run analysis jobs, and the scan stays synchronous.
-    #[serde(default)]
-    accepts_analysis_job: bool,
 }
 
 /// The tag `start-scan` must answer under. Anything else is a cloud that has
@@ -987,26 +978,13 @@ struct WriteActionResponse {
     /// a cloud that does not read the count.
     #[serde(default, deserialize_with = "whole_number_or_nothing")]
     unanalysed_total: Option<usize>,
-    /// What this scan cost, on the write action that carried `scan_final` and
-    /// on a `cli` credential only (carrick-cloud#806/#813). Absent on every
-    /// other response, including every CI upload, and on a cloud deployed
-    /// before the field existed — all of which read as "no figure to state"
-    /// rather than as a zero (carrick#995).
-    #[serde(default)]
-    scan_spend: Option<crate::scan_spend::ScanSpend>,
 }
 
 impl WriteActionResponse {
     /// What this write action did, for the run that made it.
-    ///
-    /// A spend under a tag this scanner does not read is dropped here rather
-    /// than carried: one place decides, so no surface downstream has to.
     fn outcome(self) -> UploadOutcome {
         UploadOutcome {
             already_current: self.already_current.unwrap_or(false),
-            scan_spend: self
-                .scan_spend
-                .filter(crate::scan_spend::ScanSpend::understood),
         }
     }
 }
@@ -1125,7 +1103,6 @@ impl AwsStorage {
             analyzed: std::sync::atomic::AtomicBool::new(false),
             multi_service: std::sync::atomic::AtomicBool::new(false),
             accepts_pending_services: std::sync::atomic::AtomicBool::new(false),
-            accepts_analysis_job: std::sync::atomic::AtomicBool::new(false),
             pending_services: std::sync::Mutex::new(Vec::new()),
             declared_services: std::sync::Mutex::new(None),
             force_reindex,
@@ -1237,9 +1214,8 @@ impl AwsStorage {
     /// (carrick#1022).
     ///
     /// So the name that leaves the machine is the one `start-scan` was
-    /// authorised with, and the directory label stays on the blob — the local
-    /// join keys every cached blob on it, and `TeeStorage` writes that copy
-    /// from the caller's `data`, which this never touches.
+    /// authorised with, and the directory label stays on the caller's `data`,
+    /// which this never touches.
     ///
     /// `None` on the CI path, where no scan is opened: those bodies are
     /// byte-for-byte what they were, and the repo identity there comes from the
@@ -1728,10 +1704,6 @@ impl AwsStorage {
             response.accepts_pending_services,
             std::sync::atomic::Ordering::Relaxed,
         );
-        self.accepts_analysis_job.store(
-            response.accepts_analysis_job,
-            std::sync::atomic::Ordering::Relaxed,
-        );
         self.dirty
             .store(run.dirty, std::sync::atomic::Ordering::Relaxed);
         // `set` rather than an assignment: one run opens one scan, and a
@@ -2122,213 +2094,7 @@ impl AwsStorage {
     ) -> Option<TypeReachRecord> {
         decode_type_reach(&self.fetch_record_bytes(url).await?, reference)
     }
-
-    /// Hand over a dispatched scan's prompts: mint the URL, PUT the object,
-    /// say it is there (carrick#1229).
-    ///
-    /// Three steps rather than one because the object is too large to inline
-    /// and a presigned PUT carries no integrity condition — the same shape
-    /// payload staging already uses (carrick#486). The cloud MINTS the job id
-    /// on the first call, heads the object it derived the key for on the
-    /// second, and compares what it finds against the digest and the length
-    /// this names. Both describe the COMPRESSED object, which is what S3 holds
-    /// and what `HeadObject` measures.
-    ///
-    /// Field names are the deployed ones (`carrick-cloud`
-    /// `lambdas/check-or-upload/analysis_job_actions.js`), not the design
-    /// document's: `wants_upload_url`, `payload_sha256`, `payload_size`.
-    async fn submit_job(
-        &self,
-        bundle: &crate::analysis_job::JobBundle,
-    ) -> Result<JobSubmission, StorageError> {
-        let bytes = bundle.encode().map_err(StorageError::SerializationError)?;
-        let (payload_sha256, payload_size) = crate::analysis_job::digest(&bytes);
-        // Both calls below carry it, and the cloud validates it first on each.
-        // Answering here rather than letting the cloud 400 keeps the reason in
-        // the user's own terms: a dispatch is part of a scan, and without one
-        // there is nothing for the job to belong to.
-        let scan_id = self.scan_id().ok_or_else(|| {
-            StorageError::ConnectionError(
-                "This dispatch is not part of an open scan, so Carrick Cloud has nothing to \
-                 attach the job to. Run the scan again so it can open with start-scan."
-                    .to_string(),
-            )
-        })?;
-
-        let opened: AnalysisJobResponse = self
-            .call_lambda_generic(
-                "submit-analysis-job",
-                &SubmitAnalysisJobRequest {
-                    action: "submit-analysis-job",
-                    scan_id: &scan_id,
-                    repo: &bundle.header.repo,
-                    commit: &bundle.header.commit,
-                    scanner_version: &bundle.header.scanner_version,
-                    cache_version: Some(bundle.header.cache_version),
-                    counts: &bundle.header.counts,
-                    wants_upload_url: Some(true),
-                    job_id: None,
-                    payload_sha256: None,
-                    payload_size: None,
-                },
-            )
-            .await
-            .map_err(already_running)?;
-        if opened.schema != ANALYSIS_JOB_SCHEMA {
-            return Err(StorageError::ConnectionError(format!(
-                "Carrick Cloud answered submit-analysis-job with schema '{}'; this scanner \
-                 reads {ANALYSIS_JOB_SCHEMA}.",
-                opened.schema
-            )));
-        }
-        let (job_id, url) = match (opened.job_id.as_deref(), opened.upload_url.as_deref()) {
-            (Some(job_id), Some(url)) if !job_id.is_empty() && !url.is_empty() => (job_id, url),
-            _ => {
-                return Err(StorageError::ConnectionError(
-                    "Carrick Cloud took the job but named no place to put it.".to_string(),
-                ));
-            }
-        };
-        // Read the cap rather than discover it by rejection: the cloud heads
-        // the object and refuses one over its ceiling AFTER the whole thing
-        // has been uploaded, which on this object is the expensive way to
-        // learn a number it already told us (carrick#1244 is the fix, which is
-        // to stop holding the rows in memory in the first place).
-        if let Some(max) = opened.max_bytes
-            && payload_size > max
-        {
-            return Err(StorageError::ConnectionError(format!(
-                "This scan built {payload_size} bytes of prompts and Carrick Cloud accepts \
-                 {max}. Run `carrick index` to analyse {} here instead.",
-                bundle.header.repo
-            )));
-        }
-        debug!(
-            "Staging a {payload_size} byte analysis job for {}",
-            bundle.header.repo
-        );
-        self.upload_to_s3_with_content_type(url, &bytes, "application/gzip")
-            .await?;
-
-        let confirmed: AnalysisJobResponse = self
-            .call_lambda_generic(
-                "submit-analysis-job",
-                &SubmitAnalysisJobRequest {
-                    action: "submit-analysis-job",
-                    scan_id: &scan_id,
-                    repo: &bundle.header.repo,
-                    commit: &bundle.header.commit,
-                    scanner_version: &bundle.header.scanner_version,
-                    cache_version: Some(bundle.header.cache_version),
-                    counts: &bundle.header.counts,
-                    wants_upload_url: None,
-                    job_id: Some(job_id),
-                    payload_sha256: Some(&payload_sha256),
-                    payload_size: Some(payload_size),
-                },
-            )
-            .await
-            .map_err(already_running)?;
-        // A 200 that says the driver could not be started. The bundle is
-        // stored and the job row exists, but nothing is coming for it, so this
-        // is a failure however it is spelled.
-        if confirmed.state.as_deref() == Some("failed") {
-            return Err(StorageError::ConnectionError(
-                confirmed
-                    .error
-                    .unwrap_or_else(|| "Carrick Cloud could not start this analysis.".to_string()),
-            ));
-        }
-        Ok(JobSubmission {
-            job_id: confirmed.job_id.unwrap_or_else(|| job_id.to_string()),
-            analyze_rows: bundle.analyze.len(),
-        })
-    }
 }
-
-/// Re-state the one refusal that is not a fault: this repo already has an
-/// analysis running (carrick#1229).
-///
-/// Matched on the CODE the cloud sends, which `refusal_message` puts in the
-/// sentence beside its own words. The user's move is to look at the job that
-/// exists, not to send a second one, and "the scan failed" reads as an
-/// instruction to try again.
-///
-/// The sentence grows; the kind of failure does not. A refusal the cloud
-/// stated stays one, so the line the user reads still starts with the cloud's
-/// own words (carrick#1471).
-fn already_running(error: StorageError) -> StorageError {
-    let message = match &error {
-        StorageError::Refused(message) | StorageError::ConnectionError(message) => message,
-        _ => return error,
-    };
-    if !message.contains("analysis_job_in_flight") {
-        return error;
-    }
-    let restated = format!(
-        "{message}. Nothing new was sent; `carrick status` says how far the one that is \
-         running has got."
-    );
-    match error {
-        StorageError::Refused(_) => StorageError::Refused(restated),
-        _ => StorageError::ConnectionError(restated),
-    }
-}
-
-/// `submit-analysis-job`, sent twice: once to open the job and take the URL
-/// the cloud mints with it, once to say the object is there and what it should
-/// hash and measure.
-#[derive(Serialize)]
-struct SubmitAnalysisJobRequest<'a> {
-    action: &'a str,
-    /// The scan this job belongs to. The cloud reads the row it names and
-    /// refuses a submission that is not part of a scan this workspace opened
-    /// with `start-scan`, so this is the live scan id, never a fresh one.
-    /// Required: `analysis_job_actions.js` rejects a body without it before
-    /// it looks at anything else (carrick#1257).
-    scan_id: &'a str,
-    repo: &'a str,
-    commit: &'a str,
-    scanner_version: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cache_version: Option<u32>,
-    counts: &'a crate::analysis_job::JobCounts,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    wants_upload_url: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    job_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    payload_sha256: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    payload_size: Option<usize>,
-}
-
-/// The 200 body of either call. Additive-tolerant, like every other response
-/// on this endpoint: a field this scanner does not read is ignored.
-#[derive(Deserialize)]
-struct AnalysisJobResponse {
-    #[serde(default)]
-    schema: String,
-    #[serde(default)]
-    job_id: Option<String>,
-    /// Minted with the job id on the first call, and the exact URL the object
-    /// must land at: the cloud heads the key it derived, not one it is told.
-    #[serde(default)]
-    upload_url: Option<String>,
-    /// What this endpoint accepts, stated rather than discovered.
-    #[serde(default)]
-    max_bytes: Option<usize>,
-    /// `queued` on the second call, or `failed` when the driver could not be
-    /// started.
-    #[serde(default)]
-    state: Option<String>,
-    #[serde(default)]
-    error: Option<String>,
-}
-
-/// The tag `submit-analysis-job` answers under, which is the bundle's own tag:
-/// the action takes a `carrick.analysis-job/0` and says so back.
-const ANALYSIS_JOB_SCHEMA: &str = "carrick.analysis-job/0";
 
 #[async_trait]
 impl CloudStorage for AwsStorage {
@@ -2338,24 +2104,6 @@ impl CloudStorage for AwsStorage {
     fn note_analyzed_files(&self) {
         self.analyzed
             .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn accepts_analysis_job(&self) -> bool {
-        self.accepts_analysis_job
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    async fn submit_analysis_job(
-        &self,
-        bundle: &crate::analysis_job::JobBundle,
-    ) -> Result<Option<JobSubmission>, StorageError> {
-        // Asked for by the run, offered by the cloud, and only then done. A
-        // cloud that has not deployed analysis jobs says nothing about them,
-        // and this run scans the way it always has.
-        if !CloudStorage::accepts_analysis_job(self) {
-            return Ok(None);
-        }
-        self.submit_job(bundle).await.map(Some)
     }
 
     async fn upload_repo_data(
@@ -3126,132 +2874,6 @@ impl CloudStorage for AwsStorage {
 mod tests {
     use super::*;
     use reqwest::StatusCode;
-
-    /// The field names the deployed `submit-analysis-job` reads, pinned here
-    /// because getting one wrong is a 400 nothing local can reproduce
-    /// (carrick#1229; `carrick-cloud/lambdas/check-or-upload/analysis_job_actions.js`).
-    ///
-    /// The cloud gates the first call on `wants_upload_url === true && !job_id`
-    /// and the second on `job_id` + `payload_sha256` + `payload_size`, each
-    /// with its own 400. It mints the job id itself, so the first call names
-    /// none.
-    #[test]
-    fn the_submit_request_uses_the_names_the_cloud_reads() {
-        let counts = crate::analysis_job::JobCounts {
-            analyze_file: 3,
-            ..Default::default()
-        };
-        let asking = SubmitAnalysisJobRequest {
-            action: "submit-analysis-job",
-            scan_id: "scan_1",
-            repo: "owner/api",
-            commit: "abc",
-            scanner_version: "0.0.0",
-            cache_version: Some(21),
-            counts: &counts,
-            wants_upload_url: Some(true),
-            job_id: None,
-            payload_sha256: None,
-            payload_size: None,
-        };
-        let body: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&asking).unwrap()).unwrap();
-        // Every field the cloud refuses the body for not having, on EITHER
-        // call. Asserting the names we send are spelled right is not the same
-        // check: carrick#1257 shipped a request that spelled all of them
-        // correctly and simply never sent `scan_id`, which this list would
-        // have caught and the assertions below would not.
-        for required in ["action", "scan_id", "repo", "commit", "scanner_version"] {
-            assert!(
-                body.get(required).is_some(),
-                "submit-analysis-job refuses a body with no `{required}`; \
-                 see carrick-cloud lambdas/check-or-upload/analysis_job_actions.js"
-            );
-        }
-        assert_eq!(body["scan_id"], "scan_1");
-        assert_eq!(body["wants_upload_url"], true);
-        assert!(body.get("job_id").is_none(), "the cloud mints it");
-        assert!(body.get("payload_sha256").is_none());
-        assert_eq!(body["counts"]["analyze_file"], 3);
-        assert_eq!(body["cache_version"], 21);
-
-        let confirming = SubmitAnalysisJobRequest {
-            job_id: Some("job_1"),
-            payload_sha256: Some(&"a".repeat(64)),
-            payload_size: Some(2048),
-            wants_upload_url: None,
-            ..asking
-        };
-        let body: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&confirming).unwrap()).unwrap();
-        assert_eq!(body["job_id"], "job_1");
-        assert_eq!(body["payload_sha256"], "a".repeat(64));
-        assert_eq!(body["payload_size"], 2048);
-        assert!(
-            body.get("wants_upload_url").is_none(),
-            "asking again would mint a second job"
-        );
-        // The second call is validated by the same guard as the first, so it
-        // carries the scan too.
-        assert_eq!(body["scan_id"], "scan_1");
-    }
-
-    /// And the names it answers with. `upload_url` is the exact place the
-    /// object must land: the cloud heads the key it derived, not one it is
-    /// told about.
-    #[test]
-    fn the_submit_response_is_read_by_the_names_the_cloud_sends() {
-        let opened: AnalysisJobResponse = serde_json::from_value(serde_json::json!({
-            "schema": "carrick.analysis-job/0",
-            "job_id": "job_1",
-            "upload_url": "https://example.invalid/put",
-            "max_bytes": 104_857_600u64,
-        }))
-        .unwrap();
-        assert_eq!(opened.schema, ANALYSIS_JOB_SCHEMA);
-        assert_eq!(opened.job_id.as_deref(), Some("job_1"));
-        assert_eq!(
-            opened.upload_url.as_deref(),
-            Some("https://example.invalid/put")
-        );
-        assert_eq!(opened.max_bytes, Some(100 * 1024 * 1024));
-
-        // A 200 that says the driver never started. The bundle is stored and
-        // the row exists, and nothing is coming for it.
-        let dead: AnalysisJobResponse = serde_json::from_value(serde_json::json!({
-            "schema": "carrick.analysis-job/0",
-            "job_id": "job_1",
-            "state": "failed",
-            "failure_reason": "dispatch_failed",
-            "error": "The analysis could not be started. Run the scan again.",
-        }))
-        .unwrap();
-        assert_eq!(dead.state.as_deref(), Some("failed"));
-        assert!(dead.error.is_some());
-    }
-
-    /// A repo that already has an analysis running is not a fault, and the
-    /// move is to look at the job that exists rather than send another.
-    #[test]
-    fn the_in_flight_refusal_is_restated_rather_than_read_as_a_failure() {
-        let body = serde_json::json!({
-            "error": "owner/api already has an analysis running. Run carrick status to see how far along it is.",
-            "code": "analysis_job_in_flight",
-            "job_id": "job_1",
-        })
-        .to_string();
-        let refused =
-            stated_refusal_or_connection(&body, refusal_message(StatusCode::CONFLICT, &body));
-        let StorageError::Refused(said) = already_running(refused) else {
-            panic!("the error keeps its kind");
-        };
-        assert!(said.contains("already has an analysis running"), "{said}");
-        assert!(said.contains("Nothing new was sent"), "{said}");
-
-        // Anything else is passed through untouched.
-        let other = already_running(StorageError::ConnectionError("no".to_string()));
-        assert!(matches!(other, StorageError::ConnectionError(said) if said == "no"));
-    }
 
     #[test]
     fn transient_statuses_are_retryable() {
@@ -5971,160 +5593,6 @@ mod tests {
             write.get("scan_final").is_none(),
             "only the last write action of the run releases the slot: {write}"
         );
-    }
-
-    /// The wire shape of `carrick.scan-spend/0`, as the cloud sends it on the
-    /// write action that carried `scan_final` (carrick-cloud#813). Every field
-    /// reaches the outcome, because the surface that prints it cannot ask
-    /// again.
-    #[tokio::test]
-    async fn the_last_write_action_carries_what_the_scan_cost() {
-        let (storage, server) = bearer_storage_in_scan(
-            vec![
-                check_ok(),
-                (
-                    200,
-                    serde_json::json!({
-                        "success": true,
-                        "scan_spend": {
-                            "schema": "carrick.scan-spend/0",
-                            "scan_id": "scan_01J",
-                            "first_index": true,
-                            "priced": true,
-                            "unpriced_models": [],
-                            "usd": 4.32,
-                            "input_tokens": 1170432,
-                            "output_tokens": 288114,
-                            "cached_tokens": 0,
-                            "calls": 412,
-                            "first_index_ceiling_usd": 15,
-                            "first_index_remaining_usd": 10.68,
-                            "monthly_allowance_usd": 10,
-                            "monthly_remaining_usd": 10,
-                            "period": "2026-09"
-                        }
-                    })
-                    .to_string(),
-                ),
-            ],
-            "scan_01J",
-        );
-
-        let outcome = storage.upload_repo_data(&blob(), true).await.unwrap();
-        let spend = outcome.scan_spend.expect("the figure the cloud sent");
-
-        assert_eq!(spend.scan_id, "scan_01J");
-        assert!(spend.first_index && spend.priced);
-        assert_eq!(spend.usd, Some(4.32));
-        assert_eq!(spend.input_tokens, 1_170_432);
-        assert_eq!(spend.output_tokens, 288_114);
-        assert_eq!(spend.calls, 412);
-        assert_eq!(spend.first_index_ceiling_usd, Some(15.0));
-        assert_eq!(spend.first_index_remaining_usd, Some(10.68));
-        assert_eq!(spend.monthly_allowance_usd, Some(10.0));
-        assert_eq!(spend.monthly_remaining_usd, Some(10.0));
-        assert_eq!(spend.period, "2026-09");
-        server.join().unwrap();
-    }
-
-    /// An unpriced run is the shipped state on day one: the price map is empty
-    /// in production, so the meters are real and the dollars are null. It must
-    /// parse, and it must not read as a scan that cost nothing.
-    #[tokio::test]
-    async fn an_unpriced_scan_still_parses_and_states_no_figure() {
-        let (storage, server) = bearer_storage_in_scan(
-            vec![
-                check_ok(),
-                (
-                    200,
-                    serde_json::json!({
-                        "success": true,
-                        "scan_spend": {
-                            "schema": "carrick.scan-spend/0",
-                            "scan_id": "scan_01J",
-                            "first_index": true,
-                            "priced": false,
-                            "unpriced_models": ["a-preview-model"],
-                            "usd": null,
-                            "input_tokens": 1170432,
-                            "output_tokens": 288114,
-                            "cached_tokens": 0,
-                            "calls": 412,
-                            "first_index_ceiling_usd": null,
-                            "first_index_remaining_usd": null,
-                            "monthly_allowance_usd": null,
-                            "monthly_remaining_usd": null,
-                            "period": "2026-09"
-                        }
-                    })
-                    .to_string(),
-                ),
-            ],
-            "scan_01J",
-        );
-
-        let spend = storage
-            .upload_repo_data(&blob(), true)
-            .await
-            .unwrap()
-            .scan_spend
-            .expect("a body that carries the block carries it unpriced too");
-        assert!(!spend.priced);
-        assert_eq!(spend.usd, None);
-        assert_eq!(spend.unpriced_models, vec!["a-preview-model".to_string()]);
-        // The tokens are facts whatever the price map says.
-        assert_eq!(spend.calls, 412);
-        server.join().unwrap();
-    }
-
-    /// Every other answer carries no figure, and the absence is the statement:
-    /// a CI upload is not metered this way, a write before the last one has
-    /// nothing to report yet, and a cloud deployed before the field simply
-    /// omits it. None of them is a scan that cost nothing.
-    #[tokio::test]
-    async fn a_body_without_the_block_reports_no_spend() {
-        let (storage, server) = bearer_storage_in_scan(
-            vec![
-                check_ok(),
-                (200, serde_json::json!({ "success": true }).to_string()),
-            ],
-            "scan_01J",
-        );
-
-        let outcome = storage.upload_repo_data(&blob(), true).await.unwrap();
-        assert!(outcome.scan_spend.is_none());
-        server.join().unwrap();
-    }
-
-    /// A tag this scanner does not read is a cloud that has moved on. Printing
-    /// dollars off a shape whose meaning may have changed is worse than
-    /// printing nothing, so the block is dropped here, once, rather than
-    /// guarded at every surface.
-    #[tokio::test]
-    async fn a_spend_under_an_unknown_tag_is_dropped() {
-        let (storage, server) = bearer_storage_in_scan(
-            vec![
-                check_ok(),
-                (
-                    200,
-                    serde_json::json!({
-                        "success": true,
-                        "scan_spend": {
-                            "schema": "carrick.scan-spend/1",
-                            "scan_id": "scan_01J",
-                            "priced": true,
-                            "usd": 4.32
-                        }
-                    })
-                    .to_string(),
-                ),
-            ],
-            "scan_01J",
-        );
-
-        let outcome = storage.upload_repo_data(&blob(), true).await.unwrap();
-        assert!(outcome.scan_spend.is_none());
-        server.join().unwrap();
     }
 
     /// The fail-closed half of the first-scan partial rule. The cloud refuses

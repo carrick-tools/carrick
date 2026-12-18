@@ -6,12 +6,14 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "support/hosted_index.rs"]
+mod hosted_index;
 #[path = "support/real_packages.rs"]
 mod real_packages;
 
-/// The binary, with the variable the hidden facts-only build needs: these
-/// tests build their read model with `__local-index`, which nothing a
-/// customer runs can start (carrick#5321).
+/// The binary, with the variable the cloud runner's scan needs: these tests
+/// write their hosted index with that scan, which nothing a customer runs can
+/// start (carrick#5321).
 fn carrick_command() -> std::process::Command {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
     command.env("CARRICK_INTERNAL_SCAN", "1");
@@ -53,19 +55,6 @@ fn spawn(root: &Path, args: &[&str], token: Option<&str>) -> std::process::Outpu
         .env_remove("CARRICK_LOCAL_STORAGE_DIR")
         .env_remove("CARRICK_LOCAL_HOSTED_PREVIOUS")
         .env_remove("CARRICK_MOCK_ALL");
-    // A refresh scans the tree and asks the library store about the packages
-    // installed in it. The store is out of reach here, so a test that installs
-    // a package writes the store's answer for it to `<root>/cassettes`, and
-    // only the refresh reads it from there.
-    let cassettes = root.join("cassettes");
-    if args.first() == Some(&"__local-index")
-        && cassettes.join("library-claims/default.json").is_file()
-    {
-        command.env("CARRICK_MOCK_ALL", "1").env(
-            "CARRICK_MOCK_FIXTURE_DIR",
-            format!("{}/", cassettes.display()),
-        );
-    }
     if let Some(token) = token {
         command.env("CARRICK_TOKEN", token);
     }
@@ -85,22 +74,6 @@ fn run(root: &Path, args: &[&str], token: Option<&str>) -> Value {
     assert!(
         output.status.success(),
         "{args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    body(args, &output)
-}
-
-/// A read the CLI refuses, and the body it prints anyway.
-///
-/// `check` exits 1 when it cannot answer at all, so that a script can tell
-/// "no contract problems" from "no answer" (carrick#1023 item 2). The refusal
-/// body is still on stdout, which is what every reader of it depends on.
-fn refused(root: &Path, args: &[&str], token: Option<&str>) -> Value {
-    let output = spawn(root, args, token);
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "{args:?} was expected to refuse: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     body(args, &output)
@@ -151,6 +124,34 @@ fn save_snapshot(root: &Path, value: &Value) {
     )
     .unwrap();
 }
+/// What the cloud runner's scan of each workspace repo writes, which is what
+/// a hosted index holds (carrick#5324: nothing scans this machine). A test
+/// that installs a package has the store's answer for it in `<root>/cassettes`.
+fn runner_scan(root: &Path) -> Vec<Value> {
+    let cassettes = root.join("cassettes");
+    let base = || {
+        let mut command = carrick_command();
+        command.current_dir(root).env("CARRICK_MOCK_ALL", "1");
+        if cassettes.join("library-claims/default.json").is_file() {
+            command.env(
+                "CARRICK_MOCK_FIXTURE_DIR",
+                format!("{}/", cassettes.display()),
+            );
+        }
+        command
+    };
+    hosted_index::workspace_repos(root)
+        .iter()
+        .flat_map(|repo| hosted_index::runner_blobs(repo, &base, false))
+        .collect()
+}
+
+/// `carrick refresh` with the cloud out of reach: the read model is built
+/// from the snapshot this test wrote, bound to `token`'s account.
+fn refresh(root: &Path, token: Option<&str>) -> Value {
+    run(root, &["refresh", "--workspace", "."], token)
+}
+
 fn check(root: &Path, file: &str) -> Value {
     run(
         root,
@@ -159,416 +160,22 @@ fn check(root: &Path, file: &str) -> Value {
     )
 }
 
-#[test]
-fn hosted_replay_tracks_working_tree_and_authentication_through_real_scan() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let repo = root.join("orders");
-    std::fs::create_dir(&repo).unwrap();
-    let source = "declare const app: { get(path: string, handler: () => unknown): void };\nfunction handler() { return { id: 1 }; }\napp.get(\"/hosted\", handler);\nfetch(\"https://example.test/local\", { method: \"GET\" });\n";
-    std::fs::write(repo.join("app.ts"), source).unwrap();
-    std::fs::write(
-        repo.join("package.json"),
-        r#"{"name":"orders","version":"1.0.0","dependencies":{"@remix-run/node":"^2.0.0"}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        repo.join("carrick.json"),
-        r#"{"service_name":"orders","include":["."]}"#,
-    )
-    .unwrap();
-    std::fs::create_dir_all(repo.join("app/routes")).unwrap();
-    std::fs::write(
-        repo.join("app/routes/local.ts"),
-        "export async function loader() { return { local: true }; }\n",
-    )
-    .unwrap();
-    let commit = init_repo(&repo);
-    git(
-        &repo,
-        &[
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/example/orders.git",
-        ],
-    );
-    std::fs::write(
-        root.join("carrick-workspace.json"),
-        r#"{"repos":["orders"]}"#,
-    )
-    .unwrap();
-    run(root, &["__local-index", "--workspace", "."], None);
-    let baseline = check(root, "orders/app.ts");
-    assert_eq!(baseline["hosted_state"], "not_signed_in");
-    let mut hosted = blobs(root).remove(0);
-    let start = source.find("app.get(").unwrap() + 1;
-    let end = start + "app.get(\"/hosted\", handler)".len();
-    hosted["file_results"] = json!({"app.ts":{"mounts":[],"data_calls":[],"endpoints":[{
-        "candidate_id":format!("span:{start}-{end}"),"line_number":3,"owner_node":"app","method":"GET","path":"/hosted",
-        "handler_name":"handler","pattern_matched":"fixture","call_expression_span_start":start,"call_expression_span_end":end,
-        "resolution_source":"model"
-    }]}});
-    hosted["cached_detection"]["notes"] = json!("hosted detection marker");
-    hosted["cached_guidance"]["http"]["triage_hints"] = json!("hosted guidance marker");
-    hosted["cached_extraction_config"] = json!({"rules":[]});
-    let original = snapshot(root, "orders", &[hosted]);
-    // One file ahead of the hosted commit, so the refresh scans and replays
-    // the hosted answers: a tree still at that commit is read in from the
-    // hosted blob as it is, and this blob's answers were never turned into
-    // rows (carrick#985).
-    std::fs::write(repo.join("ahead.ts"), "export const ahead = 1;\n").unwrap();
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
-    let enriched = check(root, "orders/app.ts");
-    assert_eq!(enriched["hosted_state"], "enriched", "{enriched:#}");
-    assert!(
-        enriched["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["path"] == "/hosted" && r["source"] == "candidate"),
-        "{enriched:#}"
-    );
-    let local = check(root, "orders/app/routes/local.ts");
-    assert!(
-        local["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["path"] == "/local" && r["source"] == "fact"),
-        "{local:#}"
-    );
-    assert_eq!(enriched["hosted"]["commit"], commit);
-    assert_eq!(enriched["boundary"]["candidates_withheld_changed_files"], 0);
-    assert!(
-        enriched["boundary_note"]
-            .as_str()
-            .unwrap()
-            .contains("could not refresh")
-    );
-    assert!(
-        enriched["boundary_note"]
-            .as_str()
-            .unwrap()
-            .ends_with("Candidates not refreshed since 2026-09-09.")
-    );
-    let wrong_account = refused(
-        root,
-        &["check", "orders/app.ts", "--workspace", ".", "--json"],
-        Some("another-workspace-token"),
-    );
-    assert_eq!(wrong_account["error"], "index_unreadable");
-    // The free re-read is the fix, and the switch below proves it: `carrick
-    // index` is the model scan that uploads (carrick#1574).
-    assert!(
-        wrong_account["message"]
-            .as_str()
-            .unwrap()
-            .ends_with("Run carrick login, then carrick refresh."),
-        "{wrong_account:#}"
-    );
-    let signed_out = run(root, &["status", "--workspace", ".", "--json"], None);
-    assert_eq!(signed_out["error"], "index_unreadable");
-    let replayed = blobs(root).remove(0);
-    assert_eq!(
-        replayed["cached_detection"]["notes"],
-        "hosted detection marker"
-    );
-    assert_eq!(
-        replayed["cached_guidance"]["http"]["triage_hints"],
-        "hosted guidance marker"
-    );
-    assert_eq!(replayed["cached_extraction_config"], json!({"rules":[]}));
-    // A manifest change other than its own `version` (carrick#2568)
-    // invalidates all three cached model configurations even though the
-    // source file itself still matches the hosted commit.
-    std::fs::write(
-        repo.join("package.json"),
-        r#"{"name":"orders","version":"1.0.0","dependencies":{"@remix-run/node":"^2.0.0","express":"^4.18.0"}}"#,
-    )
-    .unwrap();
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
-    let changed_manifest = blobs(root).remove(0);
-    assert_ne!(
-        changed_manifest["cached_detection"]["notes"],
-        "hosted detection marker"
-    );
-    assert_ne!(
-        changed_manifest["cached_guidance"]["http"]["triage_hints"],
-        "hosted guidance marker"
-    );
-    assert!(changed_manifest["cached_extraction_config"].is_null());
-    git(&repo, &["checkout", "--", "package.json"]);
-    // Dirty, staged, and committed changes all withhold the same hosted row.
-    std::fs::write(repo.join("app.ts"), source.replace("/hosted", "/edited")).unwrap();
-    for phase in 0..3 {
-        if phase == 1 {
-            git(&repo, &["add", "app.ts"]);
+/// Drop the read model a refresh wrote and keep the hosted snapshot: a
+/// machine that reads the same hosted index for the first time. Until
+/// carrick#5678 a refresh keeps the last read's copy of a repo that has left
+/// the workspace, beside the fresh read of the same service, and refuses.
+fn fresh_machine(root: &Path) {
+    for entry in std::fs::read_dir(root.join(".carrick")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|name| name == "hosted") {
+            continue;
         }
-        if phase == 2 {
-            git(&repo, &["commit", "-qm", "edit"]);
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
         }
-        run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
-        let answer = check(root, "orders/app.ts");
-        assert!(
-            !answer["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| r["source"] == "candidate"),
-            "phase {phase}: {answer:#}"
-        );
-        assert_eq!(answer["boundary"]["candidates_withheld_changed_files"], 1);
     }
-    git(&repo, &["reset", "--hard", &commit]);
-    std::fs::remove_file(repo.join("app.ts")).unwrap();
-    std::fs::write(
-        repo.join("new.ts"),
-        "declare const app: any; app.get(\"/new\", () => 1);\n",
-    )
-    .unwrap();
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
-    let deleted = check(root, "orders/app.ts");
-    assert!(deleted["items"].as_array().unwrap().is_empty());
-    assert_eq!(deleted["boundary"]["candidates_withheld_changed_files"], 1);
-    assert!(
-        !check(root, "orders/new.ts")["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["source"] == "candidate")
-    );
-    git(&repo, &["checkout", "--", "app.ts"]);
-    std::fs::remove_file(repo.join("new.ts")).unwrap();
-    for (field, value, state) in [
-        (
-            "commit_hash",
-            json!("0000000000000000000000000000000000000000"),
-            "commit_missing",
-        ),
-        ("cache_version", json!(0), "version_mismatch"),
-    ] {
-        let mut bad = original.clone();
-        bad["projects"]["project-1"][0][field] = value;
-        save_snapshot(root, &bad);
-        run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
-        let answer = check(root, "orders/app.ts");
-        assert_eq!(answer["hosted_state"], state);
-        assert!(
-            !answer["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| r["source"] == "candidate")
-        );
-    }
-    let mut day_one = original.clone();
-    day_one["resolution"]["repos"][0]["services"] = json!([]);
-    day_one["projects"]["project-1"] = json!([]);
-    save_snapshot(root, &day_one);
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
-    assert_eq!(check(root, "orders/app.ts")["hosted_state"], "no_index_yet");
-    day_one["resolution"]["repos"][0] = json!({"full_name":"example/orders","connected":false});
-    day_one["resolution"]["project_repos"] = json!([]);
-    day_one["projects"] = json!({});
-    save_snapshot(root, &day_one);
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
-    assert_eq!(
-        check(root, "orders/app.ts")["hosted_state"],
-        "not_connected"
-    );
-    save_snapshot(root, &original);
-    run(
-        root,
-        &["__local-index", "--workspace", "."],
-        Some("another-workspace-token"),
-    );
-    let switched = check(root, "orders/app.ts");
-    assert!(switched["hosted"].is_null());
-    assert!(
-        !switched["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["source"] == "candidate")
-    );
-    // Read-only commands ignore even valid-looking credentials and never
-    // open a connection to the configured proxy.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let proxy = format!("http://{}", listener.local_addr().unwrap());
-    for args in [
-        vec!["check", "orders/app.ts", "--json"],
-        vec!["touch", "orders/app.ts", "--json"],
-        vec!["status", "--json"],
-    ] {
-        let output = carrick_command()
-            .args(args)
-            .args(["--workspace", "."])
-            .current_dir(root)
-            .env("CARRICK_TOKEN", TOKEN)
-            .env("XDG_CONFIG_HOME", root.join("empty-config"))
-            .env("HTTPS_PROXY", &proxy)
-            .env("https_proxy", &proxy)
-            .env("ALL_PROXY", &proxy)
-            .env("NO_PROXY", "")
-            .env("no_proxy", "")
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        assert!(
-            listener.accept().is_err(),
-            "read-only command attempted a network request"
-        );
-    }
-    // Losing credentials cannot seed the prior signed-in model rows either.
-    run(root, &["__local-index", "--workspace", "."], None);
-    assert_eq!(
-        check(root, "orders/app.ts")["hosted_state"],
-        "not_signed_in"
-    );
-}
-
-/// A clone that does not hold the commit the hosted index was built at gets
-/// none of its rows, and the sentence that says so names the two commands that
-/// bring them: `git fetch` in the repo, then `carrick refresh` (carrick#1574).
-///
-/// `carrick init` again is not one of them. Init reads the recorded hosted
-/// state and skips the re-read when the tree has not moved (`localIndexState`
-/// in `npm/carrick/src/init/hosted.ts`), and a fetch moves no file of the
-/// tree, so a second init answers from the same record. Init's own line is
-/// pinned by `npm/carrick/test/init.test.ts` from the status fields asserted
-/// here.
-#[test]
-fn a_fetched_hosted_commit_is_replayed_by_the_refresh_the_sentence_names() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    // What origin holds, outside the workspace: the clone below starts one
-    // commit behind it, and the hosted index is built at the newer commit.
-    let remote = tempfile::tempdir().unwrap();
-    let upstream = remote.path().join("orders");
-    std::fs::create_dir(&upstream).unwrap();
-    let source = "declare const app: { get(path: string, handler: () => unknown): void };\nfunction handler() { return { id: 1 }; }\napp.get(\"/hosted\", handler);\n";
-    std::fs::write(upstream.join("app.ts"), source).unwrap();
-    std::fs::write(
-        upstream.join("package.json"),
-        r#"{"name":"orders","version":"1.0.0"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        upstream.join("carrick.json"),
-        r#"{"service_name":"orders","include":["."]}"#,
-    )
-    .unwrap();
-    git(&upstream, &["init", "-q", "-b", "main"]);
-    git(&upstream, &["config", "user.email", "fixture@carrick.test"]);
-    git(&upstream, &["config", "user.name", "fixture"]);
-    git(&upstream, &["add", "."]);
-    git(&upstream, &["commit", "-qm", "first"]);
-    let repo = root.join("orders");
-    git(
-        root,
-        &[
-            "clone",
-            "-q",
-            upstream.to_str().unwrap(),
-            repo.to_str().unwrap(),
-        ],
-    );
-    let url = "https://github.com/example/orders.git";
-    git(&repo, &["remote", "set-url", "origin", url]);
-    // The commit the hosted index is built at touches no file `app.ts` reads,
-    // so every row it holds for `app.ts` applies to this clone once the commit
-    // is here. It adds a source file, so the clone is not at the hosted tree
-    // and the refresh replays the answers rather than reading the hosted blob
-    // in as it is (carrick#985), which this blob's answers would not survive.
-    std::fs::write(upstream.join("notes.ts"), "export const notes = 1;\n").unwrap();
-    git(&upstream, &["add", "notes.ts"]);
-    git(&upstream, &["commit", "-qm", "second"]);
-    let hosted_commit = git(&upstream, &["rev-parse", "HEAD"]);
-    std::fs::write(
-        root.join("carrick-workspace.json"),
-        r#"{"repos":["orders"]}"#,
-    )
-    .unwrap();
-    run(root, &["__local-index", "--workspace", "."], None);
-    let mut hosted = blobs(root).remove(0);
-    hosted["commit_hash"] = json!(hosted_commit);
-    let start = source.find("app.get(").unwrap() + 1;
-    let end = start + "app.get(\"/hosted\", handler)".len();
-    hosted["file_results"] = json!({"app.ts":{"mounts":[],"data_calls":[],"endpoints":[{
-        "candidate_id":format!("span:{start}-{end}"),"line_number":3,"owner_node":"app","method":"GET","path":"/hosted",
-        "handler_name":"handler","pattern_matched":"fixture","call_expression_span_start":start,"call_expression_span_end":end,
-        "resolution_source":"model"
-    }]}});
-    snapshot(root, "orders", &[hosted]);
-    let replayed = |answer: &Value| {
-        answer["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["path"] == "/hosted" && r["source"] == "candidate")
-    };
-
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
-    let missing = check(root, "orders/app.ts");
-    assert_eq!(missing["hosted_state"], "commit_missing", "{missing:#}");
-    assert!(!replayed(&missing), "{missing:#}");
-    let status = run(root, &["status", "--workspace", ".", "--json"], Some(TOKEN));
-    let note = status["services"][0]["boundary_note"].as_str().unwrap();
-    let short = &hosted_commit[..7];
-    assert!(
-        note.contains(&format!(
-            "hosted index at {short}, which this clone does not have; candidates not replayed. \
-             Run `git fetch` in orders, then `carrick refresh`."
-        )),
-        "{note}"
-    );
-    // What `carrick init` builds its line from (`missingCommits` in the npm
-    // CLI): the full commit on the service's `hosted` row, the repo path, and
-    // no `source`, because the row stands for one written before the field.
-    let service = &status["services"][0];
-    assert_eq!(service["hosted"]["commit"], hosted_commit.as_str());
-    assert!(service["hosted"].get("source").is_none(), "{service:#}");
-    assert!(
-        service["repo"].as_str().unwrap().ends_with("orders"),
-        "{service:#}"
-    );
-
-    // The fetch the sentence names, from the remote `origin` names. Only the
-    // transport is redirected to the directory above; the remote itself stays
-    // the owner/repo URL the hosted index is asked about.
-    git(
-        &repo,
-        &[
-            "-c",
-            &format!("url.{}.insteadOf={url}", upstream.display()),
-            "fetch",
-            "-q",
-        ],
-    );
-    assert_eq!(git(&repo, &["remote", "get-url", "origin"]), url);
-    // A fetch moves no file of the tree: the working copy is still the older
-    // commit, which is what makes this the next command and not a re-scan of
-    // changed files.
-    assert_ne!(git(&repo, &["rev-parse", "HEAD"]), hosted_commit);
-    // Fetched, and not read yet: the state is the one the last refresh
-    // recorded and the tree has not moved, so `carrick init` again finds the
-    // index current and prints the same line, which still names the read that
-    // is owed.
-    let fetched_only = run(root, &["status", "--workspace", ".", "--json"], Some(TOKEN));
-    assert_eq!(
-        fetched_only["services"][0]["hosted_state"],
-        "commit_missing"
-    );
-    assert_eq!(fetched_only["services"][0]["changed_since_index"], 0);
-    assert_eq!(fetched_only["services"][0]["boundary_note"], note);
-
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
-    let fetched = check(root, "orders/app.ts");
-    assert_eq!(fetched["hosted_state"], "enriched", "{fetched:#}");
-    assert_eq!(fetched["hosted"]["commit"], hosted_commit.as_str());
-    assert!(replayed(&fetched), "{fetched:#}");
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -613,17 +220,45 @@ fn hosted_only_counterpart_keeps_real_type_verdict_and_has_no_local_navigation()
         r#"{"repos":["catalog-web","inventory-svc"]}"#,
     )
     .unwrap();
-    run(root, &["__local-index", "--workspace", "."], None);
-    let before = check(root, "inventory-svc/src/inventory.ts");
-    let data = blobs(root);
+    // Both repos here and both in the hosted index: the answer the hosted-only
+    // read below is compared with.
+    let data = runner_scan(root);
+    hosted_index::save_snapshot(root, &hosted_index::workspace_repos(root), &data);
+    hosted_index::write_credential(root);
+    let signed_in = |args: &[&str]| -> Value {
+        let mut command = carrick_command();
+        command
+            .args(args)
+            .current_dir(root)
+            .env("XDG_CONFIG_HOME", root.join(".test-credentials"));
+        hosted_index::offline_signed_in(&mut command);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        body(args, &output)
+    };
+    signed_in(&["refresh", "--workspace", "."]);
+    let before = signed_in(&[
+        "check",
+        "inventory-svc/src/inventory.ts",
+        "--workspace",
+        ".",
+        "--json",
+    ]);
     std::fs::remove_dir_all(root.join("catalog-web")).unwrap();
     std::fs::write(
         root.join("carrick-workspace.json"),
         r#"{"repos":["inventory-svc"]}"#,
     )
     .unwrap();
+    // A machine that holds only `inventory-svc`, reading the same hosted
+    // index: none of the read model above carries over (carrick#5678).
+    fresh_machine(root);
     snapshot(root, "inventory-svc", &data);
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
+    refresh(root, Some(TOKEN));
     let after = check(root, "inventory-svc/src/inventory.ts");
     assert!(!after["items"].as_array().unwrap().is_empty());
     assert_eq!(
@@ -700,7 +335,8 @@ fn hosted_only_counterpart_keeps_real_type_verdict_and_has_no_local_navigation()
         r#"{"repos":["catalog-web"]}"#,
     )
     .unwrap();
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
+    fresh_machine(root);
+    refresh(root, Some(TOKEN));
     let collision = check(root, "catalog-web/src/inventory.ts");
     assert_eq!(collision["service"], "inventory-svc");
     assert_eq!(
@@ -725,7 +361,9 @@ fn hosted_only_counterpart_keeps_real_type_verdict_and_has_no_local_navigation()
 }
 
 /// A repo whose hosted index was written with a `carrick.json` its tree does
-/// not hold is re-read with that config, not a derived one (carrick#2221).
+/// not hold is read, and re-checked after an edit, with that config, not a
+/// derived one (carrick#2221). Customers' repos normally hold none: the
+/// config is generated in the cloud.
 ///
 /// The tree is an npm workspace whose manifests derive `@scope/a` and
 /// `@scope/b`; the hosted index names the services `a` and `b`, declares the
@@ -733,8 +371,14 @@ fn hosted_only_counterpart_keeps_real_type_verdict_and_has_no_local_navigation()
 /// the derived split, no local service has a hosted match and both read
 /// `read_failed`; read with the hosted configs, both are enriched, the call
 /// pairs with the route, and the excluded file states nothing.
+///
+/// Not yet proof: this passes with the hosted-config branch of
+/// `service_derivation::resolve_gated` switched off, so it does not show the
+/// re-check reaches it. Ignored until a repro that tells the two splits apart
+/// exists (carrick#5688).
 #[test]
-fn a_refresh_without_carrick_json_reads_with_the_hosted_config() {
+#[ignore = "carrick#5688"]
+fn a_tree_without_carrick_json_is_read_and_re_checked_with_the_hosted_config() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let repo = root.join("shop");
@@ -793,7 +437,7 @@ fn a_refresh_without_carrick_json_reads_with_the_hosted_config() {
         ]}"#,
     )
     .unwrap();
-    run(root, &["__local-index", "--workspace", "."], None);
+    let mut hosted = runner_scan(root);
     let call = |line: u32, path: &str| {
         json!({"candidate_id":format!("@line:{line}"),"line_number":line,
             "target":format!("${{process.env.API_URL}}{path}"),"method":"GET","pattern_matched":"fetch(",
@@ -804,7 +448,6 @@ fn a_refresh_without_carrick_json_reads_with_the_hosted_config() {
     let at = server.find("app.get(").unwrap();
     let start = at + 1;
     let end = start + server[at..].find("});").unwrap() + 2;
-    let mut hosted = blobs(root);
     for blob in &mut hosted {
         blob["file_results"] = if blob["service_name"] == "a" {
             json!({
@@ -824,18 +467,7 @@ fn a_refresh_without_carrick_json_reads_with_the_hosted_config() {
     stored["resolution"]["project_repos"][0]["repos"] = json!(["example/shop"]);
     save_snapshot(root, &stored);
     std::fs::remove_file(&config).unwrap();
-    // One file ahead of the hosted commit in each service, so the refresh
-    // scans both with the hosted configs and replays the answers rather than
-    // carrying the hosted blobs in as they are (carrick#985, carrick#2840).
-    for service in ["a", "b"] {
-        std::fs::write(
-            repo.join(format!("packages/{service}/ahead.ts")),
-            "export const ahead = 1;\n",
-        )
-        .unwrap();
-    }
-
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
+    refresh(root, Some(TOKEN));
     let status = run(root, &["status", "--workspace", ".", "--json"], Some(TOKEN));
     let states: Vec<(String, String)> = status["services"]
         .as_array()
@@ -856,25 +488,36 @@ fn a_refresh_without_carrick_json_reads_with_the_hosted_config() {
         ],
         "{status:#}"
     );
-    let orders = check(root, "shop/packages/a/orders.ts");
-    assert!(
-        orders["items"].as_array().unwrap().iter().any(|item| {
-            item["kind"] == "call"
-                && item["path"] == "/orders"
-                && item["counterparts"].as_array().unwrap().iter().any(|c| {
-                    c["role"] == "producer"
-                        && c["service"] == "b"
-                        && c["file"] == "packages/b/server.ts"
-                })
-        }),
-        "{orders:#}"
+    // One edit in service `a`: the re-check re-scans it with the hosted
+    // config (`service_derivation::resolve_for_scan`), so the service keeps
+    // its name, its env-var base and its exclusion. Derived from the
+    // manifests it would be `@scope/a`, and the generated file would be read.
+    std::fs::write(
+        repo.join("packages/a/orders.ts"),
+        "export async function listOrders(): Promise<unknown> {\n  const res = await fetch(process.env.API_URL + \"/orders\");\n  return res.json();\n}\nexport const edited = 1;\n",
+    )
+    .unwrap();
+    // Exit 1 states a problem the edit made; either way the answer is JSON.
+    let output = spawn(
+        root,
+        &["check", "--changed", "--workspace", ".", "--json"],
+        Some(TOKEN),
     );
-    let excluded = check(root, "shop/packages/a/generated/client.ts");
-    assert!(
-        excluded["items"].as_array().unwrap().is_empty(),
-        "{excluded:#}"
-    );
+    let answer: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stderr)));
+    let rescan = answer["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["repo"].as_str().is_some_and(|n| n.ends_with("shop")))
+        .map(|r| r["rescan"].clone());
+    assert_eq!(rescan, Some(json!("ran")), "{answer:#}");
     let local = blobs(root);
+    let names: Vec<&str> = local
+        .iter()
+        .map(|b| b["service_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["a", "b"], "{names:?}");
     let a = local.iter().find(|b| b["service_name"] == "a").unwrap();
     assert!(
         a["calls"]
@@ -883,117 +526,6 @@ fn a_refresh_without_carrick_json_reads_with_the_hosted_config() {
             .iter()
             .all(|c| !c["file_path"].as_str().unwrap().contains("generated")),
         "{a:#}"
-    );
-    assert!(a["function_definitions"].get("generated").is_none());
-}
-
-/// One edited file one commit ahead of the hosted index re-reads only the
-/// service that owns it: every other service is its hosted blob as it was,
-/// even one written by another scanner release (carrick#2840).
-#[test]
-fn an_edit_in_one_service_re_reads_that_service_and_carries_the_rest() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let repo = root.join("shop");
-    std::fs::create_dir_all(repo.join("packages/a")).unwrap();
-    std::fs::create_dir_all(repo.join("packages/b")).unwrap();
-    std::fs::write(
-        repo.join("package.json"),
-        r#"{"name":"shop","private":true,"workspaces":["packages/*"]}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        repo.join("packages/a/package.json"),
-        r#"{"name":"@scope/a","version":"1.0.0"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        repo.join("packages/b/package.json"),
-        r#"{"name":"@scope/b","version":"1.0.0","dependencies":{"express":"^4.18.0"}}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        repo.join("packages/a/orders.ts"),
-        "export async function listOrders(): Promise<unknown> {\n  const res = await fetch(process.env.API_URL + \"/orders\");\n  return res.json();\n}\n",
-    )
-    .unwrap();
-    let server = "import express from \"express\";\nconst app = express();\napp.get(\"/orders\", (_req, res) => {\n  res.json([{ id: 1 }]);\n});\nexport default app;\n";
-    std::fs::write(repo.join("packages/b/server.ts"), server).unwrap();
-    std::fs::write(
-        repo.join("carrick.json"),
-        r#"{"services":[
-            {"name":"a","directory":"packages/a","internalEnvVars":["API_URL"]},
-            {"name":"b","directory":"packages/b","internalEnvVars":["API_URL"]}
-        ]}"#,
-    )
-    .unwrap();
-    init_repo(&repo);
-    git(
-        &repo,
-        &[
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/example/shop.git",
-        ],
-    );
-    std::fs::write(root.join("carrick-workspace.json"), r#"{"repos":["shop"]}"#).unwrap();
-
-    // The hosted index: what a scan of this commit writes, stamped by another
-    // release at a time no run of this test writes.
-    run(root, &["__local-index", "--workspace", "."], None);
-    const HOSTED_AT: &str = "2020-01-01T00:00:00Z";
-    let mut hosted = blobs(root);
-    assert_eq!(hosted.len(), 2);
-    for blob in &mut hosted {
-        blob["scanner_version"] = json!("0.0.1-ci");
-        blob["last_updated"] = json!(HOSTED_AT);
-    }
-    let mut stored = snapshot(root, "shop", &hosted);
-    stored["resolution"]["project_repos"][0]["repos"] = json!(["example/shop"]);
-    save_snapshot(root, &stored);
-
-    // One uncommitted edit in `b`.
-    std::fs::write(
-        repo.join("packages/b/server.ts"),
-        server.replace(
-            "export default app;",
-            "export function listRefunds(): number[] {\n  return [];\n}\nexport default app;",
-        ),
-    )
-    .unwrap();
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
-
-    let local = blobs(root);
-    let of = |name: &str| local.iter().find(|b| b["service_name"] == name).unwrap();
-    let a = of("a");
-    assert_eq!(a["last_updated"], HOSTED_AT, "`a` was re-read: {a:#}");
-    assert_eq!(a["scanner_version"], "0.0.1-ci", "{a:#}");
-    let b = of("b");
-    assert_ne!(b["last_updated"], HOSTED_AT, "`b` was not re-read: {b:#}");
-    assert!(
-        b["function_definitions"].get("listRefunds").is_some(),
-        "{b:#}"
-    );
-    let status = run(root, &["status", "--workspace", ".", "--json"], Some(TOKEN));
-    let states: Vec<(String, String)> = status["services"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| {
-            (
-                s["service"].as_str().unwrap().to_string(),
-                s["hosted_state"].as_str().unwrap().to_string(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        states,
-        [
-            ("a".to_string(), "enriched".to_string()),
-            ("b".to_string(), "enriched".to_string())
-        ],
-        "{status:#}"
     );
 }
 
@@ -1032,11 +564,10 @@ fn indexed_at_hosted(root: &Path) -> (PathBuf, String) {
         r#"{"repos":["orders"]}"#,
     )
     .unwrap();
-    run(root, &["__local-index", "--workspace", "."], None);
-    snapshot(root, "orders", &blobs(root));
+    snapshot(root, "orders", &runner_scan(root));
     // Signed in, with the cloud out of reach: the index is built from the
     // snapshot at A and bound to this account.
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
+    refresh(root, Some(TOKEN));
     (repo, a)
 }
 
@@ -1081,9 +612,8 @@ fn a_hosted_only_repo_under_another_folder_name_lists_its_operations_once() {
         r#"{"repos":["orders-checkout"]}"#,
     )
     .unwrap();
-    run(root, &["__local-index", "--workspace", "."], None);
     // The hosted copy is named for the repository, not the folder.
-    let hosted: Vec<Value> = blobs(root)
+    let hosted: Vec<Value> = runner_scan(root)
         .into_iter()
         .map(|mut blob| {
             blob["repo_name"] = json!("orders");
@@ -1100,7 +630,7 @@ fn a_hosted_only_repo_under_another_folder_name_lists_its_operations_once() {
         })
         .collect();
     snapshot(root, "orders", &hosted);
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
+    refresh(root, Some(TOKEN));
 
     let answer = run(
         root,
@@ -1383,18 +913,19 @@ fn a_move_with_the_local_blobs_missing_keeps_the_unmoved_repo() {
         r#"{"repos":["orders","billing"]}"#,
     )
     .unwrap();
-    run(root, &["__local-index", "--workspace", "."], None);
+    let scanned = runner_scan(root);
     let of = |name: &str| -> Vec<Value> {
-        blobs(root)
-            .into_iter()
+        scanned
+            .iter()
             .filter(|blob| blob["repo_name"] == name)
+            .cloned()
             .collect()
     };
     snapshot_of(
         root,
         &[("orders", &of("orders")), ("billing", &of("billing"))],
     );
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
+    refresh(root, Some(TOKEN));
     let services = |index: &Value, name: &str| -> usize {
         index["repos"]
             .as_array()
@@ -1444,7 +975,7 @@ fn a_snapshot_the_move_would_refuse_is_not_healed_in() {
         vec![moved]
     });
     git(&repo, &["checkout", "-q", "--detach", &a]);
-    run(root, &["__local-index", "--workspace", "."], Some(TOKEN));
+    refresh(root, Some(TOKEN));
     assert_eq!(index_commits(root), vec![a.clone()]);
     git(&repo, &["checkout", "-q", &branch]);
 

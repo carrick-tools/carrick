@@ -2398,100 +2398,6 @@ impl HostedInput {
         result
     }
 
-    /// The enrichment for a service THIS RUN scanned and uploaded.
-    ///
-    /// The snapshot every other answer here is read from was taken before the
-    /// scan ran, so on a first paid run it says the repo has no hosted index —
-    /// and kept saying it, in the completed run's own output, in `carrick
-    /// status` and in both hooks, while the index it had just written was
-    /// being served (carrick#1007 item 1). The run that uploaded is the one
-    /// thing that knows better, and it knows without asking: a laptop scan
-    /// that exits successfully has written this exact blob to the cloud (the
-    /// tee propagates the cloud's error, so a refused upload fails the scan).
-    ///
-    /// Everything stated here is read off that blob or off the pre-scan
-    /// snapshot; nothing is guessed. A dirty generation carries no replayable
-    /// answers by design, so it keeps the sentence that says so.
-    pub(super) fn uploaded(&self, path: &Path, blob: &CloudRepoData) -> ServiceEnrichment {
-        /// Did the cloud refuse this write as already current, leaving the
-        /// stored row in place (carrick#1214)?
-        ///
-        /// The commit alone does not answer it. The ingest's `isIndexCurrent`
-        /// (carrick-cloud `lambdas/check-or-upload/index_freshness.js`) keeps a
-        /// stored row only when the hash matches AND it was written by this
-        /// scanner release AND neither side is dirty; a row from an older
-        /// release, or from no release at all (a row written before the field
-        /// existed), is stale and is rewritten. A laptop caller also supersedes
-        /// a CI row at the same commit only through those same clauses, so
-        /// matching them here is what keeps `carrick status` describing the row
-        /// that is actually being served.
-        ///
-        /// Conservative in one direction on purpose: every clause the cloud
-        /// checks and this cannot see (its own view of the stored row) can only
-        /// make the write land, which is the case that stamps this run.
-        fn write_was_refused(hosted: &HostedProvenance, blob: &CloudRepoData) -> bool {
-            hosted.commit == blob.commit_hash
-                && hosted.scanner_version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
-                && hosted.dirty != Some(true)
-                && blob.dirty != Some(true)
-        }
-
-        // Unless the write was refused as already current, in which case the
-        // row being served is the older one — possibly CI's, with a login and
-        // a source of its own — and stamping "by a laptop scan" over it would
-        // be a claim this run did not earn.
-        let previous = self.service(path, blob);
-        if previous
-            .hosted
-            .as_ref()
-            .is_some_and(|hosted| write_was_refused(hosted, blob))
-        {
-            // And the run says so. This is the case carrick#1255 is about: the
-            // scan ran, the local output shows whatever it improved, and the
-            // index an agent reads did not move at all.
-            return ServiceEnrichment {
-                write_refused_as_current: true,
-                ..previous
-            };
-        }
-        let mut result = ServiceEnrichment {
-            remote: self.remotes.get(path).cloned(),
-            failure: self.failure.clone(),
-            allowance_sentence: self
-                .snapshot
-                .as_ref()
-                .and_then(|snapshot| snapshot.resolution.allowance_sentence.clone()),
-            hosted_cache_version: blob.cache_version,
-            hosted: Some(HostedProvenance {
-                commit: blob.commit_hash.clone(),
-                indexed_at: blob.last_updated.to_rfc3339(),
-                scanner_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                project: self
-                    .repo(path)
-                    .and_then(|repo| repo.project_slug.clone())
-                    .unwrap_or_default(),
-                // Server-derived everywhere else, and here it is what this
-                // process did: a laptop scan, by whoever this credential is.
-                source: Some("laptop".to_string()),
-                uploaded_by: None,
-                dirty: blob.dirty,
-            }),
-            hosted_state: HostedState::Enriched,
-            // This process ran the model over this service and wrote the blob,
-            // whatever becomes of the hosted row below (carrick#1023 item 14).
-            classified_here: true,
-            // The refusal is answered above; reaching here means the write
-            // landed.
-            write_refused_as_current: false,
-        };
-        if blob.dirty == Some(true) {
-            result.failure =
-                Some("Hosted index was written from a tree with uncommitted changes".into());
-            result.hosted_state = HostedState::ReadFailed;
-        }
-        result
-    }
-
     pub(super) fn remote_blobs(&self) -> Vec<(String, CloudRepoData)> {
         let Some(snapshot) = &self.snapshot else {
             return Vec::new();
@@ -2577,22 +2483,15 @@ impl HostedInput {
 /// Explicit per-repo handoff to the scan subprocess.
 ///
 /// Read only when local storage is selected and the run is one the indexer
-/// drives — a facts-only pass or a laptop scan. It cannot change CI, which
-/// names no cache directory and sets neither flag.
-///
-/// The laptop scan needs it for a different reason than the facts-only pass
-/// does: its cross-repo download is the isolated local one, so without this
-/// there is no previous generation at all and every laptop rescan is a cold,
-/// paid one.
+/// drives: a facts-only pass. It cannot change CI, which names no cache
+/// directory and sets no such flag.
 pub(super) const PREVIOUS_ENV: &str = "CARRICK_LOCAL_HOSTED_PREVIOUS";
 
 /// Whether the local indexer drives this scan: local storage, and a
-/// facts-only pass or a laptop scan. Such a run is the laptop's, whatever
-/// its storage answers about the index, so it ends as a laptop run does
-/// (carrick#3992).
+/// facts-only pass. Such a run is the laptop's, whatever its storage answers
+/// about the index, so it ends as a laptop run does (carrick#3992).
 pub(crate) fn driven_by_the_indexer() -> bool {
-    (super::no_model() || crate::cloud_storage::laptop_scan_requested())
-        && std::env::var_os(crate::cloud_storage::CACHE_DIR_ENV).is_some()
+    super::no_model() && std::env::var_os(crate::cloud_storage::CACHE_DIR_ENV).is_some()
 }
 pub(crate) fn previous_data() -> Result<Option<Vec<CloudRepoData>>, Box<dyn std::error::Error>> {
     if !driven_by_the_indexer() {
@@ -3558,45 +3457,6 @@ mod tests {
         assert_eq!(again.projects["pa"][0].last_updated, rewritten.last_updated);
     }
 
-    /// The indexer's progress count reads the list each scan will resolve
-    /// (carrick#2221): a refresh counts the hosted configs it hands over, and
-    /// a scan that asks the model counts the split derived from the tree.
-    #[test]
-    fn the_progress_count_reads_the_services_the_scan_resolves() {
-        let repo = tempfile::tempdir().unwrap();
-        std::fs::write(
-            repo.path().join("package.json"),
-            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
-        )
-        .unwrap();
-        for name in ["a", "b"] {
-            let dir = repo.path().join("packages").join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("package.json"),
-                format!(r#"{{"name":"@scope/{name}"}}"#),
-            )
-            .unwrap();
-        }
-        let mut hosted = blob();
-        hosted.config_json = Some(r#"{"serviceName":"api"}"#.into());
-        let mut resolution = resolution();
-        resolution["repos"][0]["services"] =
-            json!([{"service":"api","hash":"abcdef","updated_at":null,"scanner_version":null}]);
-        let input = HostedInput {
-            snapshot: Some(snapshot(
-                resolution,
-                BTreeMap::from([("p".to_string(), vec![hosted])]),
-            )),
-            remotes: BTreeMap::from([(repo.path().to_path_buf(), "example/api".into())]),
-            ..Default::default()
-        };
-        let repos = [repo.path().to_path_buf()];
-        let counts = |pass| super::super::index::workspace_service_counts(&repos, &input, &pass);
-        assert_eq!(counts(super::super::index::Pass::Facts), Some(vec![1]));
-        assert_eq!(counts(super::super::index::Pass::Infer), Some(vec![2]));
-    }
-
     /// The snapshot a laptop holds when this ships: written before blobs
     /// recorded the row they were downloaded as, with a `resolution` that a
     /// later read already rewrote to the newest rows while its blobs stayed
@@ -3866,174 +3726,6 @@ mod tests {
         ));
     }
 
-    /// The first paid run's own output used to tell the user to go and run the
-    /// scan they had just finished: the snapshot behind every other answer was
-    /// read BEFORE the scan, so the repo still had no hosted services in it.
-    /// The run that uploaded states what it uploaded (carrick#1007 item 1).
-    #[test]
-    fn the_run_that_uploaded_states_the_hosted_index_it_just_wrote() {
-        let input = HostedInput {
-            snapshot: Some(Snapshot {
-                identity: "test".into(),
-                checked_at: "now".into(),
-                // No services: this repo had no hosted index when the run began.
-                resolution: Resolution::parse(resolution()).unwrap(),
-                projects: BTreeMap::new(),
-                stored_rows: BTreeMap::new(),
-                matched: BTreeMap::new(),
-            }),
-            failure: None,
-            remotes: BTreeMap::from([(PathBuf::from("/w/api"), "example/api".into())]),
-            unnamed: BTreeMap::new(),
-            downloads: None,
-        };
-        let path = Path::new("/w/api");
-        let blob = blob();
-
-        let before = input.service(path, &blob);
-        assert_eq!(before.hosted_state, HostedState::NoIndexYet);
-        let stale = super::super::query::enrichment_note(&before, None, "api");
-        assert!(stale.contains("has no hosted index yet"), "{stale}");
-
-        let after = input.uploaded(path, &blob);
-        assert_eq!(after.hosted_state, HostedState::Enriched);
-        let hosted = after.hosted.as_ref().expect("the uploaded blob is hosted");
-        assert_eq!(hosted.commit, "abcdef");
-        assert_eq!(hosted.source.as_deref(), Some("laptop"));
-        assert_eq!(hosted.project, "fixture");
-        assert_eq!(
-            hosted.scanner_version.as_deref(),
-            Some(env!("CARGO_PKG_VERSION"))
-        );
-        let note = super::super::query::enrichment_note(&after, None, "api");
-        assert!(!note.contains("has no hosted index yet"), "{note}");
-        assert!(note.contains("from the hosted index at abcdef"), "{note}");
-        assert!(note.contains("by a laptop scan"), "{note}");
-    }
-
-    /// A scan the cloud refuses as already current writes nothing, so the row
-    /// being served is the older one — possibly CI's, with a login of its own.
-    /// This run did not earn the right to stamp "by a laptop scan" over it.
-    ///
-    /// The refusal is the ingest's, and its clauses are the commit AND the
-    /// scanner release AND neither side dirty (carrick#1214): a row from
-    /// another release at this commit is rewritten, and this run is what the
-    /// cloud is serving.
-    #[test]
-    fn a_scan_that_uploaded_nothing_new_keeps_the_row_that_is_served() {
-        let mut metadata = resolution();
-        metadata["repos"][0]["services"] = json!([{
-            "service": "api", "hash": "abcdef", "updated_at": null,
-            "scanner_version": env!("CARGO_PKG_VERSION"), "source": "ci",
-            "uploaded_by": "ci-bot", "dirty": false
-        }]);
-        let input = HostedInput {
-            snapshot: Some(Snapshot {
-                identity: "test".into(),
-                checked_at: "now".into(),
-                resolution: Resolution::parse(metadata).unwrap(),
-                projects: BTreeMap::from([(
-                    "p".into(),
-                    vec![blob_from(Some(env!("CARGO_PKG_VERSION")))],
-                )]),
-                stored_rows: BTreeMap::new(),
-                matched: BTreeMap::new(),
-            }),
-            failure: None,
-            remotes: BTreeMap::from([(PathBuf::from("/w/api"), "example/api".into())]),
-            unnamed: BTreeMap::new(),
-            downloads: None,
-        };
-        let answer = input.uploaded(Path::new("/w/api"), &blob());
-        let hosted = answer.hosted.as_ref().expect("the served row");
-        assert_eq!(hosted.source.as_deref(), Some("ci"));
-        assert_eq!(hosted.uploaded_by.as_deref(), Some("ci-bot"));
-
-        // A scan at a NEW commit is this run's, and says so.
-        let mut moved = blob();
-        moved.commit_hash = "fedcba".to_string();
-        let after = input.uploaded(Path::new("/w/api"), &moved);
-        assert_eq!(
-            after.hosted.as_ref().and_then(|h| h.source.as_deref()),
-            Some("laptop")
-        );
-    }
-
-    /// The same commit at a DIFFERENT scanner release is re-indexed by the
-    /// cloud, so the row being served is this run's (carrick#1214). A stored
-    /// row carrying no release at all is the same case: the ingest compares
-    /// the field and rewrites a row that does not match.
-    #[test]
-    fn a_rescan_at_a_new_release_stamps_its_own_row_at_the_same_commit() {
-        let row = |version: Option<&str>| {
-            let mut metadata = resolution();
-            metadata["repos"][0]["services"] = json!([{
-                "service": "api", "hash": "abcdef", "updated_at": "2026-09-01T00:00:00Z",
-                "scanner_version": version, "source": "ci", "uploaded_by": "ci-bot",
-                "dirty": false
-            }]);
-            HostedInput {
-                snapshot: Some(Snapshot {
-                    identity: "test".into(),
-                    checked_at: "now".into(),
-                    resolution: Resolution::parse(metadata).unwrap(),
-                    projects: BTreeMap::from([("p".into(), vec![blob_from(version)])]),
-                    stored_rows: BTreeMap::new(),
-                    matched: BTreeMap::new(),
-                }),
-                failure: None,
-                remotes: BTreeMap::from([(PathBuf::from("/w/api"), "example/api".into())]),
-                unnamed: BTreeMap::new(),
-                downloads: None,
-            }
-        };
-
-        for stored in [Some("0.0.1"), None] {
-            let answer = row(stored).uploaded(Path::new("/w/api"), &blob());
-            let hosted = answer.hosted.as_ref().expect("this run's row");
-            assert_eq!(hosted.source.as_deref(), Some("laptop"), "{stored:?}");
-            assert_eq!(
-                hosted.scanner_version.as_deref(),
-                Some(env!("CARGO_PKG_VERSION")),
-                "{stored:?}"
-            );
-        }
-    }
-
-    /// A dirty generation is never current for the cloud, whichever side holds
-    /// it, so a rescan at the same commit and release still lands.
-    #[test]
-    fn a_dirty_row_or_a_dirty_upload_is_this_runs_row() {
-        let mut metadata = resolution();
-        metadata["repos"][0]["services"] = json!([{
-            "service": "api", "hash": "abcdef", "updated_at": null,
-            "scanner_version": env!("CARGO_PKG_VERSION"), "source": "ci",
-            "uploaded_by": "ci-bot", "dirty": true
-        }]);
-        let input = HostedInput {
-            snapshot: Some(Snapshot {
-                identity: "test".into(),
-                checked_at: "now".into(),
-                resolution: Resolution::parse(metadata).unwrap(),
-                projects: BTreeMap::from([(
-                    "p".into(),
-                    vec![blob_from(Some(env!("CARGO_PKG_VERSION")))],
-                )]),
-                stored_rows: BTreeMap::new(),
-                matched: BTreeMap::new(),
-            }),
-            failure: None,
-            remotes: BTreeMap::from([(PathBuf::from("/w/api"), "example/api".into())]),
-            unnamed: BTreeMap::new(),
-            downloads: None,
-        };
-        let answer = input.uploaded(Path::new("/w/api"), &blob());
-        assert_eq!(
-            answer.hosted.as_ref().and_then(|h| h.source.as_deref()),
-            Some("laptop")
-        );
-    }
-
     /// The stored row predates the `dirty` field, and the blob it points at
     /// knows better. The provenance has to carry that, because the sentence a
     /// reader gets is chosen on it (carrick#1255).
@@ -4116,48 +3808,6 @@ mod tests {
         assert!(!note.contains("could not refresh"), "{note}");
     }
 
-    /// A scan whose write the cloud refuses as already current changed nothing
-    /// an agent reads, and the run says so (carrick#1255). The local output is
-    /// no signal at all here: it shows whatever this scan improved, at a commit
-    /// whose stored row is what is actually being served.
-    #[test]
-    fn a_write_refused_as_already_current_is_stated() {
-        let mut metadata = resolution();
-        metadata["repos"][0]["services"] = json!([{
-            "service": "api", "hash": "abcdef", "updated_at": null,
-            "scanner_version": env!("CARGO_PKG_VERSION"), "source": "ci",
-            "uploaded_by": "ci-bot", "dirty": false
-        }]);
-        let input = HostedInput {
-            snapshot: Some(Snapshot {
-                identity: "test".into(),
-                checked_at: "now".into(),
-                resolution: Resolution::parse(metadata).unwrap(),
-                projects: BTreeMap::from([(
-                    "p".into(),
-                    vec![blob_from(Some(env!("CARGO_PKG_VERSION")))],
-                )]),
-                stored_rows: BTreeMap::new(),
-                matched: BTreeMap::new(),
-            }),
-            failure: None,
-            remotes: BTreeMap::from([(PathBuf::from("/w/api"), "example/api".into())]),
-            unnamed: BTreeMap::new(),
-            downloads: None,
-        };
-        let answer = input.uploaded(Path::new("/w/api"), &blob());
-        assert!(answer.write_refused_as_current, "{answer:?}");
-        let note = super::super::query::enrichment_note(&answer, None, "api");
-        assert!(
-            note.contains("Nothing this scan computed was stored"),
-            "{note}"
-        );
-        assert!(
-            note.contains("installing dependencies or changing a setting does not move the commit"),
-            "{note}"
-        );
-    }
-
     /// The cloud's "I do not hold this repo" and the machine's "I never had a
     /// name to ask about" are separate answers and separate sentences
     /// (carrick#1056). Both reach the same place — no hosted rows — and only
@@ -4223,47 +3873,6 @@ mod tests {
         assert_eq!(answer.remote, None);
         let note = super::super::query::enrichment_note(&answer, None, "api");
         assert!(note.contains("has no origin remote"), "{note}");
-    }
-
-    /// A dirty generation carries no replayable answers by design, and saying
-    /// "uploaded, all good" over the top of that would be false.
-    #[test]
-    fn an_uploaded_dirty_generation_keeps_the_sentence_that_says_so() {
-        let input = HostedInput {
-            snapshot: None,
-            failure: None,
-            remotes: BTreeMap::from([(PathBuf::from("/w/api"), "example/api".into())]),
-            unnamed: BTreeMap::new(),
-            downloads: None,
-        };
-        let mut dirty = blob();
-        dirty.dirty = Some(true);
-        let after = input.uploaded(Path::new("/w/api"), &dirty);
-        assert_eq!(after.hosted_state, HostedState::ReadFailed);
-        assert!(
-            after
-                .failure
-                .as_deref()
-                .is_some_and(|failure| failure.contains("uncommitted changes")),
-            "{after:?}"
-        );
-        // And never as a refused upload: a dirty run forces the reindex, so
-        // this write landed and the index an agent reads is this one. Reading
-        // that sentence as a refusal is how carrick#1255 was first diagnosed.
-        let note = super::super::query::enrichment_note(&after, None, "api");
-        assert!(!note.contains("retained"), "{note}");
-        assert!(
-            !note.contains("Nothing this scan computed was stored"),
-            "{note}"
-        );
-        assert!(
-            note.contains("Written from a tree with uncommitted changes"),
-            "{note}"
-        );
-        assert!(
-            note.contains("Commit them; the next scan of main replaces it"),
-            "{note}"
-        );
     }
 
     /// A repo whose main branch moved on after the hosted index this machine

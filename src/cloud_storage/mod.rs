@@ -27,10 +27,8 @@ pub(crate) use aws_storage::{
     INLINE_PAYLOAD_LIMIT_BYTES, handler_may_still_run, indexed_service_slug,
 };
 mod local_dir_storage;
-mod tee_storage;
 pub(crate) use local_dir_storage::blob_stem;
 pub use local_dir_storage::{CACHE_DIR_ENV, ISOLATE_ENV, LocalDirStorage, PEERS_ENV};
-pub use tee_storage::{LAPTOP_SCAN_ENV, TeeStorage, laptop_scan_requested};
 mod pair_outcomes;
 pub use pair_outcomes::{
     PAIR_OUTCOMES_CAP_BYTES, PAIR_OUTCOMES_VERSION, StoredPairOutcome, StoredPairOutcomes,
@@ -724,22 +722,6 @@ pub struct RunStart {
     /// list means every service is a first index, which is what lets the
     /// scanner skip its own lost-file abort and let the cloud decide (§4).
     pub indexed_services: Option<Vec<String>>,
-}
-
-/// What the cloud said when it took a dispatched analysis job (carrick#1229).
-#[derive(Debug, Clone)]
-pub struct JobSubmission {
-    /// The name the job answers to afterwards, for `carrick status` and
-    /// `carrick resume`.
-    pub job_id: String,
-    /// How many prompts the job carries, so the command that dispatched it can
-    /// say what is being worked on.
-    ///
-    /// No estimate of how long it will take: the cloud states none, and a
-    /// figure this side invented would be a promise nobody made. What a
-    /// dispatched run can honestly say is that the machine does not have to
-    /// stay on, and that `carrick status` answers how far it has got.
-    pub analyze_rows: usize,
 }
 
 impl RunStart {
@@ -1817,10 +1799,6 @@ pub struct UploadOutcome {
     /// nothing this run computed was stored. Only ever true for `AwsStorage`;
     /// the mock and local-dir backends always write, so they report `false`.
     pub already_current: bool,
-    /// What this scan cost, on the last write action of a laptop run and
-    /// nowhere else (carrick#995). `None` on every CI upload, on every write
-    /// before the last one, and on a cloud that does not send it.
-    pub scan_spend: Option<crate::scan_spend::ScanSpend>,
 }
 
 // `async_trait` marks each generated future `#[must_use]`, and clippy then
@@ -1937,40 +1915,6 @@ pub trait CloudStorage {
     async fn begin_run(&self, _run: &RunContext) -> Result<RunStart, StorageError> {
         self.health_check().await.map(|()| RunStart::default())
     }
-
-    /// Whether this cloud takes a whole scan's prompts as one job.
-    ///
-    /// Asked after the run is open, because it is `start-scan` that answers
-    /// it. Not async, so the default puts no `Sync` bound on generic callers
-    /// (carrick#956).
-    fn accepts_analysis_job(&self) -> bool {
-        false
-    }
-
-    /// Hand the cloud every prompt this run built, instead of asking them one
-    /// at a time and waiting (carrick#1229).
-    ///
-    /// `None` means this backend, or this cloud, does not take analysis jobs —
-    /// in which case the run scans synchronously, which is what it did before
-    /// this existed. So a scanner that can dispatch in front of a cloud that
-    /// cannot is not a broken install, it is an ordinary scan.
-    async fn submit_analysis_job(
-        &self,
-        _bundle: &crate::analysis_job::JobBundle,
-    ) -> Result<Option<JobSubmission>, StorageError> {
-        Ok(None)
-    }
-
-    /// Keep `data`, the generation the index already serves for a service this
-    /// run held back, wherever this backend builds a read model from the
-    /// run's own writes.
-    ///
-    /// Only the laptop's storage has such a place: `carrick index` builds the
-    /// `.carrick` index from the blobs the scan wrote, and a held-back service
-    /// writes none. Everywhere else the index itself is the read model and
-    /// already holds it, so the default does nothing. Not async, so the
-    /// default body puts no `Sync` bound on generic callers (carrick#956).
-    fn keep_served_generation(&self, _data: &CloudRepoData) {}
 
     /// Tell this backend that the run sent at least one file to the analyzer,
     /// so its write actions must replace the stored generation rather than be
