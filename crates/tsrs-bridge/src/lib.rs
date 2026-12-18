@@ -23,7 +23,7 @@ use tsrs_vfs::FS;
 /// The tsrs version every `tsrs_*` dependency is pinned to. The `=` pins in
 /// `Cargo.toml` are the source of truth; `pin_matches_cargo_toml` fails when
 /// this constant and the manifest drift apart.
-pub const TSRS_VERSION: &str = "7.1.0-rc.3";
+pub const TSRS_VERSION: &str = "7.1.0-rc.5";
 
 struct Host {
     fs: Arc<dyn FS>,
