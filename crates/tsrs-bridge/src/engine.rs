@@ -17,7 +17,14 @@
 //! `tsc -b` uses): `route_by_owner()` once, loader + checker + checker
 //! diagnostic regions per program, the checker handle and every handle of the
 //! old generation dropped before the next build, then `free_unshared_program`
-//! on the old program (READY-tsrs-infer T5 "Leak result").
+//! on the old program (READY-tsrs-infer T5 "Leak result"). The checker is
+//! taken inside a region of the generation's own (`build_region`), as tsrs's
+//! API builds enter one on their calling thread (`enter_api_region`): the
+//! checker's region is a scratch region, and what the checker allocates while
+//! the node builder runs (`typeToTypeNode`) goes one level out of it, to the
+//! target that was current when the checker was taken. Without the build
+//! region that was the thread's arena, which is never freed: a held process
+//! grew by about 15 MB per golden-a request (#5448).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -34,6 +41,7 @@ use tsrs_compiler::{
     new_cached_fs_compiler_host, new_program,
 };
 use tsrs_contentmapper::{self as contentmapper, Mapper, Project};
+use tsrs_core::arena::Region;
 use tsrs_core::context::{CheckerLifetime, Context, with_checker_lifetime};
 use tsrs_core::{P, ensure_script_kind_from_file_name};
 use tsrs_diagnostics::Message;
@@ -114,6 +122,9 @@ pub struct Engine {
     builds: u32,
     program: Option<&'static Program>,
     regions: Option<Arc<ProgramRegions>>,
+    /// The target the checker's allocations escape to (see the module comment); freed after the checker and
+    /// the program, which point into it.
+    build_region: Option<Region>,
     checker: Option<CheckerHandle>,
     /// Shadow path -> text, the files of this generation whose text is not the shadow's.
     overlay: HashMap<String, String>,
@@ -532,6 +543,7 @@ impl Engine {
             builds: 0,
             program: None,
             regions: None,
+            build_region: None,
             checker: None,
             overlay: HashMap::new(),
             libs: lib_overlay(base_fs, libs),
@@ -570,6 +582,11 @@ impl Engine {
             unsafe { tsrs_compiler::free_unshared_program(old) };
         }
         self.regions = None;
+        self.build_region = None;
+        let build_region = Region::new(1 << 20);
+        // Entered while the checker is taken, so that it is the checker region's outer target; the handle
+        // keeps its own region entered for the calls that follow.
+        let _build_scope = build_region.enter();
         let regions = Arc::new(ProgramRegions::default());
         let inner: Arc<dyn CompilerHost> = new_cached_fs_compiler_host(
             &self.cwd,
@@ -610,6 +627,7 @@ impl Engine {
         self.checker = Some(program.get_type_checker(&self.ctx_api));
         self.program = Some(program);
         self.regions = Some(regions);
+        self.build_region = Some(build_region);
         Ok(self.generation)
     }
 
@@ -1617,12 +1635,42 @@ impl Drop for Engine {
             unsafe { tsrs_compiler::free_unshared_program(old) };
         }
         self.regions = None;
+        self.build_region = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{declarations, references};
+    use super::{Engine, declarations, references};
+    use std::collections::HashMap;
+
+    /// A shadow folder `w/` with one file.
+    fn shadow() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let w = dir.path().canonicalize().unwrap().join("w");
+        std::fs::create_dir_all(&w).unwrap();
+        let a = w.join("a.ts").to_str().unwrap().to_string();
+        let config = serde_json::json!({
+            "compilerOptions": { "strict": true, "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "lib": ["esnext"], "types": [], "noEmit": true },
+            "files": [a],
+            "include": [],
+        });
+        std::fs::write(w.join("tsconfig.json"), config.to_string()).unwrap();
+        std::fs::write(&a, "export const x = 1;\n").unwrap();
+        dir
+    }
+
+    // #5448: the checker's region is a scratch region, and the node builder moves the checker's allocations one
+    // level out of it (tsrs_checker `CheckerSlot::with`). That target must be a region the next build frees: the
+    // thread's arena is never freed, and a held process grew by every typeToTypeNode.
+    #[test]
+    fn what_the_checker_moves_out_of_its_region_goes_to_one_the_next_build_frees() {
+        let dir = shadow();
+        let e = Engine::open(dir.path().to_str().unwrap(), HashMap::new()).unwrap();
+        let _out = tsrs_core::arena::escape_scratch_one_level();
+        let target = tsrs_core::arena::current_region().expect("a region, not the thread's arena");
+        assert!(target.ptr_eq(e.build_region.as_ref().unwrap()));
+    }
 
     #[test]
     fn declarations_ignore_comments_and_spacing_but_not_strings() {
