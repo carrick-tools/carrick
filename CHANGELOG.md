@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.224](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.223...carrick-v0.3.224) (2026-12-18)
+
+
+### Bug Fixes
+
+* **sidecar:** take the tsrs checker inside a region each build frees ([#5448](https://github.com/carrick-tools/carrick/issues/5448)) ([#5689](https://github.com/carrick-tools/carrick/issues/5689)) ([0973046](https://github.com/carrick-tools/carrick/commit/09730469cf46dd468fac38f06dc3b86c8014346a))
+
+
+### Refactoring
+
+* **cli:** remove the laptop scan (carrick[#5324](https://github.com/carrick-tools/carrick/issues/5324)) ([#5683](https://github.com/carrick-tools/carrick/issues/5683)) ([4574aac](https://github.com/carrick-tools/carrick/commit/4574aac52da13e731b4fe506aed298cf5331c5db))
+
+
+### Documentation
+
+* **agents:** align AGENTS.md with current release, build and protocol rules ([#5671](https://github.com/carrick-tools/carrick/issues/5671)) ([d8a282f](https://github.com/carrick-tools/carrick/commit/d8a282f7bddf65219b61625d0af3b6602bf36802))
+
 ## [0.3.223](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.222...carrick-v0.3.223) (2026-12-18)
 
 
