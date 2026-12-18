@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.223](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.222...carrick-v0.3.223) (2026-12-18)
+
+
+### Bug Fixes
+
+* **types:** type and pair a call keyed with a host another repo declares internal ([#5663](https://github.com/carrick-tools/carrick/issues/5663)) ([9356563](https://github.com/carrick-tools/carrick/commit/93565637d849d5336ccfca884e54ca1b35dff3d7))
+
 ## [0.3.222](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.221...carrick-v0.3.222) (2026-12-17)
 
 
