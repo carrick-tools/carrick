@@ -549,12 +549,6 @@ pub fn status(workspace_root: &Path) -> Result<StatusOutput, ReadFailure> {
         indexed_at: index.indexed_at.clone(),
         scanner_version: index.scanner_version.clone(),
         repos,
-        // Filled in by the caller: whether a scan is running is a question
-        // about this machine right now, and what the last one cost is a file
-        // beside the index, not a read of it (carrick#992, carrick#995).
-        running_scans: Vec::new(),
-        last_scan: None,
-        analysing: Vec::new(),
         services,
         type_check: index.type_check.clone(),
     })
@@ -1210,7 +1204,7 @@ pub fn enrichment_note(
         (HostedState::Enriched, Some(hosted)) => format!(
             "candidates: from the hosted index at {} (indexed {}{}); {} file(s) changed since then hold facts only.{}",
             hosted.commit.chars().take(7).collect::<String>(),
-            super::scan_state::local_time_label(&hosted.indexed_at),
+            super::time_label::local_time_label(&hosted.indexed_at),
             hosted_provenance_clause(hosted),
             boundary
                 .and_then(|b| b.candidates_withheld_changed_files)
@@ -1709,7 +1703,7 @@ mod hosted_change_tests {
             Some(&boundary),
             "api",
         );
-        let when = super::super::scan_state::local_time_label(&hosted.indexed_at);
+        let when = super::super::time_label::local_time_label(&hosted.indexed_at);
         assert_eq!(
             note,
             format!(

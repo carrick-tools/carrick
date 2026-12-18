@@ -13,13 +13,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The binary, with the variable the hidden facts-only build needs: these
-/// tests build their read model with `__local-index`, which nothing a
-/// customer runs can start (carrick#5321).
+#[path = "support/hosted_index.rs"]
+mod hosted_index;
+
 fn carrick_command() -> std::process::Command {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
-    command.env("CARRICK_INTERNAL_SCAN", "1");
-    command
+    std::process::Command::new(env!("CARGO_BIN_EXE_carrick"))
 }
 
 fn fixtures() -> PathBuf {
@@ -135,17 +133,23 @@ fn resolver_workspace() -> tempfile::TempDir {
 }
 
 fn command(root: &Path, args: &[&str]) -> Command {
-    let mut command = carrick_command();
-    // Every command but the fixture's own build runs as a customer's machine
-    // does, without the internal variable: the edit-time checks (and the
-    // re-scans and joins they start) must work there (carrick#5321).
-    if args.first() != Some(&"__local-index") {
-        command.env_remove("CARRICK_INTERNAL_SCAN");
-    }
+    let mut command = environment(root);
+    command.args(args).arg("--workspace").arg(root);
     command
-        .args(args)
-        .arg("--workspace")
-        .arg(root)
+}
+
+/// The workspace's read model as a developer's machine gets it: the cloud
+/// runner's scan of each repo, read back with `carrick refresh` (carrick#5324).
+fn index(root: &Path) -> std::process::Output {
+    hosted_index::hosted_index(root, &|| environment(root))
+}
+
+/// Every command runs as a customer's machine does, without the internal
+/// variable: the edit-time checks (and the re-scans and joins they start) must
+/// work there (carrick#5321). The runner's scan sets it itself.
+fn environment(root: &Path) -> Command {
+    let mut command = carrick_command();
+    command
         .current_dir(root)
         .env_remove("CARRICK_TOKEN")
         .env_remove("CARRICK_CHECK_RESCAN")
@@ -230,9 +234,7 @@ fn recheck_lists_a_graphql_operation_once_and_an_http_route_once() {
     }
     let dir = workspace();
     let root = dir.path();
-    let indexed = command(root, &["__local-index"])
-        .output()
-        .expect("__local-index");
+    let indexed = index(root);
     assert!(
         indexed.status.success(),
         "refresh: {}",
@@ -265,9 +267,7 @@ fn recheck_lists_each_resolver_field_once() {
     }
     let dir = resolver_workspace();
     let root = dir.path();
-    let indexed = command(root, &["__local-index"])
-        .output()
-        .expect("__local-index");
+    let indexed = index(root);
     assert!(
         indexed.status.success(),
         "refresh: {}",
@@ -298,9 +298,7 @@ fn recheck_answers_from_the_rescanned_copy_when_the_copies_differ() {
     }
     let dir = resolver_workspace();
     let root = dir.path();
-    let indexed = command(root, &["__local-index"])
-        .output()
-        .expect("__local-index");
+    let indexed = index(root);
     assert!(
         indexed.status.success(),
         "refresh: {}",

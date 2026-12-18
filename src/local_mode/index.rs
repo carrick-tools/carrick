@@ -45,50 +45,14 @@ pub struct IndexOutcome {
     /// What the hosted read downloaded and what it reused unchanged. `None`
     /// when no hosted metadata was read at all.
     pub hosted_download: Option<String>,
-    /// The repos a `--dispatch` build asked to hand over and did not, and why
-    /// (carrick#1251). Empty on every other pass.
-    pub not_dispatched: Vec<(String, crate::progress::NotDispatched)>,
-    /// What the scans left for a later run, in their own sentences. Empty on
-    /// a build that finished everything it started (carrick#1315).
-    pub pending: Vec<String>,
-    /// Where this build's wall clock went, summed over every repo it scanned
-    /// and the join over them. Printed, and kept so the next build's opening
-    /// line is a measurement rather than a guess (carrick#1452).
-    pub timing: crate::scan_timing::Split,
     /// The repos a [`Pass::Hosted`] build left out, one sentence each: the
     /// read model lists them with no services. Empty on every other pass.
     pub left_out: Vec<String>,
 }
 
-/// What one repo's scan is doing on a resume: where its collected answers are,
-/// and whether the index it builds is worth uploading.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Resumption {
-    /// The answer bundle this repo's scan joins by content. `None` for a repo
-    /// that was never handed over: it has no job to collect and is scanned the
-    /// ordinary way, because the index the resume writes covers the workspace
-    /// and a repo left out of it reads as a repo with nothing in it.
-    pub answers: Option<PathBuf>,
-    /// The cloud already serves a newer index for this repo — CI indexed it
-    /// while the job ran. The scan still builds the local read model, because
-    /// that is what `carrick check` answers from, but it does not replace a
-    /// newer stored index with an older one (carrick#1229, R8).
-    pub superseded: bool,
-}
-
-/// Which of the four passes a build is.
-///
-/// They differ in what each repo's scan subprocess is asked to do, and nothing
-/// else; every one of them ends in the same join and the same read model,
-/// except the one that deliberately does not.
+/// Which pass a read-model build is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Pass {
-    /// Deterministic rows only, from a scan of the working tree. Asks no model
-    /// and pays for nothing. No customer command builds an index this way
-    /// (carrick#5321): the edit-time re-check's per-service re-scan uses it
-    /// (`recheck::rescan_command`), and the hidden `__local-index` builds a
-    /// whole index with it for the offline tests only.
-    Facts,
     /// `carrick refresh` on a machine with no index to move forward, or one
     /// that is missing a repo: download the hosted index and build the read
     /// model from it alone. It never scans: a repo whose hosted copy this
@@ -96,57 +60,12 @@ pub enum Pass {
     /// out with its reason, and the next `refresh` reads it once it can
     /// (carrick#5321).
     Hosted,
-    /// `carrick index`: the inferred scan.
-    Infer,
-    /// `carrick index --dispatch`: build every prompt, hand them to Carrick
-    /// Cloud as a job, and write no index. The answers arrive later.
-    Dispatch,
-    /// `carrick resume`: the inferred scan with a job's answers in hand. Files
-    /// whose content still matches take their answer from the job; anything
-    /// that has changed since is analysed now.
-    Resume(BTreeMap<PathBuf, Resumption>),
     /// `carrick refresh` after the hosted snapshot moved: the
     /// read model is rebuilt from the moved snapshot for these repos, and
     /// every other repo is retained as it is. It reads each moved repo's blobs
     /// straight from the snapshot (`hosted::forward` already checked them) and
     /// never scans, infers, uploads or downloads.
     Forwarded(std::collections::BTreeSet<PathBuf>),
-}
-
-impl Pass {
-    /// Whether this pass asks the model anything at all.
-    pub fn infers(&self) -> bool {
-        !matches!(self, Pass::Facts | Pass::Hosted | Pass::Forwarded(_))
-    }
-
-    /// Whether what this pass takes is what the next `carrick index` should be
-    /// told to expect (carrick#1452).
-    ///
-    /// Only the inferred full-workspace pass. `refresh` asks no model, so its
-    /// wait is a fraction of the one being estimated; `--dispatch` writes no
-    /// index and does none of the model's work here; and a `resume` scans the
-    /// repos whose answers came back and leaves the rest alone, so its counts
-    /// cover part of the tree. Each of those would leave the next run quoting
-    /// a time for work it is not about to do.
-    pub fn measures_the_tree(&self) -> bool {
-        matches!(self, Pass::Infer)
-    }
-
-    /// What this pass may say about where its wall clock went.
-    ///
-    /// A pass that asks no model spent none of it on one, and closing a
-    /// `refresh` on `model analysis 0.0s` states a measurement of nothing —
-    /// worse, it invites a reader to compare its seconds with those of the
-    /// inferred scan the line was written for, which does several times the
-    /// work (David's ruling, carrick#1452). The split is for the run that has
-    /// all three parts.
-    pub fn measured_wait(&self, split: crate::scan_timing::Split) -> crate::scan_timing::Split {
-        if self.infers() {
-            split
-        } else {
-            crate::scan_timing::Split::default()
-        }
-    }
 }
 
 /// Why a forwarded rebuild refused (inside "the local index could not be
@@ -178,18 +97,9 @@ fn sweep_interrupted_swaps(index_dir: &Path) {
     }
 }
 
-/// What a build produced: an index, or a set of jobs somebody will collect.
+/// What a build produced: an index, or nothing to read.
 pub enum Built {
     Indexed(Box<IndexOutcome>),
-    /// Nothing was indexed because the analysis is happening elsewhere. One
-    /// entry per repo handed over.
-    Dispatched {
-        jobs: Vec<crate::analysis_job::Dispatched>,
-        /// The repos in the same build that were not handed over, and why.
-        /// They wrote blobs this build throws away, so they are scanned again
-        /// by the `carrick resume` that collects the jobs (carrick#1251).
-        not_dispatched: Vec<(String, crate::progress::NotDispatched)>,
-    },
     /// [`Pass::Hosted`] found no repo whose hosted copy this checkout can read:
     /// nothing was written. One sentence per repo, saying why.
     NothingToRead(Vec<String>),
@@ -217,12 +127,8 @@ fn left_out(workspace: &Workspace, hosted: &super::hosted::HostedInput) -> Vec<(
 /// analyses nothing, it reads blobs back.
 pub fn run(workspace: &Workspace, pass: &Pass) -> Result<Built, String> {
     let started = Instant::now();
-    // Build into a fresh generation. A failed scan leaves the last complete
+    // Build into a fresh generation. A failed build leaves the last complete
     // read model intact; account changes never inherit previous local rows.
-    // The word `carrick status` said for the last scan is history the moment
-    // this build starts: whatever it wrote, this run is writing a newer index
-    // (carrick#1007 item 4).
-    super::scan_state::forget_finished(&workspace.index_dir());
     sweep_interrupted_swaps(&workspace.index_dir());
     // A forwarded rebuild reads the snapshot `hosted::forward` has just
     // written and checked; downloading again could take a newer index that
@@ -233,22 +139,12 @@ pub fn run(workspace: &Workspace, pass: &Pass) -> Result<Built, String> {
     let before = matches!(pass, Pass::Hosted).then(|| super::hosted::cached(workspace));
     let mut hosted = match pass {
         Pass::Forwarded(_) => super::hosted::cached(workspace),
-        _ => super::hosted::refresh(workspace),
+        Pass::Hosted => super::hosted::refresh(workspace),
     };
     let previous = LocalIndex::read(&workspace.index_file()).ok();
     // The repos a hosted read leaves out, one sentence each.
     let mut not_read_lines: Vec<String> = Vec::new();
     let targets = match pass {
-        // A resume scans what the caller listed and nothing else: the repos
-        // whose answers are in hand, and the repos that were never handed
-        // over. A repo whose job is still running is absent from the map and
-        // is not analysed here, which is the whole reason it was handed over.
-        Pass::Resume(resuming) => workspace
-            .repos
-            .iter()
-            .filter(|repo| resuming.contains_key(*repo))
-            .cloned()
-            .collect(),
         // The moved repos, and every other one retained as the last build
         // left it. The snapshot's bytes moved, so the source key always
         // differs here; what must not differ is whose index this is, or the
@@ -311,7 +207,6 @@ pub fn run(workspace: &Workspace, pass: &Pass) -> Result<Built, String> {
             }
             readable
         }
-        _ => workspace.repos.clone(),
     };
     let generation = workspace
         .index_dir()
@@ -345,7 +240,7 @@ pub fn run(workspace: &Workspace, pass: &Pass) -> Result<Built, String> {
                     .collect()
             })
             .unwrap_or_default(),
-        _ => workspace
+        Pass::Forwarded(_) => workspace
             .repos
             .iter()
             .filter(|repo| !targets.contains(repo))
@@ -404,218 +299,27 @@ fn run_generation(
         )
         .map_err(|e| e.to_string())?;
     }
-    // What a repo's own scan can pair with (carrick#1490): the repos retained
-    // from the last build, the hosted-only siblings, and every repo scanned
-    // before it, which is what a CI run of the same repo would download. Its
-    // own directory, so the join input below stays exactly what it was.
-    let peers = generation.join("peers");
-    std::fs::create_dir_all(&peers).map_err(|e| format!("{}: {e}", peers.display()))?;
-    let hosted_siblings = hosted.remote_blobs().into_iter().map(|(_, blob)| blob);
-    for (position, blob) in read_blobs(blobs)?
-        .into_iter()
-        .chain(hosted_siblings)
-        .enumerate()
-    {
-        write_blob(&peers.join(format!("sibling-{position}.json")), &blob)?;
-    }
-    // The scan position of every service this build scans, and the blobs it
-    // uploaded, which is what the type-check summary compares the join with.
-    let mut positions: BTreeMap<String, usize> = BTreeMap::new();
-    let mut uploaded_blobs: Vec<UploadedBlob> = Vec::new();
     let mut scanned = Vec::new();
-    // The repos this run scanned WITH the model and uploaded. A laptop scan
-    // that returns here has written its blob to the cloud — the tee propagates
-    // the cloud's error, so a refused upload fails the scan — and that is the
-    // one fact the pre-scan hosted snapshot cannot know (carrick#1007 item 1).
-    let mut uploaded: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    // The receipt, written as each block lands rather than at the end: a run
-    // killed after an upload has still uploaded that repo, and this is the
-    // record of it (carrick#995). Nothing printed reads it; `carrick status
-    // --json` carries it for whoever parses that (carrick#1236).
-    let mut spend = crate::scan_spend::RunSpend::default();
-    // The repos whose analysis is happening in the cloud. A build with any of
-    // these writes no index: it has nothing to write one from, and a thinner
-    // index over the top of the last one would read as an answer.
-    let mut handed_over: Vec<(PathBuf, crate::analysis_job::Dispatched)> = Vec::new();
-    // And the repos this build asked to hand over that did not. A warm cache
-    // is the ordinary case for every scan after the first, so this is the
-    // ordinary outcome of `--dispatch` — and it used to be silent, which is
-    // indistinguishable from the flag doing nothing (carrick#1251).
-    let mut not_dispatched: Vec<(String, crate::progress::NotDispatched)> = Vec::new();
-    // And what they left behind, so the build's closing line can say it
-    // (carrick#1315).
-    let mut pending: Vec<String> = Vec::new();
-    // Where this build's wall clock went, summed as each scan reports its own
-    // (carrick#1452). The reader waited on all of them, so the record the next
-    // build quotes is the whole build and not one repo of it.
-    let mut timing = crate::scan_timing::Split::default();
-    // How many services this build is about, and how many are behind it, so
-    // the one line a reader is watching counts the workspace rather than
-    // restarting at each repo (carrick#1365). Best effort: the same resolution
-    // `carrick derive` runs, and a repo it cannot resolve leaves every child
-    // counting its own services, as they did.
-    let service_counts = workspace_service_counts(targets, hosted, pass);
-    let mut services_done = 0usize;
     // The repos whose hosted index stood in for their scan (carrick#985).
     let mut fetched: Vec<String> = Vec::new();
     for (position, repo) in targets.iter().enumerate() {
         let name = repo_label(repo);
-        let workspace_position = service_counts
-            .as_ref()
-            .map(|counts| (services_done, counts.iter().sum::<usize>()));
-        if let Some(counts) = &service_counts {
-            services_done += counts.get(position).copied().unwrap_or(0);
-        }
-        let hosted_blobs = hosted.local_blobs(repo);
-        // A facts-only pass over a tree the hosted index already describes
-        // would re-read every file to write what it downloaded: fetched, not
-        // re-read (carrick#985).
-        // A forwarded rebuild reads the moved snapshot's blobs as they are:
+        // A hosted read takes each repo's hosted copy as it is. A forwarded
+        // rebuild reads the moved snapshot's blobs as they are:
         // `hosted::forward` checked their commits against HEAD, and a second,
         // stricter test here would refuse a move it approved.
-        let read_in = match pass {
-            Pass::Forwarded(_) if hosted_blobs.is_empty() => {
-                return Err(format!("the newer copy holds no index for {name}"));
-            }
-            Pass::Forwarded(_) | Pass::Hosted => Some(hosted_blobs.clone()),
-            Pass::Facts => current_hosted_blobs(repo, &hosted_blobs),
-            _ => None,
-        };
-        if let Some(current) = read_in {
-            for (service, blob) in current.iter().enumerate() {
-                let file = format!("local-{position}-{service}.json");
-                write_blob(&blobs.join(&file), blob)?;
-                write_blob(&peers.join(&file), blob)?;
-                positions.insert(service_id(blob), position);
-            }
-            fetched.push(name.clone());
-            scanned.push(name);
-            continue;
+        let read_in = hosted.local_blobs(repo);
+        if matches!(pass, Pass::Forwarded(_)) && read_in.is_empty() {
+            return Err(format!("the newer copy holds no index for {name}"));
         }
-        let previous = generation.join("previous.json");
-        std::fs::write(
-            &previous,
-            serde_json::to_vec(&hosted_blobs).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        // Scanner cache filenames derive from repo/service labels. Keep each
-        // scanner in its own directory so user labels cannot overwrite a
-        // retained or hosted blob in the join input.
-        let scan_dir = generation.join(format!("scan-{position}"));
-        // A facts-only pass over a tree that moved since the hosted commit
-        // re-reads only the services whose inputs moved, and every other one
-        // stands in from its hosted blob (carrick#2840).
-        let carry = matches!(pass, Pass::Facts) && !hosted_blobs.is_empty();
-        let kept_rows = workspace
-            .index_dir()
-            .join(crate::position_rows::POSITIONS_DIR);
-        let report = scan_repo(
-            &exe,
-            repo,
-            &scan_dir,
-            &previous,
-            &peers,
-            &name,
-            pass,
-            workspace_position,
-            targets.len(),
-            carry,
-            &kept_rows,
-        )?;
-        keep_rows(&scan_dir, &kept_rows);
-        pending.extend(report.pending.iter().cloned());
-        if let Some(split) = &report.timing {
-            timing.add(split);
-        }
-        // A repo that handed its prompts over wrote no blob. One that was
-        // asked to and found nothing for the model says nothing here: it
-        // indexed itself, in the seconds it takes to state facts nobody has to
-        // be asked about.
-        if let Some(dispatched) = report.dispatched {
-            handed_over.push((repo.clone(), dispatched));
-            continue;
-        }
-        if let Some(reason) = report.not_dispatched {
-            not_dispatched.push((name.clone(), reason));
-        }
-        // "Uploaded" drives the enrichment this repo's services are shown
-        // with, so a resume that deliberately kept its index to itself must
-        // not claim one.
-        let kept_local = match pass {
-            Pass::Resume(resuming) => resuming.get(repo).is_some_and(|r| r.superseded),
-            _ => false,
-        };
-        if pass.infers() && !kept_local {
-            uploaded.insert(repo.clone());
-        }
-        if let Some(paid) = report.spend {
-            spend.record(&name, paid);
-            spend.write(&workspace.last_scan_file());
-            // And into the detached build's own state file, so the one
-            // artefact a killed scan leaves behind says what it had spent.
-            super::scan_state::spent(&spend);
-        }
-        let mut written = read_blobs(&scan_dir)?;
-        if carry {
-            let carried = carried_services(repo, &hosted_blobs, &hosted_blobs, &written)?;
-            let resolved: Vec<Option<String>> =
-                crate::service_derivation::resolve_with_hosted(repo, Some(&hosted_blobs))?
-                    .into_iter()
-                    .map(|service| service.service_name)
-                    .collect();
-            written.extend(carried);
-            // In declared order, as a scan of every service writes them.
-            written.sort_by_key(|blob| {
-                resolved
-                    .iter()
-                    .position(|name| *name == blob.service_name)
-                    .unwrap_or(usize::MAX)
-            });
-        }
-        for (service, blob) in written.into_iter().enumerate() {
-            let file = format!("local-{position}-{service}.json");
-            write_blob(&blobs.join(&file), &blob)?;
-            write_blob(&peers.join(&file), &blob)?;
-            positions.insert(service_id(&blob), position);
-            if uploaded.contains(repo) {
-                uploaded_blobs.push(UploadedBlob {
-                    position,
-                    blob,
-                    check_skipped: match &report.type_check {
-                        Some(super::join::JoinTypeCheck::Skipped { reason }) => {
-                            Some(reason.clone())
-                        }
-                        _ => None,
-                    },
-                });
-            }
-        }
-        scanned.push(name);
-    }
-
-    // Handed over, so there is nothing here to join: the answers are being
-    // produced elsewhere and the index arrives when they are collected.
-    if !handed_over.is_empty() {
-        for (repo, dispatched) in &handed_over {
-            super::jobs::record(
-                &workspace.index_dir(),
-                super::jobs::Job {
-                    repo: dispatched.repo.clone(),
-                    path: repo.to_string_lossy().into_owned(),
-                    job_id: dispatched.job_id.clone(),
-                    commit: dispatched.commit.clone(),
-                    analyze_rows: dispatched.analyze_rows,
-                    submitted_at: chrono::Utc::now().to_rfc3339(),
-                },
+        for (service, blob) in read_in.iter().enumerate() {
+            write_blob(
+                &blobs.join(format!("local-{position}-{service}.json")),
+                blob,
             )?;
         }
-        return Ok(Built::Dispatched {
-            jobs: handed_over
-                .into_iter()
-                .map(|(_, dispatched)| dispatched)
-                .collect(),
-            not_dispatched,
-        });
+        fetched.push(name.clone());
+        scanned.push(name);
     }
 
     // Hosted-only repositories enter the existing matcher/type judge, but
@@ -648,9 +352,6 @@ fn run_generation(
         .repos
         .first()
         .ok_or_else(|| "the workspace resolved to no repos".to_string())?;
-    // The join reads every blob back and asks nobody anything, so its wait is
-    // part of the local read the next build's opening line quotes.
-    let join_started = Instant::now();
     let built_judged = generation.join("judged");
     // What `join_target`'s own scan read as its previous generation; the
     // per-repo file above holds whichever repo was scanned last.
@@ -668,7 +369,6 @@ fn run_generation(
         &join_previous,
         &built_judged,
     )?;
-    timing.local_secs += join_started.elapsed().as_secs_f64();
 
     let mut index = build(workspace, blobs, &join, &remote_services)?;
     // A forwarded rebuild retains every repo it did not move as the last
@@ -689,7 +389,7 @@ fn run_generation(
         repo.read_from_hosted =
             fetched.contains(&repo.name) || retained_from_hosted.contains(&repo.name);
     }
-    index.type_check = Some(type_check_summary(&join, &uploaded_blobs, &positions));
+    index.type_check = Some(type_check_summary(&join));
     index.hosted_checked_at = hosted.checked_at();
     index.matched = hosted.matched_answers();
     index.hosted_source_key = hosted.source_key();
@@ -701,12 +401,7 @@ fn run_generation(
                 .iter()
                 .find(|b| b.repo_name == repo.name && service_id(b) == service.name)
             {
-                let path = PathBuf::from(&repo.path);
-                service.enrichment = if uploaded.contains(&path) {
-                    hosted.uploaded(&path, blob)
-                } else {
-                    hosted.service(&path, blob)
-                };
+                service.enrichment = hosted.service(Path::new(&repo.path), blob);
             }
         }
         for item in repo.files.values_mut().flatten() {
@@ -772,58 +467,8 @@ fn run_generation(
         scanned,
         elapsed_secs: started.elapsed().as_secs_f64(),
         hosted_download: download_line(hosted.download_line(), &fetched),
-        not_dispatched,
-        pending,
-        timing: pass.measured_wait(timing),
         left_out: Vec::new(),
     })))
-}
-
-/// The hosted blobs of `repo` when they are what a facts-only scan of this
-/// checkout would write, so the build reads them in instead of re-reading
-/// every file (carrick#985). `None` sends the repo to the scan, which still
-/// replays the hosted answers for every file that did not change.
-///
-/// All or nothing per repo, as the hosted configs are taken
-/// (`service_derivation::hosted_services`): every blob is one generation (one
-/// commit, this build's cache format, read from a clean tree), the tree holds
-/// that commit and has not moved under any file a scan reads since, and the
-/// services this checkout resolves to are exactly the blobs' services.
-///
-/// "A file a scan reads" is a source file the walk keeps, a repository input
-/// (manifests, lockfiles, `carrick.json`, GraphQL schemas) or a tsconfig. A
-/// change anywhere else — the hooks, skills and settings `carrick init` writes
-/// just before this runs — leaves the hosted index current (carrick#1007 item
-/// 5). A JSON module a service imports by name is not checked: a tree whose
-/// only change is one is read in as the hosted index has it.
-pub(super) fn current_hosted_blobs(
-    repo: &Path,
-    blobs: &[CloudRepoData],
-) -> Option<Vec<CloudRepoData>> {
-    let commit = &blobs.first()?.commit_hash;
-    if blobs.iter().any(|blob| {
-        &blob.commit_hash != commit
-            || blob.cache_version != Some(crate::engine::CACHE_VERSION)
-            || blob.dirty == Some(true)
-    }) {
-        return None;
-    }
-    let changed = super::query::changed_since(repo, commit)?;
-    if changed.iter().any(|file| is_scan_input(repo, file)) {
-        return None;
-    }
-    let services = crate::service_derivation::resolve_with_hosted(repo, Some(blobs)).ok()?;
-    let mut resolved: Vec<Option<&str>> = services
-        .iter()
-        .map(|service| service.service_name.as_deref())
-        .collect();
-    let mut held: Vec<Option<&str>> = blobs
-        .iter()
-        .map(|blob| blob.service_name.as_deref())
-        .collect();
-    resolved.sort();
-    held.sort();
-    (resolved == held).then(|| blobs.to_vec())
 }
 
 /// The services of `previous` a `--changed-only` scan carried: it writes a
@@ -852,15 +497,6 @@ pub(super) fn carried_services(
         .collect())
 }
 
-/// Whether a change to `file` (repo-relative) can change what a scan writes.
-fn is_scan_input(repo: &Path, file: &str) -> bool {
-    let name = file.rsplit('/').next().unwrap_or(file);
-    crate::file_finder::is_scanned_source(&repo.join(file), repo)
-        || crate::change_scope::is_repo_input(file)
-        || ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
-            && name.ends_with(".json"))
-}
-
 /// The hosted read's line, and which repos it stood in for a scan of.
 fn download_line(hosted: Option<String>, fetched: &[String]) -> Option<String> {
     if fetched.is_empty() {
@@ -877,81 +513,11 @@ fn download_line(hosted: Option<String>, fetched: &[String]) -> Option<String> {
     })
 }
 
-/// How many services each repo of this build declares, or None.
-///
-/// The same resolution the proposal is derived from, which reads manifests and
-/// globs and parses nothing: a `carrick.json`, an npm or pnpm workspace, or a
-/// single service. All or nothing — a total that is missing a repo is a total
-/// the count would overshoot, and no count is better than a wrong one.
-pub(super) fn workspace_service_counts(
-    repos: &[PathBuf],
-    hosted: &super::hosted::HostedInput,
-    pass: &Pass,
-) -> Option<Vec<usize>> {
-    repos
-        .iter()
-        .map(|repo| {
-            // The list each scan will resolve: a no-model pass reads the
-            // hosted configs it is handed below (carrick#2221).
-            let blobs = (!pass.infers()).then(|| hosted.local_blobs(repo));
-            crate::service_derivation::resolve_with_hosted(repo, blobs.as_deref())
-                .ok()
-                .map(|services| services.len().max(1))
-        })
-        .collect()
-}
-
-/// Phase 1 for one repo, and what its scan cost when it was a paid one.
-#[allow(clippy::too_many_arguments)]
-fn scan_repo(
-    exe: &Path,
-    repo: &Path,
-    blobs: &Path,
-    previous: &Path,
-    peers: &Path,
-    label: &str,
-    pass: &Pass,
-    workspace_position: Option<(usize, usize)>,
-    run_repos: usize,
-    changed_only: bool,
-    kept_rows: &Path,
-) -> Result<ScanReport, String> {
-    let mut command = scan_command(exe, repo, blobs, previous, Some(peers), pass);
-    command.env(crate::position_rows::KEPT_DIR_ENV, kept_rows);
-    if changed_only {
-        command.arg("--changed-only");
-    }
-    declare_run_repos(&mut command, pass, run_repos);
-    if let Some((offset, total)) = workspace_position {
-        command
-            .env(crate::progress::OFFSET_ENV, offset.to_string())
-            .env(crate::progress::TOTAL_ENV, total.to_string());
-    }
-    run_scan(
-        command,
-        &format!("scan of {label}"),
-        Reporting {
-            working: format!("indexing {label}"),
-            done: format!("indexed {label}"),
-        },
-        HEARTBEAT,
-    )
-}
-
-/// Keep the compiler rows the scan in `scan_dir` walked in `kept`, where a
-/// later pass (this indexer's, or `check --changed`'s) finds them for a
-/// service it carries instead of walking it again (carrick#3027). Best
-/// effort: rows that were not kept are walked next time. Each file lands
-/// whole (copied under a temporary name, then renamed), and the record of
-/// what it was walked from lands after it, so a reader never pairs new rows
-/// with an old record.
-fn keep_rows(scan_dir: &Path, kept: &Path) {
-    keep_rows_where(scan_dir, kept, |_| true);
-}
-
-/// [`keep_rows`] for the walks of the `carried` services a re-scan had to do
-/// (carrick#3245): a check's scan walks a service it carries when no kept rows
-/// stand in for it, and the scan's store is deleted with its generation. Only
+/// Keep the compiler rows the re-scan in `scan_dir` walked for the `carried`
+/// services, in `kept`, where a later check finds them instead of walking
+/// them again (carrick#3027, carrick#3245): a check's scan walks a service it
+/// carries when no kept rows stand in for it, and the scan's store is deleted
+/// with its generation. Only
 /// a carried service's rows are kept, and only with the record of the commit
 /// it was carried at; an analysed service's rows are never copied.
 pub(super) fn keep_carried_walks(scan_dir: &Path, kept: &Path, carried: &[CloudRepoData]) {
@@ -969,7 +535,10 @@ pub(super) fn keep_carried_walks(scan_dir: &Path, kept: &Path, carried: &[CloudR
     });
 }
 
-/// [`keep_rows`], for the rows files of `scan_dir` that `wanted` accepts.
+/// Land the rows files of `scan_dir` that `wanted` accepts in `kept`. Best
+/// effort: rows that were not kept are walked next time. Each file lands
+/// whole, and the record of what it was walked from lands after it, so a
+/// reader never pairs new rows with an old record.
 fn keep_rows_where(scan_dir: &Path, kept: &Path, wanted: impl Fn(&Path) -> bool) {
     let Ok(entries) = std::fs::read_dir(scan_dir.join(crate::position_rows::POSITIONS_DIR)) else {
         return;
@@ -991,53 +560,15 @@ fn keep_rows_where(scan_dir: &Path, kept: &Path, wanted: impl Fn(&Path) -> bool)
     }
 }
 
-/// Tell each repo's scan how many repos this run covers (cloud#1363).
-///
-/// The cloud sends one email for a `carrick index` run, when every repo in it
-/// has finished, and this count is how it knows how many finishes to wait for.
-/// Only the plain inferred pass declares one: it is the run that scans every
-/// target and uploads each of them. `refresh` uploads nothing, `--dispatch`
-/// hands its repos to cloud jobs that mail on their own, and a `resume` is a
-/// subset the user typed and is watching. Removed on those, so an inherited
-/// variable cannot hold their mail for repos that will never report.
-pub(super) fn declare_run_repos(command: &mut Command, pass: &Pass, run_repos: usize) {
-    if matches!(pass, Pass::Infer) && run_repos > 0 {
-        command.env(
-            crate::cloud_storage::RUN_REPO_COUNT_ENV,
-            run_repos.to_string(),
-        );
-    } else {
-        command.env_remove(crate::cloud_storage::RUN_REPO_COUNT_ENV);
-    }
-}
-
-/// The subprocess one repo's phase-1 scan runs as.
-///
-/// Built separately from the spawn so a test can read back what a laptop scan
-/// asks for and what a facts-only one does: the difference between them is
-/// entirely in this environment, and it is the difference between a free pass
-/// and a paid one.
-///
-/// `peers` is the directory of sibling blobs this build has already written.
-/// A pass that uploads reads them, so its upload carries the type verdicts for
-/// the pairs they complete, the way a CI run's does after it downloads its
-/// siblings' index (carrick#1490). A facts-only pass uploads nothing and stays
-/// isolated: it runs from a session-start hook, and the join below judges
-/// every pair for the local read model anyway.
-pub(super) fn scan_command(
-    exe: &Path,
-    repo: &Path,
-    blobs: &Path,
-    previous: &Path,
-    peers: Option<&Path>,
-    pass: &Pass,
-) -> Command {
+/// The subprocess the edit-time re-check's facts-only re-scan of one repo
+/// runs as (`recheck::rescan_command`): no model, no intents, no upload, and
+/// isolated from every sibling, since the re-join judges every pair itself.
+pub(super) fn scan_command(exe: &Path, repo: &Path, blobs: &Path, previous: &Path) -> Command {
     let mut command = Command::new(exe);
     command
         .arg(repo)
-        // A child of a command that is allowed to run: a hosted read's join,
-        // an edit-time re-scan, a build the gate already let through
-        // (`crate::internal_scan`, carrick#5321).
+        // A child of a command that is allowed to run: a hosted read's join
+        // or an edit-time re-scan (`crate::internal_scan`, carrick#5321).
         .env(crate::internal_scan::ENV, "1")
         .env(crate::logging::RUN_ID_ENV, crate::logging::run_id())
         .env(
@@ -1046,7 +577,7 @@ pub(super) fn scan_command(
         )
         .env(crate::cloud_storage::CACHE_DIR_ENV, blobs)
         .env(super::hosted::PREVIOUS_ENV, previous)
-        // The scan is a subprocess whose output this indexer swallows, so it
+        // The scan is a subprocess whose output this process swallows, so it
         // is asked for the one thing worth showing: how far through each
         // service it is (carrick#955).
         .env(crate::progress::PROGRESS_ENV, "1")
@@ -1054,75 +585,31 @@ pub(super) fn scan_command(
         .env_remove(super::JOIN_OUT_ENV)
         // Named by its folder unless a caller says otherwise
         // (`recheck::rescan_command`).
-        .env_remove(crate::utils::LOCAL_REPO_NAME_ENV);
-    // Whatever the pass, the two flags that decide what this scan may do are
-    // set here and nowhere else.
-    command
-        .env_remove(crate::analysis_channel::DISPATCH_ENV)
-        .env_remove(crate::analysis_channel::ANSWERS_ENV)
-        .env_remove(super::SKIP_UPLOAD_ENV);
-    if pass.infers() {
-        // A laptop scan asks the model, generates intents, and uploads — the
-        // same index a CI scan writes. The two flags a facts-only pass sets
-        // are the two that would make it something less.
-        command
-            .env(crate::cloud_storage::LAPTOP_SCAN_ENV, "1")
-            .env_remove(super::NO_MODEL_ENV)
-            .env_remove("CARRICK_SKIP_INTENTS");
-    } else {
-        command
-            .env(super::NO_MODEL_ENV, "1")
-            .env("CARRICK_SKIP_INTENTS", "1")
-            .env_remove(crate::cloud_storage::LAPTOP_SCAN_ENV);
-    }
-    match pass {
-        Pass::Dispatch => {
-            command.env(crate::analysis_channel::DISPATCH_ENV, "1");
-        }
-        Pass::Resume(resuming) => {
-            if let Some(resumption) = resuming.get(repo) {
-                if let Some(answers) = &resumption.answers {
-                    command.env(crate::analysis_channel::ANSWERS_ENV, answers);
-                }
-                if resumption.superseded {
-                    command.env(super::SKIP_UPLOAD_ENV, "1");
-                }
-            }
-        }
-        Pass::Facts | Pass::Infer | Pass::Hosted | Pass::Forwarded(_) => {}
-    }
-    match peers.filter(|_| pass.infers()) {
-        Some(peers) => {
-            command
-                .env(crate::cloud_storage::PEERS_ENV, peers)
-                .env_remove(crate::cloud_storage::ISOLATE_ENV);
-        }
-        None => {
-            command
-                .env(crate::cloud_storage::ISOLATE_ENV, "1")
-                .env_remove(crate::cloud_storage::PEERS_ENV);
-        }
-    }
-    // The build has already checked every repo for a tree it cannot type, so
-    // a scan it starts must not check again and reach a different answer: the
-    // build's decision travels with the child (carrick#1254). Set either way,
-    // so an inherited variable cannot allow a scan this build refused.
+        .env_remove(crate::utils::LOCAL_REPO_NAME_ENV)
+        .env_remove(super::SKIP_UPLOAD_ENV)
+        .env(super::NO_MODEL_ENV, "1")
+        .env("CARRICK_SKIP_INTENTS", "1")
+        .env(crate::cloud_storage::ISOLATE_ENV, "1")
+        .env_remove(crate::cloud_storage::PEERS_ENV);
+    // Set either way, so an inherited variable cannot allow a scan the
+    // caller did not (carrick#1254).
     if crate::preflight::allowed() {
         command.env(crate::preflight::ALLOW_ENV, "1");
     } else {
         command.env_remove(crate::preflight::ALLOW_ENV);
     }
-    // A laptop scans the same services again and again, so its sidecars keep
-    // their type answers and serve them again while the program they were
-    // read in is unchanged (carrick#2843). A directory the caller named wins.
+    // A laptop re-checks the same services again and again, so its sidecars
+    // keep their type answers and serve them again while the program they
+    // were read in is unchanged (carrick#2843). A directory the caller named
+    // wins.
     if std::env::var_os(crate::services::type_sidecar::INFER_CACHE_ENV).is_none()
         && let Some(dir) = crate::services::type_sidecar::local_infer_cache_dir()
     {
         command.env(crate::services::type_sidecar::INFER_CACHE_ENV, dir);
     }
     // Always: the ambient CI context would name every repo in the workspace
-    // after the one whose shell this ran in, and on a laptop scan its OIDC
-    // variables would select the wrong credential entirely.
+    // after the one whose shell this ran in, and its OIDC variables would
+    // select the wrong credential entirely.
     strip_ci_env(&mut command);
     no_colour(&mut command);
     held_awake_by_parent(&mut command);
@@ -1192,9 +679,6 @@ pub(super) fn join_command(
         .env(super::JOIN_OUT_ENV, out)
         .env_remove(crate::cloud_storage::ISOLATE_ENV)
         .env_remove(crate::cloud_storage::PEERS_ENV)
-        // Never a laptop scan: this phase analyses nothing and uploads
-        // nothing, it reads blobs back and joins them.
-        .env_remove(crate::cloud_storage::LAPTOP_SCAN_ENV)
         .env_remove("CARRICK_OUTPUT_JSON")
         .env_remove(crate::utils::LOCAL_REPO_NAME_ENV);
     match previous {
@@ -1205,29 +689,6 @@ pub(super) fn join_command(
     no_colour(&mut command);
     held_awake_by_parent(&mut command);
     command
-}
-
-/// What one repo's scan said on the way past: what it paid, and whether it
-/// handed its prompts over instead of answering them here.
-#[derive(Debug, Default, PartialEq)]
-pub(super) struct ScanReport {
-    pub spend: Option<crate::scan_spend::ScanSpend>,
-    pub dispatched: Option<crate::analysis_job::Dispatched>,
-    /// Set only on a `--dispatch` pass, and only when the scan did not hand
-    /// over: why it did not (carrick#1251). `None` on every other pass, and on
-    /// a dispatch that worked.
-    pub not_dispatched: Option<crate::progress::NotDispatched>,
-    /// What this scan left for a later run, in the sentence the scan stated.
-    /// Printed as it arrives, and carried out of here so the build's summary
-    /// can end on it: a run that landed six services and deferred a seventh
-    /// has a next step, and it is not the ordinary one (carrick#1315).
-    pub pending: Vec<String>,
-    /// Where this scan's wall clock went. `None` from a scan that did not
-    /// finish, or one that measured nothing (carrick#1452).
-    pub timing: Option<crate::scan_timing::Split>,
-    /// What the scan's own cross-repo type check did. `None` from a scan that
-    /// never reached one (carrick#1490).
-    pub type_check: Option<super::join::JoinTypeCheck>,
 }
 
 /// What one phase of a build calls itself while it runs and once it is done.
@@ -1254,7 +715,7 @@ fn run_scan(
     what: &str,
     reporting: Reporting,
     heartbeat: std::time::Duration,
-) -> Result<ScanReport, String> {
+) -> Result<(), String> {
     command.stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = command
         .spawn()
@@ -1271,32 +732,11 @@ fn run_scan(
     // the terminal, and a spinner rewriting a pipe is what reached a first run
     // as padded fragments on one line (carrick#1315).
     crate::progress::report_phase(&reporting.working, crate::progress::PhaseState::Started);
-    // The same update, to the two places that can be waiting on it: the
-    // spinner a person is watching, and the state file `carrick status` reads
-    // for a scan nobody is watching at all (carrick#992). The second is a
-    // no-op unless this build was detached.
-    super::scan_state::note(&reporting.working, None);
     let mut head: Vec<String> = Vec::with_capacity(KEPT_LINES);
     let mut tail: VecDeque<String> = VecDeque::with_capacity(KEPT_LINES);
     // The sentences that explain the failure, wherever in the output they fell.
     let mut causes: VecDeque<String> = VecDeque::with_capacity(KEPT_CAUSES);
     let mut dropped = 0usize;
-    // What this scan paid, if it paid anything. It crosses on the same
-    // channel as the progress, and for the same reason: this process swallows
-    // the scan's output, so a figure it does not lift out is a figure nobody
-    // ever sees (carrick#995).
-    let mut spend = None;
-    // And where its wall clock went, on the same channel (carrick#1452).
-    let mut timing = None;
-    // Whether this scan handed its prompts to Carrick Cloud rather than
-    // answering them here (carrick#1229). It crosses on the same channel as
-    // the spend, and for the same reason: this process swallows the scan's
-    // output, and a scan that dispatched writes no blob for the caller to find.
-    let mut dispatched = None;
-    // And why it did not, when it was asked to and did not. The scan that
-    // reports this exits 0 with an index, so nothing downstream needs the
-    // line — the reader does (carrick#1251).
-    let mut not_dispatched = None;
     // What the scan still owes, when it landed some services and left others
     // pending. A scan in that state exits 0, so its output would otherwise be
     // dropped with the rest, and this is the sentence that says to re-run.
@@ -1306,7 +746,6 @@ fn run_scan(
     // (`carrick status`, the SessionStart hook) shows that sentence rather
     // than the first line of the scan's log (carrick#1103).
     let mut failure: Option<crate::progress::Failure> = None;
-    let mut type_check: Option<super::join::JoinTypeCheck> = None;
     // The last count and the last notice, so either one arriving redraws the
     // bar with both.
     let mut last_update: Option<crate::progress::Update> = None;
@@ -1328,12 +767,7 @@ fn run_scan(
     loop {
         let line = match from_child.recv_timeout(heartbeat) {
             Ok(line) => line,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                // Same phase, same counts, new moment: the state file's
-                // `updated_at` moves and the log gets its pulse.
-                super::scan_state::note(&reporting.working, None);
-                continue;
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if let Some(update) = crate::progress::parse(&line) {
@@ -1346,7 +780,6 @@ fn run_scan(
                 Some(&update),
                 notice.as_deref(),
             ));
-            super::scan_state::note(&reporting.working, Some(&update));
             last_update = Some(update);
             continue;
         }
@@ -1356,10 +789,6 @@ fn run_scan(
         if let Some(said) = crate::progress::parse_notice(&line) {
             forward(&line);
             notice = said.apply(notice);
-            match &said {
-                crate::progress::NoticeLine::Shown(text) => super::scan_state::notice(text),
-                crate::progress::NoticeLine::Ended(text) => super::scan_state::notice_ended(text),
-            }
             bar.set_message(bar_message(
                 &reporting.working,
                 last_update.as_ref(),
@@ -1367,32 +796,16 @@ fn run_scan(
             ));
             continue;
         }
-        if let Some(reported) = crate::scan_spend::parse(&line) {
-            spend = Some(reported);
-            continue;
-        }
-        // Where this scan's wall clock went. It crosses on the same channel as
-        // the spend, and for the same reason: this process swallows the scan's
-        // output, so a figure it does not lift out is a figure the next build
-        // cannot state (carrick#1452).
-        if let Some(reported) = crate::scan_timing::parse(&line) {
-            timing = Some(reported);
-            continue;
-        }
-        if let Some(reported) = crate::progress::parse_dispatched(&line) {
-            dispatched = Some(reported);
-            continue;
-        }
-        if let Some(reason) = crate::progress::parse_not_dispatched(&line) {
-            not_dispatched = Some(reason);
+        // Markers for a reader of the scan itself, never for a failure's
+        // excerpt: where its wall clock went (carrick#1452) and what its type
+        // check did (carrick#1490).
+        if crate::scan_timing::parse(&line).is_some()
+            || crate::progress::parse_type_check(&line).is_some()
+        {
             continue;
         }
         if let Some(statement) = crate::progress::parse_pending(&line) {
             pending.push(statement);
-            continue;
-        }
-        if let Some(stated) = crate::progress::parse_type_check(&line) {
-            type_check = Some(stated);
             continue;
         }
         if let Some(stated) = crate::progress::parse_failure(&line) {
@@ -1443,14 +856,7 @@ fn run_scan(
                 crate::errln!("carrick: {statement}");
             }
         }
-        return Ok(ScanReport {
-            spend,
-            dispatched,
-            not_dispatched,
-            pending,
-            timing,
-            type_check,
-        });
+        return Ok(());
     }
     bar.finish_and_clear();
     let reason = match failure {
@@ -1788,83 +1194,25 @@ fn write_blob(path: &Path, blob: &CloudRepoData) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// One blob this build uploaded: the position its repo was scanned at, and
-/// why that scan's own type check did not run, when it did not.
-pub(super) struct UploadedBlob {
-    pub position: usize,
-    pub blob: CloudRepoData,
-    pub check_skipped: Option<String>,
-}
-
-/// What the build's type check did, and which of its verdicts the uploads
-/// missed (carrick#1490).
-///
-/// A pair is `(producer, producer key, consumer, consumer key)`, the identity
-/// a stored verdict is keyed on, so several call sites on one pair count once.
-/// `positions` is the scan position of every service scanned.
-pub(super) fn type_check_summary(
-    join: &LocalJoin,
-    uploaded: &[UploadedBlob],
-    positions: &BTreeMap<String, usize>,
-) -> super::read_model::TypeCheckSummary {
-    type Pair<'a> = (&'a str, &'a str, &'a str, &'a str);
-    fn pair(m: &JoinedMatch) -> Pair<'_> {
-        (
-            &m.producer_service,
-            &m.producer_key,
-            &m.consumer_service,
-            &m.consumer_key,
-        )
-    }
+/// What the build's type check did (carrick#1490).
+pub(super) fn type_check_summary(join: &LocalJoin) -> super::read_model::TypeCheckSummary {
     let edges = join
         .matches
         .iter()
         .filter(|m| m.relationship == "producer_consumer");
-    let pairs: std::collections::BTreeSet<Pair> = edges.clone().map(pair).collect();
-    let judged: std::collections::BTreeSet<Pair> = edges
+    let pair = |m: &JoinedMatch| {
+        (
+            m.producer_service.clone(),
+            m.producer_key.clone(),
+            m.consumer_service.clone(),
+            m.consumer_key.clone(),
+        )
+    };
+    let pairs: std::collections::BTreeSet<_> = edges.clone().map(pair).collect();
+    let judged: std::collections::BTreeSet<_> = edges
         .filter(|m| m.type_verdict.is_some())
         .map(pair)
         .collect();
-
-    let mut missing: BTreeMap<(String, String), super::read_model::UnstoredVerdicts> =
-        BTreeMap::new();
-    for upload in uploaded {
-        let consumer = service_id(&upload.blob);
-        let stored: std::collections::BTreeSet<Pair> = upload
-            .blob
-            .compat_verdicts
-            .iter()
-            .flatten()
-            .map(|v| {
-                (
-                    v.producer_repo.as_str(),
-                    v.producer_key.as_str(),
-                    v.consumer_repo.as_str(),
-                    v.consumer_key.as_str(),
-                )
-            })
-            .collect();
-        for judged_pair in judged.iter().filter(|p| p.2 == consumer) {
-            if stored.contains(judged_pair) {
-                continue;
-            }
-            let producer = judged_pair.0.to_string();
-            let before = positions
-                .get(&producer)
-                .is_some_and(|p| *p > upload.position);
-            missing
-                .entry((consumer.clone(), producer.clone()))
-                .or_insert_with(|| super::read_model::UnstoredVerdicts {
-                    consumer: consumer.clone(),
-                    producer,
-                    verdicts: 0,
-                    indexed_before_producer: before,
-                    check_skipped: upload.check_skipped.clone(),
-                })
-                .verdicts += 1;
-        }
-    }
-
     super::read_model::TypeCheckSummary {
         skipped: match &join.type_check {
             super::join::JoinTypeCheck::Ran => None,
@@ -1872,7 +1220,6 @@ pub(super) fn type_check_summary(
         },
         pairs: pairs.len(),
         judged: judged.len(),
-        not_stored: missing.into_values().collect(),
     }
 }
 
@@ -2312,42 +1659,6 @@ fn timestamp() -> String {
 mod tests {
     use super::*;
 
-    /// Exactly one pass measures the tree the way the next `carrick index`
-    /// will read it. A pass added to this set that does less work would make
-    /// the opening line quote a time for work that is not about to happen
-    /// (carrick#1452).
-    #[test]
-    fn only_the_inferred_full_pass_leaves_a_time_for_the_next_run() {
-        assert!(Pass::Infer.measures_the_tree());
-        assert!(!Pass::Facts.measures_the_tree());
-        assert!(!Pass::Dispatch.measures_the_tree());
-        assert!(!Pass::Resume(BTreeMap::new()).measures_the_tree());
-    }
-
-    /// `refresh` asks no model, so it states no split: a closing line reading
-    /// `model analysis 0.0s` is a measurement of nothing (carrick#1452).
-    /// Every pass that does ask states what it took.
-    #[test]
-    fn a_pass_that_asks_no_model_states_no_split() {
-        let measured = crate::scan_timing::Split {
-            files: 1204,
-            services: 5,
-            local_secs: 133.0,
-            model_secs: 0.0,
-            upload_secs: 0.0,
-        };
-        let refreshed = Pass::Facts.measured_wait(measured);
-        assert!(
-            !refreshed.measured(),
-            "a free pass hands the renderer nothing to draw, got {refreshed:?}"
-        );
-        assert_eq!(Pass::Infer.measured_wait(measured), measured);
-        assert_eq!(
-            Pass::Resume(BTreeMap::new()).measured_wait(measured),
-            measured
-        );
-    }
-
     /// carrick#1379: only SIGTERM is passed on, and the reason is what the
     /// kernel has already done rather than what the signals mean.
     ///
@@ -2392,188 +1703,31 @@ mod tests {
             .collect()
     }
 
-    fn scan_env(pass: &Pass) -> BTreeMap<String, Option<String>> {
+    fn scan_env() -> BTreeMap<String, Option<String>> {
         env_of(&scan_command(
             Path::new("/bin/carrick"),
             Path::new("/repos/api"),
             Path::new("/build/repos"),
             Path::new("/build/previous.json"),
-            Some(Path::new("/build/peers")),
-            pass,
         ))
     }
 
-    /// The indexer swallows a scan's output, so what a paid scan cost reaches
-    /// this process only if this loop lifts it out — and it must come out of
-    /// the stream rather than into the failure tail (carrick#995).
+    /// The re-check's re-scan costs nothing: no model, no intents, no upload,
+    /// and no sibling's blobs.
     #[test]
-    fn the_indexer_lifts_the_figure_out_of_the_scan_it_swallowed() {
-        let _serialised = SCAN_STATE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let spend = crate::scan_spend::ScanSpend {
-            schema: crate::scan_spend::SCHEMA.to_string(),
-            scan_id: "scan_01J".to_string(),
-            first_index: true,
-            priced: true,
-            usd: Some(4.32),
-            ..Default::default()
-        };
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(format!(
-            "echo 'analysing' >&2; echo '@carrick-spend {}' >&2",
-            serde_json::to_string(&spend).unwrap()
-        ));
-
-        let lifted = run_scan(
-            command,
-            "scan of /repos/api",
-            Reporting {
-                working: "indexing api".to_string(),
-                done: "indexed api".to_string(),
-            },
-            HEARTBEAT,
-        )
-        .unwrap();
-        assert_eq!(lifted.spend, Some(spend));
-        assert_eq!(lifted.dispatched, None);
-        assert_eq!(lifted.not_dispatched, None);
-        assert_eq!(lifted.timing, None, "this scan stated no split");
-    }
-
-    /// The same lift, for where a scan's wall clock went (carrick#1452).
-    ///
-    /// Without this branch the marker falls into the failure tail nobody
-    /// reads, the build sums nothing, and the next `carrick index` opens with
-    /// "first read of this tree" for ever.
-    #[test]
-    fn the_indexer_lifts_out_where_the_scan_spent_its_wall_clock() {
-        let _serialised = SCAN_STATE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let split = crate::scan_timing::Split {
-            files: 1204,
-            services: 5,
-            local_secs: 133.0,
-            model_secs: 200.0,
-            upload_secs: 12.0,
-        };
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(format!(
-            "echo 'analysing' >&2; echo '@carrick-timing {}' >&2",
-            serde_json::to_string(&split).unwrap()
-        ));
-
-        let lifted = run_scan(
-            command,
-            "scan of /repos/api",
-            Reporting {
-                working: "indexing api".to_string(),
-                done: "indexed api".to_string(),
-            },
-            HEARTBEAT,
-        )
-        .unwrap();
-        assert_eq!(lifted.timing, Some(split));
-
-        // And that is what the build adds up. Two repos of the same size are
-        // the tree the next run reads, not one of them.
-        let mut total = crate::scan_timing::Split::default();
-        total.add(&lifted.timing.unwrap());
-        total.add(&split);
-        assert_eq!(
-            crate::scan_timing::tree_line(Some(&crate::scan_timing::LastRead {
-                updated_at: String::new(),
-                split: total,
-            })),
-            "Reading the tree: 2408 files across 10 services; last time 4m26s."
-        );
-    }
-
-    /// The same lift, for the scan that was asked to dispatch and did not.
-    /// That scan exits 0 with an index, so nothing downstream misses this
-    /// line — which is exactly why it was silent for so long. Without this
-    /// branch the marker falls into the failure tail nobody reads, and
-    /// `--dispatch` goes back to being indistinguishable from a flag that does
-    /// nothing (carrick#1251).
-    #[test]
-    fn the_indexer_lifts_out_a_dispatch_that_did_not_happen() {
-        let _serialised = SCAN_STATE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut command = Command::new("sh");
-        command.arg("-c").arg(format!(
-            "echo 'indexing' >&2; echo '@carrick-not-dispatched {}' >&2",
-            serde_json::to_string(&crate::progress::NotDispatched::NothingToAnalyse).unwrap()
-        ));
-        let lifted = run_scan(
-            command,
-            "scan of /repos/api",
-            Reporting {
-                working: "indexing api".to_string(),
-                done: "indexed api".to_string(),
-            },
-            HEARTBEAT,
-        )
-        .unwrap();
-        assert_eq!(
-            lifted.not_dispatched,
-            Some(crate::progress::NotDispatched::NothingToAnalyse)
-        );
-        assert_eq!(lifted.dispatched, None);
-    }
-
-    /// A free pass reports nothing, and nothing is not a scan that cost zero.
-    #[test]
-    fn a_scan_that_states_no_figure_reports_none() {
-        let _serialised = SCAN_STATE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut command = Command::new("sh");
-        command.arg("-c").arg("echo 'analysing' >&2");
-        let lifted = run_scan(
-            command,
-            "scan of /repos/api",
-            Reporting {
-                working: "indexing api".to_string(),
-                done: "indexed api".to_string(),
-            },
-            HEARTBEAT,
-        )
-        .unwrap();
-        assert_eq!(lifted, ScanReport::default());
-    }
-
-    /// The default is unchanged and costs nothing: no model, no intents, no
-    /// upload. `carrick refresh` runs from a session-start hook and this is
-    /// the command it runs.
-    #[test]
-    fn a_scan_without_inference_asks_for_no_model_and_no_intents() {
-        let env = scan_env(&Pass::Facts);
+    fn a_re_scan_asks_for_no_model_no_intents_and_no_peers() {
+        let env = scan_env();
         assert_eq!(env.get(super::super::NO_MODEL_ENV), Some(&Some("1".into())));
         assert_eq!(env.get("CARRICK_SKIP_INTENTS"), Some(&Some("1".into())));
         assert_eq!(
-            env.get(crate::cloud_storage::LAPTOP_SCAN_ENV),
-            Some(&None),
-            "the laptop flag is explicitly cleared, not merely absent"
-        );
-    }
-
-    /// A laptop scan asks the model, generates intents and uploads — the same
-    /// index a CI scan writes. The two flags that make a pass facts-only are
-    /// removed rather than set to "0", because the readers test for presence.
-    #[test]
-    fn a_scan_with_inference_drops_the_two_flags_that_make_it_facts_only() {
-        let env = scan_env(&Pass::Infer);
-        assert_eq!(
-            env.get(crate::cloud_storage::LAPTOP_SCAN_ENV),
+            env.get(crate::cloud_storage::ISOLATE_ENV),
             Some(&Some("1".into()))
         );
-        assert_eq!(env.get(super::super::NO_MODEL_ENV), Some(&None));
-        assert_eq!(env.get("CARRICK_SKIP_INTENTS"), Some(&None));
+        assert_eq!(env.get(crate::cloud_storage::PEERS_ENV), Some(&None));
+        assert_eq!(env.get(super::super::SKIP_UPLOAD_ENV), Some(&None));
     }
 
-    /// Every laptop scan's sidecars keep their `infer` answers in the home
+    /// Every re-scan's sidecars keep their `infer` answers in the home
     /// cache, and a directory the caller named is left to it (carrick#2843).
     #[test]
     #[serial_test::serial(infer_cache_dir)]
@@ -2585,11 +1739,9 @@ mod tests {
         let expected = crate::services::type_sidecar::local_infer_cache_dir()
             .map(|dir| dir.to_string_lossy().into_owned());
         assert!(expected.is_some(), "the test machine has a home directory");
-        for pass in [Pass::Facts, Pass::Infer, Pass::Dispatch] {
-            assert_eq!(scan_env(&pass).get(env_name), Some(&expected));
-        }
+        assert_eq!(scan_env().get(env_name), Some(&expected));
         unsafe { std::env::set_var(env_name, "/elsewhere") };
-        let named = scan_env(&Pass::Facts);
+        let named = scan_env();
         match caller {
             Some(value) => unsafe { std::env::set_var(env_name, value) },
             None => unsafe { std::env::remove_var(env_name) },
@@ -2601,20 +1753,20 @@ mod tests {
         );
     }
 
-    /// A build the flag allowed hands that decision to every scan it starts,
-    /// and a build that was not allowed clears the variable rather than
+    /// A check the flag allowed hands that decision to every re-scan it
+    /// starts, and a check that was not allowed clears the variable rather than
     /// letting an inherited one through (carrick#1254).
     #[test]
     #[serial_test::serial(allow_unprepared)]
-    fn a_build_hands_its_unprepared_decision_to_the_scans_it_starts() {
+    fn a_check_hands_its_unprepared_decision_to_the_scans_it_starts() {
         assert_eq!(
-            scan_env(&Pass::Infer).get(crate::preflight::ALLOW_ENV),
+            scan_env().get(crate::preflight::ALLOW_ENV),
             Some(&None),
             "the default is a scan that checks the tree for itself"
         );
         // SAFETY: serialised with every other test that reads this variable.
         unsafe { std::env::set_var(crate::preflight::ALLOW_ENV, "1") };
-        let allowed = scan_env(&Pass::Infer);
+        let allowed = scan_env();
         unsafe { std::env::remove_var(crate::preflight::ALLOW_ENV) };
         assert_eq!(
             allowed.get(crate::preflight::ALLOW_ENV),
@@ -2622,103 +1774,31 @@ mod tests {
         );
     }
 
-    /// The three passes that are not the ordinary one, read back from the
-    /// environment they hand the scan. The difference between them is entirely
-    /// here, which is why this file tests it (carrick#1229).
-    #[test]
-    fn each_pass_asks_the_scan_for_exactly_what_it_is() {
-        let dispatch = scan_env(&Pass::Dispatch);
-        assert_eq!(
-            dispatch.get(crate::analysis_channel::DISPATCH_ENV),
-            Some(&Some("1".into()))
-        );
-        assert_eq!(
-            dispatch.get(crate::analysis_channel::ANSWERS_ENV),
-            Some(&None),
-            "a dispatch has no answers to replay"
-        );
-        assert_eq!(
-            dispatch.get(crate::cloud_storage::LAPTOP_SCAN_ENV),
-            Some(&Some("1".into())),
-            "and it still asks the model for detection and guidance"
-        );
-
-        let resume = scan_env(&Pass::Resume(BTreeMap::from([(
-            PathBuf::from("/repos/api"),
-            Resumption {
-                answers: Some(PathBuf::from("/build/answers.ndjson.gz")),
-                superseded: true,
-            },
-        )])));
-        assert_eq!(
-            resume.get(crate::analysis_channel::ANSWERS_ENV),
-            Some(&Some("/build/answers.ndjson.gz".into()))
-        );
-        assert_eq!(
-            resume.get(super::super::SKIP_UPLOAD_ENV),
-            Some(&Some("1".into())),
-            "a resume the cloud has moved past keeps its index to itself"
-        );
-        assert_eq!(
-            resume.get(crate::analysis_channel::DISPATCH_ENV),
-            Some(&None)
-        );
-
-        // A repo in the same resume that was never handed over is scanned the
-        // ordinary way: no answers, and its index is uploaded.
-        let untouched = scan_env(&Pass::Resume(BTreeMap::new()));
-        assert_eq!(
-            untouched.get(crate::analysis_channel::ANSWERS_ENV),
-            Some(&None)
-        );
-        assert_eq!(untouched.get(super::super::SKIP_UPLOAD_ENV), Some(&None));
-
-        for pass in [Pass::Facts, Pass::Infer] {
-            let env = scan_env(&pass);
-            for key in [
-                crate::analysis_channel::DISPATCH_ENV,
-                crate::analysis_channel::ANSWERS_ENV,
-                super::super::SKIP_UPLOAD_ENV,
-            ] {
-                assert_eq!(
-                    env.get(key),
-                    Some(&None),
-                    "{key} is cleared, not merely absent, on {pass:?}"
-                );
-            }
-        }
-    }
-
-    /// Both variants strip the ambient CI context. On a laptop scan that is
-    /// not tidiness: leaving `ACTIONS_ID_TOKEN_REQUEST_URL` in place would
-    /// select the OIDC credential inside a scan that has none to mint.
+    /// A re-scan strips the ambient CI context: leaving
+    /// `ACTIONS_ID_TOKEN_REQUEST_URL` in place would select the OIDC
+    /// credential inside a scan that has none to mint.
     #[test]
     fn every_scan_strips_the_ci_context() {
-        for pass in [Pass::Facts, Pass::Infer] {
-            let env = scan_env(&pass);
-            for key in ["ACTIONS_ID_TOKEN_REQUEST_URL", "GITHUB_REPOSITORY", "CI"] {
-                assert_eq!(env.get(key), Some(&None), "{key} survived {pass:?}");
-            }
+        let env = scan_env();
+        for key in ["ACTIONS_ID_TOKEN_REQUEST_URL", "GITHUB_REPOSITORY", "CI"] {
+            assert_eq!(env.get(key), Some(&None), "{key} survived");
         }
     }
 
-    /// The cache directory and the previous generation are handed over the
-    /// same way either way: a laptop scan's cross-repo download holds only
-    /// its siblings, so this file is its only previous generation and without
-    /// it every laptop rescan would be a cold, paid one.
+    /// The cache directory and the previous generation are handed over: the
+    /// previous generation is what lets the re-scan replay every file the
+    /// edit did not touch.
     #[test]
-    fn both_variants_carry_the_cache_dir_and_the_previous_generation() {
-        for pass in [Pass::Facts, Pass::Infer] {
-            let env = scan_env(&pass);
-            assert_eq!(
-                env.get(crate::cloud_storage::CACHE_DIR_ENV),
-                Some(&Some("/build/repos".into()))
-            );
-            assert_eq!(
-                env.get(super::super::hosted::PREVIOUS_ENV),
-                Some(&Some("/build/previous.json".into()))
-            );
-        }
+    fn a_re_scan_carries_the_cache_dir_and_the_previous_generation() {
+        let env = scan_env();
+        assert_eq!(
+            env.get(crate::cloud_storage::CACHE_DIR_ENV),
+            Some(&Some("/build/repos".into()))
+        );
+        assert_eq!(
+            env.get(super::super::hosted::PREVIOUS_ENV),
+            Some(&Some("/build/previous.json".into()))
+        );
     }
 
     fn joined_pair(consumer: &str, verdict: Option<crate::operation::TypeVerdict>) -> JoinedMatch {
@@ -2784,75 +1864,6 @@ mod tests {
         assert_eq!(names, [Some("@acme/orders"), Some("@acme/web")]);
     }
 
-    /// carrick#985: a checkout at the hosted commit is read in from the
-    /// hosted index, whatever `carrick init` wrote beside it first.
-    #[test]
-    fn a_checkout_at_the_hosted_commit_takes_the_hosted_blobs() {
-        let (dir, _, blobs) = hosted_monorepo();
-        let repo = dir.path();
-        std::fs::create_dir_all(repo.join(".claude")).unwrap();
-        std::fs::write(repo.join(".claude/settings.json"), "{}").unwrap();
-        std::fs::write(repo.join("AGENTS.md"), "# notes").unwrap();
-        let current = current_hosted_blobs(repo, &blobs).expect("current");
-        assert_eq!(current.len(), 2);
-    }
-
-    /// Any file a scan reads that moved since the hosted commit sends the
-    /// repo to the scan, which replays the hosted answers for the rest.
-    #[test]
-    fn a_moved_input_sends_the_repo_to_the_scan() {
-        for (file, contents) in [
-            ("services/web/src/client.ts", "export const page = 2;"),
-            ("services/web/src/new.ts", "export const added = 1;"),
-            ("pnpm-lock.yaml", "lockfileVersion: 9"),
-            ("services/orders/tsconfig.json", "{}"),
-            ("carrick.json", r#"{"serviceName":"shop"}"#),
-        ] {
-            let (dir, _, blobs) = hosted_monorepo();
-            std::fs::write(dir.path().join(file), contents).unwrap();
-            assert!(
-                current_hosted_blobs(dir.path(), &blobs).is_none(),
-                "{file} moved"
-            );
-        }
-    }
-
-    /// A checkout a commit ahead of the hosted index is not current.
-    #[test]
-    fn a_checkout_a_commit_ahead_is_not_current() {
-        let (dir, _, blobs) = hosted_monorepo();
-        let repo = dir.path();
-        std::fs::write(
-            repo.join("services/orders/src/app.ts"),
-            "export const x = 2;",
-        )
-        .unwrap();
-        crate::git_state::tests::git_in(repo, &["commit", "-qam", "two"]);
-        assert!(current_hosted_blobs(repo, &blobs).is_none());
-    }
-
-    /// The blobs themselves have to be one clean generation in this build's
-    /// cache format, at a commit this clone holds.
-    #[test]
-    fn a_generation_this_build_cannot_stand_behind_is_not_current() {
-        type Spoil = fn(&mut CloudRepoData);
-        let spoilers: [(&str, Spoil); 4] = [
-            ("older cache", |b| b.cache_version = Some(0)),
-            ("dirty", |b| b.dirty = Some(true)),
-            ("missing commit", |b| {
-                b.commit_hash = "0123456789abcdef".into()
-            }),
-            ("renamed", |b| b.service_name = Some("@acme/shop".into())),
-        ];
-        for (what, spoil) in spoilers {
-            let (dir, _, mut blobs) = hosted_monorepo();
-            blobs.iter_mut().for_each(spoil);
-            assert!(current_hosted_blobs(dir.path(), &blobs).is_none(), "{what}");
-        }
-        let (dir, _, _) = hosted_monorepo();
-        assert!(current_hosted_blobs(dir.path(), &[]).is_none(), "no blobs");
-    }
-
     #[test]
     fn the_download_line_names_the_repos_read_in_without_a_scan() {
         assert_eq!(download_line(Some("x".into()), &[]), Some("x".into()));
@@ -2864,23 +1875,10 @@ mod tests {
         assert!(line.ends_with(": shop"), "{line}");
     }
 
-    fn consumer_blob(repo: &str) -> CloudRepoData {
-        serde_json::from_value(serde_json::json!({
-            "repo_name": repo,
-            "endpoints": [], "calls": [], "mounts": [], "apps": {},
-            "imported_handlers": [], "function_definitions": {},
-            "last_updated": "2026-09-25T00:00:00Z",
-            "commit_hash": "4f2a1c9"
-        }))
-        .unwrap()
-    }
-
     /// carrick#1490: a skipped check says why and that nothing has a verdict,
-    /// and a verdict missing for a producer this build did not scan after the
-    /// consumer is still named, without claiming an order that did not
-    /// happen.
+    /// and a check that ran counts the pairs it judged.
     #[test]
-    fn the_type_check_summary_states_a_skip_and_every_missing_verdict() {
+    fn the_type_check_summary_states_a_skip_and_what_it_judged() {
         let join = LocalJoin {
             scanner_version: "test".to_string(),
             operations: Vec::new(),
@@ -2892,9 +1890,8 @@ mod tests {
             },
             settle_misses: None,
         };
-        let skipped = type_check_summary(&join, &[], &BTreeMap::new());
         assert_eq!(
-            skipped.lines(),
+            type_check_summary(&join).lines(),
             [
                 "type check skipped: compiler engine not found. No pair in this index has a type verdict."
             ]
@@ -2908,33 +1905,9 @@ mod tests {
             type_check: super::super::JoinTypeCheck::Ran,
             ..join
         };
-        // The producer is hosted, so it has no scan position in this build.
-        let positions = BTreeMap::from([("web".to_string(), 0)]);
-        let uploaded = |check_skipped: Option<&str>| UploadedBlob {
-            position: 0,
-            blob: consumer_blob("web"),
-            check_skipped: check_skipped.map(str::to_string),
-        };
-        let summary = type_check_summary(&join, &[uploaded(None)], &positions);
         assert_eq!(
-            summary.lines(),
-            [
-                "type check: 1 of 2 pair(s) judged",
-                "1 verdict(s) for web against api are not in Carrick Cloud.",
-            ]
-        );
-
-        // The consumer's own scan skipped its check: that reason, which the
-        // indexer would otherwise swallow, is the one stated.
-        let summary = type_check_summary(
-            &join,
-            &[uploaded(Some("compiler engine not found"))],
-            &positions,
-        );
-        assert_eq!(
-            summary.lines()[1],
-            "1 verdict(s) for web are not in Carrick Cloud: its type check was skipped: \
-             compiler engine not found."
+            type_check_summary(&join).lines(),
+            ["type check: 1 of 2 pair(s) judged"]
         );
     }
 
@@ -2956,29 +1929,6 @@ mod tests {
         );
     }
 
-    /// carrick#1490: a pass that uploads reads the siblings already indexed,
-    /// so its upload carries their verdicts; the free pass stays isolated.
-    /// Each clears the other's variable, so an inherited one cannot change
-    /// what a scan reads.
-    #[test]
-    fn an_uploading_pass_reads_its_peers_and_the_free_pass_stays_isolated() {
-        for pass in [Pass::Infer, Pass::Dispatch] {
-            let env = scan_env(&pass);
-            assert_eq!(
-                env.get(crate::cloud_storage::PEERS_ENV),
-                Some(&Some("/build/peers".into())),
-                "{pass:?}"
-            );
-            assert_eq!(env.get(crate::cloud_storage::ISOLATE_ENV), Some(&None));
-        }
-        let facts = scan_env(&Pass::Facts);
-        assert_eq!(
-            facts.get(crate::cloud_storage::ISOLATE_ENV),
-            Some(&Some("1".into()))
-        );
-        assert_eq!(facts.get(crate::cloud_storage::PEERS_ENV), Some(&None));
-    }
-
     /// One build, one run id. Every subprocess is handed this process's id and
     /// the name of the phase it is, so the second banner in a build's output
     /// reads as a phase of one run rather than as a second run with a key
@@ -2986,14 +1936,12 @@ mod tests {
     #[test]
     fn every_subprocess_carries_this_run_and_says_which_phase_it_is() {
         let expected = Some(&Some(crate::logging::run_id().to_string()));
-        for pass in [Pass::Facts, Pass::Infer] {
-            let env = scan_env(&pass);
-            assert_eq!(env.get(crate::logging::RUN_ID_ENV), expected);
-            assert_eq!(
-                env.get(crate::logging::RUN_PHASE_ENV),
-                Some(&Some("scan of api".into()))
-            );
-        }
+        let env = scan_env();
+        assert_eq!(env.get(crate::logging::RUN_ID_ENV), expected);
+        assert_eq!(
+            env.get(crate::logging::RUN_PHASE_ENV),
+            Some(&Some("scan of api".into()))
+        );
         let env = env_of(&join_command(
             Path::new("/bin/carrick"),
             Path::new("/repos/api"),
@@ -3008,17 +1956,14 @@ mod tests {
         );
     }
 
-    /// A build holds the machine awake for the whole of itself, so every
-    /// child it starts is told to hold nothing and say nothing: each scan,
-    /// whatever the pass, and the join (carrick#1889). Without this a
-    /// workspace of ten repos starts eleven helpers and a re-check on a hook
-    /// starts two.
+    /// A check holds the machine awake for the whole of itself, so every
+    /// child it starts is told to hold nothing and say nothing: the re-scan
+    /// and the join (carrick#1889). Without this a re-check on a hook starts
+    /// two helpers.
     #[test]
     fn every_child_of_a_build_is_told_the_build_keeps_the_machine_awake() {
         let off = crate::keep_awake::OFF_ENV;
-        for pass in [Pass::Infer, Pass::Facts, Pass::Dispatch] {
-            assert_eq!(scan_env(&pass).get(off), Some(&Some("1".into())));
-        }
+        assert_eq!(scan_env().get(off), Some(&Some("1".into())));
         let join = env_of(&join_command(
             Path::new("/bin/carrick"),
             Path::new("/repos/api"),
@@ -3038,7 +1983,7 @@ mod tests {
     #[test]
     fn the_join_reads_the_services_its_anchor_repo_was_scanned_with() {
         let previous = Path::new("/build/previous.json");
-        let scan = scan_env(&Pass::Facts);
+        let scan = scan_env();
         let join = env_of(&join_command(
             Path::new("/bin/carrick"),
             Path::new("/repos/api"),
@@ -3049,33 +1994,6 @@ mod tests {
         let key = super::super::hosted::PREVIOUS_ENV;
         assert_eq!(scan.get(key), Some(&Some(previous.display().to_string())));
         assert_eq!(join.get(key), scan.get(key));
-    }
-
-    /// One email per `carrick index` run (cloud#1363): the inferred pass tells
-    /// every repo's scan how many repos the run covers, and every other pass
-    /// removes the count, so an inherited one cannot hold a mail for repos
-    /// that will never report.
-    #[test]
-    fn only_the_inferred_pass_declares_how_many_repos_the_run_covers() {
-        let key = crate::cloud_storage::RUN_REPO_COUNT_ENV;
-        let declared = |pass: &Pass, repos: usize| {
-            let mut command = scan_command(
-                Path::new("/bin/carrick"),
-                Path::new("/repos/api"),
-                Path::new("/build/repos"),
-                Path::new("/build/previous.json"),
-                Some(Path::new("/build/peers")),
-                pass,
-            );
-            command.env(key, "9");
-            declare_run_repos(&mut command, pass, repos);
-            env_of(&command).get(key).cloned()
-        };
-        assert_eq!(declared(&Pass::Infer, 3), Some(Some("3".into())));
-        assert_eq!(declared(&Pass::Infer, 1), Some(Some("1".into())));
-        for pass in [Pass::Facts, Pass::Dispatch, Pass::Resume(BTreeMap::new())] {
-            assert_eq!(declared(&pass, 3), Some(None), "{pass:?}");
-        }
     }
 
     /// A scan that panics keeps logging on the way down, so the last twelve
@@ -3271,7 +2189,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut command = Command::new("sh");
         command.arg("-c").arg(
-            "echo 'Using TeeStorage (laptop scan: cloud upload + local cache)' >&2; \
+            "echo 'Using local storage' >&2; \
              echo '@carrick-failure {\"stage\":\"discovery\",\"reason\":\"A scan of acme/api is already running.\"}' >&2; \
              exit 1",
         );
@@ -3290,7 +2208,7 @@ mod tests {
             Some("the scan of api failed: A scan of acme/api is already running.")
         );
         assert!(
-            error.contains("TeeStorage"),
+            error.contains("Using local storage"),
             "the excerpt is kept for --json: {error}"
         );
         assert!(!error.contains("@carrick-failure"), "{error}");
@@ -3343,160 +2261,16 @@ mod tests {
         assert!(!error.contains("not shown"), "{error}");
     }
 
-    /// Every test that drives [`run_scan`] writes through the one process-wide
-    /// scan-state record, so two of them at once are two phases fighting over
+    /// Every test that drives [`run_scan`] writes the one process-wide
+    /// [`RUNNING_SCAN`], so two of them at once are two phases fighting over
     /// it (carrick#592's family). They take this in turn instead.
     static SCAN_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// A scan's long stretches are its quiet ones — a model call, a type
-    /// check — and the log's pulse used to be driven entirely by lines
-    /// arriving from the child. So the detached log stopped moving exactly
-    /// when a reader most needed it, on a part-finished count, while `carrick
-    /// status` was reporting a different service (carrick#1007 item 3).
-    #[test]
-    fn a_silent_child_still_moves_the_scan_state() {
-        let _serialised = SCAN_STATE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        super::super::scan_state::begin(dir.path(), "heartbt1", dir.path(), true);
-        let state = super::super::scan_state::state_file(dir.path(), "heartbt1");
-        let at_start = std::fs::read_to_string(&state).unwrap();
-
-        let update = crate::progress::Update {
-            service: "ledger".to_string(),
-            service_index: 2,
-            service_total: 2,
-            phase: crate::progress::Phase::Files,
-            done: 1,
-            total: 2,
-        };
-        let mut command = Command::new("sh");
-        // One count, then a silence longer than the state file's own write
-        // gap: the shape of a scan waiting on the model. Nothing arrives from
-        // the child in that window, so before this fix nothing was written in
-        // it either.
-        command.arg("-c").arg(format!(
-            "echo '@carrick-progress {}' >&2; sleep 2.5",
-            serde_json::to_string(&update).unwrap()
-        ));
-        run_scan(
-            command,
-            "scan of /repos/ledger",
-            Reporting {
-                working: "indexing ledger".to_string(),
-                done: "indexed ledger".to_string(),
-            },
-            std::time::Duration::from_millis(100),
-        )
-        .unwrap();
-
-        let after = std::fs::read_to_string(&state).unwrap();
-        assert_ne!(at_start, after, "the state file never moved");
-        assert!(
-            !after.contains("\"phase\": \"starting\""),
-            "the pulse never replaced the starting record: {after}"
-        );
-        let read: super::super::scan_state::ScanState = serde_json::from_str(&after).unwrap();
-        assert_eq!(read.phase, "indexing ledger");
-        // The pulse states where the scan is; it must not erase where it got
-        // to, which is the only count a reader has.
-        assert_eq!(read.progress, Some(update));
-        super::super::scan_state::finish(None);
-    }
-
-    /// carrick#1674: a notice about a wait comes off the line once the scan
-    /// says the wait is over, and the end of one wait never takes off a
-    /// notice that replaced it. Driven through [`run_scan`]'s own line
-    /// handling, which sets the bar and the state `carrick status` reads from
-    /// the same notice.
-    #[test]
-    fn a_notice_comes_off_the_line_when_its_wait_is_over() {
-        let _serialised = SCAN_STATE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let waiting = "2 client libraries being described, waiting up to 30 s";
-        let busy = "model busy: slowing analyze-file to 4 requests at a time";
-        let shown = |text: &str| format!(r#"@carrick-notice {{"text":"{text}"}}"#);
-        let ended = |text: &str| format!(r#"@carrick-notice {{"text":"{text}","ended":true}}"#);
-        for (lines, left) in [
-            // The control: a notice nothing ends stays, so the state can be
-            // read and the cases below are not vacuous.
-            (vec![shown(waiting)], Some(waiting)),
-            (vec![shown(waiting), ended(waiting)], None),
-            (
-                vec![shown(waiting), shown(busy), ended(waiting)],
-                Some(busy),
-            ),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            super::super::scan_state::begin(dir.path(), "notices1", dir.path(), true);
-            let script = lines
-                .iter()
-                .map(|line| format!("echo '{line}' >&2"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            let mut command = Command::new("sh");
-            command.arg("-c").arg(script);
-            run_scan(
-                command,
-                "scan of /repos/ledger",
-                Reporting {
-                    working: "indexing ledger".to_string(),
-                    done: "indexed ledger".to_string(),
-                },
-                HEARTBEAT,
-            )
-            .unwrap();
-            let state = super::super::scan_state::state_file(dir.path(), "notices1");
-            let read: super::super::scan_state::ScanState =
-                serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
-            assert_eq!(read.notice.as_deref(), left, "{lines:?}");
-            super::super::scan_state::finish(None);
-        }
-    }
-
-    /// A first `carrick index` in the foreground records its scan before
-    /// anything has made `.carrick`, and an interrupted one leaves a failed
-    /// record naming the signal rather than `running` with a dead pid
-    /// (carrick#1132).
-    #[test]
-    fn a_first_foreground_scan_is_recorded_and_an_interrupted_one_says_why() {
-        let _serialised = SCAN_STATE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let workspace = tempfile::tempdir().unwrap();
-        let index_dir = workspace.path().join(".carrick");
-        assert!(!index_dir.exists());
-
-        super::super::scan_state::begin(&index_dir, "fground1", workspace.path(), true);
-        let running = super::super::scan_state::read_all(&index_dir);
-        assert_eq!(running.len(), 1, "no record was written: {running:?}");
-        assert!(running[0].is_running(), "{running:?}");
-
-        super::super::scan_state::interrupted("SIGINT");
-        let ended = super::super::scan_state::read_all(&index_dir);
-        assert_eq!(ended.len(), 1, "{ended:?}");
-        assert_eq!(
-            ended[0].status,
-            super::super::scan_state::ScanStatus::Failed,
-            "{ended:?}"
-        );
-        assert_eq!(
-            ended[0].reason(),
-            Some("interrupted by SIGINT before anything was uploaded; run the command again.")
-        );
-        assert!(ended[0].finished_at.is_some(), "{ended:?}");
-        // The record is closed: a second signal writes nothing over it.
-        super::super::scan_state::interrupted("SIGTERM");
-        assert_eq!(super::super::scan_state::read_all(&index_dir), ended);
-    }
-
-    /// carrick#3027: a build keeps the rows its scan walked, each with the
+    /// carrick#3027: a check keeps the rows its re-scan walked, each with the
     /// record of what it was walked from, and drops the record of a file it
     /// replaces when the new rows have none (a dirty tree).
     #[test]
-    fn a_build_keeps_the_rows_its_scan_walked() {
+    fn a_check_keeps_the_rows_its_re_scan_walked() {
         let tmp = tempfile::tempdir().unwrap();
         let (scan, kept) = (tmp.path().join("scan"), tmp.path().join("kept"));
         let walked = scan.join(crate::position_rows::POSITIONS_DIR);
@@ -3512,14 +2286,14 @@ mod tests {
             std::fs::write(kept.join(format!("{name}.jsonl.gz.at")), "old record").unwrap();
         }
         std::fs::write(walked.join("clean.jsonl.gz.at"), "new record").unwrap();
-        keep_rows(&scan, &kept);
+        keep_rows_where(&scan, &kept, |_| true);
         let read = |name: &str| std::fs::read_to_string(kept.join(name)).ok();
         assert_eq!(read("clean.jsonl.gz").as_deref(), Some("new clean"));
         assert_eq!(read("clean.jsonl.gz.at").as_deref(), Some("new record"));
         assert_eq!(read("dirty.jsonl.gz").as_deref(), Some("new dirty"));
         assert_eq!(read("dirty.jsonl.gz.at"), None);
         // A scan that walked nothing leaves what is kept as it was.
-        keep_rows(&tmp.path().join("none"), &kept);
+        keep_rows_where(&tmp.path().join("none"), &kept, |_| true);
         assert_eq!(read("clean.jsonl.gz").as_deref(), Some("new clean"));
     }
 

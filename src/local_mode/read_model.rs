@@ -424,8 +424,7 @@ pub struct LocalIndex {
 }
 
 /// What a build's type check did, kept where `carrick status` reads it: a
-/// detached build's output is a log nobody may open, and a skipped check or a
-/// verdict the upload missed must never be silent (carrick#1490).
+/// skipped check must never be silent (carrick#1490).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TypeCheckSummary {
     /// Why the check did not run. Absent when it ran.
@@ -435,31 +434,12 @@ pub struct TypeCheckSummary {
     pub pairs: usize,
     /// Of those, the pairs the check reached a verdict on.
     pub judged: usize,
-    /// Verdicts judged here that a consumer's upload does not carry, so
-    /// Carrick Cloud reports those pairs as not compared.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub not_stored: Vec<UnstoredVerdicts>,
-}
-
-/// The verdicts one consumer's upload is missing for one producer.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub struct UnstoredVerdicts {
-    pub consumer: String,
-    pub producer: String,
-    pub verdicts: usize,
-    /// The consumer was scanned before the producer in this build, so its
-    /// upload had no producer to pair with.
-    pub indexed_before_producer: bool,
-    /// Why the consumer's own scan did not run its type check, when it did
-    /// not: the skip that scan logged, which the indexer otherwise swallows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub check_skipped: Option<String>,
 }
 
 impl TypeCheckSummary {
     /// The sentences a build and `carrick status` print, one per line.
     pub fn lines(&self) -> Vec<String> {
-        let mut lines = vec![match &self.skipped {
+        vec![match &self.skipped {
             Some(reason) => {
                 format!("type check skipped: {reason}. No pair in this index has a type verdict.")
             }
@@ -467,27 +447,7 @@ impl TypeCheckSummary {
                 "type check: {} of {} pair(s) judged",
                 self.judged, self.pairs
             ),
-        }];
-        for gap in &self.not_stored {
-            lines.push(if gap.indexed_before_producer {
-                format!(
-                    "{} verdict(s) for {} are not in Carrick Cloud: it was indexed before {}.",
-                    gap.verdicts, gap.consumer, gap.producer
-                )
-            } else if let Some(reason) = &gap.check_skipped {
-                format!(
-                    "{} verdict(s) for {} are not in Carrick Cloud: its type check was skipped: \
-                     {reason}.",
-                    gap.verdicts, gap.consumer
-                )
-            } else {
-                format!(
-                    "{} verdict(s) for {} against {} are not in Carrick Cloud.",
-                    gap.verdicts, gap.consumer, gap.producer
-                )
-            });
-        }
-        lines
+        }]
     }
 }
 

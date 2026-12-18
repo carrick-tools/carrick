@@ -2094,11 +2094,7 @@ fn inside(
         // Filled in by `run`, from the parse that did not wait on this.
         new_functions: Vec::new(),
         ran,
-        type_check: super::index::type_check_summary(
-            &rejoined.join,
-            &[],
-            &std::collections::BTreeMap::new(),
-        ),
+        type_check: super::index::type_check_summary(&rejoined.join),
         elapsed: Duration::default(),
         scope: plan.answer_scope(&pairs),
         moved,
@@ -2958,14 +2954,7 @@ const RESCAN_HEAP_CAP_MB: u64 = 3072;
 /// name ([`crate::utils::LOCAL_REPO_NAME_ENV`]), so a scan of a linked
 /// worktree writes blobs the re-join reads as that repo's (carrick#3595).
 fn rescan_command(exe: &Path, tree: &Tree, scan_dir: &Path, previous: &Path) -> Command {
-    let mut scan = scan_command(
-        exe,
-        &tree.checkout,
-        scan_dir,
-        previous,
-        None,
-        &super::index::Pass::Facts,
-    );
+    let mut scan = scan_command(exe, &tree.checkout, scan_dir, previous);
     scan.arg("--changed-only")
         .env(crate::utils::LOCAL_REPO_NAME_ENV, repo_label(&tree.repo))
         .env(super::SKIP_SIGNATURES_ENV, "1")

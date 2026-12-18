@@ -187,7 +187,6 @@ async fn the_cache_check_states_its_decision_before_the_model_is_asked() {
     unsafe {
         std::env::set_var("CARRICK_MOCK_ALL", "1");
         std::env::set_var(carrick::progress::PROGRESS_ENV, "1");
-        std::env::remove_var(carrick::analysis_channel::ANSWERS_ENV);
     }
 
     // --- cold: nothing in hand, every candidate file goes to the model ------

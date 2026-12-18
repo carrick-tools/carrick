@@ -1,11 +1,12 @@
-//! Every command that scans a repository runs only where Carrick builds the
-//! index (carrick#5321): `index`, `index --dispatch`, `resume`, the hidden
-//! `__local-index` and the bare `carrick <path>`. Without
-//! `CARRICK_INTERNAL_SCAN=1` each one refuses with one line pointing at
-//! `carrick refresh`, exits 2, and writes, logs and spawns nothing.
+//! No command scans a repository on a developer's machine (carrick#5321,
+//! carrick#5324). `index` and `resume` are retired: whatever their flags and
+//! whatever `CARRICK_INTERNAL_SCAN` says, each refuses with one line pointing
+//! at `carrick refresh`, exits 2, and writes, logs and spawns nothing. The
+//! bare `carrick <path>` scan runs only where Carrick builds the index, with
+//! `CARRICK_INTERNAL_SCAN=1`, and refuses the same way without it.
 //!
 //! This repo's `.cargo/config.toml` sets the variable for every test, so each
-//! refusal here removes it, and each refusal has a control with it set.
+//! refusal here removes it or sets it on purpose.
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -107,32 +108,57 @@ fn files(dir: &Path) -> Vec<String> {
 
 #[test]
 fn every_scan_refuses_without_the_internal_variable_and_leaves_nothing() {
-    let cases: [(&[&str], &str); 6] = [
+    let cases: [(&[&str], &str); 5] = [
         (&["index"], "carrick index: "),
         (&["index", "--dispatch"], "carrick index: "),
         (&["index", "--detach"], "carrick index: "),
         (&["resume"], "carrick resume: "),
-        (&["__local-index"], "carrick __local-index: "),
         (&["."], "carrick: "),
     ];
     for (args, prefix) in cases {
-        let temp = fixture();
-        let before = files(temp.path());
-        let output = run(temp.path(), args, false);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
-        assert_eq!(
-            stderr.trim_end(),
-            format!("{prefix}{REFUSAL}"),
-            "{args:?}: one line, and only that line"
-        );
-        assert!(output.stdout.is_empty(), "{args:?}: nothing on stdout");
-        assert_eq!(
-            files(temp.path()),
-            before,
-            "{args:?}: no index, log, lock or job file was written"
-        );
+        refuses(args, prefix, false);
     }
+}
+
+/// The retired commands refuse with the variable set too: no flag and no
+/// environment brings the laptop scan back (carrick#5324).
+#[test]
+fn index_and_resume_refuse_even_with_the_internal_variable() {
+    let cases: [(&[&str], &str); 6] = [
+        (&["index"], "carrick index: "),
+        (&["index", "--dispatch"], "carrick index: "),
+        (
+            &["index", "--infer", "--allow-unprepared"],
+            "carrick index: ",
+        ),
+        (&["index", "--detach", "--no-keep-awake"], "carrick index: "),
+        (&["resume"], "carrick resume: "),
+        (&["resume", "--json"], "carrick resume: "),
+    ];
+    for (args, prefix) in cases {
+        refuses(args, prefix, true);
+    }
+}
+
+/// Run `args` on a fresh fixture and assert the one-line refusal, exit 2,
+/// and nothing written.
+fn refuses(args: &[&str], prefix: &str, allowed: bool) {
+    let temp = fixture();
+    let before = files(temp.path());
+    let output = run(temp.path(), args, allowed);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+    assert_eq!(
+        stderr.trim_end(),
+        format!("{prefix}{REFUSAL}"),
+        "{args:?}: one line, and only that line"
+    );
+    assert!(output.stdout.is_empty(), "{args:?}: nothing on stdout");
+    assert_eq!(
+        files(temp.path()),
+        before,
+        "{args:?}: no index, log, lock or job file was written"
+    );
 }
 
 /// The bare scan with no path is the scan of the current folder.
@@ -161,16 +187,27 @@ fn version_and_help_answer_without_the_variable() {
     }
 }
 
-/// The control: with the variable set, the same hidden build writes an index.
-/// The refusal above is the gate, not a build that fails on this fixture.
+/// The control: with the variable set, the bare scan runs. The refusal above
+/// is the gate, not a scan that fails on this fixture.
 #[test]
 fn with_the_internal_variable_the_scan_runs() {
     let temp = fixture();
+    let output = run(temp.path(), &["."], true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains(REFUSAL), "{stderr}");
+}
+
+/// The hidden laptop build is gone, not gated: it is no command at all.
+#[test]
+fn the_hidden_local_index_build_is_no_command() {
+    let temp = fixture();
     let output = run(temp.path(), &["__local-index"], true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        stderr.contains("`__local-index` is not a carrick command"),
+        "{stderr}"
     );
-    assert!(temp.path().join("orders/.carrick/index.json").is_file());
+    assert!(!temp.path().join("orders/.carrick").exists());
 }

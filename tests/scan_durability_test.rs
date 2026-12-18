@@ -51,7 +51,6 @@ struct Upload {
 struct StubStorage {
     uploads: Arc<Mutex<Vec<Upload>>>,
     scan_failed: Arc<Mutex<Vec<(String, String)>>>,
-    kept: Arc<Mutex<Vec<String>>>,
     indexed: Option<Vec<String>>,
     /// Whether this stands for a cloud that answered
     /// `accepts_pending_services` at `start-scan`.
@@ -137,12 +136,6 @@ impl CloudStorage for StubStorage {
             .unwrap()
             .push(pending_services.to_vec());
         true
-    }
-    fn keep_served_generation(&self, data: &CloudRepoData) {
-        self.kept
-            .lock()
-            .unwrap()
-            .push(data.service_name.clone().unwrap_or_default());
     }
     async fn download_all_repo_data(
         &self,
@@ -905,12 +898,11 @@ async fn on_ci_a_pending_service_with_an_index_is_held_back_and_named() {
 }
 
 /// The laptop half of holding a service back: a rescan whose detection for a
-/// service that already has an index never answers keeps that index, keeps
-/// its served generation for the local read model, lands the other two, and
-/// still exits 0 with the scan closed by the fail marker.
+/// service that already has an index never answers keeps that index, lands
+/// the other two, and still exits 0 with the scan closed by the fail marker.
 #[tokio::test]
 #[serial]
-async fn on_a_laptop_a_held_back_service_keeps_its_served_generation() {
+async fn on_a_laptop_a_held_back_service_keeps_its_index() {
     offline_env();
     let tmp = tempfile::tempdir().unwrap();
     let repo = three_service_repo(tmp.path());
@@ -939,7 +931,6 @@ async fn on_a_laptop_a_held_back_service_keeps_its_served_generation() {
         ["alpha", "gamma"],
         "beta's index is kept, not thinned"
     );
-    assert_eq!(*rescan.kept.lock().unwrap(), ["beta"]);
     assert!(rescan.uploads()[landed..].iter().all(|u| !u.final_in_run));
     let markers = rescan.scan_failed.lock().unwrap().clone();
     assert_eq!(markers.len(), 1, "{markers:?}");
@@ -1053,11 +1044,11 @@ async fn laptop_rescan_that_loses_beta_types(
 
 /// carrick#3992 on the laptop path: a rescan whose compiler engine dies at
 /// beta's type resolution, where beta's stored index has its types, keeps
-/// that index and its served generation, lands the other two, and exits 0.
+/// that index, lands the other two, and exits 0.
 /// The last write closes the scan, so no fail marker is written.
 #[tokio::test]
 #[serial]
-async fn on_a_laptop_a_service_that_lost_its_types_keeps_its_served_generation() {
+async fn on_a_laptop_a_service_that_lost_its_types_keeps_its_index() {
     offline_env();
     let tmp = tempfile::tempdir().unwrap();
     let repo = three_service_repo(tmp.path());
@@ -1070,7 +1061,6 @@ async fn on_a_laptop_a_service_that_lost_its_types_keeps_its_served_generation()
         .collect();
     fresh.sort();
     assert_eq!(fresh, ["alpha", "gamma"], "beta's typed index is kept");
-    assert_eq!(*rescan.kept.lock().unwrap(), ["beta"]);
     let markers = rescan.scan_failed.lock().unwrap().clone();
     assert!(markers.is_empty(), "{markers:?}");
 }
@@ -1113,7 +1103,6 @@ async fn on_a_laptop_a_run_that_keeps_every_service_closes_with_the_marker() {
 
     let (rescan, landed) = laptop_rescan_that_loses_beta_types(tmp.path(), &repo, &["beta"]).await;
     assert_eq!(rescan.uploads().len(), landed, "beta's typed index is kept");
-    assert_eq!(*rescan.kept.lock().unwrap(), ["beta"]);
     let markers = rescan.scan_failed.lock().unwrap().clone();
     assert_eq!(markers.len(), 1, "{markers:?}");
     assert!(markers[0].1.contains("beta"), "{markers:?}");

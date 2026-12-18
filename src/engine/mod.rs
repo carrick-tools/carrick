@@ -1451,26 +1451,6 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         warn!("{sentence}");
     }
 
-    // Dispatch, decided here because this is the first moment both halves of
-    // the question are answerable: the indexer asked for it in the
-    // environment, and `start-scan` has just said whether this cloud runs
-    // analysis jobs (carrick#1229). A cloud that does not is not an error —
-    // this run scans the way every run did before, and the user waits.
-    if crate::analysis_channel::dispatch_requested() {
-        if storage.accepts_analysis_job() {
-            crate::analysis_channel::begin_dispatch();
-        } else {
-            info!(
-                "Carrick Cloud is not running analysis jobs yet, so this scan analyses the repo \
-                 here and now."
-            );
-            // And on the marker channel, because the indexer swallows this
-            // process's stderr and `--dispatch` would otherwise look like a
-            // flag that did nothing (carrick#1251).
-            crate::progress::report_not_dispatched(crate::progress::NotDispatched::CloudDeclined);
-        }
-    }
-
     // 2. Download all repos (moved earlier for incremental cache lookup)
     let sp = logging::spinner("Downloading cross-repo data...");
     let (all_repo_data, _repo_s3_urls) = storage
@@ -1745,15 +1725,13 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     //
     // Each is admitted while its reservation fits the run's memory budget,
     // read once here, and its sidecar is capped by the peak its previous
-    // generation stored (carrick#3084). A dispatched run analyses one at a
-    // time, every service at the run's cap.
-    let dispatching = crate::analysis_channel::dispatching();
+    // generation stored (carrick#3084).
     let run_cap_mb = crate::services::type_sidecar::heap_cap_mb();
-    let plan = service_workers::Plan::for_run(dispatching);
+    let plan = service_workers::Plan::for_run();
     let memories: Vec<service_workers::ServiceMemory> = analysed
         .iter()
         .map(|service| {
-            let stored_peak = (!no_cache && !dispatching)
+            let stored_peak = (!no_cache)
                 .then(|| previous_generation(previous_generations, &repo_name, service))
                 .flatten()
                 .and_then(|generation| generation.memory_peaks.as_ref()?.analysis_mb);
@@ -2190,49 +2168,6 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         debug!("{line}");
     }
 
-    // 4a. A dispatched run ends here, and this is its whole product: every
-    // prompt every service built, shipped as one job (carrick#1229).
-    //
-    // Nothing below this point has anything to work on — the model answers it
-    // would join, cache, type-check and upload are what the job is for — and
-    // the cloud is holding a slot for the job rather than for this process, so
-    // the run exits 0 and the machine is free.
-    //
-    // A run asked to dispatch that built no prompt at all is not that run. It
-    // has nothing to hand over, every service went through the ordinary phases
-    // (see `analyze_files`), and it finishes here the way any other scan does:
-    // it writes its index, closes its scan and leaves nobody waiting for
-    // answers that were never asked for. It says so on the way past, which is
-    // the one thing it used not to do (carrick#1251).
-    match crate::analysis_channel::take() {
-        Some(collected) if !collected.rows.is_empty() => {
-            let submitted =
-                dispatch_analysis_job(storage, collected, &run_context, repo_path).await?;
-            crate::progress::report_dispatched(&submitted);
-            logging::finish_spinner(
-                &sp,
-                &format!(
-                    "Carrick Cloud is analysing {} file(s) of {}",
-                    submitted.analyze_rows, submitted.repo
-                ),
-            );
-            return Ok(());
-        }
-        // Asked to dispatch, collected nothing. The cloud that declined the
-        // job never started a collector, so it is not this branch: it said so
-        // where it declined.
-        Some(_) => {
-            info!(
-                "Nothing in this repo needed the analyzer, so there was nothing to hand over: it \
-                 is indexed here."
-            );
-            crate::progress::report_not_dispatched(
-                crate::progress::NotDispatched::NothingToAnalyse,
-            );
-        }
-        None => {}
-    }
-
     // 4b. The work the run still owes gets one more try before it ends: a
     // deferred service's detection, the files and intents the model did not
     // answer for. After minutes when the model refused any of it for
@@ -2643,23 +2578,13 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     let current_services_data: Vec<CloudRepoData> = runs
         .iter()
         .map(|run| {
-            if run.carried && should_upload {
-                // Kept beside a laptop run's local index like a held-back
-                // service's; a refreshed copy written below replaces it.
-                storage.keep_served_generation(&run.data);
-            }
             if !run.held_back {
                 return run.data.clone();
             }
             match previous_generations.iter().find(|repo| {
                 repo.repo_name == repo_name && repo.service_name == run.data.service_name
             }) {
-                Some(served) => {
-                    if should_upload {
-                        storage.keep_served_generation(served);
-                    }
-                    served.clone()
-                }
+                Some(served) => served.clone(),
                 None => run.data.clone(),
             }
         })
@@ -4741,74 +4666,6 @@ fn write_reach_answer(
     }
 }
 
-/// Ship a dispatched run's prompts and say what came back (carrick#1229).
-///
-/// One thing can stop it: a service whose framework guidance has no id. The
-/// cloud keys the whole message without one, so the block this bundle carries
-/// once is re-keyed for every file, and the job is not sent.
-async fn dispatch_analysis_job<T: CloudStorage + Sync>(
-    storage: &T,
-    collected: crate::analysis_channel::Collected,
-    run: &crate::cloud_storage::RunContext,
-    repo_path: &str,
-) -> Result<crate::analysis_job::Dispatched, Box<dyn std::error::Error>> {
-    // The name the cloud authorised the scan with, and this tree's own name
-    // when it has no remote: never the working directory, which in a
-    // multi-repo build is the workspace and is the same for every repo in it.
-    let repo = run
-        .repo_full_name
-        .clone()
-        .unwrap_or_else(|| get_repository_name(repo_path));
-    if !collected.degraded.is_empty() {
-        return Err(format!(
-            "Carrick could not read the framework guidance for {}, so this scan cannot be handed \
-             over. Run `carrick index` and it will analyse the repo here.",
-            collected.degraded.join(", ")
-        )
-        .into());
-    }
-    let analyze_rows = collected.rows.len();
-    let bundle = crate::analysis_job::JobBundle {
-        header: crate::analysis_job::JobHeader {
-            schema: crate::analysis_job::JOB_SCHEMA.to_string(),
-            scan_id: crate::credentials::scan_id()
-                .unwrap_or_default()
-                .to_string(),
-            repo: repo.clone(),
-            commit: run.commit.clone(),
-            scanner_version: env!("CARGO_PKG_VERSION").to_string(),
-            cache_version: CACHE_VERSION,
-            services: collected.services,
-            guidance: collected.guidance,
-            schemas: collected.schemas,
-            counts: crate::analysis_job::JobCounts {
-                analyze_file: analyze_rows,
-                // Intents are generated by the machine that resumes: they are a
-                // small fraction of a scan's calls once batched, and their
-                // prompts embed answers that do not exist until the level below
-                // them has been answered (carrick#1245).
-                intent_functions: 0,
-                intent_levels: 0,
-            },
-        },
-        analyze: collected.rows,
-    };
-    let submission = storage
-        .submit_analysis_job(&bundle)
-        .await?
-        .ok_or("Carrick Cloud did not take this analysis job")?;
-    info!(
-        "Carrick Cloud took job {} for {} file(s)",
-        submission.job_id, submission.analyze_rows
-    );
-    Ok(crate::analysis_job::Dispatched {
-        repo,
-        commit: run.commit.clone(),
-        job_id: submission.job_id,
-        analyze_rows: submission.analyze_rows,
-    })
-}
-
 /// The upload payloads for `services`, stripped and stamped with the state
 /// of the tree they describe.
 /// Each service's type-reach record by the `(repo, service)` its payload
@@ -5936,13 +5793,6 @@ async fn upload_service_payloads<T: CloudStorage + Sync>(
                 }
             }
         }
-    }
-    // What the run cost, from the write action that closed it. A laptop run
-    // gets one; a CI upload never does, and neither does a cloud that has not
-    // deployed the field — both of which say nothing rather than zero
-    // (carrick#995). A run whose last response was lost has no figure either.
-    if let Some(spend) = outcomes.iter().rev().find_map(|o| o.scan_spend.as_ref()) {
-        crate::scan_spend::report(spend);
     }
     if !unconfirmed.is_empty() {
         let summary = unconfirmed_upload_summary(&confirmed, &unconfirmed);
@@ -16487,16 +16337,13 @@ pub(crate) async fn semantics_from_reask<E: std::fmt::Display>(
 }
 
 /// Whether the in-scan schedule may ask about library semantics: a model is
-/// in use, the run is not collecting prompts, and the service's previous
-/// generation is not this run's own (a retry of owed work asked minutes ago).
+/// in use, and the service's previous generation is not this run's own (a retry of owed work asked minutes ago).
 ///
 /// A service whose model stages were deferred needs no rule here: its setup
 /// carries the empty detection ([`ModelSetup::deferred`]), so there is
 /// nothing pending to settle (the `a_deferred_service_runs_no_schedule` test).
 fn semantics_schedule_applies(generation: PreviousGeneration) -> bool {
-    !crate::local_mode::no_model()
-        && generation == PreviousGeneration::Stored
-        && !crate::analysis_channel::dispatching()
+    !crate::local_mode::no_model() && generation == PreviousGeneration::Stored
 }
 
 /// Resolve a repo's `carrick.json` into one service config per service.
@@ -21607,7 +21454,6 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
     fn upload_finish_message_only_claims_current_when_every_payload_was_skipped() {
         let skipped = UploadOutcome {
             already_current: true,
-            ..UploadOutcome::default()
         };
         let indexed = UploadOutcome::default();
 
@@ -21640,7 +21486,6 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
     fn a_forced_run_that_was_short_circuited_is_a_warning_not_a_status_line() {
         let skipped = UploadOutcome {
             already_current: true,
-            ..UploadOutcome::default()
         };
         let indexed = UploadOutcome::default();
 

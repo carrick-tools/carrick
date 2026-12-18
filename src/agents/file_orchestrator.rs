@@ -4427,7 +4427,7 @@ impl FileOrchestrator {
         // `raw_model_results`: an empty answer cached there would read as "the
         // model said nothing about this file" and freeze the skip for as long
         // as the cache lives (#478).
-        let (mut to_dispatch, mut not_asked): (Vec<PendingFile>, Vec<PendingFile>) =
+        let (to_dispatch, not_asked): (Vec<PendingFile>, Vec<PendingFile>) =
             if crate::local_mode::no_model()
                 || crate::local_mode::reader_off()
                 || self.model_deferred
@@ -4443,132 +4443,7 @@ impl FileOrchestrator {
             );
         }
 
-        // Dispatch and resume both turn on the same bytes, so both build the
-        // prompt here rather than inside the call (carrick#1229).
-        //
-        // Dispatching, the prompt is collected and the file is treated exactly
-        // as local mode treats one: not asked, not a loss, nothing cached. The
-        // run ends without an index and the bundle is what it produced.
-        //
-        // Resuming, the prompt's BODY names the answer: the hash of those bytes
-        // is the id the job answered under, so a match is this file's answer
-        // wherever and whenever it was produced, and everything else — a file
-        // edited since the dispatch, an answer the job could not produce, a
-        // truncated one — simply goes to the model below. That is why the join
-        // is content and not a commit diff: a resume has to work on a dirty
-        // tree and in a shallow clone, where a diff answers nothing.
-        let mut collected: Vec<(PendingFile, FileAnalysisResult)> = Vec::new();
-        let mut collecting = false;
-        if crate::analysis_channel::dispatching() {
-            let schema = crate::agents::schemas::AgentSchemas::file_analysis_schema();
-            let service = crate::current_service::name();
-            for pf in &to_dispatch {
-                let Some(key) = guidance.guidance_key.as_deref() else {
-                    // Without a guidance id the cloud keys the whole message,
-                    // so the block this bundle carries once is re-keyed for
-                    // every file. Refuse the job rather than ship that.
-                    crate::analysis_channel::degrade(service.as_deref().unwrap_or("this service"));
-                    break;
-                };
-                // One prompt a request the file would make: its whole prompt,
-                // or one a part when it is over the line (carrick#2309). A
-                // file that cannot be asked under the line records none, and
-                // the resume that follows decides the same.
-                let prompts: Vec<AnalysisPrompt> = match self.asking(&pf.parted(), guidance) {
-                    Ok(Asking::Whole(prompt)) => vec![prompt],
-                    Ok(Asking::Parts(plan)) => {
-                        plan.parts.into_iter().map(|(_, prompt)| prompt).collect()
-                    }
-                    Ok(Asking::Nothing) | Err(_) => Vec::new(),
-                };
-                for prompt in &prompts {
-                    crate::analysis_channel::record(service.as_deref(), key, prompt, &schema);
-                    collecting = true;
-                }
-            }
-            not_asked.append(&mut to_dispatch);
-        } else if let Some(answers) = crate::analysis_channel::answers() {
-            let mut unanswered: Vec<PendingFile> = Vec::with_capacity(to_dispatch.len());
-            for pf in to_dispatch.drain(..) {
-                let answer_to = |prompt: &AnalysisPrompt| {
-                    answers
-                        .text_for(&crate::analysis_job::body_id(prompt.body()))
-                        .map(|text| FileAnalyzerAgent::result_from_answer(&pf.prompt_path, text))
-                };
-                // A file asked in parts is answered from the bundle only when
-                // every part is (carrick#2309); otherwise its parts are asked.
-                let replay = match self.asking(&pf.parted(), guidance) {
-                    Ok(Asking::Whole(prompt)) => answer_to(&prompt),
-                    Ok(Asking::Parts(plan)) => plan
-                        .parts
-                        .iter()
-                        .map(|(part, prompt)| {
-                            answer_to(prompt).map(|answer| {
-                                answer.map(|answer| PartAnswer {
-                                    window: part.window(),
-                                    answer,
-                                })
-                            })
-                        })
-                        .collect::<Option<Result<Vec<PartAnswer>, String>>>()
-                        .map(|answers| {
-                            answers.map(|answers| merge_part_answers(&pf.listed, answers))
-                        }),
-                    Ok(Asking::Nothing) | Err(_) => None,
-                };
-                match replay {
-                    Some(Ok(result)) => collected.push((pf, result)),
-                    Some(Err(error)) => {
-                        // An answer this scanner cannot read is a miss, not a
-                        // failure: the model can be asked the same question.
-                        warn!(
-                            "A collected answer for {} could not be read ({error}); asking the model for it",
-                            pf.prompt_path
-                        );
-                        unanswered.push(pf);
-                    }
-                    None => unanswered.push(pf),
-                }
-            }
-            debug!(
-                "Collected answers joined onto {} file(s); {} go to the model",
-                collected.len(),
-                unanswered.len()
-            );
-            to_dispatch = unanswered;
-        }
-
-        // A dispatched service's product is the bundle, and every phase from
-        // here on works on model answers it does not have. Ending here rather
-        // than walking them with an empty map saves a service's worth of
-        // parsing, a workspace index rebuilt from disk and a sidecar pass over
-        // a tree nothing will be said about. The caller ends the run at the
-        // same point and submits what was collected.
-        //
-        // A service that built no prompt is not dispatched and does not end
-        // here: it has nothing to hand over, so it finishes the way it would
-        // have without the flag, and its rows reach the index.
-        if collecting {
-            debug!(
-                "Dispatching: {} prompt(s) built for this service, no index will be written",
-                not_asked.len()
-            );
-            return Ok(FileCentricAnalysisResult {
-                file_results: HashMap::new(),
-                raw_model_results: HashMap::new(),
-                mount_graph: MountGraph::new(),
-                builds_graphql_schema_in_code: false,
-                stats,
-                unread_mount_prefixes: Vec::new(),
-                unread_route_sites: Vec::new(),
-                held_at_module_calls: Vec::new(),
-                bundled_types: None,
-                type_resolution: None,
-            });
-        }
-
-        // A lane asking ahead (carrick#3131) stops here, as a dispatched
-        // service does: it holds a place for each file under the bytes of its
+        // A lane asking ahead (carrick#3131) stops here: it holds a place for each file under the bytes of its
         // first ask, publishes them for the service's analysis, and sends
         // each of those requests once ([`Self::ask_ahead_once`]), at most a
         // queue's depth of files at a time. An ask that fails, or
@@ -4647,7 +4522,7 @@ impl FileOrchestrator {
             });
         }
 
-        stats.files_model_reused = reused.len() + collected.len();
+        stats.files_model_reused = reused.len();
         stats.files_model_dispatched = to_dispatch.len();
         stats.files_model_not_asked = not_asked.len();
         // What the cache check just decided, before the first request goes
@@ -4802,14 +4677,6 @@ impl FileOrchestrator {
                     .expect("partitioned on this key being present");
                 (pf, ModelAnswer::Answered(cached))
             })
-            // A collected answer is the model's answer, and enters phase 3 as
-            // one: it is cached, joined and uploaded exactly as a fresh one is,
-            // which is what makes a resume a replay (carrick#1229).
-            .chain(
-                collected
-                    .into_iter()
-                    .map(|(pf, result)| (pf, ModelAnswer::Answered(result))),
-            )
             .chain(dispatched.into_iter().map(|(pf, result)| match result {
                 Ok(model) => (pf, ModelAnswer::Answered(model)),
                 Err(unanswered) => (pf, unanswered),

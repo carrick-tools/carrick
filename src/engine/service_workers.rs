@@ -123,8 +123,8 @@ impl ServiceMemory {
     }
 
     /// At the run's cap, whatever was stored: a service analysed again alone
-    /// after a memory death, every service of a dispatched run, and a walk
-    /// walked again after a memory death (carrick#3085).
+    /// after a memory death, and a walk walked again after a memory death
+    /// (carrick#3085).
     pub fn at_run_cap(run_cap_mb: Option<u64>) -> Self {
         Self::sized(None, run_cap_mb)
     }
@@ -149,7 +149,7 @@ pub struct Plan {
     /// The most in flight at once, never below one.
     most_at_once: usize,
     /// What reservations may add up to; `None` when the count alone decides
-    /// ([`SERVICE_CONCURRENCY_ENV`], a dispatched run, a fixed width) or
+    /// ([`SERVICE_CONCURRENCY_ENV`], a fixed width) or
     /// the free memory could not be read (then one at a time).
     budget_mb: Option<u64>,
     /// What the reservations of a service and its second process
@@ -165,14 +165,8 @@ impl Plan {
     /// The plan for this run's analysis, from the memory it can spend now
     /// ([`machine::available_memory`]), read once, its cores and
     /// [`SERVICE_CONCURRENCY_ENV`].
-    ///
-    /// A dispatched run analyses one at a time: whether a service builds its
-    /// prompts for the job or generates its intents depends on whether the
-    /// run has collected any prompt yet, a run-level fact that services side
-    /// by side would race for.
-    pub fn for_run(dispatching: bool) -> Self {
+    pub fn for_run() -> Self {
         Self::new(
-            dispatching,
             machine::available_memory(),
             machine::cores(),
             forced_count(),
@@ -180,20 +174,9 @@ impl Plan {
     }
 
     /// [`Self::for_run`] with its inputs given.
-    fn new(
-        dispatching: bool,
-        available: Option<machine::Available>,
-        cores: usize,
-        forced: Option<usize>,
-    ) -> Self {
+    fn new(available: Option<machine::Available>, cores: usize, forced: Option<usize>) -> Self {
         let beside_mb =
             available.map(|available| available.mb.saturating_sub(machine::HEADROOM_MB));
-        if dispatching {
-            return Self {
-                beside_mb,
-                ..Self::count(1, "a dispatched run analyses one at a time")
-            };
-        }
         if let Some(count) = forced {
             return Self {
                 beside_mb,
@@ -395,7 +378,6 @@ pub fn run_ledger() -> &'static Ledger {
 #[cfg(test)]
 pub(crate) fn at_once_with(available_mb: u64, cores: usize, run_cap_mb: Option<u64>) -> usize {
     let plan = Plan::new(
-        false,
         Some(machine::Available {
             mb: available_mb,
             source: machine::MemorySource::Env,
@@ -888,13 +870,12 @@ mod tests {
         static LEDGER: Ledger = Ledger::new();
         // A run held to one service at a time still has the memory it read.
         let one_at_a_time = Plan::new(
-            true,
             Some(machine::Available {
                 mb: 20 * GB,
                 source: machine::MemorySource::Env,
             }),
             8,
-            None,
+            Some(1),
         );
         LEDGER.note_plan(&one_at_a_time);
         assert!(LEDGER.try_take(&one_at_a_time, 8 * GB, true));
@@ -1308,7 +1289,6 @@ mod tests {
     /// `limit` less what the scanner and its sidecars hold.
     fn plan_under(limit: u64, held: u64, cores: usize, forced: Option<usize>) -> Plan {
         Plan::new(
-            false,
             Some(machine::Available {
                 mb: limit - held,
                 source: machine::MemorySource::Env,
@@ -1412,11 +1392,8 @@ mod tests {
         let peakless = vec![ServiceMemory::sized(None, Some(12_288)); 6];
         let starts = in_flight_at_each_start(&plan, &peakless).await;
         assert_eq!(most_in_flight(&starts), 3, "{starts:?}");
-        // A dispatched run: one, whatever is asked.
-        let dispatched = Plan::new(true, None, 64, Some(4));
-        assert_eq!(dispatched.most_at_once(), 1);
         // Memory that cannot be read: one.
-        assert_eq!(Plan::new(false, None, 16, None).most_at_once(), 1);
+        assert_eq!(Plan::new(None, 16, None).most_at_once(), 1);
         take_schedules();
     }
 

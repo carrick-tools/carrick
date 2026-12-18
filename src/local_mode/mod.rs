@@ -25,7 +25,6 @@ pub(crate) mod contract;
 mod held_programs;
 pub(crate) mod hosted;
 pub(crate) mod index;
-pub(crate) mod jobs;
 mod join;
 mod kept_reads;
 mod matched;
@@ -33,8 +32,8 @@ pub(crate) mod query;
 mod read_model;
 mod reads_same;
 pub(crate) mod recheck;
-pub(crate) mod scan_state;
 pub(crate) mod similar;
+mod time_label;
 mod unread;
 mod uses;
 mod workspace;
@@ -103,10 +102,6 @@ pub fn no_model() -> bool {
 /// Whether this process composes signatures without asking the sidecar to
 /// infer the slots the source left unannotated. See [`SKIP_SIGNATURES_ENV`].
 pub fn skip_signature_inference() -> bool {
-    // A dispatched run composes no signatures for the same reason it generates
-    // no intents: it writes no index for them to live in, and inferring the
-    // slots the source left unannotated is a sidecar pass over every function
-    // in the service (carrick#1229).
     let requested = std::env::var(SKIP_SIGNATURES_ENV).as_deref() == Ok("1");
     let uploads = crate::engine::uploads_to_hosted_index();
     if requested && uploads {
@@ -118,14 +113,13 @@ pub fn skip_signature_inference() -> bool {
             );
         });
     }
-    skip_signatures_decision(requested, uploads, crate::analysis_channel::has_prompts())
+    skip_signatures_decision(requested, uploads)
 }
 
 /// The switch is honoured only where no hosted index is written: a run that
-/// uploads would store `unknown` signatures the function index serves. A
-/// dispatched run (`has_prompts`) writes no index and always skips.
-fn skip_signatures_decision(requested: bool, uploads: bool, dispatched: bool) -> bool {
-    (requested && !uploads) || dispatched
+/// uploads would store `unknown` signatures the function index serves.
+fn skip_signatures_decision(requested: bool, uploads: bool) -> bool {
+    requested && !uploads
 }
 
 /// The guidance map a no-model run analyses with: one entry per LLM-routed
@@ -223,9 +217,9 @@ mod skip_signatures_tests {
 
     #[test]
     fn an_uploading_run_ignores_the_switch_and_a_non_uploading_run_honours_it() {
-        assert!(!skip_signatures_decision(true, true, false));
-        assert!(skip_signatures_decision(true, false, false));
-        assert!(!skip_signatures_decision(false, true, false));
-        assert!(skip_signatures_decision(false, true, true));
+        assert!(!skip_signatures_decision(true, true));
+        assert!(skip_signatures_decision(true, false));
+        assert!(!skip_signatures_decision(false, true));
+        assert!(!skip_signatures_decision(false, false));
     }
 }

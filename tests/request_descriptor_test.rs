@@ -12,9 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-/// The binary, with the variable the hidden facts-only build needs: these
-/// tests build their read model with `__local-index`, which nothing a
-/// customer runs can start (carrick#5321).
+#[path = "support/hosted_index.rs"]
+mod hosted_index;
+
+/// The binary, with the variable the cloud runner's scan needs: these tests
+/// scan as the runner does, which nothing a customer runs can start
+/// (carrick#5321).
 fn carrick_command() -> std::process::Command {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_carrick"));
     command.env("CARRICK_INTERNAL_SCAN", "1");
@@ -283,8 +286,28 @@ fn workspace(held: Option<&str>) -> (tempfile::TempDir, Option<Vec<u8>>) {
 
 /// A local command in `dir`, offline, as a signed-in machine runs it.
 fn local(dir: &Path, args: &[&str]) -> std::process::Output {
-    carrick_command()
+    environment(dir).args(args).output().expect("spawn carrick")
+}
+
+/// A local command run inside `repo`, signed in with the credential the
+/// workspace at `root` was refreshed under.
+fn in_repo(root: &Path, repo: &Path, args: &[&str]) -> std::process::Output {
+    environment(root)
+        .current_dir(repo)
         .args(args)
+        .output()
+        .expect("spawn carrick")
+}
+
+/// The workspace's read model as a developer's machine gets it: the cloud
+/// runner's scan of each repo, read back with `carrick refresh` (carrick#5324).
+fn index(dir: &Path) -> std::process::Output {
+    hosted_index::hosted_index(dir, &|| environment(dir))
+}
+
+fn environment(dir: &Path) -> std::process::Command {
+    let mut command = carrick_command();
+    command
         .current_dir(dir)
         .env_remove("CARRICK_TOKEN")
         .env("XDG_CONFIG_HOME", dir.join(".test-credentials"))
@@ -293,9 +316,8 @@ fn local(dir: &Path, args: &[&str]) -> std::process::Output {
         .env(
             "CARRICK_SIDECAR_DIR",
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"),
-        )
-        .output()
-        .expect("spawn carrick")
+        );
+    command
 }
 
 /// The re-check of the builders' file lists each descriptor as a candidate
@@ -303,7 +325,7 @@ fn local(dir: &Path, args: &[&str]) -> std::process::Output {
 #[test]
 fn the_re_check_lists_each_descriptor_as_a_candidate_with_its_route() {
     let (dir, _) = workspace(None);
-    let refreshed = local(dir.path(), &["__local-index", "--workspace", "."]);
+    let refreshed = index(dir.path());
     assert!(refreshed.status.success(), "refresh failed");
     let checked = local(
         dir.path(),
@@ -364,17 +386,13 @@ fn the_re_check_lists_each_descriptor_as_a_candidate_with_its_route() {
 #[test]
 fn check_changed_on_a_branch_adding_builders_fails_on_none() {
     let (dir, held) = workspace(Some(REQUESTS));
-    assert!(
-        local(dir.path(), &["__local-index", "--workspace", "."])
-            .status
-            .success()
-    );
+    assert!(index(dir.path()).status.success());
     let repo = dir.path().join("repo");
     git(&repo, &["checkout", "-q", "-b", "add-builders"]);
     std::fs::write(repo.join(REQUESTS), held.unwrap()).unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "add builders"]);
-    let plain = local(&repo, &["check", "--changed"]);
+    let plain = in_repo(dir.path(), &repo, &["check", "--changed"]);
     let text = String::from_utf8_lossy(&plain.stdout).into_owned();
     assert!(
         text.contains("0 incompatible, 0 reach no route, plus 1 built request not seen sent"),
@@ -384,7 +402,7 @@ fn check_changed_on_a_branch_adding_builders_fails_on_none() {
     // no response type on the descriptor's side, but a matched method and
     // path is the check a built request can have.
     assert_eq!(plain.status.code(), Some(0), "{text}");
-    let all = local(&repo, &["check", "--changed", "--all"]);
+    let all = in_repo(dir.path(), &repo, &["check", "--changed", "--all"]);
     let listed = String::from_utf8_lossy(&all.stdout).into_owned();
     assert!(
         listed.lines().any(
@@ -408,7 +426,7 @@ fn check_changed_after(dir: &Path, edits: &[(&str, &str)]) -> std::process::Outp
     }
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "edit route"]);
-    local(&repo, &["check", "--changed"])
+    in_repo(dir, &repo, &["check", "--changed"])
 }
 
 /// `check --changed` on a branch that edits only a route whose matched
@@ -417,11 +435,7 @@ fn check_changed_after(dir: &Path, edits: &[(&str, &str)]) -> std::process::Outp
 #[test]
 fn check_changed_on_a_route_whose_callers_are_built_requests_exits_0() {
     let (dir, _) = workspace(None);
-    assert!(
-        local(dir.path(), &["__local-index", "--workspace", "."])
-            .status
-            .success()
-    );
+    assert!(index(dir.path()).status.success());
     let edited = "// GET /api/v2/orders/:orderId, now with its currency.\n\n\
 export type Order = {\n  id: string;\n  total: number;\n  currency: string;\n};\n\n\
 export async function loader({ params }: { params: { orderId: string } }): Promise<Order> {\n  \
@@ -466,11 +480,7 @@ return send<Invoice>(`${this.baseUrl}/api/v2/invoices/${invoiceId}`, { method: \
     .unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "invoice route and reader"]);
-    assert!(
-        local(dir.path(), &["__local-index", "--workspace", "."])
-            .status
-            .success()
-    );
+    assert!(index(dir.path()).status.success());
     let checked = check_changed_after(dir.path(), &[(INVOICE_ROUTE, &route(", edited."))]);
     let text = String::from_utf8_lossy(&checked.stdout).into_owned();
     assert!(

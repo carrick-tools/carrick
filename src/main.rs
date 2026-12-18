@@ -9,8 +9,8 @@ use carrick::engine_stamp::{self, EngineOrigin, StampVerdict};
 use carrick::services::TypeSidecar;
 use carrick::services::type_sidecar;
 use carrick::{
-    analysis_channel, config, credentials, deno_support, help, keep_awake, local_mode, logging,
-    panic_report, preflight, progress, scan_health, scan_stage, service_derivation, shutdown,
+    config, credentials, deno_support, help, keep_awake, local_mode, logging, panic_report,
+    preflight, progress, scan_health, scan_stage, service_derivation, shutdown,
 };
 use carrick::{errln, outln};
 use std::env;
@@ -175,15 +175,6 @@ async fn main() {
     if let Some(parsed) = local_mode::cli::parse(&argv) {
         match parsed {
             Ok(command) => {
-                // Before anything is logged, written or spawned: a scan of a
-                // repository runs only where Carrick builds the index
-                // (carrick#5321).
-                if let Some(name) = command.scan_name()
-                    && !carrick::internal_scan::allowed()
-                {
-                    errln!("carrick {name}: {}", carrick::internal_scan::REFUSAL);
-                    std::process::exit(2);
-                }
                 // Only the writing commands log. `touch` and `check` run on
                 // every edit an editor makes: a run banner, a log file and a
                 // spinner are all noise in a hook's output, and the errors
@@ -405,15 +396,12 @@ fn remote_disagrees(declared: &str, remote: Option<&str>) -> Option<String> {
     ))
 }
 
-/// `index` and `refresh`, raced against a signal.
+/// `refresh`, raced against a signal.
 ///
-/// A build records the scan it runs, and a Ctrl-C used to end it with that
-/// record still saying `running` — which `carrick status` could only call
-/// "stopped without finishing" (carrick#1132). The build is synchronous, so it
-/// runs on a blocking thread while this one listens; the listener is installed
-/// before the build starts, for the reason the scan path gives. The scans the
-/// build drives share its process group and hear the same Ctrl-C, and each
-/// reports its own interruption to the cloud.
+/// The build is synchronous, so it runs on a blocking thread while this one
+/// listens; the listener is installed before the build starts, for the reason
+/// the scan path gives. The join the build drives shares its process group
+/// and hears the same Ctrl-C.
 async fn run_build(command: local_mode::cli::LocalCommand) -> i32 {
     let mut shutdown = shutdown::watch();
     let mut build = tokio::task::spawn_blocking(move || local_mode::cli::run(command));
@@ -422,13 +410,8 @@ async fn run_build(command: local_mode::cli::LocalCommand) -> i32 {
         signal = shutdown.recv() => signal,
         code = &mut build => return code.unwrap_or(1),
     };
-    local_mode::cli::interrupted(signal.name());
-    // The build is a parent: the scan it is waiting on is a process of its
-    // own, and a signal sent to this pid alone never reached it. Without the
-    // forward the two disagree for as long as the child runs — `carrick
-    // status` says the scan was interrupted while a scan of that repo is
-    // still writing an index, and a second `carrick index` is refused by a
-    // slot whose run the user was told had stopped (carrick#1379).
+    // The build is a parent: the join it is waiting on is a process of its
+    // own, and a signal sent to this pid alone never reached it (carrick#1379).
     //
     // Waited on afterwards, because the forward is what asks the child for its
     // own bounded report and leaving at once would take that back. A child
@@ -469,8 +452,8 @@ async fn run_read(command: local_mode::cli::LocalCommand) -> i32 {
     signal.exit_code()
 }
 
-/// Tell the cloud about a laptop run that died before `start-scan` opened a
-/// scan (carrick#1096), and nothing else.
+/// Tell the cloud about a run that died before `start-scan` opened a scan
+/// (carrick#1096), and nothing else.
 ///
 /// A run that opened one has already sent `scan-failed` from the engine, so
 /// the process-global slot `start-scan` sets is what keeps the two events
@@ -483,7 +466,6 @@ async fn run_read(command: local_mode::cli::LocalCommand) -> i32 {
 async fn report_failure_before_scan(repo_path: &str, error: &dyn std::error::Error) {
     let reaches_cloud = run_reaches_cloud(
         env::var(cloud_storage::CACHE_DIR_ENV).is_ok(),
-        cloud_storage::laptop_scan_requested(),
         env::var("CARRICK_MOCK_ALL").is_ok(),
     );
     if !should_report_preflight(credentials::scan_id().is_some(), reaches_cloud) {
@@ -522,7 +504,6 @@ fn interruption_report(scan_opened: bool, reaches_cloud: bool) -> InterruptionRe
 async fn report_interruption(repo_path: &str) {
     let reaches_cloud = run_reaches_cloud(
         env::var(cloud_storage::CACHE_DIR_ENV).is_ok(),
-        cloud_storage::laptop_scan_requested(),
         env::var("CARRICK_MOCK_ALL").is_ok(),
     );
     let scan_id = credentials::scan_id();
@@ -584,10 +565,10 @@ async fn report_interruption_to<T: cloud_storage::CloudStorage + Sync>(
 
 /// Whether a run with these settings talks to Carrick Cloud: the same
 /// precedence the storage selection in [`run_analysis`] applies, where
-/// `CARRICK_MOCK_ALL` beats everything and an offline cache directory is the
-/// cloud only when a laptop scan was asked for.
-fn run_reaches_cloud(use_local_dir: bool, laptop_scan: bool, use_mock: bool) -> bool {
-    !use_mock && (!use_local_dir || laptop_scan)
+/// `CARRICK_MOCK_ALL` beats everything and an offline cache directory is
+/// never the cloud.
+fn run_reaches_cloud(use_local_dir: bool, use_mock: bool) -> bool {
+    !use_mock && !use_local_dir
 }
 
 /// A pre-scan failure event is sent only by a run that reaches the cloud and
@@ -679,10 +660,9 @@ async fn run_analysis(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     // (carrick#1254).
     preflight::allow(args.allow_unprepared);
     // Only a run that is going to ask the model about this tree: the join and
-    // the re-check pass over blobs that a scan already wrote, and a `resume`
-    // collects answers the model has already given for it — refusing either
-    // would strand work rather than save any.
-    if !local_mode::no_model() && env::var_os(analysis_channel::ANSWERS_ENV).is_none() {
+    // the re-check pass over blobs that a scan already wrote, and refusing
+    // either would strand work rather than save any.
+    if !local_mode::no_model() {
         preflight::require_prepared(Path::new(&args.repo_path), &services)?;
     }
     // From here the run is going to happen, and its first wait is the
@@ -829,20 +809,7 @@ async fn run_analysis(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    // `CARRICK_MOCK_ALL` beats the laptop branch: the variable means "use mock
-    // storage instead of Carrick Cloud" (`--help`), and a laptop scan is the
-    // one path that would have reached the cloud with it set. Without this,
-    // no test could drive `carrick index` — which since carrick#1008 always
-    // infers — without real credentials and real spend.
-    if use_local_dir && cloud_storage::laptop_scan_requested() && !use_mock {
-        // A laptop scan: the model answers through the cloud, the index is
-        // uploaded, and the same payload is written to the cache directory so
-        // the local read model is built from the run that produced it rather
-        // than from a later download (carrick#956 §8.3).
-        info!("Using TeeStorage (laptop scan: cloud upload + local cache)");
-        let storage = cloud_storage::TeeStorage::from_env(args.no_cache)?;
-        run_analysis_engine_with_sidecar(storage, &args.repo_path, sidecar_ref, args.no_cache).await
-    } else if use_local_dir {
+    if use_local_dir {
         info!("Using LocalDirStorage (offline eval harness)");
         let storage = LocalDirStorage::from_env()?;
         run_analysis_engine_with_sidecar(storage, &args.repo_path, sidecar_ref, args.no_cache).await
@@ -1150,18 +1117,11 @@ mod tests {
     /// a test that expects a bad path to fail cannot post to production.
     #[test]
     fn only_a_run_that_reaches_the_cloud_reports_a_pre_scan_failure() {
-        // (local cache dir, laptop scan, mock) -> reaches the cloud
-        assert!(run_reaches_cloud(false, false, false), "plain `carrick .`");
-        assert!(
-            run_reaches_cloud(true, true, false),
-            "`carrick index` child"
-        );
-        assert!(!run_reaches_cloud(true, false, false), "offline harness");
-        assert!(!run_reaches_cloud(false, false, true), "mock");
-        assert!(
-            !run_reaches_cloud(true, true, true),
-            "mock beats the laptop scan"
-        );
+        // (local cache dir, mock) -> reaches the cloud
+        assert!(run_reaches_cloud(false, false), "plain `carrick .`");
+        assert!(!run_reaches_cloud(true, false), "offline harness");
+        assert!(!run_reaches_cloud(false, true), "mock");
+        assert!(!run_reaches_cloud(true, true), "mock and offline");
     }
 
     /// A run whose `start-scan` succeeded posts no pre-scan event: the engine
