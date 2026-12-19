@@ -210,8 +210,8 @@ test("the early answer keeps a standing break, marked, beside this edit's own", 
   assert.deepEqual(early.recheck?.moved?.map((m) => [m.path, m.standing === true, m.stated]), [["/a", true, true]], "A's break stays listed, standing and stated");
 });
 
-// SD-5 (SD-D8): a `matched` table in the fact file adds nothing to the daemon's answer: a possible pair has no verdict, and the edit's fact line already names it.
-test("the daemon's answer is the same with a matched table present", async (t) => {
+// A fact file that still holds `matched` rows (the cloud no longer sends them) adds nothing to the daemon's answer.
+test("the daemon's answer is the same with old matched rows present", async (t) => {
   const matched = (end: string, file: string): Wire => ({ k: "matched", end, id: "p1", repo: REPO, file, line: 1, text: "possible pair (found by a model, not compiler-checked): x. Read that line before relying on it." });
   const without = await rig(t);
   const commitWithout = lastCommit;

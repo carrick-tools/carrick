@@ -27,7 +27,6 @@ pub(crate) mod hosted;
 pub(crate) mod index;
 mod join;
 mod kept_reads;
-mod matched;
 pub(crate) mod query;
 mod read_model;
 mod reads_same;
