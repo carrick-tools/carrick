@@ -465,7 +465,7 @@ pub(crate) struct PacketKeys {
 /// How a run reads whether an answer is about its code.
 pub(crate) enum SourceAccess<'a> {
     /// The sources are on disk under this root: freshness is the packet hash
-    /// [`pair_packet::spans_of`] gives now.
+    /// [`pair_packet::Spanner::spans_of`] gives now.
     Disk(&'a Path),
     /// No sources: each answer binds to the outcome at the call the writing
     /// scan restamped, and its stored `fresh` flag is trusted.

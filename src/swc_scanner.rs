@@ -679,7 +679,6 @@ impl SwcScanner {
     ///
     /// Returns a ScanResult with candidates and whether the file should be analyzed.
     /// If no candidates are found, the file can be skipped.
-    #[allow(dead_code)]
     pub fn scan_file(
         &self,
         file_path: &Path,

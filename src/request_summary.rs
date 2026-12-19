@@ -181,7 +181,6 @@
 // Read by the message-role row writers (carrick#1662) and the library-store
 // reader (carrick#1664). Until they land, only tests call it, so the binary
 // sees it as unused.
-#[allow(dead_code)]
 mod library_sites;
 
 // What a conditional leaves a URL or a method able to read as (carrick#2050,
@@ -197,7 +196,6 @@ pub mod descriptors;
 // What each function compares a request value against, and where that value
 // comes from (carrick#2386): the receive side of the same IR. Only tests and
 // the offline census read it so far, so the binary sees it as unused.
-#[allow(dead_code)]
 mod guards;
 use guards::{GuardIr, Subject, Tested, WrittenIn};
 // `new URL(input, base)` by the URL standard: the one reader both the value
@@ -207,7 +205,6 @@ mod new_url;
 // Where a discovered call's name is decided (carrick#2433), and the record
 // each decided site carries (carrick#2435): record-only, so only tests and
 // the offline census read them yet.
-#[allow(dead_code)]
 pub mod decided_sites;
 // The files the fact layer would send the file reader (carrick#2613): record-only.
 pub mod fact_files;
@@ -216,7 +213,6 @@ pub mod stop;
 pub use stop::Stop;
 #[cfg(test)]
 mod site_census;
-#[allow(dead_code)]
 pub mod site_record;
 
 // What each import binding reaches, read from the compiler's per-position
@@ -236,7 +232,6 @@ pub use rows_join::ROWS_JOIN_BUDGET;
 // Every call that reaches a labelled library export, at any depth, read
 // from the rows (carrick#2431). Record-only: only tests and the offline
 // census read it so far, so the binary sees it as unused.
-#[allow(dead_code)]
 pub(crate) mod discovery;
 /// Method decorators that call an in-repo decorator factory
 /// (carrick#3688 C1): `src/request_summary/own_decorators.rs`.
@@ -283,14 +278,12 @@ pub(crate) mod fixture_walk;
 #[cfg(test)]
 mod rows_census;
 
-#[allow(unused_imports)]
 pub use guards::{
     Branch, CallChain, CallFunction, CallName, CallStart, ChainEnd, ChainSite, Conjoined, Constant,
     GuardChain, GuardPosition, GuardShape, HoleReason, Hop, HopArg, LibraryReceiver, NameFrom,
     NamedCall, Root, Within, compared_methods, guard_chains, named_calls,
 };
 
-#[allow(unused_imports)]
 pub use library_sites::{
     CallerChain, Contest, Holder, KeyedSite, LibrarySite, LibrarySites, MakerForm, MemberUse,
     MemberWire, NameFallback, NamePlace, On, PlacedName, RegistrySpecifier, Selector, SiteArg,

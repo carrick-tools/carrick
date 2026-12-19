@@ -16,7 +16,6 @@ use swc_ecma_visit::{Visit, VisitWith};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FunctionArgument {
-    #[allow(dead_code)]
     pub name: String,
     #[serde(skip)]
     pub type_ann: Option<TsTypeAnn>, // swc_ecma_ast::TsTypeAnn
@@ -47,7 +46,6 @@ pub struct FunctionArgument {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TypeReference {
     pub file_path: PathBuf,
-    #[allow(dead_code)]
     #[serde(skip)]
     pub type_ann: Option<Box<TsType>>,
     pub start_position: usize,
@@ -166,9 +164,7 @@ impl<'de> serde::Deserialize<'de> for FunctionNodeType {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FunctionDefinition {
-    #[allow(dead_code)]
     pub name: String,
-    #[allow(dead_code)]
     pub file_path: PathBuf,
     pub node_type: FunctionNodeType,
     pub arguments: Vec<FunctionArgument>,
@@ -1104,9 +1100,7 @@ pub enum SymbolKind {
 /// across two scans of an unchanged checkout (carrick#954).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImportedSymbol {
-    #[allow(dead_code)]
     pub local_name: String,
-    #[allow(dead_code)]
     pub imported_name: String,
     pub source: String,
     pub kind: SymbolKind,

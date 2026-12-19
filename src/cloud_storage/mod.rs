@@ -1750,9 +1750,7 @@ pub enum StorageError {
     /// error" says the network failed and that the sentence is noise.
     Refused(String),
     SerializationError(String),
-    #[allow(dead_code)]
     NotFound(String),
-    #[allow(dead_code)]
     DatabaseError(String),
     /// A write whose outcome is unknown rather than failed. The engine answers
     /// it by asking the cloud what it holds, never by ending the run.
@@ -1994,7 +1992,6 @@ pub trait CloudStorage {
     async fn download_all_repo_data(
         &self,
     ) -> Result<(Vec<CloudRepoData>, HashMap<String, String>), StorageError>;
-    #[allow(dead_code)]
     async fn upload_type_file(
         &self,
         repo_name: &str,

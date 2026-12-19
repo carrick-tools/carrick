@@ -64,7 +64,6 @@ pub fn requested() -> bool {
 /// changed (F1).
 static PLANNED: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn planned_services() -> (usize, usize) {
     (
         PLANNED[0].load(Ordering::SeqCst),

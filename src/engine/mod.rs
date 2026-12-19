@@ -50,7 +50,6 @@ mod answers_ahead;
 pub mod durability;
 pub mod fact_seam;
 // The entry that calls it lands with the matched-pair pass's next ticket.
-#[allow(dead_code)]
 pub(crate) mod matched_types;
 mod pair_settle;
 mod pr_removals;
@@ -1173,7 +1172,6 @@ fn signature_sidecar(sidecar: Option<&TypeSidecar>) -> Option<&TypeSidecar> {
     sidecar
 }
 
-#[allow(dead_code)]
 pub async fn run_analysis_engine<T: CloudStorage + Sync>(
     storage: T,
     repo_path: &str,
@@ -8138,7 +8136,6 @@ async fn analyze_current_repo_incremental(
         packages,
         sidecar,
         Discovered {
-            cm,
             files,
             import_facts: all_import_facts,
             function_definitions,
@@ -10089,7 +10086,7 @@ fn discovered_edges(
 /// The receiver trace's member declarations (carrick#2474 R1): one more
 /// verify request, beside the library rows', for each labelled op claim whose
 /// member a `call` row of that package names, on every receiver the claim
-/// applies to ([`crate::request_summary::discovery::declaration_ask`]). It
+/// applies to ([`crate::request_summary::discovery::declaration_ask_answered`]). It
 /// runs under the library checks' time limit; the checks it does not reach
 /// are counted. `None` when the service has no rows. No sidecar, or a failed
 /// request, indexes nothing; the trace still records each site's receiver.
@@ -17958,7 +17955,6 @@ fn enrich_manifest_with_type_resolution(
 /// reuse anything, so the full path it falls back to takes this rather than
 /// discovering again (carrick#1108).
 struct Discovered {
-    cm: Lrc<SourceMap>,
     files: Vec<PathBuf>,
     import_facts: crate::framework_detector::ImportSample,
     function_definitions: HashMap<String, FunctionDefinition>,
@@ -17992,7 +17988,6 @@ async fn analyze_current_repo(
     let config = service;
 
     let Discovered {
-        cm,
         files,
         import_facts: all_import_facts,
         function_definitions,
@@ -18057,7 +18052,7 @@ async fn analyze_current_repo(
     );
 
     // 3. Create MultiAgentOrchestrator (auth is via GitHub Actions OIDC)
-    let orchestrator = MultiAgentOrchestrator::new(cm.clone());
+    let orchestrator = MultiAgentOrchestrator::new();
 
     // 3b. Settle the model stages for this service: detection and guidance
     // (or a deferral), plus the extraction config. Local mode asks nothing.

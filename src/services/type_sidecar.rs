@@ -1,8 +1,5 @@
 //! TypeSidecar - Rust interface to the Node.js type extraction sidecar.
 //!
-//! Note: Some public APIs are not yet used but will be integrated in Phase 3.
-#![allow(dead_code)]
-//!
 //! This module provides a non-blocking interface to spawn and communicate with
 //! the type-sidecar process. The sidecar runs ts-morph and dts-bundle-generator
 //! to extract TypeScript types from source code.
@@ -3150,7 +3147,9 @@ pub(crate) fn cgroup_oom_kills() -> Option<u64> {
 }
 
 /// The `oom_kill` count in a cgroup memory file's text. The key is matched
-/// whole: v1's file also carries `oom_kill_disable`.
+/// whole: v1's file also carries `oom_kill_disable`. Read on Linux only, where
+/// [`cgroup_oom_kills`] has a file to read; elsewhere only the test calls it.
+#[cfg(any(target_os = "linux", test))]
 fn oom_kill_count(text: &str) -> Option<u64> {
     text.lines().find_map(|line| {
         let mut fields = line.split_whitespace();

@@ -79,6 +79,7 @@ use super::resolve::{
 use super::row_calls::Reach;
 use super::*;
 use crate::library_claims::{ExportClaims, applies, runtime_packages_of, scope_step};
+#[cfg(test)]
 use crate::library_store::LibraryAnswer;
 use crate::library_store::RUNTIME_TYPES;
 use crate::position_rows::{
@@ -389,6 +390,7 @@ impl<'a> Labels<'a> {
     /// [`Labels::of`], with the packages the store answered, so a call into
     /// a package it did not answer (still building, skipped, not asked) is
     /// told from one it answered with nothing to label.
+    #[cfg(test)]
     pub fn of_answer(answer: &'a LibraryAnswer) -> Self {
         Labels::of(&answer.exports).answered(&answer.answered_packages)
     }
@@ -926,6 +928,7 @@ pub(crate) fn claim_receivers(
 /// (carrick#4562). The own service's op checks come first and the
 /// siblings-only ones follow, so
 /// the verifier's time limit cuts a sibling's check before an own one.
+#[cfg(test)]
 pub fn declaration_ask(
     inputs: &RequestSummaryInputs,
     siblings: &[&RequestSummaryInputs],
@@ -938,7 +941,7 @@ pub fn declaration_ask(
     declaration_ask_answered(inputs, siblings, exports, &answered, &Dependencies::new())
 }
 
-/// [`declaration_ask`] with the packages the store answered, with or without
+/// The asks of the labelled claims `exports` hold ([`DeclarationAsk`]), with the packages the store answered, with or without
 /// an export (carrick#4878). A labelled op or scope claim on member `m` is
 /// also asked when a call or member row outside the repo has symbol `m` and
 /// its declaration is in a package `C` no answered package is, and the
@@ -1297,6 +1300,7 @@ impl MemberDeclarations {
         self.by_declaration.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.by_declaration.is_empty()
     }
@@ -4337,13 +4341,16 @@ pub fn entered_calls(
 }
 
 /// Every site of the service `inputs` reads, with the store's answer
-/// `labels`, paths relative to `root`. Nothing without rows.
+/// `labels`, paths relative to `root`. Nothing without rows. The tests read
+/// one service alone through it.
+#[cfg(test)]
 pub fn discover(inputs: &RequestSummaryInputs, labels: &Labels<'_>, root: &Path) -> Discovery {
     discover_with(inputs, &[], labels, root)
 }
 
-/// [`discover`], with the run's other services `siblings` in declared order
-/// (carrick#2618): a call into a function declared in a file of one of them
+/// Every site of the service `inputs` reads, with the store's answer `labels`,
+/// paths relative to `root`. Nothing without rows. The run's other services
+/// `siblings` come in declared order (carrick#2618): a call into a function declared in a file of one of them
 /// is followed in that file, read with the sibling's own IR and rows. Records
 /// are written for this service's own files only.
 pub fn discover_with(

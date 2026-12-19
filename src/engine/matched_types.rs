@@ -119,6 +119,9 @@ pub(crate) struct MatchedEnd {
 pub(crate) enum MatchedProtocol {
     #[default]
     Http,
+    // The matched-pair pass constructs only HTTP pairs today; the GraphQL
+    // reader below is built and tested, and waits for the pass to hand it one.
+    #[allow(dead_code)]
     Graphql(GraphqlPair),
 }
 

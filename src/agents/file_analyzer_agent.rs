@@ -1,9 +1,5 @@
 //! File-centric analyzer agent for high-speed static analysis using Gemini 3.0 Flash.
 //!
-//! NOTE: This module is part of a refactoring effort. The public API will be integrated
-//! with the orchestrator in subsequent commits.
-#![allow(dead_code)]
-//!
 //! This agent implements a "one-shot" analysis approach where an entire file is sent
 //! to the LLM along with framework-specific patterns. The LLM returns structured
 //! findings that can be directly deserialized into graph structures.
@@ -1440,27 +1436,6 @@ impl FileAnalyzerAgent {
     // builds the structured user_message and POSTs to /analyze-file via
     // AgentService::analyze_with_lambda.
 
-    /// Build the dynamic user message with patterns and file content (legacy).
-    #[allow(dead_code)]
-    fn build_user_message(
-        &self,
-        file_path: &str,
-        file_content: &str,
-        guidance: &FrameworkGuidance,
-    ) -> AnalysisPrompt {
-        self.build_user_message_with_candidates(
-            file_path,
-            file_content,
-            guidance,
-            &[],
-            &[],
-            &HashMap::new(),
-            &[],
-            &[],
-            &[],
-        )
-    }
-
     /// Build the dynamic user message with patterns, file content, and candidate targets.
     #[allow(clippy::too_many_arguments)]
     fn build_user_message_with_candidates(
@@ -2735,7 +2710,17 @@ app.get('/health', (req, res) => res.json({ status: 'ok' }));
 "#;
 
         let message = agent
-            .build_user_message("test.ts", file_content, &guidance)
+            .build_user_message_with_candidates(
+                "test.ts",
+                file_content,
+                &guidance,
+                &[],
+                &[],
+                &HashMap::new(),
+                &[],
+                &[],
+                &[],
+            )
             .text;
 
         assert!(message.contains("ACTIVE PATTERNS"));
@@ -2758,7 +2743,17 @@ app.get('/health', (req, res) => res.json({ status: 'ok' }));
         let guidance = create_test_guidance();
 
         let message = agent
-            .build_user_message("test.ts", "const x = 1;", &guidance)
+            .build_user_message_with_candidates(
+                "test.ts",
+                "const x = 1;",
+                &guidance,
+                &[],
+                &[],
+                &HashMap::new(),
+                &[],
+                &[],
+                &[],
+            )
             .text;
 
         assert!(message.contains(

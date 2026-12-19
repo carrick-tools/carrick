@@ -2061,18 +2061,6 @@ fn declarations_by_name(root: &Path) -> HashMap<String, Vec<String>> {
     by_name
 }
 
-/// The spans of `outcome`'s packet, read under `repo_root`. The queue reads a
-/// whole run through one [`Spanner`]; a single question (a later run asking
-/// whether a kept answer's packet is unchanged) calls this.
-#[allow(dead_code)]
-pub(crate) fn spans_of(
-    outcome: &PairCheckOutcome,
-    repos: &[&CloudRepoData],
-    repo_root: &Path,
-) -> Result<PacketSpans, NotListed> {
-    Spanner::new(repos, repo_root).spans_of(outcome)
-}
-
 /// sha256 over the canonical JSON of the preimage the plan's F-Q names.
 pub(crate) fn packet_sha256(spans: &PacketSpans) -> String {
     let rows: Vec<serde_json::Value> = spans.spans.iter().map(|s| hash_row(s, true)).collect();

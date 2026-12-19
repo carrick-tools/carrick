@@ -179,7 +179,7 @@ pub struct ScopeLabel {
 impl ScopeLabel {
     /// Every scope claim of `exports` whose member is one path hop off the
     /// receiver, on each receiver the trace's own request verified it on
-    /// ([`super::super::discovery::declaration_ask`]), by claim id: a claim
+    /// ([`super::super::discovery::declaration_ask_answered`]), by claim id: a claim
     /// verified on no receiver is no label, whatever its siblings on the
     /// same member were verified as. A claim verified on none that the ask
     /// got no answer for is an `open` label (carrick#4155).

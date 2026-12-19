@@ -48,8 +48,3 @@ export function resolveChannel(input: ChannelInput): ChannelChoice {
     ignoredValue: null,
   };
 }
-
-/** Whether this process is the one that delivers. */
-export function ownsDelivery(mine: Exclude<Channel, "off">, choice: ChannelChoice): boolean {
-  return choice.channel === mine;
-}
