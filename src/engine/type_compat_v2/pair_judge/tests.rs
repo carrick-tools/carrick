@@ -87,6 +87,7 @@ fn record(
         fresh,
         held_back,
         ends: None,
+        read: None,
     }
 }
 
@@ -116,7 +117,7 @@ fn apply_keys(
         outcomes,
         given,
         &[],
-        SourceAccess::Keys(&read),
+        SourceAccess::Keys(&read, None),
         &checkout(),
         &SiblingCheckouts::default(),
     )
@@ -711,7 +712,7 @@ fn an_agreed_mismatch_beside_a_decided_one_states_agreed() {
         &mut list,
         &given,
         &[],
-        SourceAccess::Keys(&read),
+        SourceAccess::Keys(&read, None),
         &checkout(),
         &SiblingCheckouts::default(),
     );
@@ -935,4 +936,279 @@ fn an_empty_answers_file_wipes_stored_answers_without_walking_the_checkout() {
     assert!(list[0].judgement.is_none());
     assert!(directions_models(&PairDirections::from_outcomes(&list)).is_empty());
     assert_eq!(SPANNER_BUILDS.with(std::cell::Cell::get), before);
+}
+
+// ---- Answers that read code outside the packet (carrick-cloud#4737) ----
+
+const HANDLER: &str = "server/handlers/orders.ts";
+const HANDLER_NAME: &str = "handleCreateOrder";
+const HANDLER_SOURCE: &str = "import { buildOrderReply } from \"./reply\";\n\nexport function handleCreateOrder(req, res) {\n  res.json(buildOrderReply(req.body));\n}\n";
+const HANDLER_LINES: u32 = 3;
+
+/// A tree holding the invented handler: `routes.ts` registers it and
+/// `client/orders.ts` posts to it.
+fn orders_tree(handler: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (file, text) in [
+        (
+            "server/routes.ts",
+            "router.post(\"/orders\", handleCreateOrder);\n",
+        ),
+        (
+            "client/orders.ts",
+            "await fetch(\"/orders\", { method: \"POST\" });\n",
+        ),
+        (HANDLER, handler),
+    ] {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+/// The span the model was shown: the function's first three lines.
+fn handler_span() -> ReadSpan {
+    let shown: Vec<&str> = HANDLER_SOURCE.lines().skip(2).take(3).collect();
+    ReadSpan {
+        file: HANDLER.to_string(),
+        name: HANDLER_NAME.to_string(),
+        lines: HANDLER_LINES,
+        sha256: crate::engine::type_compat_v2::type_queue::sha256_hex(&shown.join("\n")),
+    }
+}
+
+fn read_record(o: &PairCheckOutcome, k: &PacketKeys, answer: PairAnswer) -> StoredPairJudgement {
+    let mut r = record(o, k, answer, false, false);
+    r.read = Some(vec![handler_span()]);
+    r
+}
+
+/// Apply one record against the tree, the packet unchanged. Returns the
+/// outcome and the records the run wrote.
+fn apply_read(
+    mut o: PairCheckOutcome,
+    given: StoredPairJudgement,
+    k: &PacketKeys,
+    root: &Path,
+) -> (PairCheckOutcome, Vec<StoredPairJudgement>) {
+    let by_line = BTreeMap::from([(o.consumer_line, k.clone())]);
+    let read = |o: &PairCheckOutcome| {
+        by_line
+            .get(&o.consumer_line)
+            .cloned()
+            .ok_or(NotListed::NoRouteSpan)
+    };
+    let mut list = vec![o.clone()];
+    let applied = apply(
+        &mut list,
+        &answers(vec![given]),
+        &[],
+        SourceAccess::Keys(&read, Some(root)),
+        &checkout(),
+        &SiblingCheckouts::default(),
+    );
+    o = list.remove(0);
+    (o, applied.records[WEB].records.clone())
+}
+
+/// A1: a record whose read span is unchanged applies as a record without
+/// `read` does.
+#[test]
+fn a_read_span_unchanged_keeps_the_answer_fresh() {
+    let tree = orders_tree(HANDLER_SOURCE);
+    let k = keys("a", "h");
+    let (o, kept) = apply_read(
+        incompatible(14),
+        read_record(&incompatible(14), &k, PairAnswer::Compatible),
+        &k,
+        tree.path(),
+    );
+    assert_eq!(effect(&o), Some(Effect::HeldBack));
+    assert_eq!(o.unresolved_reason, sentence(MODEL_DISAGREES));
+    assert!(kept[0].fresh);
+    assert_eq!(kept[0].read, Some(vec![handler_span()]));
+}
+
+/// A2: the handler's body was edited, the packet's hash is the same: the
+/// answer is not fresh, the compiler's verdict stands and nothing is held
+/// back.
+#[test]
+fn an_edited_read_span_makes_the_answer_not_fresh() {
+    let edited = HANDLER_SOURCE.replace("buildOrderReply(req.body)", "buildOrderReply({})");
+    let tree = orders_tree(&edited);
+    let k = keys("a", "h");
+    let (o, kept) = apply_read(
+        incompatible(14),
+        read_record(&incompatible(14), &k, PairAnswer::Compatible),
+        &k,
+        tree.path(),
+    );
+    assert_eq!(o.bucket, VerdictBucket::Incompatible);
+    assert!(o.resolved);
+    assert_eq!(effect(&o), None);
+    assert!(!kept[0].fresh && !kept[0].held_back);
+}
+
+/// A2b: lines added above the function, its body unchanged: still fresh.
+#[test]
+fn a_moved_read_span_stays_fresh() {
+    let moved = format!("// a new note\n// another\n{HANDLER_SOURCE}");
+    let tree = orders_tree(&moved);
+    let k = keys("a", "h");
+    let (o, kept) = apply_read(
+        incompatible(14),
+        read_record(&incompatible(14), &k, PairAnswer::Compatible),
+        &k,
+        tree.path(),
+    );
+    assert_eq!(effect(&o), Some(Effect::HeldBack));
+    assert!(kept[0].fresh);
+}
+
+/// A window that hashes the same but starts on a line where the name is only
+/// the front of a longer word is not the function.
+#[test]
+fn a_read_span_is_found_where_its_name_is_a_word() {
+    let tree = orders_tree(HANDLER_SOURCE);
+    let k = keys("a", "h");
+    let mut r = read_record(&incompatible(14), &k, PairAnswer::Compatible);
+    r.read.as_mut().unwrap()[0].name = "handleCreate".to_string();
+    let (o, kept) = apply_read(incompatible(14), r, &k, tree.path());
+    assert_eq!(effect(&o), None);
+    assert!(!kept[0].fresh);
+}
+
+/// A3: a read file that cannot be read, or lies outside the root, means not
+/// fresh; so does a run with no tree to read.
+#[test]
+fn an_unreadable_read_file_is_not_fresh() {
+    let k = keys("a", "h");
+    let gone = tempfile::tempdir().unwrap();
+    let (o, kept) = apply_read(
+        incompatible(14),
+        read_record(&incompatible(14), &k, PairAnswer::Compatible),
+        &k,
+        gone.path(),
+    );
+    assert_eq!(effect(&o), None);
+    assert!(!kept[0].fresh);
+
+    let tree = orders_tree(HANDLER_SOURCE);
+    for file in ["../orders.ts", "/etc/hosts"] {
+        let mut r = read_record(&incompatible(14), &k, PairAnswer::Compatible);
+        r.read.as_mut().unwrap()[0].file = file.to_string();
+        let (o, kept) = apply_read(incompatible(14), r, &k, tree.path());
+        assert_eq!(effect(&o), None, "{file}");
+        assert!(!kept[0].fresh);
+    }
+
+    let r = read_record(&incompatible(14), &k, PairAnswer::Compatible);
+    let by_line = BTreeMap::from([(14, k.clone())]);
+    let read = |o: &PairCheckOutcome| {
+        by_line
+            .get(&o.consumer_line)
+            .cloned()
+            .ok_or(NotListed::NoRouteSpan)
+    };
+    let mut list = vec![incompatible(14)];
+    apply(
+        &mut list,
+        &answers(vec![r]),
+        &[],
+        SourceAccess::Keys(&read, None),
+        &checkout(),
+        &SiblingCheckouts::default(),
+    );
+    assert_eq!(effect(&list[0]), None);
+}
+
+/// A4: a record without `read` is the same on the wire and in its verdicts
+/// as before the field; `[]` is not the same as absent.
+#[test]
+fn a_record_without_read_is_unchanged() {
+    let k = keys("a", "h");
+    let r = record(&unverifiable(14), &k, PairAnswer::Compatible, true, false);
+    let wire = serde_json::to_value(&r).unwrap();
+    assert!(wire.get("read").is_none());
+    assert_eq!(
+        wire,
+        serde_json::json!({
+            "pair_id": r.pair_id, "call": {"file": FILE, "line": 14},
+            "packet_sha256": "packet-a", "stale_key": "holder-h",
+            "answer": "compatible", "reason": RAW, "fresh": true, "held_back": false
+        })
+    );
+    // Same verdicts with no tree at all: a record with no `read` needs none.
+    let (with_none, _) = apply_read(
+        unverifiable(14),
+        r.clone(),
+        &k,
+        tempfile::tempdir().unwrap().path(),
+    );
+    let at = BTreeMap::from([(14, k.clone())]);
+    let mut plain = vec![unverifiable(14)];
+    apply_keys(&mut plain, &answers(vec![r]), &at);
+    assert_eq!(format!("{with_none:?}"), format!("{:?}", plain[0]));
+}
+
+/// A5: `read` goes from the answers file to the blob and back, and `[]` stays
+/// `[]`.
+#[test]
+fn read_survives_the_answers_file_the_blob_and_a_restamp() {
+    let k = keys("a", "h");
+    let o = unverifiable(14);
+    let mut with = record(&o, &k, PairAnswer::Compatible, true, false);
+    with.read = Some(vec![handler_span()]);
+    let mut tried = record(
+        &incompatible(18),
+        &keys("b", "h2"),
+        PairAnswer::CannotTell,
+        true,
+        false,
+    );
+    tried.read = Some(Vec::new());
+    let untouched = record(
+        &incompatible(22),
+        &keys("c", "h3"),
+        PairAnswer::Compatible,
+        true,
+        false,
+    );
+
+    let file: Vec<StoredPairJudgement> = [&with, &tried, &untouched]
+        .into_iter()
+        .map(|r| {
+            let mut r = r.clone();
+            r.service = Some(WEB.to_string());
+            serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap()
+        })
+        .collect();
+    let repos = vec![payload(WEB)];
+    let here = BTreeSet::from([WEB.to_string()]);
+    let given = input_from(Some(file), &repos, &here);
+    let read_back = &given.by_service[WEB];
+    assert_eq!(read_back[0].read, with.read);
+    assert_eq!(read_back[1].read, Some(Vec::new()));
+    assert_eq!(read_back[2].read, None);
+
+    // Written by a run that reads its tree: the blob carries each as it came.
+    let at = BTreeMap::from([
+        (14, k.clone()),
+        (18, keys("b", "h2")),
+        (22, keys("c", "h3")),
+    ]);
+    let mut list = vec![unverifiable(14), incompatible(18), incompatible(22)];
+    let applied = apply_keys(&mut list, &given, &at);
+    let mut payloads = vec![repos[0].clone()];
+    attach(&mut payloads, &applied.records);
+    let blob = serde_json::to_value(&payloads[0]).unwrap();
+    let rows = blob["pair_judgements"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["read"] == serde_json::json!([])));
+    assert!(rows.iter().any(|r| r["read"][0]["name"] == HANDLER_NAME));
+    assert!(rows.iter().any(|r| r.get("read").is_none()));
+    let again: CloudRepoData = serde_json::from_value(blob).unwrap();
+    let kept = again.pair_judgements.unwrap();
+    assert!(kept.iter().any(|r| r.read == Some(Vec::new())));
+    assert!(kept.iter().any(|r| r.read == with.read));
 }

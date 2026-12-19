@@ -629,6 +629,7 @@ export function createWidget(req: Request, res: Response) {\n\
                     fresh: false,
                     held_back: false,
                     ends: None,
+                    read: None,
                 }],
             )]
             .into(),
@@ -916,6 +917,7 @@ export function createWidget(req: Request, res: Response) {\n\
                     fresh: false,
                     held_back: false,
                     ends: None,
+                    read: None,
                 }],
             )]
             .into(),

@@ -796,6 +796,7 @@ export function postAudit(req: Request, res: Response) {\n\
             fresh: true,
             held_back: false,
             ends: None,
+            read: None,
         };
         let answers = pair_judge::Answers {
             by_service: [("web".to_string(), vec![record])].into(),

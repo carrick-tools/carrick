@@ -99,6 +99,103 @@ pub struct StoredPairJudgement {
     /// holds one end finds an edit there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends: Option<pair_packet::EndHashes>,
+    /// Code the answer read outside its packet (carrick-cloud#4737). Absent:
+    /// the answer was never asked a second time. `[]`: it was, and nothing
+    /// was found to show. Non-empty: each span shown, so the answer is
+    /// fresh only while every one is unchanged ([`ReadSpan::holds`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read: Option<Vec<ReadSpan>>,
+}
+
+/// A function the model was shown beside its packet: where it was read, how
+/// many lines, and the sha256 of those lines joined by `\n` (the packet
+/// span's rule). Held by content, not position: an edit above it moves it
+/// and keeps the answer fresh.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReadSpan {
+    pub file: String,
+    pub name: String,
+    pub lines: u32,
+    pub sha256: String,
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// The lines of one file under the run's root, read once.
+type ReadLines = Option<Vec<String>>;
+
+impl ReadSpan {
+    /// Does some window of `lines` lines in `file`, starting on a line where
+    /// `name` occurs as a word, hash to `sha256`? A file that cannot be read,
+    /// or a path outside the root, does not hold.
+    fn holds(&self, root: &Path, files: &mut HashMap<String, ReadLines>) -> bool {
+        let path = Path::new(&self.file);
+        let inside = !path.is_absolute()
+            && path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !inside || self.name.is_empty() || self.lines == 0 {
+            return false;
+        }
+        let lines = files
+            .entry(self.file.clone())
+            .or_insert_with(|| {
+                std::fs::read_to_string(root.join(path))
+                    .ok()
+                    .map(|text| text.lines().map(str::to_string).collect())
+            })
+            .as_ref();
+        let Some(lines) = lines else {
+            return false;
+        };
+        let n = self.lines as usize;
+        (0..lines.len().saturating_sub(n - 1)).any(|start| {
+            let names_it = lines[start].match_indices(&self.name).any(|(at, hit)| {
+                let before = lines[start][..at].chars().next_back();
+                let after = lines[start][at + hit.len()..].chars().next();
+                !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
+            });
+            names_it
+                && super::type_queue::sha256_hex(&lines[start..start + n].join("\n")) == self.sha256
+        })
+    }
+}
+
+/// Whether each record's `read` spans still hold in the tree, asked once per
+/// record and file for the whole run.
+struct ReadCheck<'p> {
+    root: Option<&'p Path>,
+    files: HashMap<String, ReadLines>,
+    memo: HashMap<(String, usize), bool>,
+}
+
+impl<'p> ReadCheck<'p> {
+    fn new(root: Option<&'p Path>) -> Self {
+        ReadCheck {
+            root,
+            files: HashMap::new(),
+            memo: HashMap::new(),
+        }
+    }
+
+    /// A record with no `read` holds. One with spans holds only when every
+    /// span does; with no tree to read, none does.
+    fn holds(&mut self, service: &str, i: usize, record: &StoredPairJudgement) -> bool {
+        let Some(spans) = record.read.as_deref().filter(|spans| !spans.is_empty()) else {
+            return true;
+        };
+        if let Some(known) = self.memo.get(&(service.to_string(), i)) {
+            return *known;
+        }
+        let held = match self.root {
+            Some(root) => spans.iter().all(|span| span.holds(root, &mut self.files)),
+            None => false,
+        };
+        self.memo.insert((service.to_string(), i), held);
+        held
+    }
 }
 
 /// What an answer did to its outcome (F-V `effect`).
@@ -373,9 +470,13 @@ pub(crate) enum SourceAccess<'a> {
     /// No sources: each answer binds to the outcome at the call the writing
     /// scan restamped, and its stored `fresh` flag is trusted.
     StoredFlags,
-    /// Tests: the keys a packet would have, without a tree.
+    /// Tests: the keys a packet would have, without a tree, and the root
+    /// `read` spans are checked under when a test holds one.
     #[cfg(test)]
-    Keys(&'a dyn Fn(&PairCheckOutcome) -> Result<PacketKeys, NotListed>),
+    Keys(
+        &'a dyn Fn(&PairCheckOutcome) -> Result<PacketKeys, NotListed>,
+        Option<&'a Path>,
+    ),
 }
 
 /// What the caller of the cross-repo check holds: the sources on disk (a
@@ -541,6 +642,14 @@ pub(crate) fn apply(
         SourceAccess::Disk(root) => Some(*root),
         _ => None,
     };
+    // Where a record's `read` spans are checked: the tree this run holds.
+    let read_root = match &access {
+        SourceAccess::Disk(root) => Some(*root),
+        #[cfg(test)]
+        SourceAccess::Keys(_, root) => *root,
+        _ => None,
+    };
+    let mut read_check = ReadCheck::new(read_root);
 
     // Each outcome's binding. An outcome whose pair no answer names needs no
     // packet.
@@ -611,7 +720,7 @@ pub(crate) fn apply(
                 }
                 SourceAccess::StoredFlags => None,
                 #[cfg(test)]
-                SourceAccess::Keys(keys) => {
+                SourceAccess::Keys(keys, _) => {
                     return match keys(outcome) {
                         Ok(keys) => Binding::Keys(keys),
                         Err(NotListed::OtherCheckout) => Binding::Flags(None, peer()),
@@ -678,9 +787,17 @@ pub(crate) fn apply(
                 continue;
             }
             Binding::Keys(keys) => {
-                let fresh: Vec<usize> = (0..records.len())
-                    .filter(|&i| records[i].packet_sha256 == keys.packet_sha256)
-                    .collect();
+                // Fresh: this packet, and every span the answer read outside
+                // it unchanged. One whose read code was edited is neither
+                // fresh nor stale: the compiler's verdict stands.
+                let mut fresh: Vec<usize> = Vec::new();
+                for (i, record) in records.iter().enumerate() {
+                    if record.packet_sha256 == keys.packet_sha256
+                        && read_check.holds(&outcome.consumer_service, i, record)
+                    {
+                        fresh.push(i);
+                    }
+                }
                 let shown = current.get(&outcome.consumer_service);
                 let candidates: Vec<usize> = (0..records.len())
                     .filter(|&i| {
