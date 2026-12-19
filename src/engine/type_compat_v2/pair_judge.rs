@@ -791,9 +791,9 @@ pub(crate) fn apply(
                 // it unchanged. One whose read code was edited is neither
                 // fresh nor stale: the compiler's verdict stands.
                 let mut fresh: Vec<usize> = Vec::new();
-                for i in 0..records.len() {
-                    if records[i].packet_sha256 == keys.packet_sha256
-                        && read_check.holds(&outcome.consumer_service, i, &records[i])
+                for (i, record) in records.iter().enumerate() {
+                    if record.packet_sha256 == keys.packet_sha256
+                        && read_check.holds(&outcome.consumer_service, i, record)
                     {
                         fresh.push(i);
                     }
