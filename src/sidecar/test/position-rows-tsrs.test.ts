@@ -124,6 +124,30 @@ const SHAPES: Record<string, string> = {
   ].join('\n'),
 };
 
+/** A JavaScript program, typed by its doc comments. */
+const SCRIPTS: Record<string, string> = {
+  'tsconfig.json': JSON.stringify({
+    compilerOptions: { strict: true, allowJs: true, target: 'es2022', module: 'esnext', moduleResolution: 'bundler', types: [], noEmit: true },
+    include: ['src'],
+  }),
+  'package.json': JSON.stringify({ name: 'scripts', version: '1.0.0' }),
+  'src/run.mjs': [
+    '/**',
+    ' * @param {string} name',
+    ' * @param {(line: string) => number} print',
+    ' * @param {{ deep: { on: boolean } }} options',
+    ' */',
+    'export function run(name, print, options) {',
+    '  if (options.deep.on) print(name).toFixed();',
+    '  return print;',
+    '}',
+    '/** @type {(at: number) => string} */',
+    'const told = (at) => String(at);',
+    "run('a', (line) => line.length, { deep: { on: true } })(told(1));",
+    '',
+  ].join('\n'),
+};
+
 function sourcesIn(dir: string): string[] {
   return fs
     .readdirSync(dir, { withFileTypes: true, recursive: true })
@@ -149,12 +173,14 @@ describe('position rows on the tsrs engine', { skip: !addon }, () => {
       if (fs.existsSync(installed)) fs.cpSync(installed, path.join(root, name, 'node_modules'), { recursive: true });
       trees.push(name);
     }
-    for (const [name, text] of Object.entries(SHAPES)) {
-      const file = path.join(root, 'shapes', name);
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, text);
+    for (const [tree, files] of Object.entries({ shapes: SHAPES, scripts: SCRIPTS })) {
+      for (const [name, text] of Object.entries(files)) {
+        const file = path.join(root, tree, name);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, text);
+      }
+      trees.push(tree);
     }
-    trees.push('shapes');
   });
 
   after(() => {

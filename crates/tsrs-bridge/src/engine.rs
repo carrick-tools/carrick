@@ -419,6 +419,17 @@ fn find_node(sf: P<SourceFile>, pos: u32, end: u32, kind: &str) -> Option<P<Node
     None
 }
 
+/// The node of `kind` at `[pos, end)` that a JavaScript file's doc comment wrote: the parser hangs a copy of it on the
+/// declaration it types, whose own span does not hold it.
+fn find_doc_comment_node(sf: P<SourceFile>, pos: u32, end: u32, kind: &str) -> Option<P<Node>> {
+    if !tsrs_ast::is_source_file_js(sf) {
+        return None;
+    }
+    descendants(sf.as_node()).into_iter().find(|n| {
+        text_pos(n.pos()) == Some(pos) && text_pos(n.end()) == Some(end) && kind_name(*n) == kind
+    })
+}
+
 fn source_file_of(n: P<Node>) -> Option<P<SourceFile>> {
     tsrs_ast::get_source_file_of_node(n)
 }
@@ -892,6 +903,7 @@ impl Engine {
                 let (p8, e8) = (pm.utf16_to_utf8(*start), pm.utf16_to_utf8(*end));
                 find_node(sf, p8, e8, kind)
                     .or_else(|| find_node(sf, p8, e8, heritage_kind(kind)?))
+                    .or_else(|| find_doc_comment_node(sf, p8, e8, kind))
                     .ok_or_else(|| Signal::new(format!("node_not_found:{kind}")))
             }
             Some(Arg::L(node)) => self.lib_node(&node.clone()),

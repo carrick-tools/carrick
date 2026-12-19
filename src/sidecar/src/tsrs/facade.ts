@@ -1000,6 +1000,8 @@ export class TsrsFacade {
       const add = (n: ts.Node): void => {
         const key = `${n.pos}:${n.end}:${KIND_NAMES[n.kind]}`;
         if (!index!.has(key)) index!.set(key, n);
+        // A JavaScript file's types are declared in its doc comments, which `forEachChild` leaves out.
+        if (n.flags & ts.NodeFlags.JavaScriptFile) (n as ts.Node & { jsDoc?: ts.JSDoc[] }).jsDoc?.forEach(add);
         ts.forEachChild(n, add);
       };
       add(sf);
