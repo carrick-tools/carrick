@@ -265,7 +265,8 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
         hashes.set(index, crypto.createHash('sha256').update(bytes).digest('hex'));
       }
       // A JavaScript file the project's options refuse is not in its program, added or not.
-      if (!project.getCompilerOptions().allowJs && /\.[cm]?jsx?$/.test(file)) {
+      const { allowJs, checkJs } = project.getCompilerOptions();
+      if (!(allowJs ?? checkJs) && /\.[cm]?jsx?$/.test(file)) {
         read.set(index, undefined);
         continue;
       }

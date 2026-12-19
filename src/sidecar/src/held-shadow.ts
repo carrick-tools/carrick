@@ -72,7 +72,7 @@ export interface ShadowResult {
   rewritten: number;
   /** Specifiers TypeScript 6 left unresolved or resolved outside the program. */
   unresolved: number;
-  /** A bare specifier two own files resolve to different files: reported, not solved. */
+  /** A bare specifier two own files resolve to different files and `paths` pins to one: reported, not solved. */
   path_conflicts: Array<{ spec: string; a: string; b: string; from: string }>;
   /** The bare specifiers the own files use, as written to `paths`. */
   bare_specifiers: string[];
@@ -273,10 +273,27 @@ export function vendoredCopy(
   };
 }
 
+/** The extension bundler resolution adds to a name in `node_modules`; what it finds is then the link's target. */
+function linkExtension(target: string): string {
+  if (/\.d\.[cm]?ts$/.test(target)) return '.d.ts';
+  return path.extname(target).replace(/^\.[cm]/, '.');
+}
+
+/** How a shadow is written. */
+export interface ShadowOptions {
+  /**
+   * A bare specifier that own files in different folders resolve to different files (two installed copies of one
+   * package) goes to each folder's own file, through a link in a `node_modules` beside the importer, and not to the
+   * one file `paths` can name.
+   */
+  pinPerFolder?: boolean;
+}
+
 export function writeShadow(
   loader: ProjectLoader,
   outDir: string,
-  graphql?: { types: GraphqlTypes; roots: GraphqlRoot[] }
+  graphql?: { types: GraphqlTypes; roots: GraphqlRoot[] },
+  { pinPerFolder = false }: ShadowOptions = {}
 ): ShadowResult {
   const scanRoot = loader.getScanRoot();
   const program = loader.getProject().getProgram().compilerObject;
@@ -288,7 +305,9 @@ export function writeShadow(
   const ambientModules = ambientModuleNames(program);
 
   const paths: Record<string, string[]> = {};
-  const pathConflicts: ShadowResult['path_conflicts'] = [];
+  let pathConflicts: ShadowResult['path_conflicts'] = [];
+  /** By specifier and the shadow folder importing it: the shadow files it resolves to. */
+  const pins = new Map<string, Map<string, Set<string>>>();
   const ownFiles: string[] = [];
   const editMap: ShadowEdits = {};
   let vendored = 0;
@@ -308,6 +327,8 @@ export function writeShadow(
         if (lit.text.startsWith('.') || path.isAbsolute(lit.text)) continue;
         if (!lit.to || !inProgram.has(lit.to)) continue; // unresolved stays unresolved: no `paths` entry
         const target = shadowPath(lit.to);
+        const folders = pins.get(lit.text) ?? new Map<string, Set<string>>();
+        pins.set(lit.text, folders.set(path.dirname(out), (folders.get(path.dirname(out)) ?? new Set()).add(target)));
         const known = paths[lit.text];
         if (known && known[0] !== target) pathConflicts.push({ spec: lit.text, a: known[0], b: target, from: ownRelative(file) });
         else paths[lit.text] = [target];
@@ -325,6 +346,21 @@ export function writeShadow(
     guard.mkdir(path.dirname(out));
     guard.writeFile(out, text);
     vendored++;
+  }
+
+  if (pinPerFolder) {
+    for (const spec of new Set(pathConflicts.map((c) => c.spec))) {
+      const folders = [...pins.get(spec)!];
+      // Two files for one specifier in one folder (an `import` and a `require` condition) is no folder's to tell.
+      if (folders.some(([, targets]) => targets.size > 1)) continue;
+      for (const [folder, [target]] of folders) {
+        const link = path.join(folder, 'node_modules', `${spec}${linkExtension(target)}`);
+        guard.mkdir(path.dirname(link));
+        guard.symlink(target, link);
+      }
+      delete paths[spec];
+      pathConflicts = pathConflicts.filter((c) => c.spec !== spec);
+    }
   }
 
   const options = program.getCompilerOptions();

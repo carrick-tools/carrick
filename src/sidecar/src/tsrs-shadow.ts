@@ -30,7 +30,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { WriteGuard, processIsRunning } from './capture/index.js';
-import { writeShadow } from './held-shadow.js';
+import { writeShadow, type ShadowOptions } from './held-shadow.js';
 import type { ProjectLoader } from './project-loader.js';
 import { FALLBACK_PREFIX, keepFallbackResponses } from './tsrs-diagnostics.js';
 import { defaultLibraryTexts } from './default-library.js';
@@ -88,7 +88,12 @@ let engine: Engine | undefined;
  * first read (#5431). A later request that adds a file the shadow lacks has
  * the shadow written again, on a new engine, before the request starts.
  */
-export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void, files: readonly string[] = []): Engine {
+export function tsrsEngine(
+  loader: ProjectLoader,
+  log: (message: string) => void,
+  files: readonly string[] = [],
+  shadow: ShadowOptions = {}
+): Engine {
   if (engine) {
     if ('facade' in engine) {
       try {
@@ -99,7 +104,7 @@ export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void
           engine.bridge.close();
           engine.guard.remove(engine.dir);
           log(`tsrs shadow written again: ${lacking} file(s) the shadow lacked`);
-          return (engine = startEngine(loader, log));
+          return (engine = startEngine(loader, log, shadow));
         }
       } catch (err) {
         engine = { signal: err instanceof TypeEngineFallback ? err.signal : 'engine_restart_failed' };
@@ -109,11 +114,11 @@ export function tsrsEngine(loader: ProjectLoader, log: (message: string) => void
   }
   if (!tsrsAnswersAnyProject() && !loader.isDenoProject()) return (engine = { signal: 'not_deno' });
   addProgramFiles(loader.getProject(), files, () => {});
-  return (engine = startEngine(loader, log));
+  return (engine = startEngine(loader, log, shadow));
 }
 
 /** The shadow of the loader's program, written under the temp folder, and the bridge opened on it. */
-function startEngine(loader: ProjectLoader, log: (message: string) => void): Engine {
+function startEngine(loader: ProjectLoader, log: (message: string) => void, options: ShadowOptions): Engine {
   const tmp = fs.realpathSync(os.tmpdir());
   try {
     sweepDeadShadows(tmp);
@@ -125,7 +130,7 @@ function startEngine(loader: ProjectLoader, log: (message: string) => void): Eng
   process.once('exit', () => guard.remove(dir));
   try {
     const started = performance.now();
-    const shadow = writeShadow(loader, dir);
+    const shadow = writeShadow(loader, dir, undefined, options);
     log(`tsrs shadow written: ${dir} (${shadow.own_files.length} own file(s), ${Math.round(performance.now() - started)}ms)`);
   } catch (err) {
     guard.remove(dir);

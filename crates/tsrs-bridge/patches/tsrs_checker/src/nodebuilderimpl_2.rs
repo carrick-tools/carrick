@@ -1916,7 +1916,8 @@ impl NodeBuilderImpl {
 
     // nodebuilderimpl.go:3009
     fn conditional_type_to_type_node(&self, c: &mut Checker, typ: P<Type>) -> P<Node> {
-        if self.check_truncation_length(c) {
+        // Changed by carrick (patches/tsrs_checker.diff): TypeScript 6 has no cut here.
+        if !c.cut_prints_in_lists_only && self.check_truncation_length(c) {
             return self.create_elided_information_placeholder(c);
         }
         let t = typ.as_conditional_type();
@@ -2293,7 +2294,8 @@ impl NodeBuilderImpl {
         t: P<Type>,
         mut transform: impl FnMut(&mut Checker, P<NodeBuilderImpl>, P<Type>) -> Option<P<Node>>,
     ) -> Option<P<Node>> {
-        if self.check_truncation_length(c) {
+        // Changed by carrick (patches/tsrs_checker.diff): TypeScript 6 has no cut here.
+        if !c.cut_prints_in_lists_only && self.check_truncation_length(c) {
             return Some(self.create_elided_information_placeholder(c));
         }
 

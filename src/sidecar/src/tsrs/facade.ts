@@ -1076,12 +1076,44 @@ export class TsrsFacade {
   }
 }
 
+/**
+ * Whether the type `node` is read on declares the index signature `symbol` itself: not one it inherits, and not a
+ * generic type with its arguments filled in (TypeScript 6 carries only named members over to either).
+ */
+function declaresIndex(checker: ts.TypeChecker, node: ts.Node, symbol: ts.Symbol): boolean {
+  const access = ts.isPropertyAccessExpression(node) || ts.isQualifiedName(node) ? node : node.parent;
+  if (!ts.isPropertyAccessExpression(access) && !ts.isQualifiedName(access)) return false;
+  const receiver = checker.getTypeAtLocation(ts.isQualifiedName(access) ? access.left : access.expression);
+  const { objectFlags } = receiver as ts.ObjectType;
+  if (objectFlags & ts.ObjectFlags.Instantiated) return false;
+  if (objectFlags & ts.ObjectFlags.Reference && (receiver as ts.TypeReference).target !== receiver) return false;
+  const declared = receiver.symbol?.declarations ?? [];
+  return (symbol.declarations ?? []).some((index) => declared.includes(index.parent as ts.Declaration));
+}
+
+/**
+ * Whether `node` is the `a` of `interface X extends a.b.C` or `class X implements a.b.C`: an expression to
+ * TypeScript 6, whose type is the namespace's, and part of a type's name to TypeScript 7, which gives it none.
+ */
+function namesNamespaceOfHeritage(node: ts.Node): boolean {
+  if (!ts.isIdentifier(node) || !node.parent || !ts.isPropertyAccessExpression(node.parent)) return false;
+  let top: ts.Node = node;
+  while (ts.isPropertyAccessExpression(top.parent) && top.parent.expression === top) top = top.parent;
+  const clause = top.parent.parent;
+  if (top === node || !ts.isExpressionWithTypeArguments(top.parent) || !clause || !ts.isHeritageClause(clause)) return false;
+  return clause.token === ts.SyntaxKind.ImplementsKeyword || ts.isInterfaceDeclaration(clause.parent);
+}
+
 /** The facade checker: the methods the census saw, and a signal for any other. */
 function makeChecker(f: TsrsFacade): ts.TypeChecker {
   const a = (...xs: unknown[]): unknown[] => xs.map((x) => f.arg(x));
   const T = (h: unknown) => f.typeOrUndefined(h);
   const methods: Record<string, (...args: never[]) => unknown> = {
-    getTypeAtLocation: (node: ts.Node) => f.type(f.call('getTypeAtLocation', a(node))),
+    getTypeAtLocation: (node: ts.Node) => {
+      const namespace = namesNamespaceOfHeritage(node) ? checker.getSymbolAtLocation(node) : undefined;
+      if (namespace === undefined) return f.type(f.call('getTypeAtLocation', a(node)));
+      return checker.getTypeOfSymbol(namespace.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(namespace) : namespace);
+    },
     getTypeOfSymbolAtLocation: (s: ts.Symbol, node: ts.Node) => T(f.call('getTypeOfSymbolAtLocation', a(s, node))),
     getTypeOfSymbol: (s: ts.Symbol) => f.type(f.call('getTypeOfSymbol', a(s))),
     getDeclaredTypeOfSymbol: (s: ts.Symbol) => f.type(f.call('getDeclaredTypeOfSymbol', a(s))),
@@ -1099,8 +1131,13 @@ function makeChecker(f: TsrsFacade): ts.TypeChecker {
     getAwaitedType: (t: ts.Type) => T(f.call('getAwaitedType', a(t))),
     getReturnTypeOfSignature: (s: ts.Signature) => f.type(f.call('getReturnTypeOfSignature', a(s))),
     // A script has no module symbol, whatever file it is: TypeScript 6 answers `undefined`.
-    getSymbolAtLocation: (node: ts.Node) =>
-      ts.isSourceFile(node) && !ts.isExternalModule(node) ? undefined : f.symbolOrUndefined(f.call('getSymbolAtLocation', a(node))),
+    // A name an index signature answers (`process.env.HOME`) has the signature as its symbol, where the type itself
+    // declares it: TypeScript 7 also names one the type inherits.
+    getSymbolAtLocation: (node: ts.Node) => {
+      if (ts.isSourceFile(node) && !ts.isExternalModule(node)) return undefined;
+      const symbol = f.symbolOrUndefined(f.call('getSymbolAtLocation', a(node)));
+      return symbol?.escapedName === ts.InternalSymbolName.Index && !declaresIndex(checker, node, symbol) ? undefined : symbol;
+    },
     getContextualType: (node: ts.Expression, contextFlags?: unknown) => {
       if (contextFlags !== undefined) fallback('getContextualType:contextFlags');
       return T(f.call('getContextualType', a(node)));
@@ -1139,13 +1176,14 @@ function makeChecker(f: TsrsFacade): ts.TypeChecker {
       return f.typeNode(out.text, out.ids);
     },
   };
-  return new Proxy(methods, {
+  const checker = new Proxy(methods, {
     get(target, prop) {
       if (typeof prop === 'symbol') return undefined;
       const m = target[prop];
       return m ?? fallback(`method:${prop}`);
     },
   }) as unknown as ts.TypeChecker;
+  return checker;
 }
 
 // ---- where the facade is handed out ----

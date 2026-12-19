@@ -376,6 +376,16 @@ fn text_pos(p: tsrs_core::TextPos) -> Option<u32> {
     p.source_offset().map(|v| v as u32)
 }
 
+/// What TypeScript 7 parses a name in a type's heritage (`interface A extends b.C<D>`, `implements b.C`) as, by the
+/// kind TypeScript 6 gives it: a type reference, where TypeScript 6 has an expression.
+fn heritage_kind(kind: &str) -> Option<&'static str> {
+    match kind {
+        "ExpressionWithTypeArguments" => Some("TypeReference"),
+        "PropertyAccessExpression" => Some("QualifiedName"),
+        _ => None,
+    }
+}
+
 /// The node of `kind` spanning exactly `[pos, end)` (UTF-8) in `sf`, outermost first.
 fn find_node(sf: P<SourceFile>, pos: u32, end: u32, kind: &str) -> Option<P<Node>> {
     let root = sf.as_node();
@@ -881,6 +891,7 @@ impl Engine {
                 let pm = sf.get_position_map();
                 let (p8, e8) = (pm.utf16_to_utf8(*start), pm.utf16_to_utf8(*end));
                 find_node(sf, p8, e8, kind)
+                    .or_else(|| find_node(sf, p8, e8, heritage_kind(kind)?))
                     .ok_or_else(|| Signal::new(format!("node_not_found:{kind}")))
             }
             Some(Arg::L(node)) => self.lib_node(&node.clone()),
@@ -1227,8 +1238,10 @@ impl Engine {
                 let flags = TypeFormatFlags::from_bits_retain(Self::num(a, 1)? as u32);
                 let c = self.checker()?;
                 c.no_host_module_specifiers = true;
+                c.cut_prints_in_lists_only = true;
                 let text = c.type_to_string_ex_exported(t, None, flags, None);
                 c.no_host_module_specifiers = false;
+                c.cut_prints_in_lists_only = false;
                 json!(text)
             }
             // A symbol's own entry in its `exports` table, by name (`export=`, `default`), aliases not followed.

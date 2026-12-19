@@ -1,28 +1,33 @@
 --- a/src/checker.rs
 +++ b/src/checker.rs
-@@ -1118,6 +1118,9 @@
+@@ -1118,6 +1118,12 @@
  
  pub struct Checker {
      pub id: u32,
 +    /// carrick patch: write a module the node builder names as the file that declares it, as TypeScript's
 +    /// builder does when its symbol tracker has no module-resolver host (see `get_specifier_for_module_symbol`).
 +    pub no_host_module_specifiers: bool,
++    /// carrick patch: a print past its length is cut where TypeScript 6 cuts it, inside lists and object types only,
++    /// and not at each type as well (see `visit_and_transform_type`, `conditional_type_to_type_node`).
++    pub cut_prints_in_lists_only: bool,
      pub(crate) program: &'static dyn Program,
      pub(crate) compiler_options: P<CompilerOptions>,
      pub(crate) files: &'static [P<SourceFile>],
-@@ -1671,6 +1674,7 @@
+@@ -1671,6 +1677,8 @@
      let (shared_results, shared_track) = crate::sharedresults::join(program);
      let mut c = Box::new(Checker {
          id: NEXT_CHECKER_ID.fetch_add(1, Ordering::Relaxed) + 1,
 +        no_host_module_specifiers: false,
++        cut_prints_in_lists_only: false,
          program,
          compiler_options,
          files,
-@@ -2226,6 +2230,7 @@
+@@ -2226,6 +2234,8 @@
          let mut c = Box::new(Checker {
              // Relaxed: the counter only hands out distinct ids (as in new_checker).
              id: NEXT_CHECKER_ID.fetch_add(1, Ordering::Relaxed) + 1,
 +            no_host_module_specifiers: false,
++            cut_prints_in_lists_only: false,
              program: base.program,
              compiler_options: base.compiler_options,
              files: base.files,
@@ -39,3 +44,25 @@
              if let Some(specifier) = try_get_ambient_module_name_from_symbol_name(symbol.name()) {
                  return ModuleSpecifierResult { specifier, import_attributes_type: None };
              }
+--- a/src/nodebuilderimpl_2.rs
++++ b/src/nodebuilderimpl_2.rs
+@@ -1916,7 +1916,8 @@
+ 
+     // nodebuilderimpl.go:3009
+     fn conditional_type_to_type_node(&self, c: &mut Checker, typ: P<Type>) -> P<Node> {
+-        if self.check_truncation_length(c) {
++        // Changed by carrick (patches/tsrs_checker.diff): TypeScript 6 has no cut here.
++        if !c.cut_prints_in_lists_only && self.check_truncation_length(c) {
+             return self.create_elided_information_placeholder(c);
+         }
+         let t = typ.as_conditional_type();
+@@ -2293,7 +2294,8 @@
+         t: P<Type>,
+         mut transform: impl FnMut(&mut Checker, P<NodeBuilderImpl>, P<Type>) -> Option<P<Node>>,
+     ) -> Option<P<Node>> {
+-        if self.check_truncation_length(c) {
++        // Changed by carrick (patches/tsrs_checker.diff): TypeScript 6 has no cut here.
++        if !c.cut_prints_in_lists_only && self.check_truncation_length(c) {
+             return Some(self.create_elided_information_placeholder(c));
+         }
+ 
