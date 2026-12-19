@@ -197,7 +197,12 @@ impl Checker {
         // Go's deferred calls: restore the verbosity, then release.
         node_builder.verbosity.set(old_verbosity);
         release(self);
-        if max_length > 0 && !result.is_empty() && result.len() >= max_length {
+        // Changed by carrick (patches/tsrs_checker.diff): the caller cuts the text once it has rewritten its paths.
+        if !self.cut_prints_in_lists_only
+            && max_length > 0
+            && !result.is_empty()
+            && result.len() >= max_length
+        {
             if let Some(vc) = vc {
                 vc.truncated.set(true);
             }

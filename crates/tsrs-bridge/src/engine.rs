@@ -33,8 +33,8 @@ use std::sync::{Arc, Once};
 use serde_json::{Value, json};
 use tsrs_ast::{Kind, Node, SourceFile, SourceFileParseOptions, Symbol, SymbolFlags};
 use tsrs_checker::{
-    Checker, ContextFlags, Flags as NodeBuilderFlags, IndexInfo, ObjectFlags, Signature, SignatureKind, Type,
-    TypeFlags, TypeFormatFlags, UnionReduction,
+    Checker, ContextFlags, Flags as NodeBuilderFlags, IndexInfo, ObjectFlags, Signature,
+    SignatureKind, Type, TypeFlags, TypeFormatFlags, UnionReduction,
 };
 use tsrs_compiler::{
     CheckerHandle, CompilerHost, Program, ProgramOptions, ProgramRegions,
@@ -1236,12 +1236,19 @@ impl Engine {
             "typeText" => {
                 let t = self.ty(a, 0)?;
                 let flags = TypeFormatFlags::from_bits_retain(Self::num(a, 1)? as u32);
+                // Where the shadow's two folders stand in the print: the scan root, and the root of the disk.
+                let folders = vec![
+                    (self.cwd.clone(), Self::num(a, 2)? as usize),
+                    (format!("{}v", self.cwd.trim_end_matches('w')), 0),
+                ];
                 let c = self.checker()?;
                 c.no_host_module_specifiers = true;
                 c.cut_prints_in_lists_only = true;
+                c.counted_folders = folders;
                 let text = c.type_to_string_ex_exported(t, None, flags, None);
                 c.no_host_module_specifiers = false;
                 c.cut_prints_in_lists_only = false;
+                c.counted_folders = Vec::new();
                 json!(text)
             }
             // A symbol's own entry in its `exports` table, by name (`export=`, `default`), aliases not followed.

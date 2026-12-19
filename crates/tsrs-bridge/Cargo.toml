@@ -88,7 +88,8 @@ tsrs_core = { version = "=7.1.0-rc.3", features = ["plain-ptrs"] }
 # The patches to the tsrs crates (READY-tsrs-infer D4, T4): `tsrs_checker`'s node builder takes TypeScript's
 # no-module-resolver-host branch when `Checker::no_host_module_specifiers` is set, so a print writes each module
 # as the file that declares it, the form print-type.ts asks TypeScript 6 for. A second
-# field, `cut_prints_in_lists_only`, cuts a long print where TypeScript 6 does. The diff beside the crate
+# field, `cut_prints_in_lists_only`, cuts a long print where TypeScript 6 does; a third, `counted_folders`, counts
+# the shadow's module paths at the length they have in the tree. The diff beside the crate
 # (patches/tsrs_checker.diff) is the offer to upstream; drop this table when a release ships the options.
 [patch.crates-io]
 tsrs_checker = { path = "patches/tsrs_checker" }

@@ -46,6 +46,15 @@ const SHAPES: Record<string, string> = {
   'src/node_modules/kit/index.d.ts': 'export interface Kit { current: number }\nexport declare function use(): Kit;\n',
   'src/deep/panel.ts': "import { use } from 'kit';\nimport { panel } from '../../packages/ui/src/panel';\nexport const both = [use().current, panel];\n",
   'src/env.ts': 'declare global {\n  interface Named<T> { [name: string]: T | undefined }\n  interface Flags { [name: string]: boolean }\n  interface Env extends Named<string> { TZ?: string }\n  var process: { env: Env; own: Named<string>; on: Flags; held: { [name: string]: 1 } };\n}\nexport {};\n',
+  // A print whose length is mostly module paths, which the shadow holds under a longer folder than the tree's.
+  'src/long/deeply/nested/module-of-values.ts': 'export const one = 1;\n',
+  'src/paths.ts': [
+    'export declare function make(): {',
+    ...['a', 'b', 'c', 'd'].map((name) => `  a_property_with_a_long_name_${name}: typeof import('./long/deeply/nested/module-of-values');`),
+    '};',
+    'export const made = make();',
+    '',
+  ].join('\n'),
   'src/parts.ts': 'export namespace Inner {\n  export interface Deep<T> { deep: T }\n}\n',
   'src/jsx.d.ts': "declare namespace JSX {\n  interface Element { el: true }\n  interface IntrinsicElements { button: { onClick?: (at: { x: number }) => void; title?: string }; div: { id?: string } }\n}\n",
   'src/view.tsx': 'export const view = (ids: string[]) => <div id="a">{ids.map((id) => <button title={id} onClick={(at) => at.x.toFixed()} />)}</div>;\n',
@@ -174,11 +183,7 @@ describe('position rows on the tsrs engine', { skip: !addon }, () => {
       });
     }
     assert.ok(trees.length >= 10, trees.join());
-    // The one difference: to TypeScript 6 the `exports` of a CommonJS file's `exports.j = ...` is the name it
-    // assigns. TypeScript 7 names `exports`, which is what is written there.
-    const assigned = (name: string): RegExp => new RegExp(`^position-rows-require line \\d+\n  ts6  \\["ident",\\d+,\\d+,"${name}",.*\n  tsrs \\["ident",\\d+,\\d+,"exports",`);
-    assert.strictEqual(wrong.filter((w) => assigned('j').test(w) || assigned('k').test(w)).length, 2, wrong.join('\n'));
-    assert.strictEqual(wrong.length, 2, wrong.join('\n'));
+    assert.deepStrictEqual(wrong, [], wrong.join('\n'));
   });
 
   it('the written tree holds the shapes it is there for', async () => {

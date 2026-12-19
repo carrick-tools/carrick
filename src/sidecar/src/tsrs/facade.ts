@@ -1067,13 +1067,22 @@ export class TsrsFacade {
    * builder cuts short (`... 5 more ...`) is not a type to parse back.
    */
   printedAsDeclared(t: ts.Type): string {
-    return this.inTreeForm(this.call<string>('typeText', [this.arg(t), this.formatFlags(undefined)]));
+    return this.inTreeForm(this.call<string>('typeText', [this.arg(t), this.formatFlags(undefined), this.scanRoot.length]));
   }
 
   /** The TypeScript 6 type format flags as tsrs numbers them. */
   formatFlags(flags: ts.TypeFormatFlags | undefined): number {
     return this.typeFormatFlags.toTsrs(flags ?? DEFAULT_TYPE_FORMAT);
   }
+}
+
+/** The `name` a CommonJS file's `exports.name = ...` assigns, for its `exports`: TypeScript 6 gives the two one symbol. */
+function assignedExport(node: ts.Node): ts.Node | undefined {
+  if (!ts.isIdentifier(node) || node.text !== 'exports' || !(node.flags & ts.NodeFlags.JavaScriptFile)) return undefined;
+  const access = node.parent;
+  if (!ts.isPropertyAccessExpression(access) || access.expression !== node || !ts.isBinaryExpression(access.parent)) return undefined;
+  const { left, operatorToken } = access.parent;
+  return left === access && operatorToken.kind === ts.SyntaxKind.EqualsToken ? access.name : undefined;
 }
 
 /**
@@ -1133,7 +1142,8 @@ function makeChecker(f: TsrsFacade): ts.TypeChecker {
     // A script has no module symbol, whatever file it is: TypeScript 6 answers `undefined`.
     // A name an index signature answers (`process.env.HOME`) has the signature as its symbol, where the type itself
     // declares it: TypeScript 7 also names one the type inherits.
-    getSymbolAtLocation: (node: ts.Node) => {
+    getSymbolAtLocation: (asked: ts.Node) => {
+      const node = assignedExport(asked) ?? asked;
       if (ts.isSourceFile(node) && !ts.isExternalModule(node)) return undefined;
       const symbol = f.symbolOrUndefined(f.call('getSymbolAtLocation', a(node)));
       return symbol?.escapedName === ts.InternalSymbolName.Index && !declaresIndex(checker, node, symbol) ? undefined : symbol;

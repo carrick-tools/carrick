@@ -891,8 +891,9 @@ impl NodeBuilderImpl {
                 .f
                 .new_literal_type_node(self.new_string_literal(c, specifier_result.specifier));
             let ctx = self.ctx();
+            // Changed by carrick (patches/tsrs_checker.diff): `counted_length`.
             ctx.approximate_length
-                .set(ctx.approximate_length.get() + specifier_result.specifier.len() + 10); // specifier + import("")
+                .set(ctx.approximate_length.get() + counted_length(c, specifier_result.specifier) + 10); // specifier + import("")
             if non_root_parts.is_none() || is_entity_name(non_root_parts.unwrap()) {
                 if non_root_parts.is_some() {
                     // !!! TODO: smuggle type arguments out
@@ -1148,8 +1149,9 @@ impl NodeBuilderImpl {
             let specifier_result =
                 self.get_specifier_for_module_symbol(c, symbol, RESOLUTION_MODE_NONE);
             let ctx = self.ctx();
+            // Changed by carrick (patches/tsrs_checker.diff): `counted_length`.
             ctx.approximate_length
-                .set(ctx.approximate_length.get() + 2 + specifier_result.specifier.len());
+                .set(ctx.approximate_length.get() + 2 + counted_length(c, specifier_result.specifier));
             return self.new_string_literal(c, specifier_result.specifier);
         }
 
@@ -2675,4 +2677,12 @@ impl NodeBuilderImpl {
         }
         self.f.new_type_predicate_node(asserts_modifier, parameter_name, type_node)
     }
+}
+
+/// carrick patch: the length a module path counts for in a print's length (`Checker::counted_folders`).
+fn counted_length(c: &Checker, specifier: &str) -> usize {
+    c.counted_folders
+        .iter()
+        .find(|(folder, _)| specifier.starts_with(folder.as_str()))
+        .map_or(specifier.len(), |(folder, counted)| specifier.len() - folder.len() + counted)
 }

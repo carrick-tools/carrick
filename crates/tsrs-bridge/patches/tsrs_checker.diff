@@ -1,6 +1,6 @@
 --- a/src/checker.rs
 +++ b/src/checker.rs
-@@ -1118,6 +1118,12 @@
+@@ -1118,6 +1118,16 @@
  
  pub struct Checker {
      pub id: u32,
@@ -8,32 +8,60 @@
 +    /// builder does when its symbol tracker has no module-resolver host (see `get_specifier_for_module_symbol`).
 +    pub no_host_module_specifiers: bool,
 +    /// carrick patch: a print past its length is cut where TypeScript 6 cuts it, inside lists and object types only,
-+    /// and not at each type as well (see `visit_and_transform_type`, `conditional_type_to_type_node`).
++    /// and not at each type as well (see `visit_and_transform_type`, `conditional_type_to_type_node`). The finished
++    /// text is not cut either: that is the caller's, once it has rewritten the text's paths (`type_to_string_ex`).
 +    pub cut_prints_in_lists_only: bool,
++    /// carrick patch: folders a module's path may start with, each with the length a print past its length counts
++    /// it as. A program read from a copy of a tree is then cut where a program read from the tree is.
++    pub counted_folders: Vec<(String, usize)>,
      pub(crate) program: &'static dyn Program,
      pub(crate) compiler_options: P<CompilerOptions>,
      pub(crate) files: &'static [P<SourceFile>],
-@@ -1671,6 +1677,8 @@
+@@ -1671,6 +1681,9 @@
      let (shared_results, shared_track) = crate::sharedresults::join(program);
      let mut c = Box::new(Checker {
          id: NEXT_CHECKER_ID.fetch_add(1, Ordering::Relaxed) + 1,
 +        no_host_module_specifiers: false,
 +        cut_prints_in_lists_only: false,
++        counted_folders: Vec::new(),
          program,
          compiler_options,
          files,
-@@ -2226,6 +2234,8 @@
+@@ -2226,6 +2239,9 @@
          let mut c = Box::new(Checker {
              // Relaxed: the counter only hands out distinct ids (as in new_checker).
              id: NEXT_CHECKER_ID.fetch_add(1, Ordering::Relaxed) + 1,
 +            no_host_module_specifiers: false,
 +            cut_prints_in_lists_only: false,
++            counted_folders: Vec::new(),
              program: base.program,
              compiler_options: base.compiler_options,
              files: base.files,
 --- a/src/nodebuilderimpl_1.rs
 +++ b/src/nodebuilderimpl_1.rs
-@@ -1726,7 +1726,9 @@
+@@ -891,8 +891,9 @@
+                 .f
+                 .new_literal_type_node(self.new_string_literal(c, specifier_result.specifier));
+             let ctx = self.ctx();
++            // Changed by carrick (patches/tsrs_checker.diff): `counted_length`.
+             ctx.approximate_length
+-                .set(ctx.approximate_length.get() + specifier_result.specifier.len() + 10); // specifier + import("")
++                .set(ctx.approximate_length.get() + counted_length(c, specifier_result.specifier) + 10); // specifier + import("")
+             if non_root_parts.is_none() || is_entity_name(non_root_parts.unwrap()) {
+                 if non_root_parts.is_some() {
+                     // !!! TODO: smuggle type arguments out
+@@ -1148,8 +1149,9 @@
+             let specifier_result =
+                 self.get_specifier_for_module_symbol(c, symbol, RESOLUTION_MODE_NONE);
+             let ctx = self.ctx();
++            // Changed by carrick (patches/tsrs_checker.diff): `counted_length`.
+             ctx.approximate_length
+-                .set(ctx.approximate_length.get() + 2 + specifier_result.specifier.len());
++                .set(ctx.approximate_length.get() + 2 + counted_length(c, specifier_result.specifier));
+             return self.new_string_literal(c, specifier_result.specifier);
+         }
+ 
+@@ -1726,7 +1728,9 @@
                  return ModuleSpecifierResult { specifier, import_attributes_type: None };
              }
          }
@@ -44,6 +72,19 @@
              if let Some(specifier) = try_get_ambient_module_name_from_symbol_name(symbol.name()) {
                  return ModuleSpecifierResult { specifier, import_attributes_type: None };
              }
+@@ -2673,4 +2677,12 @@
+         }
+         self.f.new_type_predicate_node(asserts_modifier, parameter_name, type_node)
+     }
++}
++
++/// carrick patch: the length a module path counts for in a print's length (`Checker::counted_folders`).
++fn counted_length(c: &Checker, specifier: &str) -> usize {
++    c.counted_folders
++        .iter()
++        .find(|(folder, _)| specifier.starts_with(folder.as_str()))
++        .map_or(specifier.len(), |(folder, counted)| specifier.len() - folder.len() + counted)
+ }
 --- a/src/nodebuilderimpl_2.rs
 +++ b/src/nodebuilderimpl_2.rs
 @@ -1916,7 +1916,8 @@
@@ -66,3 +107,19 @@
              return Some(self.create_elided_information_placeholder(c));
          }
  
+--- a/src/printer.rs
++++ b/src/printer.rs
+@@ -197,7 +197,12 @@
+         // Go's deferred calls: restore the verbosity, then release.
+         node_builder.verbosity.set(old_verbosity);
+         release(self);
+-        if max_length > 0 && !result.is_empty() && result.len() >= max_length {
++        // Changed by carrick (patches/tsrs_checker.diff): the caller cuts the text once it has rewritten its paths.
++        if !self.cut_prints_in_lists_only
++            && max_length > 0
++            && !result.is_empty()
++            && result.len() >= max_length
++        {
+             if let Some(vc) = vc {
+                 vc.truncated.set(true);
+             }

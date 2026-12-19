@@ -1122,8 +1122,12 @@ pub struct Checker {
     /// builder does when its symbol tracker has no module-resolver host (see `get_specifier_for_module_symbol`).
     pub no_host_module_specifiers: bool,
     /// carrick patch: a print past its length is cut where TypeScript 6 cuts it, inside lists and object types only,
-    /// and not at each type as well (see `visit_and_transform_type`, `conditional_type_to_type_node`).
+    /// and not at each type as well (see `visit_and_transform_type`, `conditional_type_to_type_node`). The finished
+    /// text is not cut either: that is the caller's, once it has rewritten the text's paths (`type_to_string_ex`).
     pub cut_prints_in_lists_only: bool,
+    /// carrick patch: folders a module's path may start with, each with the length a print past its length counts
+    /// it as. A program read from a copy of a tree is then cut where a program read from the tree is.
+    pub counted_folders: Vec<(String, usize)>,
     pub(crate) program: &'static dyn Program,
     pub(crate) compiler_options: P<CompilerOptions>,
     pub(crate) files: &'static [P<SourceFile>],
@@ -1679,6 +1683,7 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         id: NEXT_CHECKER_ID.fetch_add(1, Ordering::Relaxed) + 1,
         no_host_module_specifiers: false,
         cut_prints_in_lists_only: false,
+        counted_folders: Vec::new(),
         program,
         compiler_options,
         files,
@@ -2236,6 +2241,7 @@ impl Checker {
             id: NEXT_CHECKER_ID.fetch_add(1, Ordering::Relaxed) + 1,
             no_host_module_specifiers: false,
             cut_prints_in_lists_only: false,
+            counted_folders: Vec::new(),
             program: base.program,
             compiler_options: base.compiler_options,
             files: base.files,
