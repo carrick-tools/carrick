@@ -529,6 +529,24 @@ jobs:
           path: dist/tarballs/*.tgz
           retention-days: 1
 
+      # The same binary and addon for the cloud package (`publish-cloud`). Not
+      # named platform-*: the customer publish takes every artifact that is.
+      - name: Stage the cloud package's parts
+        if: matrix.platform == 'linux' && matrix.arch == 'arm64'
+        run: |
+          mkdir -p cloud-parts
+          cp "target/${{ matrix.target }}/release/carrick" cloud-parts/carrick
+          cp "${{ steps.addon.outputs.path }}" cloud-parts/carrick-tsrs.node
+
+      - name: Upload the cloud package's parts
+        if: matrix.platform == 'linux' && matrix.arch == 'arm64'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cloud-parts
+          path: cloud-parts
+          if-no-files-found: error
+          retention-days: 1
+
   # The release asset the Action has always downloaded. It stays until the npm
   # path is proven on a mirror: a first publish that fails, or publishes four
   # platforms out of five, must not take every customer's scan with it.
@@ -636,7 +654,7 @@ jobs:
   # trusted publisher on a package that exists, and none of these six do yet.
   # The token is a granular, short-lived one; after the first publish the six
   # packages move to trusted publishing and the token is deleted, which is
-  # carrick#874. `id-token: write` stays either way — provenance is
+  # carrick#874 (`publish-cloud` below uses the same token). `id-token: write` stays either way — provenance is
   # generated from it, token or no token.
   publish:
     needs: [target, binaries]
@@ -811,6 +829,48 @@ jobs:
           done
           echo "carrick@$VERSION is readable"
 
+  # The second package of the release (carrick#5701): what Carrick's cloud
+  # runner installs, from the same commit and the same linux-arm64 binary as the
+  # customer packages. Its own job, so a failure here leaves the customer
+  # publish alone. Re-running a failed job resumes it.
+  publish-cloud:
+    needs: [target, binaries]
+    if: ${{ needs.target.outputs.publish == 'true' }}
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      # Provenance is generated from this.
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download the cloud package's parts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cloud-parts
+          path: cloud-parts
+
+      - id: package
+        uses: ./.github/actions/build-cloud-package
+        with:
+          parts: cloud-parts
+          sha: ${{ needs.target.outputs.sha }}
+
+      - name: Publish the cloud package and wait until it is readable
+        timeout-minutes: 50
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TARBALL: ${{ steps.package.outputs.tarball }}
+        run: bash scripts/publish-tarball.sh "$TARBALL"
+
   # Builds the carrick-match wasm artifact and the surface lister
   # (carrick#1660), attaches them to the release, and dispatches the pin
   # bumps in carrick-cloud (#325). Lives in the same
@@ -827,10 +887,13 @@ jobs:
   # Tells carrick-cloud this version is installable, for the runner's scanner
   # pin (carrick-cloud#1936). After `publish`, which waits until npm serves the
   # version; only for the latest release, so a backfill of an older tag never
-  # moves the runner backwards.
+  # moves the runner backwards. It waits for `publish-cloud` to end, so the pin
+  # never reads the registry before the cloud package is on it. It also runs when
+  # that job failed: carrick-cloud decides what a release without the cloud
+  # package means, and re-running the failed job announces again.
   announce-cli:
-    needs: [target, publish]
-    if: ${{ needs.target.outputs.publish == 'true' && needs.target.outputs.is_latest == 'true' }}
+    needs: [target, publish, publish-cloud]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.target.outputs.publish == 'true' && needs.target.outputs.is_latest == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
