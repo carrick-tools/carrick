@@ -15,6 +15,7 @@ import { PLUGIN_LAUNCHER_CALL } from "../src/init/launcher.ts";
 import { carrickHooks, flattenHooks } from "../src/init/settings.ts";
 import { PLATFORMS, platformPackage } from "../src/native.ts";
 import { ADDON_FILE, build, manifest } from "../../platform/build.mjs";
+import { PLATFORM_PACKAGES, stamp } from "../../platform/stamp-optional-dependencies.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = path.resolve(packageRoot, "..", "..");
@@ -32,38 +33,31 @@ test("the package is named carrick and its command is the shim", () => {
   assert.ok(entry.startsWith("#!/usr/bin/env node\n"));
 });
 
-test("every platform this package can resolve is an optional dependency at this version", () => {
-  const optional = pkg["optionalDependencies"] as Record<string, string>;
+test("the checked-in manifest names no platform package; the published one names every platform it can resolve", () => {
+  // The five `@carrick-tools/cli-*` packages are written into the package when
+  // it is packed (npm/platform/stamp-optional-dependencies.mjs, carrick#5116),
+  // at the version being published. Checked in, a pin to a version that is not
+  // on npm yet could not resolve, and the lockfile was red on every release
+  // commit. test/published-manifest.test.ts packs the package and compares it
+  // with what 0.3.229 shipped.
+  assert.equal(pkg["optionalDependencies"], undefined);
   const expected = PLATFORMS.map(({ platform, arch }) => platformPackage(platform, arch)).sort();
-  assert.deepEqual(Object.keys(optional).sort(), expected);
-  for (const [name, range] of Object.entries(optional)) {
-    assert.equal(
-      range,
-      pkg["version"],
-      `${name} is pinned to ${range}, not ${pkg["version"]}: a release publishes them together, so a range that is not the exact version resolves to a package that does not exist yet`,
-    );
+  assert.deepEqual(PLATFORM_PACKAGES, expected);
+  const stamped = JSON.parse(stamp(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8")));
+  assert.deepEqual(Object.keys(stamped["optionalDependencies"]), expected);
+  for (const [name, range] of Object.entries(stamped["optionalDependencies"])) {
+    assert.equal(range, pkg["version"], `${name} is pinned to ${range}, not ${pkg["version"]}: a release publishes them together`);
   }
 });
 
-test("the lockfile agrees with the manifest about the version and the five pins", () => {
+test("the lockfile agrees with the manifest about the version", () => {
   // release-please bumps both, through `extra-files`. When it stops doing so
-  // — a renamed field, a jsonpath that no longer matches, a pin added without
-  // a config entry — the release publishes a package whose lockfile describes
-  // a different version, and the first thing anyone sees is a failed publish.
-  //
-  // Only the manifest-level fields are compared. The `node_modules/...`
-  // entries hold whatever the registry held when the lock was last written,
-  // which for a version that is not published yet is nothing at all; the
-  // workflows run `npm install` rather than `npm ci` in this package for
-  // exactly that reason (carrick#906).
+  // — a renamed field, a jsonpath that no longer matches — the release
+  // publishes a package whose lockfile describes a different version.
   const lock = readJson(path.join(packageRoot, "package-lock.json"));
   assert.equal(lock["version"], pkg["version"], "package-lock.json version");
   assert.equal(lock["packages"][""]["version"], pkg["version"], "lock root package version");
-  assert.deepEqual(
-    lock["packages"][""]["optionalDependencies"],
-    pkg["optionalDependencies"],
-    "the lockfile's root optionalDependencies must be the manifest's, pin for pin",
-  );
+  assert.equal(lock["packages"][""]["optionalDependencies"], undefined);
 });
 
 test("the version tracks the scanner's, because the Action installs it by that number", () => {

@@ -105,21 +105,11 @@ jobs:
 
       - name: Install
         working-directory: npm/carrick
-        # `npm install`, not `npm ci`, for the reason release.yml's publish step
-        # gives (carrick#906). `optionalDependencies` pins the five platform
-        # packages to this package's exact version, and release-please bumps
-        # that pin in a commit made before the version is published, so no
-        # committed lockfile can resolve it: on a release branch, and on the
-        # push of the release commit to main, the version does not exist yet;
-        # on every other commit the lock's resolved entries are a release
-        # behind. `npm ci` refuses both ("Missing: ...@ from lock file",
-        # "Invalid: lock file's ...@0.3.65 does not satisfy ...@0.3.69").
-        # Regenerating the lock first worked only while npm wrote a stub for an
-        # unresolvable optional package; npm 11.19 omits it, and `npm ci` reads
-        # the gap as a desync. `npm install` resolves fresh and skips an optional
-        # package the registry does not have. The lock is not what this job
-        # tests: the published package carries no lock.
-        run: npm install --ignore-scripts --no-audit --no-fund
+        # `npm ci`: the checked-in manifest and lockfile name no platform
+        # package (carrick#5116), so the lockfile always agrees with the
+        # manifest, on a release branch too. The five are named in the package
+        # when it is packed, by the step that packs it below.
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       # The held-compiler end-to-end test runs the built compiler engine, and
       # `npm pack` below bundles it, so it is built before both.
@@ -147,6 +137,9 @@ jobs:
       - name: Install the packed package as a user would
         run: |
           set -euo pipefail
+          # The package as it is published: with the five platform packages
+          # named, by the step the publish job runs.
+          node npm/platform/stamp-optional-dependencies.mjs npm/carrick/package.json
           (cd npm/carrick && npm pack --pack-destination "$RUNNER_TEMP")
           mkdir -p "$RUNNER_TEMP/probe"
           cd "$RUNNER_TEMP/probe"
@@ -217,7 +210,7 @@ jobs:
 
       - name: Install
         working-directory: npm/carrick
-        run: npm install --ignore-scripts --no-audit --no-fund
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Fact lines for a file in a subfolder
         working-directory: npm/carrick
@@ -348,15 +341,17 @@ jobs:
         working-directory: src/sidecar
         run: npm ci && npm run build
 
-      # `npm install`, not `npm ci`: see the `plugin` job's Install step.
       - name: Install
         working-directory: npm/carrick
-        run: npm install --ignore-scripts --no-audit --no-fund
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
+      # The package as it is published: with the five platform packages named,
+      # by the step the publish job runs (carrick#5116).
       - name: Pack
         run: |
           set -euo pipefail
           mkdir -p pack
+          node npm/platform/stamp-optional-dependencies.mjs npm/carrick/package.json
           (cd npm/carrick && npm pack --pack-destination "$GITHUB_WORKSPACE/pack")
           ls -l pack
 
@@ -434,27 +429,28 @@ jobs:
 
       # yarn classic resolves the manifest of every `optionalDependencies` entry
       # even under `--ignore-optional`: the flag stops the install, not the
-      # resolution. The five platform packages are pinned to this package's own
-      # exact version, and release-please bumps that pin in a commit made before
-      # the version is published — so on a release branch, and on the push of
-      # the release commit to main, this leg failed with `Couldn't find any
-      # versions for "@carrick-tools/cli-linux-x64" that matches "<next>"` and
-      # said nothing about yarn (carrick#1406). npm's `--omit=optional` and
-      # pnpm's `--no-optional` do not resolve them, so only this leg is affected.
+      # resolution. The tarball names the five platform packages at its own
+      # exact version, and a release branch's version is not on npm yet, so on
+      # a release branch this leg failed with `Couldn't find any versions for
+      # "@carrick-tools/cli-linux-x64" that matches "<next>"` and said nothing
+      # about yarn (carrick#1406). npm's `--omit=optional` and pnpm's
+      # `--no-optional` do not resolve them, so only this leg is affected.
       #
       # So build the platform packages from this commit with the same builder
       # release.yml publishes them with, and pre-resolve the pins to those
       # tarballs in the probe's lockfile. What yarn then installs is what the
-      # release will publish, on any branch. Nothing else is pre-resolved: every
-      # other dependency, and any pin that is not a platform package at this
-      # exact version, still goes to the registry, so a broken manifest is still
-      # a red leg here.
+      # release will publish, on any branch. The names and versions are read
+      # from the tarball's own package.json, which is what a customer gets
+      # (carrick#5116). Nothing else is pre-resolved: every other dependency,
+      # and any pin that is not a platform package at this exact version, still
+      # goes to the registry, so a broken manifest is still a red leg here.
       - name: Pre-resolve the platform pins to packages packed from this commit
         if: matrix.manager == 'yarn'
         run: |
           set -euo pipefail
-          VERSION=$(node -p "require('./npm/carrick/package.json').version")
-          TARGETS=$(node -p "const p=require('./npm/carrick/package.json');Object.entries(p.optionalDependencies).filter(([n,v])=>n.startsWith('@carrick-tools/cli-')&&v===p.version).map(([n])=>n.slice('@carrick-tools/cli-'.length)).join(' ')")
+          MANIFEST=$(tar -xzOf pack/carrick-*.tgz package/package.json)
+          VERSION=$(node -p "JSON.parse(process.argv[1]).version" "$MANIFEST")
+          TARGETS=$(node -p "const p=JSON.parse(process.argv[1]);Object.entries(p.optionalDependencies??{}).filter(([n,v])=>n.startsWith('@carrick-tools/cli-')&&v===p.version).map(([n])=>n.slice('@carrick-tools/cli-'.length)).join(' ')" "$MANIFEST")
           [ -n "$TARGETS" ] || {
             echo "::error::no platform package is pinned to $VERSION, so this step would pre-resolve nothing and the leg would be red for the reason carrick#1406 describes"
             exit 1

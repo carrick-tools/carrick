@@ -72,7 +72,7 @@ def needs(name):
     m = re.search(r"^    needs: (.*)$", job(name), re.M)
     return re.findall(r"[a-z-]+", m.group(1)) if m else []
 problems = []
-for name in ("publish", "lock-refresh", "action-tarball", "wasm-artifact"):
+for name in ("publish", "action-tarball", "wasm-artifact"):
     if not job(name): problems.append(f"no job {name}")
     if "publish-cloud" in needs(name): problems.append(f"{name} waits for the cloud package")
 cloud = job("publish-cloud")
