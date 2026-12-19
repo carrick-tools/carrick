@@ -25,7 +25,7 @@ import { PLATFORM_PACKAGES, stamp } from "../../platform/stamp-optional-dependen
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const script = path.resolve(packageRoot, "..", "platform", "stamp-optional-dependencies.mjs");
 const checkedIn = fs.readFileSync(path.join(packageRoot, "package.json"), "utf8");
-const published = fs.readFileSync(path.join(packageRoot, "test", "fixtures", "published-0.3.229.package.json"), "utf8");
+const published = fs.readFileSync(path.join(packageRoot, "test", "published", "published-0.3.229.package.json"), "utf8");
 const PUBLISHED_VERSION = "0.3.229";
 const version: string = JSON.parse(checkedIn).version;
 
