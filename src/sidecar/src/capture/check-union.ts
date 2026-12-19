@@ -23,13 +23,12 @@
  * type is the misspelling the check exists for, and stays a mismatch.
  *
  * Read in the probe program, over the two types the decisive assignment
- * compared, with the compiler's own relation. Seam: typescript + this bundle.
+ * compared, with the compiler's own relation. Seam: this bundle only.
  */
 
-import ts from 'typescript';
 import type { ProbePlan } from './check-probe.js';
-import type { ProbeProgram } from './check-deep.js';
 import { comparedTypes } from './check-fields.js';
+import type { ProbeProgram, ReadType, TypeReader } from './type-reader.js';
 
 export interface DispatchUnion {
   /** Members of the sent union. */
@@ -48,12 +47,7 @@ export function pairDispatchUnions(
   for (const plan of plans) {
     const pair = comparedTypes(opened, plan);
     if (!pair) continue;
-    const finding = dispatchUnion(
-      pair.compared,
-      pair.expected.type,
-      pair.checker,
-      pair.isAssignableTo
-    );
+    const finding = dispatchUnion(pair.compared, pair.expected.type, opened.types);
     if (finding) results.set(plan.pairId, finding);
   }
   return results;
@@ -61,24 +55,24 @@ export function pairDispatchUnions(
 
 /** The shape above for one compared pair, or `undefined` when it does not hold. */
 export function dispatchUnion(
-  sent: ts.Type,
-  expected: ts.Type,
-  checker: ts.TypeChecker,
-  isAssignableTo: (source: ts.Type, target: ts.Type) => boolean
+  sent: ReadType,
+  expected: ReadType,
+  types: TypeReader
 ): DispatchUnion | undefined {
-  if (!sent.isUnion()) return undefined;
-  const names = weakPropertyNames(expected, checker);
+  if (!(sent.flags & types.flags.Union)) return undefined;
+  const names = weakPropertyNames(expected, types);
   if (!names) return undefined;
+  const members = types.partsOf(sent);
   let agreeing = 0;
-  for (const member of sent.types) {
-    if (isAssignableTo(member, expected)) {
+  for (const member of members) {
+    if (types.isAssignableTo(member, expected)) {
       agreeing += 1;
       continue;
     }
-    if (!sharesNoProperty(member, names, checker)) return undefined;
+    if (!sharesNoProperty(member, names, types)) return undefined;
   }
-  if (agreeing === 0 || agreeing === sent.types.length) return undefined;
-  return { members: sent.types.length, agreeing };
+  if (agreeing === 0 || agreeing === members.length) return undefined;
+  return { members: members.length, agreeing };
 }
 
 /**
@@ -86,30 +80,22 @@ export function dispatchUnion(
  * property, every property optional, no index signature and no call or
  * construct signature. `undefined` for any other type.
  */
-function weakPropertyNames(type: ts.Type, checker: ts.TypeChecker): Set<string> | undefined {
-  if (!(type.flags & ts.TypeFlags.Object)) return undefined;
-  if (
-    checker.getSignaturesOfType(type, ts.SignatureKind.Call).length > 0 ||
-    checker.getSignaturesOfType(type, ts.SignatureKind.Construct).length > 0 ||
-    checker.getIndexInfosOfType(type).length > 0
-  ) {
-    return undefined;
-  }
-  const properties = checker.getPropertiesOfType(type);
+function weakPropertyNames(type: ReadType, types: TypeReader): Set<string> | undefined {
+  if (!(type.flags & types.flags.Object)) return undefined;
+  if (types.returnTypes(type).length > 0 || types.indexInfos(type).length > 0) return undefined;
+  const properties = types.properties(type);
   if (properties.length === 0) return undefined;
-  if (!properties.every((property) => (property.flags & ts.SymbolFlags.Optional) !== 0)) {
-    return undefined;
-  }
+  if (!properties.every((property) => types.isOptional(property))) return undefined;
   return new Set(properties.map((property) => property.name));
 }
 
 /** Whether `member` is an object with properties, none of them in `names`. */
 function sharesNoProperty(
-  member: ts.Type,
+  member: ReadType,
   names: Set<string>,
-  checker: ts.TypeChecker
+  types: TypeReader
 ): boolean {
-  if (!(member.flags & ts.TypeFlags.Object)) return false;
-  const properties = checker.getPropertiesOfType(member);
+  if (!(member.flags & types.flags.Object)) return false;
+  const properties = types.properties(member);
   return properties.length > 0 && properties.every((property) => !names.has(property.name));
 }

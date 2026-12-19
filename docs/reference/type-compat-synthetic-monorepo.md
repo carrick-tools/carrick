@@ -590,8 +590,8 @@ and is not a blocker.
 
 **The judge runs on TypeScript 7 (2026-10-27).** The check phase's `tsc` is
 TypeScript 7.1.2's native compiler, installed under the alias
-`typescript-native` beside the TypeScript 6.0.2 that capture, inference and
-the probe walk read through ts-morph. The sidecar runs the host's native
+`typescript-native` beside the TypeScript 6.0.2 that capture and inference
+read through ts-morph. The sidecar runs the host's native
 executable from the compiler's platform package
 (`@typescript/typescript-<platform>-<arch>`, an optional dependency of the
 compiler, about 26-28 MB per host). Where that is not installed (an install
@@ -615,6 +615,16 @@ guards came with the switch:
 - The native compiler dies out of memory with the Go runtime's
   `fatal error: runtime: out of memory`. That counts as a heap death, beside
   V8's line.
+
+**The probe walk runs on TypeScript 7 too (2026-12-20).** After `tsc`, the
+check walks the probes' types: `any`/`unknown` inside a type, the fields that
+differ, a union taken in part, a type another service declares. The last two
+set verdicts. The walk now asks the compiler that judged, through its API in a
+child process (`src/sidecar/src/capture/type-reader.ts`), so both halves read
+one default library. When that process fails, or takes longer than 60 s over
+one answer, every probed pair is unverifiable, with gate `walk:failed` or
+`walk:timeout`, and the next run asks again. No other compiler is asked
+instead. A host with no native compiler still runs both halves on TypeScript 6.
 
 ## Future hook: wire-truth vs type-truth
 

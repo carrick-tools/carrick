@@ -18,6 +18,13 @@ import ts from 'typescript';
 import type { TypeProvenance } from './api.js';
 import { memberPath } from './member-name.js';
 import { isFunctionNode, returnedExpressions } from './site-node.js';
+import {
+  typescriptReader,
+  type ReadNode,
+  type ReadSymbol,
+  type ReadType,
+  type TypeReader,
+} from './type-reader.js';
 
 /** A disqualifying finding below the root of a captured type: an author-baked
  * `any`/`unknown`, or `budget_exhausted` — a subtree the walk could not finish
@@ -69,7 +76,16 @@ export function findDisqualifyingTopTypes(
   checker: ts.TypeChecker,
   location: ts.Node
 ): DeepTopType[] {
-  return walkTopTypes(root, program, checker, location, disqualifyingFlag);
+  return disqualifyingTopTypes(root, typescriptReader(program, checker), location);
+}
+
+/** `findDisqualifyingTopTypes` over the types of either compiler. */
+export function disqualifyingTopTypes<T extends ReadType, S extends ReadSymbol, N extends ReadNode>(
+  root: T,
+  types: TypeReader<T, S, N>,
+  location: N
+): DeepTopType[] {
+  return walkTopTypes(root, types, location, (t) => disqualifyingFlag(t, types));
 }
 
 /**
@@ -120,7 +136,7 @@ export function findUnresolvedPlaceholders(
     return strongerOrigin(pattern, origin);
   };
   const pathsWhere = (wanted: ValueOrigin): string[] =>
-    walkTopTypes(root, program, checker, location, (t, member) =>
+    walkTopTypes(root, typescriptReader(program, checker), location, (t, member) =>
       originOf(t, member) === wanted ? 'any' : undefined
     )
       .filter((finding) => finding.kind !== 'budget_exhausted')
@@ -148,7 +164,7 @@ export function findUncarriedPositions(
     [t.aliasSymbol, t.getSymbol()].some((symbol) =>
       (symbol?.declarations ?? []).some((d) => uncarried(d.getSourceFile().fileName))
     );
-  return walkTopTypes(root, program, checker, location, (t) => (declaredThere(t) ? 'unknown' : undefined))
+  return walkTopTypes(root, typescriptReader(program, checker), location, (t) => (declaredThere(t) ? 'unknown' : undefined))
     .filter((finding) => finding.kind !== 'budget_exhausted')
     .map((finding) => finding.path);
 }
@@ -176,15 +192,14 @@ export interface ForeignWalk {
  * budget before a hit says so, so the caller can fail closed.
  */
 export function findForeignDeclarationPositions(
-  root: ts.Type,
-  program: ts.Program,
-  checker: ts.TypeChecker,
-  location: ts.Node,
-  foreignOf: (symbol: ts.Symbol) => string | undefined
+  root: ReadType,
+  types: TypeReader,
+  location: ReadNode,
+  foreignOf: (symbol: ReadSymbol) => string | undefined
 ): ForeignWalk {
-  const declaredElsewhere = (t: ts.Type): string | undefined => {
-    const members = t.flags & ts.TypeFlags.Object ? t.getProperties() : [];
-    for (const symbol of [t.aliasSymbol, t.getSymbol(), ...members]) {
+  const declaredElsewhere = (t: ReadType): string | undefined => {
+    const members = t.flags & types.flags.Object ? types.properties(t) : [];
+    for (const symbol of [types.aliasSymbol(t), types.symbol(t), ...members]) {
       const service = symbol && foreignOf(symbol);
       if (service !== undefined) return service;
     }
@@ -195,7 +210,7 @@ export function findForeignDeclarationPositions(
   // The walk's head is its first flagged position, so the first service named
   // here belongs to it.
   let first: string | undefined;
-  const [head] = walkTopTypes(root, program, checker, location, (t) => {
+  const [head] = walkTopTypes(root, types, location, (t) => {
     const service = declaredElsewhere(t);
     if (service === undefined) return undefined;
     first ??= service;
@@ -416,12 +431,11 @@ function memberOrigin(member: ts.Symbol, checker: ts.TypeChecker): ValueOrigin {
     : 'stated';
 }
 
-function walkTopTypes(
-  root: ts.Type,
-  program: ts.Program,
-  checker: ts.TypeChecker,
-  location: ts.Node,
-  flagOf: (t: ts.Type, member: ts.Symbol | undefined) => 'any' | 'unknown' | undefined
+function walkTopTypes<T extends ReadType, S extends ReadSymbol, N extends ReadNode>(
+  root: T,
+  types: TypeReader<T, S, N>,
+  location: N,
+  flagOf: (t: T, member: S | undefined) => 'any' | 'unknown' | undefined
 ): DeepTopType[] {
   // Cover v1's inline-expander reach with margin so this structural walk is a
   // genuine superset of v1's text-scan disqualifier AT DEPTH: anything v1 could
@@ -435,7 +449,7 @@ function walkTopTypes(
   // `any` — running out early would fail OPEN (read compatible).
   const MAX_DEPTH = 16;
   const MAX_VISITED = 4096;
-  const seen = new Set<ts.Type>();
+  const seen = new Set<T>();
   let visited = 0;
 
 
@@ -460,7 +474,7 @@ function walkTopTypes(
   // `member` is the property symbol whose type `t` is, when the position is a
   // named member (or a union part of one), for a flag that reads where the
   // member's value comes from.
-  const walk = (t: ts.Type, path: string, depth: number, member?: ts.Symbol): void => {
+  const walk = (t: T, path: string, depth: number, member?: S): void => {
     // Genuine cycle handling — NOT fail-open. `t` is already on the walk stack
     // (or was fully explored earlier), so the owning frame completes it;
     // returning "clean" here is sound because a type reaches `seen` ONLY after a
@@ -524,15 +538,15 @@ function walkTopTypes(
       }
     }
 
-    if (t.flags & (ts.TypeFlags.Union | ts.TypeFlags.Intersection)) {
-      for (const part of (t as ts.UnionOrIntersectionType).types) {
+    if (t.flags & (types.flags.Union | types.flags.Intersection)) {
+      for (const part of types.partsOf(t)) {
         walk(part, path, depth + 1, member);
         if (exhausted) return;
       }
       return;
     }
 
-    if (!(t.flags & ts.TypeFlags.Object)) return;
+    if (!(t.flags & types.flags.Object)) return;
 
     // Callable members: descend the RETURN type of every call/construct
     // signature — a return is a COVARIANT wire position, so `() => any`
@@ -543,16 +557,13 @@ function walkTopTypes(
     // accepts a stricter counterparty), so demoting it would over-demote a
     // sound shape. Fall through afterwards so a hybrid callable
     // (`{ (): T; data: any }`) still has its own members walked below.
-    for (const sig of [...t.getCallSignatures(), ...t.getConstructSignatures()]) {
-      walk(sig.getReturnType(), `${path}()`, depth + 1);
+    for (const returned of types.returnTypes(t)) {
+      walk(returned, `${path}()`, depth + 1);
       if (exhausted) return;
     }
 
     // Type arguments: arrays, tuples, Promise<T>, Map<K, V>, ...
-    const args =
-      (t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference
-        ? checker.getTypeArguments(t as ts.TypeReference)
-        : [];
+    const args = types.typeArguments(t);
     for (let i = 0; i < args.length; i++) {
       walk(args[i], `${path}<${i}>`, depth + 1);
       if (exhausted) return;
@@ -561,13 +572,13 @@ function walkTopTypes(
     // Index signatures: { [k: string]: T }, Record<string, T>. An array's
     // number index is its element type argument again, the position walked
     // just above under `<0>`: walking it twice would name one element twice.
-    for (const info of checker.getIndexInfosOfType(t)) {
-      if (args.includes(info.type)) continue;
-      walk(info.type, `${path}[index]`, depth + 1);
+    for (const info of types.indexInfos(t)) {
+      if (args.includes(info.value)) continue;
+      walk(info.value, `${path}[index]`, depth + 1);
       if (exhausted) return;
     }
 
-    for (const prop of t.getProperties()) {
+    for (const prop of types.properties(t)) {
       // Skip the built-in method suite (`Array#map`, `Promise#then`, ...): a
       // lib-declared member is machinery, never a wire payload, and descending
       // its return type recurses (map -> U[] -> map -> ...) until it exhausts
@@ -575,12 +586,8 @@ function walkTopTypes(
       // over-abstain on every ordinary `T[]`. The element/value type is still
       // covered via the type-argument branch above; a USER function-typed
       // member (`getData: () => any`) is not lib-declared, so it is still walked.
-      const decl = prop.valueDeclaration ?? prop.declarations?.[0];
-      if (decl && program.isSourceFileDefaultLibrary(decl.getSourceFile())) {
-        continue;
-      }
-      const propType = checker.getTypeOfSymbolAtLocation(prop, location);
-      walk(propType, memberPath(path, prop, checker), depth + 1, prop);
+      if (types.declaredInDefaultLibrary(prop)) continue;
+      walk(types.typeOf(prop, location), memberPath(path, prop, types), depth + 1, prop);
       if (exhausted) return;
     }
   };
@@ -677,8 +684,11 @@ export function onlyDeclaredOpenMembers(
 
 /** The disqualifier the self-check and the check phase gate on (see
  * `findDisqualifyingTopTypes`). */
-function disqualifyingFlag(t: ts.Type): 'any' | 'unknown' | undefined {
-  if (t.flags & ts.TypeFlags.Any) {
+function disqualifyingFlag<T extends ReadType>(
+  t: T,
+  types: TypeReader<T>
+): 'any' | 'unknown' | undefined {
+  if (t.flags & types.flags.Any) {
     // TypeScript's unresolved-reference placeholder (e.g. `import('ext').Foo`
     // on a bare checkout) carries `TypeFlags.Any` but `intrinsicName ===
     // 'error'` — NOT an author-baked `any`. It resolves to the real type once
@@ -694,9 +704,9 @@ function disqualifyingFlag(t: ts.Type): 'any' | 'unknown' | undefined {
     // in the alias's own closure, so the closure-failure classification
     // (`internalFailure` -> decayed_internal) or the check-phase POISON rule
     // — NOT this deep walk — is their backstop, and both fail closed.
-    return isErrorPlaceholder(t) ? undefined : 'any';
+    return types.isErrorPlaceholder(t) ? undefined : 'any';
   }
-  return t.flags & ts.TypeFlags.Unknown ? 'unknown' : undefined;
+  return t.flags & types.flags.Unknown ? 'unknown' : undefined;
 }
 
 /** What an anchor's SOURCE program could not resolve (carrick#1164). */

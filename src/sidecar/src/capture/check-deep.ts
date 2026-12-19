@@ -11,9 +11,10 @@
  * pin (carrick#450). This walk runs after that install, over the assembled
  * probe workspace, so it sees what the capture could not.
  *
- * It is used for exactly one thing: setting `CheckVerdict.resolved`. No bucket
- * changes because of it, so a scan's verdicts are identical with and without
- * it — what changes is whether a reader is told the verdict is a fact.
+ * The fact-ness walk is used for exactly one thing: setting
+ * `CheckVerdict.resolved`. No bucket changes because of it; what changes is
+ * whether a reader is told the verdict is a fact. The foreign-declaration walk
+ * below (`pairForeignFindings`) does set a verdict.
  *
  * One more reading rides the same walk (carrick#1538): the sent side's
  * unwidened alias, where a probe carries it. A member-level `any` there would
@@ -24,12 +25,12 @@
 import ts from 'typescript';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { sidecarCompilerOptions } from './compiler-options.js';
 import type { TypeProvenance } from './api.js';
-import { findDisqualifyingTopTypes, findForeignDeclarationPositions, provenanceOf } from './deep-walk.js';
+import { disqualifyingTopTypes, findForeignDeclarationPositions, provenanceOf } from './deep-walk.js';
 import { UNWIDENED_LOCAL_NAME, type ProbePlan, type Side } from './check-probe.js';
 import type { AssembledWorkspace } from './check-workspace.js';
 import { isGlobalScopeFile } from './self-check.js';
+import type { ProbeProgram, ReadDeclaration, ReadSymbol } from './type-reader.js';
 
 /** Deep findings for one pair, per probe side. */
 export interface PairDeepFindings {
@@ -40,39 +41,6 @@ export interface PairDeepFindings {
    * the probe carries none, or when its export could not be resolved.
    */
   sentUnwidened?: TypeProvenance[];
-}
-
-/** The one compiler program over the assembled probes, shared by every
- * post-judge walk (fact-ness, and the field-level report the mismatch text
- * names). Built once: two `createProgram` calls over the same file set would
- * double the check phase's most expensive step and could not disagree usefully
- * anyway. `undefined` when it cannot be built at all. */
-export interface ProbeProgram {
-  program: ts.Program;
-  checker: ts.TypeChecker;
-  probesDir: string;
-}
-
-export function openProbeProgram(
-  probesDir: string,
-  plans: ProbePlan[]
-): ProbeProgram | undefined {
-  if (plans.length === 0) return undefined;
-  const configPath = path.join(probesDir, 'tsconfig.json');
-  if (!fs.existsSync(configPath)) return undefined;
-  try {
-    const raw = ts.readConfigFile(configPath, (f) => fs.readFileSync(f, 'utf8'));
-    if (raw.error) return undefined;
-    const parsed = ts.parseJsonConfigFileContent(raw.config, ts.sys, probesDir);
-    const fileNames = plans
-      .map((plan) => path.join(probesDir, 'probes', plan.fileName))
-      .filter((f) => fs.existsSync(f));
-    if (fileNames.length === 0) return undefined;
-    const program = ts.createProgram(fileNames, sidecarCompilerOptions({ ...parsed.options, noEmit: true }));
-    return { program, checker: program.getTypeChecker(), probesDir };
-  } catch {
-    return undefined;
-  }
 }
 
 /**
@@ -88,17 +56,14 @@ export function probeDeepFindings(
 ): Map<string, PairDeepFindings> {
   const results = new Map<string, PairDeepFindings>();
   if (!opened) return results;
-  const { program, checker, probesDir } = opened;
   for (const plan of plans) {
-    const file = program.getSourceFile(path.join(probesDir, 'probes', plan.fileName));
-    if (!file) continue;
-    const sent = walkImportedAlias(file, 'Sent', program, checker);
-    const expected = walkImportedAlias(file, 'Expected', program, checker);
+    const sent = walkImportedAlias(opened, plan, 'Sent');
+    const expected = walkImportedAlias(opened, plan, 'Expected');
     if (sent === undefined || expected === undefined) continue;
     const sentUnwidened =
       plan.unwidenedFromLine === undefined
         ? undefined
-        : walkImportedAlias(file, UNWIDENED_LOCAL_NAME, program, checker);
+        : walkImportedAlias(opened, plan, UNWIDENED_LOCAL_NAME);
     results.set(plan.pairId, {
       sent,
       expected,
@@ -114,44 +79,18 @@ export function probeDeepFindings(
  * classifier already reports; there is nothing to add here).
  */
 function walkImportedAlias(
-  file: ts.SourceFile,
-  localName: ProbeLocalName,
-  program: ts.Program,
-  checker: ts.TypeChecker
+  opened: ProbeProgram,
+  plan: ProbePlan,
+  localName: ProbeLocalName
 ): TypeProvenance[] | undefined {
-  const imported = importedAliasType(file, localName, checker);
+  const imported = opened.importedAlias(plan.fileName, localName);
   if (!imported) return undefined;
-  return findDisqualifyingTopTypes(imported.type, program, checker, imported.at).map((finding) =>
+  return disqualifyingTopTypes(imported.type, opened.types, imported.at).map((finding) =>
     provenanceOf(finding)
   );
 }
 
 type ProbeLocalName = 'Sent' | 'Expected' | typeof UNWIDENED_LOCAL_NAME;
-
-/** The declared type of one of the probe's imported surface aliases, and the
- * import name it is read at; `undefined` when it does not resolve. */
-function importedAliasType(
-  file: ts.SourceFile,
-  localName: ProbeLocalName,
-  checker: ts.TypeChecker
-): { type: ts.Type; at: ts.Node } | undefined {
-  for (const statement of file.statements) {
-    if (!ts.isImportDeclaration(statement)) continue;
-    const bindings = statement.importClause?.namedBindings;
-    if (!bindings || !ts.isNamedImports(bindings)) continue;
-    for (const element of bindings.elements) {
-      if (element.name.text !== localName) continue;
-      const local = checker.getSymbolAtLocation(element.name);
-      if (!local) return undefined;
-      const target =
-        local.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(local) : local;
-      const type = checker.getDeclaredTypeOfSymbol(target);
-      if (!type) return undefined;
-      return { type, at: element.name };
-    }
-  }
-  return undefined;
-}
 
 /**
  * What one side of a pair reads of another service's declarations
@@ -217,9 +156,9 @@ export function pairForeignFindings(
 
   const globalDirs = opened
     ? new Set(
-        opened.program
-          .getSourceFiles()
-          .filter((sf) => stubDirOf(sf.fileName) !== undefined && isGlobalScopeFile(sf))
+        opened
+          .sourceFiles((fileName) => stubDirOf(fileName) !== undefined)
+          .filter(isGlobalScopeFile)
           .map((sf) => stubDirOf(sf.fileName)!)
       )
     : globalScopeDirsOnDisk(ws);
@@ -239,36 +178,22 @@ export function pairForeignFindings(
     return results;
   }
 
-  const { program, checker, probesDir } = opened;
-  const normalText = (d: ts.Declaration): string => d.getText().replace(/\s+/g, ' ');
-  /** Whether `d` is, or is written inside, an interface or class that merges
-   * into a symbol the default library declares: the augmentation itself, a
-   * member it adds, or a type literal written in that member. */
-  const mergesIntoDefaultLibrary = (d: ts.Declaration): boolean => {
-    for (let n: ts.Node | undefined = d; n && !ts.isSourceFile(n); n = n.parent) {
-      if (!ts.isInterfaceDeclaration(n) && !ts.isClassDeclaration(n)) continue;
-      const merged = n.name ? checker.getSymbolAtLocation(n.name) : undefined;
-      return (merged?.declarations ?? []).some((x) => program.isSourceFileDefaultLibrary(x.getSourceFile()));
-    }
-    return false;
-  };
+  const normalText = (d: ReadDeclaration): string => d.text().replace(/\s+/g, ' ');
   for (const plan of plans) {
-    const file = program.getSourceFile(path.join(probesDir, 'probes', plan.fileName));
-    if (!file) continue;
     const found: PairForeignFindings = {};
     for (const side of ['producer', 'consumer'] as const) {
       const own = dirOfService.get(sideOf(plan, side));
       if (!reachable(own)) continue;
       const other = dirOfService.get(sideOf(plan, side === 'producer' ? 'consumer' : 'producer'));
-      const foreignOf = (symbol: ts.Symbol): string | undefined => {
-        const declarations = symbol.declarations ?? [];
+      const foreignOf = (symbol: ReadSymbol): string | undefined => {
+        const declarations = opened.types.declarations(symbol);
         const ownTexts = new Set(
-          declarations.filter((d) => stubDirOf(d.getSourceFile().fileName) === own).map(normalText)
+          declarations.filter((d) => stubDirOf(d.fileName) === own).map(normalText)
         );
         for (const d of declarations) {
-          const dir = stubDirOf(d.getSourceFile().fileName);
+          const dir = stubDirOf(d.fileName);
           if (dir === undefined || dir === own || ownTexts.has(normalText(d))) continue;
-          if (dir !== other && mergesIntoDefaultLibrary(d)) continue;
+          if (dir !== other && d.mergesIntoDefaultLibrary()) continue;
           return ws.serviceOfPackageDir(dir) ?? dir;
         }
         return undefined;
@@ -282,9 +207,9 @@ export function pairForeignFindings(
             : ['Sent', UNWIDENED_LOCAL_NAME]
           : ['Expected'];
       for (const name of names) {
-        const imported = importedAliasType(file, name, checker);
+        const imported = opened.importedAlias(plan.fileName, name);
         if (!imported) continue;
-        const walk = findForeignDeclarationPositions(imported.type, program, checker, imported.at, foreignOf);
+        const walk = findForeignDeclarationPositions(imported.type, opened.types, imported.at, foreignOf);
         if (walk.hit) {
           found[side] = walk.hit;
           break;

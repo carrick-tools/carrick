@@ -5128,7 +5128,8 @@ fn pre_verdict_outcome(pair: &BuiltPair, pre_verdict: &PreVerdict) -> PairCheckO
 /// (carrick#3104): the install did not finish (`install:timeout`,
 /// `install:registry-unreachable`, `install:failed`), no isolated install was
 /// possible (`isolation:unavailable`), the compiler ended abnormally
-/// (`tsc:abnormal-termination`), or the run had no stub for a side
+/// (`tsc:abnormal-termination`) or did not finish reading the pairs' types
+/// (`walk:timeout`, `walk:failed`), or the run had no stub for a side
 /// (`missing:stub`). The next run may answer differently on the same types.
 ///
 /// Every other gate comes from the two types and settles: the capture's
@@ -5140,6 +5141,7 @@ fn pre_verdict_outcome(pair: &BuiltPair, pre_verdict: &PreVerdict) -> PairCheckO
 /// in the blob and so read alike by every run of it).
 fn gate_from_run(gate: &str) -> bool {
     gate.starts_with("install:")
+        || gate.starts_with("walk:")
         || matches!(
             gate,
             "isolation:unavailable" | "tsc:abnormal-termination" | "missing:stub"
@@ -16590,6 +16592,8 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             "install:failed",
             "isolation:unavailable",
             "tsc:abnormal-termination",
+            "walk:timeout",
+            "walk:failed",
             "missing:stub",
         ] {
             assert!(run_caused(true, Some(gate)), "{gate}");

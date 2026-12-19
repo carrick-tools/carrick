@@ -557,6 +557,24 @@ describe('check_v2 core: four buckets + determinism (real pnpm + tsc)', () => {
         assert.deepStrictEqual({ ...v7, codes: [] }, { ...v6, codes: [] }, key);
         continue;
       }
+      // TypeScript 6's relation, asked by the walk, gives up at a Date three
+      // lists down and calls its declared and wire forms alike, against the
+      // TS2322 `tsc` reports for both pairs. TypeScript 7's does not, so the
+      // walk says what differs. Neither verdict moves.
+      if (key === 'wirelists') {
+        assert.deepStrictEqual(v6.notes, []);
+        assert.strictEqual(v7.notes?.length, 1);
+        assert.match(v7.notes![0], /^The producer's type is compared in the form JSON puts on the wire/);
+        assert.deepStrictEqual({ ...v7, notes: [] }, v6, key);
+        continue;
+      }
+      if (key === 'wiredeepreverse') {
+        const added =
+          " Fields that differ: 'a' is { b: { c: { at: string; }[]; }[]; }[] on the producer" +
+          ' and { b: { c: { at: Date; }[]; }[]; }[] on the consumer.';
+        assert.deepStrictEqual(v7, { ...v6, diagnostic: v6.diagnostic + added }, key);
+        continue;
+      }
       assert.deepStrictEqual(v7, v6, key);
     }
   });

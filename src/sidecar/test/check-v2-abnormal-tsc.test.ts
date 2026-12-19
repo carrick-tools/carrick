@@ -397,7 +397,15 @@ describe('check_v2: heap-death evidence and the compiler heap cap', () => {
       const native = path.join(layout, 'node_modules', '@typescript', 'typescript-linux-x64', 'lib', 'tsc');
       fs.mkdirSync(path.dirname(native), { recursive: true });
       fs.writeFileSync(native, '');
+      assert.strictEqual(judgeTscPath(sidecar, 'linux', 'x64'), six, 'the executable without its API');
+      const api = path.join(layout, 'node_modules', 'typescript-native');
+      fs.mkdirSync(api);
       assert.strictEqual(judgeTscPath(sidecar, 'linux', 'x64'), native);
+      // Beside another version at the root, npm nests the one the API needs.
+      const nested = path.join(api, 'node_modules', '@typescript', 'typescript-linux-x64', 'lib', 'tsc');
+      fs.mkdirSync(path.dirname(nested), { recursive: true });
+      fs.writeFileSync(nested, '');
+      assert.strictEqual(judgeTscPath(sidecar, 'linux', 'x64'), nested);
       assert.strictEqual(judgeTscPath(sidecar, 'darwin', 'arm64'), six);
       assert.strictEqual(judgeTscPath(sidecar, 'win32', 'x64'), six);
     } finally {

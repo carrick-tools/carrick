@@ -10,18 +10,17 @@
  * member from its key instead, `[Symbol.iterator]`, which is how the source
  * writes it.
  *
- * Every other member keeps `getName()`. A string key that starts with `__` is
+ * Every other member keeps its name. A string key that starts with `__` is
  * escaped with one more underscore, so it never reads as symbol-keyed here, and
  * `symbolToString` would quote a key such as `content-type`, changing text that
  * is already stable.
  */
 
-import ts from 'typescript';
+import type { ReadSymbol, TypeReader } from './type-reader.js';
 
 /** `parent.name`, or `parent[KEY]` for a member keyed by a unique symbol. */
-export function memberPath(parent: string, member: ts.Symbol, checker: ts.TypeChecker): string {
-  if (!(member.escapedName as string).startsWith('__@')) {
-    return parent === '' ? member.getName() : `${parent}.${member.getName()}`;
-  }
-  return `${parent}${checker.symbolToString(member)}`;
+export function memberPath(parent: string, member: ReadSymbol, types: TypeReader): string {
+  const key = types.symbolKey(member);
+  if (key !== undefined) return `${parent}${key}`;
+  return parent === '' ? member.name : `${parent}.${member.name}`;
 }
