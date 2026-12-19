@@ -44,6 +44,25 @@ pub struct TypeReachRecord {
     /// maps throughout: stored bytes are compared (carrick#1847).
     #[serde(default)]
     pub aliases: BTreeMap<String, Vec<String>>,
+    /// One sha256 over the type stage's inputs the import graph cannot see
+    /// (the server-framework claims' checks and packages, the GraphQL types
+    /// the definitions read, the unresolved document-module aliases). A PR
+    /// scan whose own value differs re-types the service whole. Canonical
+    /// and path-free: it is hashed before the upload boundary can rewrite a
+    /// machine path. Absent on a record written before the field existed.
+    /// Never inject this key into the JSON value: the restamp of a carried
+    /// service goes through this struct and would drop it. carrick-cloud
+    /// ignores it (it reads `version` and `graph` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_inputs: Option<String>,
+    /// The graph files git does not track in the checkout (installed
+    /// packages), each keyed by its repo-relative path with the sha256 of
+    /// its bytes, so a change under them is seen without a change listing.
+    /// A map, not a digest: the projected size is far under the cloud's 8
+    /// MiB gzipped read bound (step 0 of the TC-REC ruling). Empty when
+    /// nothing fills it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub untracked: BTreeMap<String, String>,
 }
 
 /// What a blob says about its service's record: the gzipped object's
@@ -128,7 +147,38 @@ mod tests {
                 "GET /orders Response".to_string(),
                 vec!["src/a.ts".to_string()],
             )]),
+            stage_inputs: None,
+            untracked: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn a_record_without_the_stage_fields_reads_and_writes_none_of_them() {
+        let old = serde_json::json!({
+            "version": 1,
+            "graph": { "version": 1 },
+            "aliases": { "A": ["src/a.ts"] },
+        });
+        let read: TypeReachRecord = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(read.stage_inputs, None);
+        assert!(read.untracked.is_empty());
+        let written = serde_json::to_value(&read).unwrap();
+        assert!(written.get("stage_inputs").is_none());
+        assert!(written.get("untracked").is_none());
+    }
+
+    #[test]
+    fn the_stage_fields_round_trip_through_the_stored_bytes() {
+        let record = TypeReachRecord {
+            stage_inputs: Some("ab".repeat(32)),
+            untracked: BTreeMap::from([("node_modules/p/index.d.ts".to_string(), "cd".repeat(32))]),
+            ..record()
+        };
+        let object = TypeReachObject::encode(&serde_json::to_value(&record).unwrap()).unwrap();
+        assert_eq!(
+            decode_type_reach(object.gz(), object.reference()),
+            Some(record)
+        );
     }
 
     #[test]

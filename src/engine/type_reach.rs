@@ -2258,6 +2258,8 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            stage_inputs: None,
+            untracked: Default::default(),
         }
     }
 
