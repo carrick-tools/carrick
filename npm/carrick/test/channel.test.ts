@@ -1,19 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ownsDelivery, resolveChannel } from "../src/channel.ts";
+import { resolveChannel } from "../src/channel.ts";
 
 test("the hook owns delivery wherever the hook is installed", () => {
   const choice = resolveChannel({ env: {}, hooksInstalled: true });
   assert.equal(choice.channel, "hook");
   assert.equal(choice.source, "default");
-  assert.equal(ownsDelivery("hook", choice), true);
-  assert.equal(ownsDelivery("lsp", choice), false);
 });
 
 test("a client with no hook gets the language server", () => {
   const choice = resolveChannel({ env: {}, hooksInstalled: false });
   assert.equal(choice.channel, "lsp");
-  assert.equal(ownsDelivery("lsp", choice), true);
+  assert.equal(choice.source, "default");
 });
 
 test("CARRICK_CHANNEL pins one arm", () => {

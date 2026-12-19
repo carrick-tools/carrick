@@ -1478,7 +1478,6 @@ pub fn record_main_side_run() {
     MAIN_SIDE_RUNS.fetch_add(1, Ordering::SeqCst);
 }
 
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn main_side_runs() -> usize {
     MAIN_SIDE_RUNS.load(Ordering::SeqCst)
 }
@@ -1491,13 +1490,11 @@ pub(crate) fn record_main_side_checks(n: usize) {
     MAIN_SIDE_CHECKS.fetch_add(n, Ordering::SeqCst);
 }
 
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn main_side_checks() -> usize {
     MAIN_SIDE_CHECKS.load(Ordering::SeqCst)
 }
 
 /// A way for main's side of the comparison to fail, injected by a test.
-#[allow(dead_code)] // Constructed by tests/ through the library, never by the binary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MainSideFault {
     /// The analysis returns an error.
@@ -1513,7 +1510,6 @@ static FAULT: Mutex<Option<MainSideFault>> = Mutex::new(None);
 /// Make the next run of main's side of the comparison fail as `fault`.
 /// Honoured only under `CARRICK_MOCK_ALL`, like
 /// [`crate::agent_service::inject_mock_failure`].
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn inject_mock_main_side_fault(fault: MainSideFault) {
     *FAULT.lock().unwrap_or_else(|p| p.into_inner()) = Some(fault);
 }

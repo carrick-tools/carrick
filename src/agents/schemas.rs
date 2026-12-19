@@ -2,10 +2,8 @@ use serde_json::{Value, json};
 
 /// Agent schema types for structured output
 /// These correspond to the Type constants from the LLM provider
-#[allow(dead_code)]
 pub struct AgentType;
 
-#[allow(dead_code)]
 impl AgentType {
     pub const ARRAY: &'static str = "ARRAY";
     pub const OBJECT: &'static str = "OBJECT";
@@ -17,7 +15,6 @@ impl AgentType {
 /// Agent-format schemas for structured output from each agent
 pub struct AgentSchemas;
 
-#[allow(dead_code)]
 impl AgentSchemas {
     /// Schema for TriageAgent output - array of TriageResult
     pub fn triage_schema() -> Value {
@@ -222,7 +219,6 @@ impl AgentSchemas {
 
     /// Schema for file-centric analysis output - flat structure with mounts, endpoints, and data_calls
     /// Used by FileAnalyzerAgent for one-shot file analysis with Gemini 3.0 Flash
-    #[allow(dead_code)]
     pub fn file_analysis_schema() -> Value {
         json!({
             "type": "OBJECT",

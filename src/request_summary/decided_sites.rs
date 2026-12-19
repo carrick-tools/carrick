@@ -3077,16 +3077,12 @@ struct MadeWith<'a> {
     pieces: Vec<Piece>,
     args: BTreeSet<usize>,
     passed: BTreeSet<(PathBuf, String)>,
-    /// The calls the resolver read the value through, innermost first, for
-    /// a value of its caller read ([`Walk::made_through_callers`]); `None`
-    /// for one [`Walk::made_with`] read.
-    chain: Option<Vec<ChainCall>>,
 }
 
 impl MadeWith<'_> {
     /// What two readings of a value must agree on to be one value: where it
     /// is decided, its pieces, the argument positions and the constructor
-    /// bodies passed (not `chain`, which only one reading writes).
+    /// bodies passed.
     fn same_value(&self, other: &Self) -> bool {
         self.at.file == other.at.file
             && (self.at.call.site.lo, self.at.call.site.hi)
@@ -4496,7 +4492,6 @@ impl<'a> Walk<'a, '_> {
                 pieces,
                 args,
                 passed,
-                chain: Some(value.callers.clone()),
             });
         }
         Some(made)
@@ -4539,7 +4534,6 @@ impl<'a> Walk<'a, '_> {
                 pieces,
                 args,
                 passed,
-                chain: None,
             });
             return true;
         }

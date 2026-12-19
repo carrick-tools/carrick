@@ -322,7 +322,6 @@ fn close_answer() {
 }
 
 /// Read the answer's boundary out of a line of a build's stdout.
-#[allow(dead_code)] // As [`parse_phase`]: the reader is the npm wrapper's.
 pub fn parse_answered(line: &str) -> bool {
     line.trim_start()
         .strip_prefix(ANSWERED_MARKER)
@@ -377,7 +376,6 @@ pub fn report_phase(label: &str, state: PhaseState) {
 }
 
 /// Read a phase out of a line of a build's stderr, if that is what it is.
-#[allow(dead_code)] // Read by tests through the library. The renderer that
 // consumes the line is the npm wrapper's, and the round-trip test below is
 // what holds this half to the shape that one parses.
 pub fn parse_phase(line: &str) -> Option<PhaseUpdate> {
@@ -448,7 +446,6 @@ pub fn report_summary(summary: &Summary) {
 }
 
 /// Read a summary out of a line of a build's stderr, if that is what it is.
-#[allow(dead_code)] // As [`parse_phase`]: the renderer is the npm wrapper's.
 pub fn parse_summary(line: &str) -> Option<Summary> {
     let payload = line.trim_start().strip_prefix(SUMMARY_MARKER)?;
     serde_json::from_str(payload).ok()

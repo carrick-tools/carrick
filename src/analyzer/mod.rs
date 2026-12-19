@@ -231,7 +231,6 @@ pub struct ApiEndpointDetails {
     // It might make sense to split this out into its own type
     pub owner: Option<OwnerType>,
     pub key: OperationKey,
-    #[allow(dead_code)]
     pub params: Vec<String>,
     // - For endpoints, `request_body` is what the server expects to receive
     // - For calls, `request_body` is what the client is sending
@@ -2163,7 +2162,6 @@ pub struct PairCheckOutcome {
     pub diagnostic: Option<String>,
     pub producer_alias: String,
     pub consumer_alias: String,
-    #[allow(dead_code)]
     pub producer_service: String,
     pub consumer_service: String,
     /// Whether this verdict is a FACT about two known types (carrick#707,
@@ -4653,7 +4651,6 @@ impl Analyzer {
     /// Extract repository prefix from endpoint owner information
     /// Note: Currently unused but kept for future multi-repo scenarios where
     /// owner names might contain repo prefixes (format: "repo_prefix:name")
-    #[allow(dead_code)]
     pub fn extract_repo_prefix_from_owner(&self, owner: &Option<OwnerType>) -> String {
         if let Some(owner) = owner {
             match owner {

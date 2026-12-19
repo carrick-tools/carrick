@@ -454,7 +454,6 @@ impl MountGraph {
     /// this graph-walking implementation is retained for its mount-chain regression
     /// tests (nested / broken / disconnected router chains) and their coverage of
     /// `find_mount_for_child`'s alias handling.
-    #[allow(dead_code)]
     pub fn compute_full_path(&self, owner: &str, path: &str) -> String {
         let mut full_path = path.to_string();
         let mut current_node = owner;

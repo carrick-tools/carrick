@@ -13,8 +13,6 @@ import { patchedFiles } from "./apply-patch.ts";
 
 /** The files the index has rows for (the same set the Read hook checks). */
 export const SOURCE_FILE = /\.(ts|tsx|mts|cts)$/;
-/** A command that cannot name a source file is not parsed at all. */
-export const MENTIONS_SOURCE = /\.(ts|tsx|mts|cts)\b/;
 /**
  * The files the fact path (`facts/lines.ts`) reads: the above and JavaScript.
  * A JavaScript write gets fact lines only; the probe and the re-check flow

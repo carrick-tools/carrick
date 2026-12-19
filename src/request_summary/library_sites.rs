@@ -25,7 +25,7 @@
 //!   export(…)` and `new export.member(…)`, with whatever they are handed.
 //!   Constructing the export is what a `new` maker does, so it contests
 //!   nothing here; HTTP keeps its contest.
-//! - **Literals are read by scope** ([`literal_text`]): a string or a template
+//! - **Literals are read by scope** ([`text_pieces`]): a string or a template
 //!   written at the call, or an identifier the resolver says names a constant
 //!   (module or function scope) that holds one. A block's own binding of the
 //!   same name is not; a parameter is a hole a caller fills, and an import or
@@ -60,7 +60,7 @@
 //! - **Value flow** (carrick#1562). What a holder is set to is read in one
 //!   place ([`super::Reader::written_instance`]), a receiver in one
 //!   ([`super::Reader::library_receiver`]) and a name in one
-//!   ([`text_pieces`], under [`literal_text`]). Each reads through the
+//!   ([`text_pieces`]). Each reads through the
 //!   service's own code:
 //!   - an own factory's return ([`super::FnIr::returned`]), followed where
 //!     the call graph resolves the call (`SiteReader::made`), so
@@ -130,7 +130,7 @@ pub enum MakerForm {
 /// One argument, as a library claim's slot reads it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct SiteArg {
-    /// The argument's text, when it is a literal ([`literal_text`]). On a
+    /// The argument's text, when it is a literal ([`text_pieces`]). On a
     /// site a caller fills ([`LibrarySite::origin`]), only the text this call
     /// filled in.
     pub text: Option<String>,
@@ -154,7 +154,7 @@ pub struct SiteArg {
 }
 
 /// An object literal's keys, each with its literal text when the value is
-/// one ([`literal_text`]).
+/// one ([`text_pieces`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct SiteObject {
     /// Key -> its literal text, or `None` when the value is not one (a method
@@ -4072,22 +4072,7 @@ fn site_object(object: &ObjectLit, scope: &Scope<'_>) -> SiteObject {
     out
 }
 
-/// The text `expr` is, when the source states it here: [`text_pieces`] with
-/// no hole in it. A parameter, and anything read through a module-scope
-/// binding (an entry of a constant object, an imported constant, a
-/// builder's return), is a hole until a caller or the link step fills it; a
-/// binding a nested block declares, any other call and any operator but `+`
-/// are never text.
-///
-/// The one place a name is read, with [`text_pieces`].
-pub(super) fn literal_text(expr: &Expr, scope: &Scope<'_>) -> Option<String> {
-    match split_text(text_pieces(expr, scope)) {
-        (Some(text), _) => Some(text),
-        (None, _) => None,
-    }
-}
-
-/// The text `expr` is as [`literal_text`] reads it, with two kinds of hole
+/// The text `expr` is, when the source states it here, with two kinds of hole
 /// (carrick#1562):
 ///
 /// - a parameter of the function it is written in: the parameter itself, or

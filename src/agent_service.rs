@@ -106,7 +106,6 @@ static REQUEST_LOG: Mutex<Option<RequestLog>> = Mutex::new(None);
 
 /// Start (`true`) or stop keeping [`take_request_log`]'s record of each
 /// request. For tests that order a scan's requests in time; off in a scan.
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn log_requests(on: bool) {
     *REQUEST_LOG.lock().unwrap() = on.then(Vec::new);
 }
@@ -114,7 +113,6 @@ pub fn log_requests(on: bool) {
 /// The requests kept since [`log_requests`] was turned on, taken. Under
 /// `CARRICK_MOCK_ALL` a request is counted once its mock latency
 /// ([`set_mock_latency`]) has passed.
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn take_request_log() -> RequestLog {
     REQUEST_LOG
         .lock()
@@ -2226,7 +2224,6 @@ fn mock_latency(task_path: &str) -> Option<Duration> {
 /// as a real one takes time, so a test can hold two calls in flight at once.
 /// `None` makes them answer at once again. Honoured only under
 /// `CARRICK_MOCK_ALL`.
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn set_mock_latency(task_path: &str, latency: Option<Duration>) {
     let mut latencies = mock_latencies().lock().unwrap();
     match latency {
@@ -2238,7 +2235,6 @@ pub fn set_mock_latency(task_path: &str, latency: Option<Duration>) {
 /// Make the next `times` offline calls to `task_path` whose serialized body
 /// contains `body_contains` answer `text` instead of the mock response.
 /// Honoured only under `CARRICK_MOCK_ALL`, as [`inject_mock_failure`] is.
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn inject_mock_answer(task_path: &str, body_contains: &str, times: usize, text: &str) {
     push_mock_override(task_path, body_contains, times, Ok(text.to_string()));
 }
@@ -2251,7 +2247,6 @@ pub fn inject_mock_answer(task_path: &str, body_contains: &str, times: usize, te
 /// and matched on the body so a test can fail one service's call and not its
 /// siblings' (framework detection is the same route for every service). The
 /// retry loop is not run: the error is what that loop returns once it is spent.
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn inject_mock_failure(task_path: &str, body_contains: &str, times: usize) {
     push_mock_override(
         task_path,
@@ -2272,7 +2267,6 @@ pub fn inject_mock_failure(task_path: &str, body_contains: &str, times: usize) {
 /// The retry loop is not run offline, so nothing here decides that the call
 /// is not sent; `refusals.rs` and its tests do. This is for what a run then
 /// makes of such a call.
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn inject_mock_not_asked(task_path: &str, body_contains: &str, times: usize) {
     push_mock_override(task_path, body_contains, times, Err(not_asked(task_path)));
 }
@@ -2283,7 +2277,6 @@ pub fn inject_mock_not_asked(task_path: &str, body_contains: &str, times: usize)
 /// refusal the cloud sends does to the scan (carrick-cloud#401).
 ///
 /// Panics on a body that is not a failed envelope: it is a test's fixture.
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn inject_mock_envelope(task_path: &str, body_contains: &str, times: usize, envelope: &str) {
     let parsed: AgentResponse =
         serde_json::from_str(envelope).expect("an injected envelope parses");
@@ -2301,7 +2294,6 @@ pub fn inject_mock_envelope(task_path: &str, body_contains: &str, times: usize, 
 /// the cloud's own `error.message`. For the tests that pin what a refused
 /// service does to the scan (carrick-cloud#892) and what the run prints about
 /// it (carrick#1413).
-#[allow(dead_code)] // Called by tests/ through the library, never by the binary.
 pub fn inject_mock_budget_refusal(
     task_path: &str,
     body_contains: &str,

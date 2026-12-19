@@ -24,15 +24,12 @@ use crate::{
     url_normalizer::UrlNormalizer,
 };
 use std::collections::HashMap;
-use swc_common::{SourceMap, sync::Lrc};
 use tracing::debug;
 
 /// Complete analysis result from the multi-agent workflow
 #[derive(Debug)]
 pub struct MultiAgentAnalysisResult {
-    #[allow(dead_code)]
     pub framework_detection: DetectionResult,
-    #[allow(dead_code)]
     pub framework_guidance: ProtocolGuidance,
     pub mount_graph: MountGraph,
     /// File-centric analysis results (replaces old AnalysisResults)
@@ -47,7 +44,6 @@ pub struct MultiAgentAnalysisResult {
     /// See [`FileCentricAnalysisResult::held_at_module_calls`].
     pub held_at_module_calls: Vec<crate::agents::file_analyzer_agent::HeldRequestLine>,
     /// Processing statistics
-    #[allow(dead_code)]
     pub stats: ProcessingStats,
 }
 
@@ -61,15 +57,18 @@ pub struct MultiAgentAnalysisResult {
 /// 5. Builds MountGraph from aggregated results
 pub struct MultiAgentOrchestrator {
     agent_service: AgentService,
-    #[allow(dead_code)]
-    source_map: Lrc<SourceMap>,
+}
+
+impl Default for MultiAgentOrchestrator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MultiAgentOrchestrator {
-    pub fn new(source_map: Lrc<SourceMap>) -> Self {
+    pub fn new() -> Self {
         Self {
             agent_service: AgentService::new(),
-            source_map,
         }
     }
 

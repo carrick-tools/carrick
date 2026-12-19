@@ -904,12 +904,14 @@ impl StagedPayload {
 
 #[derive(Deserialize)]
 struct LambdaResponse {
-    #[allow(dead_code)]
-    exists: bool,
+    // `exists`, `hash` and `adjacent` are never read, but the cloud sends them
+    // and a reply without them is refused today; the underscore keeps that
+    // refusal without a lint allow.
+    #[serde(rename = "exists")]
+    _exists: bool,
     #[serde(rename = "s3Url")]
     s3_url: String,
     #[serde(rename = "uploadUrl")]
-    #[allow(dead_code)]
     upload_url: Option<String>,
     /// Presigned PUT URL for the payload-staging object (carrick#486). Only
     /// present when the request set `wantsPayloadUrl` AND the deployed cloud
@@ -929,11 +931,10 @@ struct LambdaResponse {
     #[serde(rename = "positionRowsUploadUrl")]
     #[serde(default)]
     position_rows_upload_url: Option<String>,
-    #[allow(dead_code)]
-    hash: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    adjacent: Vec<AdjacentRepo>,
+    #[serde(rename = "hash")]
+    _hash: String,
+    #[serde(default, rename = "adjacent")]
+    _adjacent: Vec<AdjacentRepo>,
     /// Cloud capability: true once the index key includes a service
     /// discriminator, so multiple services per repo can coexist. Absent on
     /// older clouds, defaulting to false (gated).
@@ -995,17 +996,15 @@ struct AdjacentRepo {
     hash: String,
     #[serde(rename = "s3Url")]
     s3_url: String,
-    #[allow(dead_code)]
-    filename: String,
+    // Never read; the cloud sends it and a sibling without it is refused today.
+    #[serde(rename = "filename")]
+    _filename: String,
     /// The sibling's index blob, kept as its own text and read one blob at a
     /// time by [`crate::cloud_storage::read_peer_blob`], so a blob this build
     /// cannot read is named rather than failing the whole response
     /// anonymously (carrick#1740). Raw rather than a parsed value, so holding
     /// it costs its bytes once.
     metadata: Option<Box<serde_json::value::RawValue>>,
-    #[serde(rename = "lastUpdated")]
-    #[allow(dead_code)]
-    last_updated: Option<String>,
 }
 
 #[derive(Deserialize)]

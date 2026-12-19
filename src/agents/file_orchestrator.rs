@@ -1,9 +1,5 @@
 //! File-centric orchestrator for processing files using the FileAnalyzerAgent.
 //!
-//! NOTE: This module is part of a refactoring effort. The public API will be integrated
-//! with the main orchestrator in subsequent commits.
-#![allow(dead_code)]
-//!
 //! This orchestrator implements the AST-Gated File-Centric architecture:
 //! 1. **Gatekeeper:** Run SWC Scanner to find potential API call sites
 //! 2. **Check Relevance:** If no candidates found → SKIP file (Cost: $0)

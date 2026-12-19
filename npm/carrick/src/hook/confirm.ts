@@ -195,26 +195,6 @@ export function withoutUnsettled(result: CheckResult, earlies: Iterable<NewestEa
 }
 
 /**
- * The files (workspace-relative, as an early answer names them) holding an early
- * break that is not provably fixed (T4 P4.2, P4.5): listed by the newest early
- * answer of its service as the same run, or left by another engine's answer.
- * A clean line is never said for such a file.
- */
-export function unsettledFiles(earlies: Iterable<NewestEarly & { service?: string | undefined; relative: string }>, newest: ReadonlyMap<string, NewestEarly>): Set<string> {
-  const files = new Set<string>();
-  for (const early of earlies) {
-    const latest = early.service === undefined ? undefined : newest.get(early.service);
-    for (const row of earlyRows(early.result)) {
-      if (latest === undefined || engineChanged(row, latest) || standsAsRun(row, latest)) {
-        files.add(early.relative);
-        files.add(row.moved?.file ?? early.relative);
-      }
-    }
-  }
-  return files;
-}
-
-/**
  * Part 2's breaks with every row the session was already told withheld (T1
  * P1.3): a row is withheld only on evidence, when an early answer still lists
  * it (`stillStanding`) and the told key of each run it lists is in `told`. Every other row
