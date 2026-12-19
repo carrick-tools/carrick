@@ -42,16 +42,6 @@ export const MAX_FACT_LINES = 3;
 /** The name kind stops after this many lines whose other file failed its check (R33.5). */
 export const MAX_NAME_FAILURES = 3;
 
-/** The most `matched` lines one edit prints (SD-D8). */
-export const MAX_MATCHED_LINES = 2;
-
-/** Whether a changed range or gap of `text` (character offsets) sits on the 1-based `line`. */
-function touchesLine(text: string, line: number, ranges: readonly Range[], gaps: readonly number[]): boolean {
-  const [own] = rangesOfLines(text, [line]);
-  if (own === undefined) return false;
-  return ranges.some((range) => range.start <= own.end && range.end > own.start) || gaps.some((gap) => gap >= own.start && gap <= own.end);
-}
-
 /** Op and fn lines stop after this many failed peer proofs in one action (R36.3). */
 const MAX_PROOF_FAILURES = 3;
 
@@ -151,13 +141,12 @@ export type Candidate = {
  * `MAX_FACT_LINES`. The `contract` kind (carrick-cloud `edit-facts-wire.md`,
  * `k: "contract"`) has candidates only when `factLines` is asked for it
  * (`options.contract`); with none, the order is op, fn, name, pkg as ever.
- * `matched` (a pair a model found) prints after `op`, at most `MAX_MATCHED_LINES`.
  */
-const KINDS = ["contract", "op", "matched", "fn", "name", "pkg"] as const;
+const KINDS = ["contract", "op", "fn", "name", "pkg"] as const;
 type Kind = (typeof KINDS)[number];
 
-/** The kinds `pickLines` always takes; `contract` and `matched` are optional. */
-type Found = Record<Exclude<Kind, "contract" | "matched">, readonly Candidate[]> & { contract?: readonly Candidate[]; matched?: readonly Candidate[] };
+/** The kinds `pickLines` always takes; `contract` is optional. */
+type Found = Record<Exclude<Kind, "contract">, readonly Candidate[]> & { contract?: readonly Candidate[] };
 
 function real(dir: string): string {
   try {
@@ -494,7 +483,7 @@ export async function factLines(
   const sameName: NameCandidate[] = [];
   const done = (): FactOutcome => ({ lines, used, claims, stale, callersRead, present, stops, sameName, ms: Math.round((performance.now() - started) * 10) / 10 });
   let store: FactStore | null = null;
-  const found: Record<Exclude<Kind, "contract">, Candidate[]> = { op: [], matched: [], fn: [], name: [], pkg: [] };
+  const found: Record<Exclude<Kind, "contract">, Candidate[]> = { op: [], fn: [], name: [], pkg: [] };
   // The contract kind, by tier, joined after the loop: every tier-1 line
   // before any tier 2, then the chain lines, then tier 3, then (a Read only) the unmarked request rows of its file.
   const tiers: Candidate[][] = [[], [], [], [], []];
@@ -847,16 +836,6 @@ export async function factLines(
       const removed = (edit.removed ?? []).filter((line, k) => !added.has(line) && !added.has(line - 1) && !(dropped && isCommentOrBlank(dropped[k]!)));
       const gaps = byLine ? gapsOfLines(text, removed) : [];
       if (ranges.length === 0 && gaps.length === 0) continue;
-      // The pairs a model found, keyed at a changed line of this file (never on a Read): each prints the sentence the cloud wrote.
-      if (!edit.read) {
-        isolated("matched", () =>
-          facts
-            .matched(at.repo, at.rel)
-            .filter((row) => touchesLine(text, row.line, ranges, gaps))
-            .slice(0, MAX_MATCHED_LINES)
-            .map((row) => ({ key: `matched::${row.repo}::${row.pair}::${row.end}`, text: row.text, named: [] })),
-        );
-      }
       const reach = touched(text, scan, ranges, gaps);
       // A name declared twice in this file (a handler of one name in two
       // components) cannot say which one the edit reached.
