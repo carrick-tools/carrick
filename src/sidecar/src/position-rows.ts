@@ -60,8 +60,9 @@ import * as zlib from 'node:zlib';
 import { ts, type Project } from 'ts-morph';
 import { WriteGuard, installedPackageDirectory, isDeclarationFileName, isRelative, moduleExport, toPosix } from './capture/index.js';
 import { attributedDeclaration, installedPackageOf, typeDeclaration } from './declaration-attribution.js';
-import { typeToStringAsDeclared } from './print-type.js';
+import { cutToTypeStringLength, typeToStringAsDeclared } from './print-type.js';
 import type { ProjectLoader } from './project-loader.js';
+import type { TsrsFacade } from './tsrs/facade.js';
 import type { PositionRowsCounts } from './types.js';
 
 /** The format's version, written in the header. */
@@ -143,8 +144,22 @@ export interface PositionRowsOptions {
   scanRoot: string;
   outPath: string;
   service: string;
-  /** Called after each file is walked or skipped. */
-  onFile?: () => void;
+  /** Called after each file is walked or skipped, with how many have been. */
+  onFile?: (done: number) => void;
+  /**
+   * The tsrs engine, when it answers the request: `walk` run with its facade, or `undefined` when the group is
+   * TypeScript 6's to walk (a signal, a program the engine does not hold).
+   */
+  onTsrs?: (defaultProgram: boolean, walk: (facade: TsrsFacade) => GroupWalk) => GroupWalk | undefined;
+}
+
+/** What walking one group's files gave: nothing is written or counted until the whole group is walked. */
+export interface GroupWalk {
+  /** Each walked file's line, by its index in the request. */
+  lines: Map<number, string>;
+  /** The files the program does not take. */
+  missed: number[];
+  counts: Pick<PositionRowsCounts, 'rows' | 'resolved' | 'any' | 'error_type' | 'jsx'>;
 }
 
 const COMPARE_OPERATORS = new Set<ts.SyntaxKind>([
@@ -195,6 +210,13 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
     program_files_skipped: 0,
   };
 
+  let settled = 0;
+  const settle = (index: number, line: string): void => {
+    lines[index] = line;
+    settled += 1;
+    options.onFile?.(settled);
+  };
+
   // Files in request order within each owner's group; groups in the order
   // their first file appears.
   const groups = new Map<string, number[]>();
@@ -223,6 +245,7 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
    */
   const walkGroup = (
     project: Project,
+    defaultProgram: boolean,
     indexes: number[],
     hashes: Map<number, string>,
     extra: string[]
@@ -236,11 +259,15 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
         try {
           bytes = fs.readFileSync(file);
         } catch {
-          lines[index] = fileLine({ f: paths.relative(file), skip: 'unreadable', r: [] });
-          options.onFile?.();
+          settle(index, fileLine({ f: paths.relative(file), skip: 'unreadable', r: [] }));
           continue;
         }
         hashes.set(index, crypto.createHash('sha256').update(bytes).digest('hex'));
+      }
+      // A JavaScript file the project's options refuse is not in its program, added or not.
+      if (!project.getCompilerOptions().allowJs && /\.[cm]?jsx?$/.test(file)) {
+        read.set(index, undefined);
+        continue;
       }
       // A file no program lists is added, as `infer` adds one.
       let sourceFile = project.getSourceFile(file);
@@ -265,44 +292,52 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
       }
     }
     loadRequiredPackages(project, [...read.values()].filter((f): f is string => f !== undefined));
-    // Built once, after every file the group adds. The language service's
-    // program is the one walked, as it was when go-to-implementation answered
-    // over it (carrick#2430, dropped in #2561): its rows are pinned.
-    const service = project.getLanguageService().compilerObject;
-    const program = service.getProgram();
-    if (!program) throw new Error('the language service built no program');
-    counts.load_ms += performance.now() - loadStarted;
-
-    const walkStarted = performance.now();
-    const walker = new PositionWalker(program, paths, loader);
-    const missed: number[] = [];
-    for (const index of indexes) {
-      if (!read.has(index)) continue;
-      const fileName = read.get(index);
-      const sourceFile = fileName ? program.getSourceFile(fileName) : undefined;
-      if (!sourceFile) {
-        missed.push(index);
-        continue;
+    let walkStarted = 0;
+    let walked: ts.Program | undefined;
+    const walk = (program: ts.Program, facade?: TsrsFacade): GroupWalk => {
+      walkStarted = performance.now();
+      walked = program;
+      const walker = new PositionWalker(program, paths, loader, facade);
+      const group: GroupWalk = { lines: new Map(), missed: [], counts: { rows: 0, resolved: 0, any: 0, error_type: 0, jsx: 0 } };
+      for (const [index, fileName] of read) {
+        const sourceFile = fileName ? program.getSourceFile(fileName) : undefined;
+        if (!sourceFile) {
+          group.missed.push(index);
+          continue;
+        }
+        const rows = walker.rowsOf(sourceFile);
+        for (const row of rows) {
+          group.counts.rows += 1;
+          if (row[3] !== null) group.counts.resolved += 1;
+          if (row[8] & FLAG_ANY) group.counts.any += 1;
+          if (row[8] & FLAG_ERROR_TYPE) group.counts.error_type += 1;
+          if (row[0] === 'jsx') group.counts.jsx += 1;
+        }
+        group.lines.set(index, fileLine({ f: paths.relative(files[index]), h: hashes.get(index), r: rows }));
+        options.onFile?.(settled + group.lines.size);
       }
-      const rows = walker.rowsOf(sourceFile);
-      for (const row of rows) {
-        counts.rows += 1;
-        if (row[3] !== null) counts.resolved += 1;
-        if (row[8] & FLAG_ANY) counts.any += 1;
-        if (row[8] & FLAG_ERROR_TYPE) counts.error_type += 1;
-        if (row[0] === 'jsx') counts.jsx += 1;
-      }
-      lines[index] = fileLine({ f: paths.relative(files[index]), h: hashes.get(index), r: rows });
-      options.onFile?.();
+      return group;
+    };
+    let group = options.onTsrs?.(defaultProgram, (facade) => walk(facade.programView(), facade));
+    if (!group) {
+      // Built once, after every file the group adds. The language service's
+      // program is the one walked, as it was when go-to-implementation answered
+      // over it (carrick#2430, dropped in #2561): its rows are pinned.
+      const program = project.getLanguageService().compilerObject.getProgram();
+      if (!program) throw new Error('the language service built no program');
+      group = walk(program);
     }
+    for (const [index, line] of group.lines) settle(index, line);
+    for (const key of ['rows', 'resolved', 'any', 'error_type', 'jsx'] as const) counts[key] += group.counts[key];
+    counts.load_ms += walkStarted - loadStarted;
     counts.walk_ms += performance.now() - walkStarted;
-    return { missed, program };
+    return { missed: group.missed, program: walked! };
   };
 
   const hashes = new Map<number, string>();
   for (const [key, indexes] of groups) {
     const project = loader.getProjectFor(key);
-    const { missed, program } = walkGroup(project, indexes, hashes, programOnly.get(key) ?? []);
+    const { missed, program } = walkGroup(project, key === '', indexes, hashes, programOnly.get(key) ?? []);
     if (missed.length > 0) {
       const declarations = program.getRootFileNames().filter(isDeclarationFileName);
       untaken.set(key, { indexes: missed, declarations });
@@ -322,9 +357,8 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
       }
     }
     counts.load_ms += performance.now() - loadStarted;
-    for (const index of walkGroup(project, indexes, hashes, programOnly.get(key) ?? []).missed) {
-      lines[index] = fileLine({ f: paths.relative(files[index]), h: hashes.get(index), skip: 'not_in_program', r: [] });
-      options.onFile?.();
+    for (const index of walkGroup(project, false, indexes, hashes, programOnly.get(key) ?? []).missed) {
+      settle(index, fileLine({ f: paths.relative(files[index]), h: hashes.get(index), skip: 'not_in_program', r: [] }));
     }
   }
 
@@ -526,12 +560,57 @@ export class PositionWalker {
   constructor(
     private readonly program: ts.Program,
     private readonly paths: PathNames,
-    private readonly loader: ProjectLoader
+    private readonly loader: ProjectLoader,
+    /**
+     * The tsrs engine's facade, when `program` is its view. Anything thrown then leaves the walk, so that the group
+     * is walked again on TypeScript 6 and no {@link FLAG_CHECKER_THREW} of tsrs's own is written.
+     */
+    private readonly facade?: TsrsFacade
   ) {
     this.checker = program.getTypeChecker();
   }
 
+  /**
+   * The checker's answers the walk asks for again: several rows of one node read its symbol and its receiver's
+   * type, and most positions of a file share a few types. By node for the file being walked, by symbol and type
+   * for the program.
+   */
+  private symbols = new Map<ts.Node, ts.Symbol | undefined>();
+  private types = new Map<ts.Node, ts.Type>();
+  private readonly aliased = new Map<ts.Symbol, ts.Symbol>();
+  private readonly nonNullable = new Map<ts.Type, ts.Type>();
+  private readonly typeTexts = new Map<ts.Type, string>();
+
+  private symbolAt(node: ts.Node): ts.Symbol | undefined {
+    if (!this.symbols.has(node)) this.symbols.set(node, this.checker.getSymbolAtLocation(node));
+    return this.symbols.get(node);
+  }
+
+  private typeAt(node: ts.Node): ts.Type {
+    return memoized(this.types, node, (n) => this.checker.getTypeAtLocation(n));
+  }
+
+  private aliasedSymbol(symbol: ts.Symbol): ts.Symbol {
+    return memoized(this.aliased, symbol, (s) => this.checker.getAliasedSymbol(s));
+  }
+
+  private nonNullableType(type: ts.Type): ts.Type {
+    return memoized(this.nonNullable, type, (t) => this.checker.getNonNullableType(t));
+  }
+
+  /** A type's text, which is the same from every position: the print has no enclosing node. */
+  private typeText(type: ts.Type): string {
+    const scrub = (text: string): string => this.paths.scrubType(text);
+    return memoized(this.typeTexts, type, (t) =>
+      this.facade
+        ? cutToTypeStringLength(scrub(this.facade.printedAsDeclared(t)))
+        : typeToStringAsDeclared(this.checker, t, undefined, undefined, false, scrub)
+    );
+  }
+
   rowsOf(sourceFile: ts.SourceFile): PositionRow[] {
+    this.symbols = new Map();
+    this.types = new Map();
     const rows: PositionRow[] = [];
     const visit = (node: ts.Node): void => {
       const kind = kindOf(node);
@@ -566,20 +645,13 @@ export class PositionWalker {
     try {
       const symbol = this.symbolOf(kind, node);
       const typed = kind === 'compare' ? (node as ts.BinaryExpression).left : node;
-      const type = (kind === 'jsx' && this.intrinsicProps(node)) || this.checker.getTypeAtLocation(typed);
+      const type = (kind === 'jsx' && this.intrinsicProps(node)) || this.typeAt(typed);
       let flags = 0;
       if (type.flags & ts.TypeFlags.Any) {
         flags |= (type as { intrinsicName?: string }).intrinsicName === 'error' ? FLAG_ERROR_TYPE : FLAG_ANY;
       }
       if (kind === 'call' && this.runsHanded(node)) flags |= FLAG_RUNS_HANDED;
-      const typeText = typeToStringAsDeclared(
-        this.checker,
-        type,
-        undefined,
-        undefined,
-        false,
-        (text) => this.paths.scrubType(text)
-      );
+      const typeText = this.typeText(type);
       if (!symbol) return [kind, start, end, null, null, null, null, typeText, flags];
       const declaration =
         attributedDeclaration(() => this.program, symbol.declarations ?? []) ??
@@ -601,7 +673,8 @@ export class PositionWalker {
       if (declFile === null) flags |= FLAG_DECLARATION_UNNAMED;
       const name = isModule ? declFile : symbolName;
       return [kind, start, end, name, declFile, declLine, declPackage, typeText, flags];
-    } catch {
+    } catch (err) {
+      if (this.facade) throw err;
       return [kind, start, end, null, null, null, null, null, FLAG_CHECKER_THREW];
     }
   }
@@ -669,7 +742,8 @@ export class PositionWalker {
         if (![...mine].some((atom) => returned.has(atom))) return false;
       }
       return handed > 0;
-    } catch {
+    } catch (err) {
+      if (this.facade) throw err;
       return false;
     }
   }
@@ -761,7 +835,7 @@ export class PositionWalker {
     if (block && block.flags & ts.NodeFlags.GlobalAugmentation) return FLAG_PUBLISHED;
     // A namespace's member is published when the module its file is publishes it.
     if (block && !ts.isStringLiteral(block.name)) return this.publishedByExports(symbol, declaration);
-    const moduleSymbol = this.checker.getSymbolAtLocation(block ? block.name : container);
+    const moduleSymbol = this.symbolAt(block ? block.name : container);
     if (moduleSymbol) return this.publishedIn(moduleSymbol, symbol);
     // A script's top-level declaration is a global.
     return ts.isSourceFile(container) && !ts.isExternalModule(container) ? FLAG_PUBLISHED : 0;
@@ -771,11 +845,11 @@ export class PositionWalker {
   private publishedByExports(symbol: ts.Symbol, declaration: ts.Declaration): number {
     for (let node: ts.Node | undefined = declaration.parent; node; node = node.parent) {
       if (ts.isModuleDeclaration(node) && ts.isStringLiteral(node.name)) {
-        const moduleSymbol = this.checker.getSymbolAtLocation(node.name);
+        const moduleSymbol = this.symbolAt(node.name);
         return moduleSymbol ? this.publishedIn(moduleSymbol, symbol) : 0;
       }
       if (ts.isSourceFile(node)) {
-        const moduleSymbol = this.checker.getSymbolAtLocation(node);
+        const moduleSymbol = this.symbolAt(node);
         return moduleSymbol ? this.publishedIn(moduleSymbol, symbol) & FLAG_PUBLISHED : 0;
       }
     }
@@ -786,7 +860,7 @@ export class PositionWalker {
     let exports = this.moduleExports.get(moduleSymbol);
     if (!exports) {
       const resolve = (s: ts.Symbol): ts.Symbol =>
-        s.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(s) : s;
+        s.flags & ts.SymbolFlags.Alias ? this.aliasedSymbol(s) : s;
       const byName = new Map<string, ts.Symbol>();
       for (const exported of this.checker.getExportsOfModule(moduleSymbol)) {
         byName.set(exported.getName(), resolve(exported));
@@ -811,7 +885,7 @@ export class PositionWalker {
     if (!access || !(ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access))) {
       return undefined;
     }
-    return this.checker.getTypeAtLocation(access.expression);
+    return this.typeAt(access.expression);
   }
 
   /**
@@ -838,7 +912,8 @@ export class PositionWalker {
           attributedDeclaration(() => this.program, member.declarations ?? []) ?? this.typeDeclaration(constituent);
         if (declaration) found.add(declaration);
       }
-    } catch {
+    } catch (err) {
+      if (this.facade) throw err;
       return [['decl', 0, 0, null, null, null, null, null, FLAG_CHECKER_THREW]];
     }
     if (found.size < 2) return [];
@@ -876,11 +951,11 @@ export class PositionWalker {
       const receiver = node.expression;
       const start = receiver.getStart(node.getSourceFile());
       const end = receiver.getEnd();
-      const type = this.checker.getNonNullableType(this.checker.getTypeAtLocation(receiver));
+      const type = this.nonNullableType(this.typeAt(receiver));
       const constituents = type.isUnionOrIntersection() ? type.types : [type];
       const found = new Map<ts.Declaration, ts.Symbol>();
       for (const constituent of constituents) {
-        const held = this.checker.getNonNullableType(constituent);
+        const held = this.nonNullableType(constituent);
         const symbol = held.getSymbol();
         if (!symbol || symbol.name.startsWith('__')) continue;
         // Classes only: interface rows (a framework's request and response types) were most of the rows' growth.
@@ -908,7 +983,8 @@ export class PositionWalker {
       }
       rows.sort((a, b) => compareNames(a.row[4], b.row[4]) || a.start - b.start);
       return rows.map(({ row }) => row);
-    } catch {
+    } catch (err) {
+      if (this.facade) throw err;
       return [];
     }
   }
@@ -939,7 +1015,8 @@ export class PositionWalker {
       const start = receiver.getStart(node.getSourceFile());
       const flags = this.publication(symbol, declaration) | FLAG_DECLARED_TYPE;
       return ['receiver_type', start, receiver.getEnd(), ts.symbolName(symbol), declFile, declLine, declPackage, null, flags];
-    } catch {
+    } catch (err) {
+      if (this.facade) throw err;
       return undefined;
     }
   }
@@ -953,8 +1030,8 @@ export class PositionWalker {
       : ts.isIdentifier(expression)
         ? expression
         : undefined;
-    let symbol = name ? this.checker.getSymbolAtLocation(name) : undefined;
-    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = this.checker.getAliasedSymbol(symbol);
+    let symbol = name ? this.symbolAt(name) : undefined;
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = this.aliasedSymbol(symbol);
     const declaration = symbol?.valueDeclaration;
     if (
       !declaration ||
@@ -1004,8 +1081,8 @@ export class PositionWalker {
     }
     if (!ts.isTypeReferenceNode(typeNode)) return undefined;
     const name = ts.isQualifiedName(typeNode.typeName) ? typeNode.typeName.right : typeNode.typeName;
-    let symbol = this.checker.getSymbolAtLocation(name);
-    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = this.checker.getAliasedSymbol(symbol);
+    let symbol = this.symbolAt(name);
+    if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = this.aliasedSymbol(symbol);
     if (!symbol || seen.has(symbol) || !(symbol.flags & ts.SymbolFlags.TypeAlias)) return undefined;
     seen.add(symbol);
     const declaration = symbol.declarations?.find(ts.isTypeAliasDeclaration);
@@ -1071,7 +1148,7 @@ export class PositionWalker {
     try {
       const symbol = this.symbolOf('call', node);
       if (!symbol) return undefined;
-      const type = this.checker.getNonNullableType(this.checker.getTypeAtLocation(node.expression));
+      const type = this.nonNullableType(this.typeAt(node.expression));
       const typeSymbol = type.symbol;
       if (!typeSymbol || typeSymbol.name.startsWith('__')) return undefined;
       if (type.getCallSignatures().length === 0) return undefined;
@@ -1084,7 +1161,8 @@ export class PositionWalker {
       let flags = this.publication(typeSymbol, declaration);
       if (declFile === null) flags |= FLAG_DECLARATION_UNNAMED;
       return ['typed_decl', start, end, ts.symbolName(typeSymbol), declFile, declLine, declPackage, null, flags];
-    } catch {
+    } catch (err) {
+      if (this.facade) throw err;
       return undefined;
     }
   }
@@ -1096,13 +1174,13 @@ export class PositionWalker {
       symbol = this.checker.getShorthandAssignmentValueSymbol(node.parent);
     } else {
       const named = nameNodeOf(kind, node);
-      symbol = named ? this.checker.getSymbolAtLocation(named) : undefined;
+      symbol = named ? this.symbolAt(named) : undefined;
       if (named && /\.[cm]?tsx?$/.test(node.getSourceFile().fileName)) {
         symbol = this.requiredExport(named, symbol) ?? symbol;
       }
     }
     if (symbol && symbol.flags & ts.SymbolFlags.Alias) {
-      const target = this.checker.getAliasedSymbol(symbol);
+      const target = this.aliasedSymbol(symbol);
       // An import of a module that does not resolve aliases nothing: the
       // import itself is all there is.
       if (target.declarations && target.declarations.length > 0) symbol = target;
@@ -1139,11 +1217,12 @@ export class PositionWalker {
         object = access.expression;
       }
       if (member === undefined || !object || !ts.isIdentifier(object)) return undefined;
-      const objectSymbol = this.checker.getSymbolAtLocation(object);
+      const objectSymbol = this.symbolAt(object);
       const whole = objectSymbol ? this.requireBinding(objectSymbol) : undefined;
       if (!whole || whole.exportName !== undefined) return undefined;
       return this.exportOfRequired({ ...whole, exportName: member });
-    } catch {
+    } catch (err) {
+      if (this.facade) throw err;
       return undefined;
     }
   }
@@ -1205,7 +1284,7 @@ export class PositionWalker {
     // The global `require` is declared in a declaration file, by a `declare`
     // in the source (carrick#3971), or nowhere; a `require` the service
     // writes is a declaration in its own source with a body.
-    const own = (this.checker.getSymbolAtLocation(expression.expression)?.declarations ?? []).some(
+    const own = (this.symbolAt(expression.expression)?.declarations ?? []).some(
       (d) => !d.getSourceFile().isDeclarationFile && !isAmbient(d)
     );
     return own ? undefined : specifier;
@@ -1220,7 +1299,7 @@ export class PositionWalker {
     const target =
       sourceOf(binding.specifier) ?? (binding.castSpecifier !== undefined ? sourceOf(binding.castSpecifier) : undefined);
     if (!target) return undefined;
-    if (binding.exportName === undefined) return this.checker.getSymbolAtLocation(target);
+    if (binding.exportName === undefined) return this.symbolAt(target);
     return moduleExport(this.checker, target, binding.exportName);
   }
 
@@ -1230,6 +1309,13 @@ export class PositionWalker {
     this.host ??= ts.createCompilerHost(this.program.getCompilerOptions());
     return this.host;
   }
+}
+
+/** `of(key)`, asked once per key. */
+function memoized<K, V>(held: Map<K, V>, key: K, of: (key: K) => V): V {
+  let value = held.get(key);
+  if (value === undefined) held.set(key, (value = of(key)));
+  return value;
 }
 
 /** Whether a node is under a `declare`: it declares a value and gives it no body. */

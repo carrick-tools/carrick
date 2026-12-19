@@ -130,6 +130,11 @@ export function typeToStringAsDeclared(
     writer
   );
   const result = textStep ? textStep(writer.getText()) : writer.getText();
+  return cutToTypeStringLength(result, noTruncation);
+}
+
+/** `typeToString`'s length cut. */
+export function cutToTypeStringLength(text: string, noTruncation = false): string {
   const maximum = (noTruncation ? NO_TRUNCATION_MAXIMUM_LENGTH : DEFAULT_MAXIMUM_LENGTH) * 2;
-  return result.length >= maximum ? result.substring(0, maximum - 3) + '...' : result;
+  return text.length >= maximum ? text.substring(0, maximum - 3) + '...' : text;
 }

@@ -54,6 +54,8 @@ import { guardLanguageService, guardProgram, tripwireSet, type Ts6Tripwire } fro
  */
 type Loc = [string, number, number, string, string | null, number | null, string | null, number | null];
 type Handle = number;
+/** A default library node (`TsrsFacade.libraryNodeArg`). */
+type LibraryNodeArg = { l: [string, string, string, number] | [string, string, string, number, true] | [string, string, string, number, string, number] };
 
 /** A handle carries its generation above its 24-bit index (engine.rs `handle_of`). */
 const GENERATION_STEP = 2 ** 24;
@@ -259,7 +261,7 @@ interface TypeInfo {
 }
 
 /** Fields of a type that TypeScript 6 only sets on some types: `in` answers whether this one has it. */
-const TYPE_OPTIONAL = new Set(['intrinsicName', 'value', 'isThisType', 'symbol', 'aliasSymbol', 'aliasTypeArguments', 'types', 'target', 'typeParameters']);
+const TYPE_OPTIONAL = new Set(['intrinsicName', 'value', 'isThisType', 'symbol', 'aliasSymbol', 'aliasTypeArguments', 'types', 'target', 'typeParameters', 'checkType', 'root']);
 
 class FacadeType extends FacadeObject {
   readonly kindName = 'Type';
@@ -313,6 +315,13 @@ class FacadeType extends FacadeObject {
   }
   get typeParameters(): ts.TypeParameter[] | undefined {
     return this.prop('typeParameters', (v) => (v === null ? undefined : (this.f.types(v) as ts.TypeParameter[])));
+  }
+  get checkType(): ts.Type | undefined {
+    return this.prop('checkType', (v) => this.f.typeOrUndefined(v));
+  }
+  /** A conditional type's root, of which only the node it was written as is read. */
+  get root(): { readonly node: ts.Node } | undefined {
+    return this.prop('root.node', (v) => (v === null ? undefined : { node: this.f.declaration(v as Loc) }));
   }
 
   // TypeScript 6's `TypeObject` methods (services), over the facade checker.
@@ -418,6 +427,14 @@ class FacadeSymbol extends FacadeObject {
     return this.valueDeclarationCache;
   }
 
+  /** The symbol's own `exports` table, of which only a lookup by name is read; any other read is a signal. */
+  get exports(): ts.SymbolTable {
+    const get = (name: ts.__String) => this.f.symbolOrUndefined(this.f.call('@export', [{ h: this.handle }, name]));
+    return new Proxy({ get } as ts.SymbolTable, {
+      get: (table, prop) => (prop === 'get' ? table.get : fallback(`prop:SymbolTable.${String(prop)}`)),
+    });
+  }
+
   getName(): string {
     return this.name;
   }
@@ -461,6 +478,10 @@ class FacadeSignature extends FacadeObject {
   }
   getParameters(): ts.Symbol[] {
     return this.parameters;
+  }
+  getTypeParameters(): ts.TypeParameter[] | undefined {
+    const own = this.f.types(this.f.call('@prop', [{ h: this.handle }, 'typeParameters'])) as ts.TypeParameter[];
+    return own.length === 0 ? undefined : own;
   }
   getReturnType(): ts.Type {
     return this.f.checker.getReturnTypeOfSignature(this as unknown as ts.Signature);
@@ -565,6 +586,7 @@ export class TsrsFacade {
     this.typeFormatFlags = new FlagMap('TypeFormatFlags', ts.TypeFormatFlags, flags.TypeFormatFlags);
     this.nodeBuilderFlags = new FlagMap('NodeBuilderFlags', ts.NodeBuilderFlags, flags.NodeBuilderFlags);
     this.layout = shadowLayout(scanRoot, bridge.shadowDir);
+    this.realScanRoot = fs.realpathSync(scanRoot);
     this.unshadow = unshadowPaths(bridge.shadowDir, scanRoot);
     this.baseEdits = JSON.parse(fs.readFileSync(path.join(bridge.shadowDir, EDITS_FILE), 'utf8')) as ShadowEdits;
     this.edits = this.baseEdits;
@@ -797,31 +819,59 @@ export class TsrsFacade {
   }
 
   /**
-   * A default library node as `{l: [file name, kind, name, ordinal, name-of]}`: a named declaration, or the
-   * name of one. The two engines bundle different texts of these files, so place does not cross.
+   * A default library node as `{l: [file name, kind, name, ordinal, part...]}`: a named declaration, the name of
+   * one (`true`), or a node inside one (its kind and place among the declaration's descendants of that kind). The
+   * two engines may bundle different texts of these files, so a position does not cross.
    */
-  private libraryNodeArg(sf: ts.SourceFile, node: ts.Node): { l: [string, string, string, number, boolean] } {
-    const nameOf = node.parent !== undefined && ts.getNameOfDeclaration(node.parent as ts.Declaration) === node;
-    const decl = nameOf ? node.parent : node;
-    const name = ts.getNameOfDeclaration(decl as ts.Declaration);
-    const text = name === undefined ? undefined : declarationName(name);
-    if (text === undefined) return fallback('library_node', `${path.basename(sf.fileName)} ${KIND_NAMES[node.kind]}`);
-    const ordinal = this.libDeclarations(sf).get(`${KIND_NAMES[decl.kind]}\0${text}`)?.indexOf(decl) ?? -1;
-    if (ordinal < 0) return fallback('library_node', `${path.basename(sf.fileName)} ${KIND_NAMES[decl.kind]} ${text}`);
-    return { l: [path.basename(sf.fileName), KIND_NAMES[decl.kind], text, ordinal, nameOf] };
+  private libraryNodeArg(sf: ts.SourceFile, node: ts.Node): LibraryNodeArg {
+    const index = this.libDeclarations(sf);
+    const placed = (decl: ts.Node): [string, string, string, number] | undefined => {
+      const name = ts.getNameOfDeclaration(decl as ts.Declaration);
+      const text = name === undefined ? undefined : declarationName(name);
+      if (text === undefined) return undefined;
+      const ordinal = index.get(`${KIND_NAMES[decl.kind]}\0${text}`)?.indexOf(decl) ?? -1;
+      return ordinal < 0 ? undefined : [path.basename(sf.fileName), KIND_NAMES[decl.kind], text, ordinal];
+    };
+    if (node.parent !== undefined && ts.getNameOfDeclaration(node.parent as ts.Declaration) === node) {
+      const named = placed(node.parent);
+      if (named) return { l: [...named, true] };
+    }
+    const own = placed(node);
+    if (own) return { l: own };
+    const kind = KIND_NAMES[node.kind];
+    for (let at = node.parent; at !== undefined; at = at.parent) {
+      const around = placed(at);
+      if (around) return { l: [...around, kind, descendantsOfKind(at, kind).indexOf(node)] };
+    }
+    return fallback('library_node', `${path.basename(sf.fileName)} ${kind}`);
+  }
+
+  /** Where a file's nodes are sent to: read for every node, and fixed for a file name. */
+  private readonly places = new Map<string, { library: boolean; own: boolean; shadowPath: string }>();
+  private placeOf(sf: ts.SourceFile): { library: boolean; own: boolean; shadowPath: string } {
+    let place = this.places.get(sf.fileName);
+    if (place === undefined) {
+      place = {
+        library: this.program.isSourceFileDefaultLibrary(sf),
+        own: this.layout.isOwn(sf.fileName),
+        shadowPath: this.layout.shadowPath(sf.fileName),
+      };
+      this.places.set(sf.fileName, place);
+    }
+    return place;
   }
 
   /** A TypeScript 6 node as `{n: [shadow path, start, end, kind]}`, UTF-16 in the shadow's text. */
-  nodeArg(node: ts.Node): { n: [string, number, number, string] } | { l: [string, string, string, number, boolean] } {
+  nodeArg(node: ts.Node): { n: [string, number, number, string] } | LibraryNodeArg {
     if (node.pos < 0 || node.end < 0) fallback('synthetic_node');
     const sf = node.kind === ts.SyntaxKind.SourceFile ? (node as ts.SourceFile) : node.getSourceFile();
     if (sf === undefined) fallback('detached_node');
     if (this.live(sf.fileName) !== sf) fallback('node_outside_program');
     this.built();
-    if (this.program.isSourceFileDefaultLibrary(sf)) return this.libraryNodeArg(sf, node);
+    const { library, own, shadowPath } = this.placeOf(sf);
+    if (library) return this.libraryNodeArg(sf, node);
     const kind = KIND_NAMES[node.kind];
-    const shadowPath = this.layout.shadowPath(sf.fileName);
-    if (this.layout.isOwn(sf.fileName)) return { n: [shadowPath, node.pos, node.end, kind] };
+    if (own) return { n: [shadowPath, node.pos, node.end, kind] };
     const edits = this.edits[path.relative(this.bridge.shadowDir, shadowPath)];
     const at = `${sf.fileName}:${node.pos}-${node.end} ${KIND_NAMES[node.kind]}`;
     if (edits === undefined) fallback('span_unmapped', at);
@@ -878,6 +928,7 @@ export class TsrsFacade {
     return this.libraryFile(path.basename(loc[0])) === undefined;
   }
 
+  private readonly realScanRoot: string;
   private libFiles: Map<string, ts.SourceFile> | undefined;
   private libAliases: Record<string, string[]> | undefined;
 
@@ -907,7 +958,7 @@ export class TsrsFacade {
     const vendored = path.join(dir, 'v');
     if (file.startsWith(own)) {
       const rel = file.slice(own.length);
-      const sf = this.sourceFile([path.join(this.scanRoot, rel), path.join(fs.realpathSync(this.scanRoot), rel)]);
+      const sf = this.sourceFile([path.join(this.scanRoot, rel), path.join(this.realScanRoot, rel)]);
       return this.nodeAt(sf, start, end, kind);
     }
     if (file.startsWith(vendored + path.sep)) {
@@ -1011,6 +1062,14 @@ export class TsrsFacade {
     return printForm(text, this.unshadow);
   }
 
+  /**
+   * What `typeToStringAsDeclared(type)` prints before its length cut. The text is tsrs's own: a print the node
+   * builder cuts short (`... 5 more ...`) is not a type to parse back.
+   */
+  printedAsDeclared(t: ts.Type): string {
+    return this.inTreeForm(this.call<string>('typeText', [this.arg(t), this.formatFlags(undefined)]));
+  }
+
   /** The TypeScript 6 type format flags as tsrs numbers them. */
   formatFlags(flags: ts.TypeFormatFlags | undefined): number {
     return this.typeFormatFlags.toTsrs(flags ?? DEFAULT_TYPE_FORMAT);
@@ -1039,7 +1098,14 @@ function makeChecker(f: TsrsFacade): ts.TypeChecker {
     },
     getAwaitedType: (t: ts.Type) => T(f.call('getAwaitedType', a(t))),
     getReturnTypeOfSignature: (s: ts.Signature) => f.type(f.call('getReturnTypeOfSignature', a(s))),
-    getSymbolAtLocation: (node: ts.Node) => f.symbolOrUndefined(f.call('getSymbolAtLocation', a(node))),
+    // A script has no module symbol, whatever file it is: TypeScript 6 answers `undefined`.
+    getSymbolAtLocation: (node: ts.Node) =>
+      ts.isSourceFile(node) && !ts.isExternalModule(node) ? undefined : f.symbolOrUndefined(f.call('getSymbolAtLocation', a(node))),
+    getContextualType: (node: ts.Expression, contextFlags?: unknown) => {
+      if (contextFlags !== undefined) fallback('getContextualType:contextFlags');
+      return T(f.call('getContextualType', a(node)));
+    },
+    getBaseConstraintOfType: (t: ts.Type) => T(f.call('getBaseConstraintOfType', a(t))),
     getAliasedSymbol: (s: ts.Symbol) => f.symbol(f.call('getAliasedSymbol', a(s))),
     resolveName: (name: string, location: ts.Node | undefined, meaning: ts.SymbolFlags, excludeGlobals: boolean) =>
       f.symbolOrUndefined(f.call('resolveName', [name, f.arg(location), f.symbolFlags.toTsrs(meaning), !!excludeGlobals])),

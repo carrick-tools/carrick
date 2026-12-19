@@ -33,7 +33,7 @@ use std::sync::{Arc, Once};
 use serde_json::{Value, json};
 use tsrs_ast::{Kind, Node, SourceFile, SourceFileParseOptions, Symbol, SymbolFlags};
 use tsrs_checker::{
-    Checker, Flags as NodeBuilderFlags, IndexInfo, ObjectFlags, Signature, SignatureKind, Type,
+    Checker, ContextFlags, Flags as NodeBuilderFlags, IndexInfo, ObjectFlags, Signature, SignatureKind, Type,
     TypeFlags, TypeFormatFlags, UnionReduction,
 };
 use tsrs_compiler::{
@@ -80,12 +80,31 @@ enum Arg {
         end: u32,
         kind: String,
     },
-    /// A default library declaration, or its name: file name, kind name, declaration name, ordinal, name-of.
-    L(String, String, String, usize, bool),
+    /// A default library node by a named declaration, whose file's text the two engines need not share: that
+    /// declaration, its name, or a node inside it.
+    L(LibNode),
     /// A list of arguments.
     A(Vec<Arg>),
     /// Anything else (string, number, bool, null).
     V(Value),
+}
+
+#[derive(Clone, Debug)]
+struct LibNode {
+    file: String,
+    kind: String,
+    name: String,
+    ordinal: usize,
+    part: LibPart,
+}
+
+/// Which node of a named library declaration is meant.
+#[derive(Clone, Debug)]
+enum LibPart {
+    Declaration,
+    Name,
+    /// The node at this place among the declaration's descendants of this kind.
+    Inside(String, usize),
 }
 
 /// How a handle was made, so it can be made again on a later generation.
@@ -428,15 +447,23 @@ fn parse_arg(v: &Value) -> R<Arg> {
                     .map(str::to_string)
                     .ok_or_else(|| Signal::new("arg:library_node"))
             };
-            Arg::L(
-                text(0)?,
-                text(1)?,
-                text(2)?,
-                l.get(3)
+            let number = |i: usize| {
+                l.get(i)
                     .and_then(Value::as_u64)
-                    .ok_or_else(|| Signal::new("arg:library_node"))? as usize,
-                l.get(4).and_then(Value::as_bool).unwrap_or(false),
-            )
+                    .map(|v| v as usize)
+                    .ok_or_else(|| Signal::new("arg:library_node"))
+            };
+            Arg::L(LibNode {
+                file: text(0)?,
+                kind: text(1)?,
+                name: text(2)?,
+                ordinal: number(3)?,
+                part: match l.get(4) {
+                    Some(Value::Bool(true)) => LibPart::Name,
+                    Some(Value::String(kind)) => LibPart::Inside(kind.clone(), number(5)?),
+                    _ => LibPart::Declaration,
+                },
+            })
         }
         Value::Array(a) => Arg::A(a.iter().map(parse_arg).collect::<R<_>>()?),
         other => Arg::V(other.clone()),
@@ -497,12 +524,12 @@ fn declaration_name(name: P<Node>) -> Option<String> {
     }
 }
 
-/// `root`'s descendants of `kind`, in source order (TypeScript 6's `forEachChild` order).
-fn descendants_of_kind(root: P<Node>, kind: Kind) -> Vec<P<Node>> {
+/// The nodes under `root`, in source order (TypeScript 6's `forEachChild` order).
+fn descendants(root: P<Node>) -> Vec<P<Node>> {
     let mut out = vec![];
     let mut stack = vec![root];
     while let Some(x) = stack.pop() {
-        if x != root && x.kind() == kind {
+        if x != root {
             out.push(x);
         }
         let mut kids = vec![];
@@ -856,10 +883,7 @@ impl Engine {
                 find_node(sf, p8, e8, kind)
                     .ok_or_else(|| Signal::new(format!("node_not_found:{kind}")))
             }
-            Some(Arg::L(file, kind, name, ordinal, name_of)) => {
-                let (file, kind, name) = (file.clone(), kind.clone(), name.clone());
-                self.lib_node(&file, &kind, &name, *ordinal, *name_of)
-            }
+            Some(Arg::L(node)) => self.lib_node(&node.clone()),
             _ => Err(Signal::new("arg:node")),
         }
     }
@@ -1062,6 +1086,18 @@ impl Engine {
                 let s = self.checker()?.get_resolved_signature_exported(n);
                 self.one(m, a, Some(G(s)))
             }
+            "getContextualType" => {
+                let n = self.node(a, 0)?;
+                let t = self
+                    .checker()?
+                    .get_contextual_type_exported(n, ContextFlags::None);
+                self.one(m, a, t.map(T))
+            }
+            "getBaseConstraintOfType" => {
+                let t = self.ty(a, 0)?;
+                let r = self.checker()?.get_base_constraint_of_type_exported(t);
+                self.one(m, a, r.map(T))
+            }
             "getAwaitedType" => {
                 let t = self.ty(a, 0)?;
                 let r = self.checker()?.get_awaited_type_exported(t);
@@ -1186,6 +1222,22 @@ impl Engine {
                 json!(c.type_to_string_ex_exported(t, encl, flags, None))
             }
             "typeToTypeNode" => self.type_to_type_node(a)?,
+            "typeText" => {
+                let t = self.ty(a, 0)?;
+                let flags = TypeFormatFlags::from_bits_retain(Self::num(a, 1)? as u32);
+                let c = self.checker()?;
+                c.no_host_module_specifiers = true;
+                let text = c.type_to_string_ex_exported(t, None, flags, None);
+                c.no_host_module_specifiers = false;
+                json!(text)
+            }
+            // A symbol's own entry in its `exports` table, by name (`export=`, `default`), aliases not followed.
+            "@export" => {
+                let s = self.sym(a, 0)?;
+                let name = Self::string(a, 1)?;
+                let found = s.exports().and_then(|table| table.lookup(&name));
+                self.one(m, a, found.map(S))
+            }
             // The symbol TypeScript 6's binder gave a declaration, for a symbol the engine was handed that did not
             // come from the facade (a node's own `symbol`).
             // Each bundled library file and the `lib` names that load it: tsrs files a name under a newer year
@@ -1412,9 +1464,10 @@ impl Engine {
                     ordinal = Some(o);
                     if x != n {
                         anchor_kind = Some(kind_name(x));
-                        sub = descendants_of_kind(x, n.kind())
-                            .iter()
-                            .position(|d| *d == n);
+                        sub = descendants(x)
+                            .into_iter()
+                            .filter(|d| d.kind() == n.kind())
+                            .position(|d| d == n);
                     }
                     break;
                 }
@@ -1468,15 +1521,14 @@ impl Engine {
         &self.lib_ordinals[&key]
     }
 
-    /// A default library declaration (or its name, `name_of`) by file name, kind, name and ordinal.
-    fn lib_node(
-        &mut self,
-        file: &str,
-        kind: &str,
-        name: &str,
-        ordinal: usize,
-        name_of: bool,
-    ) -> R<P<Node>> {
+    fn lib_node(&mut self, node: &LibNode) -> R<P<Node>> {
+        let LibNode {
+            file,
+            kind,
+            name,
+            ordinal,
+            part,
+        } = node;
         let lib = tsrs_vfs::bundled::default_lib_path();
         // TypeScript 6's file name for a `lib` name may be tsrs's file under another name (a newer year's).
         let file = file
@@ -1496,14 +1548,18 @@ impl Engine {
         let decl = self
             .lib_index(sf)
             .by_name
-            .get(&(kind.to_string(), name.to_string()))
-            .and_then(|v| v.get(ordinal).copied())
+            .get(&(kind.clone(), name.clone()))
+            .and_then(|v| v.get(*ordinal).copied())
             .ok_or_else(|| Signal::new(format!("library_node_not_found:{kind}:{name}")))?;
-        if name_of {
-            tsrs_ast::get_name_of_declaration(decl)
-                .ok_or_else(|| Signal::new("library_node_not_found:name"))
-        } else {
-            Ok(decl)
+        match part {
+            LibPart::Declaration => Ok(decl),
+            LibPart::Name => tsrs_ast::get_name_of_declaration(decl)
+                .ok_or_else(|| Signal::new("library_node_not_found:name")),
+            LibPart::Inside(kind, at) => descendants(decl)
+                .into_iter()
+                .filter(|n| kind_name(*n) == *kind)
+                .nth(*at)
+                .ok_or_else(|| Signal::new(format!("library_node_not_found:{kind}"))),
         }
     }
 
@@ -1618,6 +1674,27 @@ impl Engine {
                 }
                 None => Value::Null,
             },
+            (T(t), "checkType") => {
+                let checked = t
+                    .flags()
+                    .intersects(TypeFlags::Conditional)
+                    .then(|| t.as_conditional_type().check_type())
+                    .flatten();
+                self.one(m, a, checked.map(T))
+            }
+            // The conditional type node the type was written as.
+            (T(t), "root.node") => {
+                let node = t
+                    .flags()
+                    .intersects(TypeFlags::Conditional)
+                    .then(|| t.as_conditional_type().root().and_then(|r| r.node()))
+                    .flatten();
+                node.map(|n| self.loc(n)).unwrap_or(Value::Null)
+            }
+            (G(g), "typeParameters") => {
+                let v = g.type_parameters().iter().map(|x| T(*x)).collect();
+                self.many(m, a, v)?
+            }
             (G(g), "parameters") => {
                 let v = g.parameters().iter().map(|x| S(*x)).collect();
                 self.many(m, a, v)?

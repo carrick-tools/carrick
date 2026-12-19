@@ -59,7 +59,7 @@ import {
   requestDigest,
   writeEntry,
 } from './infer-cache.js';
-import { writePositionRows } from './position-rows.js';
+import { writePositionRows, type GroupWalk } from './position-rows.js';
 import { findImplementations } from './implementations.js';
 import { importGraphOf, mergeGraphs, reach, serialiseGraph } from './affected-set.js';
 import type {
@@ -1286,6 +1286,37 @@ function handleImplementations(
   }
 }
 
+/** A group of `position_rows` files under the tsrs engine: one signal hands back the group, walked whole on TypeScript 6. */
+function positionRowsOnTsrs(
+  loader: ProjectLoader,
+  defaultProgram: boolean,
+  walk: (facade: TsrsFacade) => GroupWalk
+): GroupWalk | undefined {
+  let signal: string;
+  // The shadow is the loader's default program: a monorepo package's own program, or a `scripts` one, is not in it.
+  if (!defaultProgram) signal = 'not_default_program';
+  else {
+    const started = performance.now();
+    const used = tsrsEngine(loader, log);
+    const opened = performance.now();
+    if ('signal' in used) signal = used.signal;
+    else {
+      const answered = answerOnTsrs(used.facade, () => walk(used.facade));
+      used.facade.dropChecker();
+      logBridgeStats(used.bridge);
+      if (process.env.A4_STATS) log(`A4 start ${Math.round(opened - started)} walk ${Math.round(performance.now() - opened)} ${JSON.stringify(used.bridge.stats()?.js)}`);
+      if (!('signal' in answered)) {
+        log(`position_rows engine: tsrs (${used.facade.calls} bridge call(s))`);
+        return answered.results;
+      }
+      signal = answered.signal;
+      if (process.env.A4_STATS) log('A4 signal ' + signal);
+    }
+  }
+  log(`position_rows engine: ts6 (${signalName(signal)})`);
+  return undefined;
+}
+
 /**
  * Handle the 'position_rows' action - write the compiler's rows for each
  * call, member access, comparison and identifier of the given files
@@ -1318,10 +1349,11 @@ function handlePositionRows(
       scanRoot: request.scan_root,
       outPath: request.out_path,
       service: request.service,
-      onFile: () => {
-        done += 1;
+      onFile: (walked) => {
+        done = walked;
         report();
       },
+      onTsrs: tsrsEngineSelected() ? (defaultProgram, walk) => positionRowsOnTsrs(loader, defaultProgram, walk) : undefined,
     });
     log(
       `Position rows: ${result.rows} row(s) over ${result.files} file(s), ` +
