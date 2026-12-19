@@ -690,7 +690,7 @@ jobs:
           path: dist/tarballs
           merge-multiple: true
 
-      # Every step from here to `Publish carrick` is safe to re-run: a version
+      # Every step from here to the end of this job is safe to re-run: a version
       # the registry already holds is skipped rather than published again, so
       # re-running a failed job resumes where it stopped (carrick#1140). Before
       # that, npm's 403 on the first already-live tarball killed every re-run.
@@ -777,60 +777,37 @@ jobs:
 
       # prepack builds the emit and bundles the sidecar, and fails when the
       # sidecar imports something the package does not declare.
-      - name: Publish carrick
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Pack carrick as it is published
         run: |
-          cd npm/carrick
-          VERSION="${{ needs.target.outputs.version }}"
-          if [ "$(curl -sS -o /dev/null -w '%{http_code}' \
-            "https://registry.npmjs.org/carrick/$VERSION")" = "200" ]; then
-            echo "carrick@$VERSION is already on the registry, skipping"
-            exit 0
-          fi
+          set -euo pipefail
           # The checked-in manifest and lockfile name no platform package
           # (carrick#5116): the pins would name a version that is not on npm
           # until this job has run, which is what kept the lockfile red on
           # every release commit. So the lockfile always agrees with the
           # manifest and `npm ci` installs the toolchain prepack needs.
-          npm ci --ignore-scripts --no-audit --no-fund
+          (cd npm/carrick && npm ci --ignore-scripts --no-audit --no-fund)
           # The five packages go in here, at the version being published, from
           # the one list the binary lookup uses. It refuses to publish when one
           # of them is not on the registry: win32 is allowed to fail its build,
           # but a `carrick` that names a package nobody can install is worse
           # than a release that waits for it.
-          node ../platform/stamp-optional-dependencies.mjs package.json \
-            --expect-version "$VERSION" --registry https://registry.npmjs.org
-          if ! out=$(npm publish --access public 2>&1); then
-            echo "$out"
-            grep -qE "previously (published|staged)" <<<"$out" || exit 1
-            echo "::warning::carrick@$VERSION was already accepted and is still being processed"
-          else
-            echo "$out"
-          fi
+          node npm/platform/stamp-optional-dependencies.mjs npm/carrick/package.json \
+            --expect-version "${{ needs.target.outputs.version }}" --registry https://registry.npmjs.org
+          mkdir -p pack
+          (cd npm/carrick && npm pack --pack-destination "$GITHUB_WORKSPACE/pack")
 
-      # npm queues the main package for processing too (0.3.72), so a publish
-      # that returned is not yet an install that works. Waiting here makes a
-      # green job mean `npx carrick@<version>` resolves, and a stall a red job
-      # that a re-run resumes.
-      - name: Wait until carrick is readable
+      # Before the publish, not after: customers' machines upgrade themselves
+      # to the newest version on npm.
+      - name: Install the package as a customer would and run it
+        run: bash scripts/prove-cli-tarball.sh pack/carrick-*.tgz
+
+      # A green job means `npx carrick@<version>` resolves, and a stall is a red
+      # job that a re-run resumes.
+      - name: Publish carrick and wait until it is readable
         timeout-minutes: 50
-        run: |
-          set -euo pipefail
-          VERSION="${{ needs.target.outputs.version }}"
-          DEADLINE=$(( $(date +%s) + 2700 ))
-          delay=5
-          until [ "$(curl -sS -o /dev/null -w '%{http_code}' \
-            "https://registry.npmjs.org/carrick/$VERSION")" = "200" ]; do
-            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-              echo "::error::carrick@$VERSION was published but is still not readable after 45 minutes. Nothing here publishes twice, so re-run this job once the registry serves it."
-              exit 1
-            fi
-            echo "waiting for carrick@$VERSION (${delay}s)"
-            sleep "$delay"
-            if [ "$delay" -lt 60 ]; then delay=$(( delay * 2 )); else delay=60; fi
-          done
-          echo "carrick@$VERSION is readable"
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: bash scripts/publish-tarball.sh pack/carrick-*.tgz
 
   # The second package of the release (carrick#5701): what Carrick's cloud
   # runner installs, from the same commit and the same linux-arm64 binary as the
