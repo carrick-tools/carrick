@@ -42,6 +42,17 @@ describe('tsq compiler tools', () => {
       'export const other = ghostBase + "/x";',
       '',
     ].join('\n'));
+    write(scratch, 'src/handlers/orders.ts', [
+      'export function handleCreateOrder(req: { body: string }) {',
+      '  return { ok: true, echo: req.body };',
+      '}',
+      '',
+    ].join('\n'));
+    write(scratch, 'src/serve.ts', [
+      'import { handleCreateOrder } from "./handlers/orders";',
+      'export const routes = [handleCreateOrder];',
+      '',
+    ].join('\n'));
     session = new TsqSession(scratch);
   });
 
@@ -52,6 +63,16 @@ describe('tsq compiler tools', () => {
     assert.ok(a.ok, JSON.stringify(a));
     assert.match(a.text, /src\/config\.ts:1/);
     assert.match(a.text, /API_BASE = "https:\/\/api\.example\.test\/v1"/);
+  });
+
+  // The cloud runner reads these rows (`- <path>:<start>-<end>`, a header line
+  // before them) to find a function to show the pair judge: pinned here.
+  it('def on an imported function answers its file and line span as a row', () => {
+    const a = session.answer({ op: 'def', file: 'src/serve.ts', quote: 'handleCreateOrder', occurrence: 2 });
+    assert.ok(a.ok, JSON.stringify(a));
+    const lines = a.text.split('\n');
+    assert.strictEqual(lines[0], 'Definitions of `handleCreateOrder`:');
+    assert.ok(lines.includes('- src/handlers/orders.ts:1-3'), a.text);
   });
 
   it('type reads the literal type of an imported constant', () => {
