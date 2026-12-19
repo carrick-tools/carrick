@@ -16,6 +16,8 @@ name: Build
 #       the binary, a file named `carrick` at the root (artifacts do not keep the executable bit: chmod +x)
 #   carrick-cli-<sha>
 #       the npm package tarball (`npm pack`; it bundles the type sidecar)
+#   cloud-package-<sha>
+#       the npm package the cloud runner installs, linux-arm64 (not in the manifest)
 #   carrick-manifest-<sha>
 #       manifest.json at the artifact root: {sha, version, platforms:
 #       {<platform>: {artifact, files: {<name>: <sha256>}}}, cli: {artifact,
@@ -217,6 +219,43 @@ jobs:
         with:
           name: carrick-cli-${{ needs.resolve.outputs.sha }}
           path: pack/*.tgz
+          if-no-files-found: error
+          retention-days: 14
+
+  # The package release.yml publishes for the cloud runner (carrick#5701), built
+  # from the binary and addon above and proved by installing it and scanning.
+  cloud:
+    name: Cloud package
+    needs: [resolve, binary]
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: carrick-linux-arm64-${{ needs.resolve.outputs.sha }}
+          path: cloud-parts
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: src/sidecar/package-lock.json
+
+      - id: package
+        uses: ./.github/actions/build-cloud-package
+        with:
+          parts: cloud-parts
+          sha: ${{ needs.resolve.outputs.sha }}
+
+      - name: Upload the cloud package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cloud-package-${{ needs.resolve.outputs.sha }}
+          path: ${{ steps.package.outputs.tarball }}
           if-no-files-found: error
           retention-days: 14
 

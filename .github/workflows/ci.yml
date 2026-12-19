@@ -536,6 +536,11 @@ jobs:
       - name: The release cut writes tag, Release and labels, relabel last
         run: bash scripts/release-cut.test.sh
 
+      # The cloud package's publish (scripts/publish-tarball.sh, release.yml
+      # `publish-cloud`, carrick#5701), npm and the registry stubbed.
+      - name: The cloud package publishes once, beside the customer packages
+        run: bash scripts/publish-tarball.test.sh
+
       # The blob reader test's "latest" skips a release whose assets are not
       # uploaded yet (scripts/latest-release-with-asset.sh, carrick#4451).
       - name: The latest-release resolver skips a release with no asset

@@ -1,0 +1,73 @@
+// The package Carrick's cloud runner installs (npm/cloud/build.mjs,
+// carrick#5701), beside the customer package it shares a commit with.
+// npm/cloud/prove.sh installs a real one and scans with it.
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { CLOUD_PACKAGE, build, manifest } from "../../cloud/build.mjs";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+const readJson = (...parts: string[]): Record<string, any> =>
+  JSON.parse(fs.readFileSync(path.join(repoRoot, ...parts), "utf8"));
+const customer = readJson("npm", "carrick", "package.json");
+const sha = "0123456789abcdef0123456789abcdef01234567";
+
+function scratch(t: { after(fn: () => void): void }, imports = "zod") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "carrick-cloud-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const binary = path.join(root, "built");
+  const addon = path.join(root, "built.node");
+  fs.writeFileSync(binary, "binary", { mode: 0o644 });
+  fs.writeFileSync(addon, "addon");
+  const sidecar = path.join(root, "engine");
+  fs.mkdirSync(path.join(sidecar, "dist", "src"), { recursive: true });
+  fs.writeFileSync(path.join(sidecar, "dist", "src", "index.js"), `import { z } from "${imports}";\n`);
+  return { binary, addon, sidecar, sha, out: path.join(root, "out") };
+}
+
+test("both packages of a release carry one version, cache pair and input rule", () => {
+  const cloud = manifest({ sha });
+  for (const field of ["version", "carrickCache", "carrickInputs", "engines", "license"] as const) {
+    assert.deepEqual(cloud[field], customer[field], field);
+  }
+  assert.equal(cloud.gitHead, sha, "npm states no gitHead for a tarball, and the cloud's pin checks it");
+  assert.throws(() => manifest({ sha: "abc1234" }), /full commit id/);
+});
+
+test("its dependencies are the compiler engine's, at the customer package's versions", () => {
+  const engine = readJson("src", "sidecar", "package.json");
+  const cloud = manifest({ sha });
+  assert.deepEqual(Object.keys(cloud.dependencies).sort(), [...Object.keys(engine["dependencies"]), "pnpm"].sort());
+  for (const [name, version] of Object.entries(cloud.dependencies)) {
+    assert.equal(version, customer["dependencies"][name], name);
+  }
+});
+
+test("it is for linux-arm64 alone, and no customer package names it", () => {
+  const cloud = manifest({ sha });
+  assert.deepEqual([cloud.os, cloud.cpu], [["linux"], ["arm64"]]);
+  for (const field of ["dependencies", "optionalDependencies"]) assert.ok(!(CLOUD_PACKAGE in customer[field]), field);
+});
+
+test("the engine and the addon sit where the scanner looks from its own path", (t) => {
+  const out = build(scratch(t));
+  const bin = path.join(out, manifest({ sha }).bin.carrick);
+  assert.ok(fs.statSync(bin).mode & 0o111, "an uploaded binary arrives without its executable bit");
+  assert.equal(fs.readFileSync(path.join(path.dirname(bin), "carrick-tsrs.node"), "utf8"), "addon");
+  assert.ok(fs.existsSync(path.join(path.dirname(bin), "..", "sidecar", "dist", "src", "index.js")));
+  assert.ok(fs.statSync(path.join(out, "scripts", "install-scanned-deps.sh")).mode & 0o111);
+  const shipped = JSON.parse(fs.readFileSync(path.join(out, "package.json"), "utf8"));
+  const left = fs.readdirSync(out).filter((name) => name !== "package.json" && !shipped.files.includes(name));
+  assert.deepEqual(left, [], "every folder built is in `files`");
+});
+
+test("a missing addon, binary or engine package stops the build", (t) => {
+  const options = scratch(t);
+  assert.throws(() => build({ ...options, addon: `${options.addon}.absent` }), /no addon at/);
+  assert.throws(() => build({ ...options, binary: `${options.binary}.absent` }), /no binary at/);
+  assert.throws(() => build(scratch(t, "left-pad")), /imports left-pad/);
+});
