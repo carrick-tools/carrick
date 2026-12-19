@@ -9104,7 +9104,7 @@ impl FileOrchestrator {
         // every link shares the receiver's start offset, so the links are one
         // outbound request and the innermost of them is the one that makes it.
         let mut by_span: BTreeMap<u32, Resolved> = BTreeMap::new();
-        let mut claim = |resolved: Resolved| {
+        let mut claim = |mut resolved: Resolved| {
             let Some((start, end)) = resolved.span else {
                 return;
             };
@@ -9123,6 +9123,18 @@ impl FileOrchestrator {
                         resolved.url,
                     );
                     return;
+                }
+                // The request summary is the only reader of a call's body
+                // literals. A higher-ranked source takes the site but is the
+                // same one call, so it keeps what the summary read from the
+                // body (carrick#5161): the literal a dispatch case is
+                // settled from.
+                if held.source == ResolutionSource::RequestSummary
+                    && let ResolvedRow::Call(held_call) = &held.row
+                    && let ResolvedRow::Call(call) = &mut resolved.row
+                    && call.body_literals.is_empty()
+                {
+                    call.body_literals = held_call.body_literals.clone();
                 }
             }
             by_span.insert(start, resolved);
@@ -9464,6 +9476,21 @@ impl FileOrchestrator {
                 .get(&start)
                 .is_none_or(|held| held.source.precedence() == 0);
             if !vacant {
+                // The request's own line, taken by a source that reads the
+                // target: the same call, so the body's literals stay on the
+                // row that holds the site (carrick#5161).
+                if let Some(held) = by_span.get_mut(&start)
+                    && let ResolvedRow::Call(call) = &mut held.row
+                    && call.body_literals.is_empty()
+                    && let Some(literals) = rows.iter().find_map(|row| match &row.row {
+                        ResolvedRow::Call(own) if !own.body_literals.is_empty() => {
+                            Some(own.body_literals.clone())
+                        }
+                        _ => None,
+                    })
+                {
+                    call.body_literals = literals;
+                }
                 continue;
             }
             let mut rows = rows.into_iter();
@@ -9846,7 +9873,7 @@ impl FileOrchestrator {
         let mut settled = 0;
         for result in file_results.values_mut() {
             for call in &mut result.data_calls {
-                if call.resolution_source != Some(ResolutionSource::RequestSummary) {
+                if call.body_literals.is_empty() {
                     continue;
                 }
                 let Some(stated) = Self::dispatch_route(call).and_then(|route| fields.get(&route))
@@ -23549,6 +23576,104 @@ export { routes };
             ),
             (1, 1)
         );
+    }
+
+    /// carrick#5161: a row that carries the literal its body writes takes the
+    /// case from the field any row in the scan names for the route, whichever
+    /// source stated it; a model row on the same route names the field.
+    #[test]
+    fn settle_reached_dispatch_settles_a_literal_base_row_from_its_own_literal() {
+        let mut named = call_with_span(10, "/api/jobs", Some(100));
+        named.method = Some("POST".to_string());
+        named.resolution_source = Some(ResolutionSource::Model);
+        named.dispatch = action("list");
+        let mut cancel = call_with_span(20, "/api/jobs", Some(300));
+        cancel.method = Some("POST".to_string());
+        cancel.resolution_source = Some(ResolutionSource::LiteralBasePath);
+        cancel.body_literals = BTreeMap::from([("action".to_string(), "cancel".to_string())]);
+        let mut other_field = call_with_span(30, "/api/jobs", Some(500));
+        other_field.method = Some("POST".to_string());
+        other_field.resolution_source = Some(ResolutionSource::LiteralBasePath);
+        other_field.body_literals = BTreeMap::from([("kind".to_string(), "cancel".to_string())]);
+        let mut bare = call_with_span(40, "/api/jobs", Some(700));
+        bare.method = Some("POST".to_string());
+        bare.resolution_source = Some(ResolutionSource::LiteralBasePath);
+        let mut file_results = HashMap::from([(
+            "client.ts".to_string(),
+            FileAnalysisResult {
+                data_calls: vec![named, cancel, other_field, bare],
+                ..Default::default()
+            },
+        )]);
+
+        FileOrchestrator::settle_reached_dispatch(&mut file_results);
+
+        let rows = &file_results["client.ts"].data_calls;
+        let value = |row: &DataCallResult| row.dispatch.as_ref().map(|d| d.value.clone());
+        assert_eq!(value(&rows[1]), Some("cancel".to_string()));
+        assert_eq!(value(&rows[2]), None, "a literal on another field");
+        assert_eq!(value(&rows[3]), None, "no literal, no case");
+    }
+
+    /// carrick#5161: a higher-ranked source takes a request's own line, and
+    /// the request summary's body literals stay on the row that holds the
+    /// site. Both ways a summary row can meet it: claimed at a caller's site,
+    /// or dropped as the request's own line.
+    #[test]
+    fn a_literal_base_row_keeps_the_body_literals_the_summary_read() {
+        for own_site in [true, false] {
+            let summary = crate::request_summary::SummaryRow {
+                callee: "request".to_string(),
+                span_start: 100,
+                span_end: 140,
+                line: 12,
+                method: "POST".to_string(),
+                target: "${API_BASE}/api/jobs".to_string(),
+                body_literals: BTreeMap::from([("action".to_string(), "cancel".to_string())]),
+                reaches_request: None,
+                own_site,
+                at_caller: false,
+                returns_request_value: false,
+                holds_transport: false,
+                call_body: None,
+                library_semantics: Vec::new(),
+                base_fallbacks: None,
+                request_at: (std::path::PathBuf::from("src/client.ts"), 100),
+                base_end: None,
+            };
+            let rows = BTreeMap::from([(100, vec![summary])]);
+            let bases = LiteralBaseMap::from([(
+                "API_BASE".to_string(),
+                "https://jobs.example.test".to_string(),
+            )]);
+            let resolved = FileOrchestrator::resolve_candidates(
+                &literal_base_site("${API_BASE}/api/jobs", "POST"),
+                &HashMap::new(),
+                &[],
+                &EnvAliasMap::new(),
+                &WholeUrlFallbackMap::new(),
+                &EnvFallbackMap::new(),
+                &bases,
+                &[],
+                &[],
+                &[],
+                &rows,
+                &EnvSchemaIndex::default(),
+                true,
+            );
+            let [held] = resolved.as_slice() else {
+                panic!("one row holds the site, own_site {own_site}");
+            };
+            assert_eq!(held.source, ResolutionSource::LiteralBasePath);
+            let ResolvedRow::Call(call) = &held.row else {
+                panic!("a call row");
+            };
+            assert_eq!(
+                call.body_literals,
+                BTreeMap::from([("action".to_string(), "cancel".to_string())]),
+                "own_site {own_site}"
+            );
+        }
     }
 
     fn static_call(target: &str, method: Option<&str>) -> DataCallResult {
