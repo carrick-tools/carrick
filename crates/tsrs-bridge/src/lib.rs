@@ -9,6 +9,7 @@ static GLOBAL: mimalloc_safe::MiMalloc = mimalloc_safe::MiMalloc;
 
 pub mod definitions;
 pub mod engine;
+pub mod implementations;
 
 use std::sync::Arc;
 

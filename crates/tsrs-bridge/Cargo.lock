@@ -758,6 +758,8 @@ dependencies = [
  "tsrs_contentmapper",
  "tsrs_core",
  "tsrs_diagnostics",
+ "tsrs_ls",
+ "tsrs_lsproto",
  "tsrs_parser",
  "tsrs_tsoptions",
  "tsrs_vfs",
@@ -929,6 +931,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsrs_ls"
+version = "7.1.0-rc.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a74e86e45184980400d39252ed85aaba1e31519b9aac8bee4f8959f15e6f122"
+dependencies = [
+ "bitflags",
+ "indexmap",
+ "rayon",
+ "rustc-hash",
+ "tsrs_ast",
+ "tsrs_astnav",
+ "tsrs_binder",
+ "tsrs_checker",
+ "tsrs_compiler",
+ "tsrs_core",
+ "tsrs_diagnostics",
+ "tsrs_lsproto",
+ "tsrs_module",
+ "tsrs_modulespecifiers",
+ "tsrs_parser",
+ "tsrs_printer",
+ "tsrs_projectutil",
+ "tsrs_scanner",
+ "tsrs_sourcemap",
+ "tsrs_spanmap",
+ "tsrs_tsoptions",
+ "tsrs_vfs",
+]
+
+[[package]]
+name = "tsrs_lsproto"
+version = "7.1.0-rc.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3ad18d8e5c2c1f006def66bfe27cf5b2fa63dd2624fcb561403fab1a46b19db"
+dependencies = [
+ "rustc-hash",
+ "tsrs_core",
+ "tsrs_vfs",
+]
+
+[[package]]
 name = "tsrs_module"
 version = "7.1.0-rc.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -983,6 +1026,16 @@ dependencies = [
  "tsrs_core",
  "tsrs_scanner",
  "tsrs_sourcemap",
+]
+
+[[package]]
+name = "tsrs_projectutil"
+version = "7.1.0-rc.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d89d40027aca55610a42dbba886651b022ea404027c43d8c14930349a8043ae"
+dependencies = [
+ "rustc-hash",
+ "tsrs_core",
 ]
 
 [[package]]

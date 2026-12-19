@@ -24,6 +24,10 @@
  * - is sorted by file, then position;
  * - holds at most {@link IMPLEMENTATIONS_CAP}; past it, none, and `too_many`.
  *
+ * Under the tsrs engine the same questions are read through the facade, and
+ * tsrs's own language service names the implementations
+ * (`TsrsFacade.implementations`).
+ *
  * The position rows carry no implementations (version 4, carrick#2561): this
  * action is the only place they are asked.
  */
@@ -33,6 +37,7 @@ import { ts } from 'ts-morph';
 import { attributedDeclaration } from './declaration-attribution.js';
 import { PathNames, PositionWalker, compareNames, kindOf } from './position-rows.js';
 import type { ProjectLoader } from './project-loader.js';
+import type { TsrsFacade } from './tsrs/facade.js';
 import type { ImplementationsAnswer, ImplementationsQuery, ImplementationsReason, NamedDeclaration } from './types.js';
 
 /** The most implementations one answer lists. */
@@ -63,11 +68,20 @@ export interface ImplementationsOptions {
   queries: ImplementationsQuery[];
   /** Called after each question is answered. */
   onAnswer?: () => void;
+  /**
+   * The tsrs engine's facade, when it answers the request: every question is then in the default program, the
+   * checker is the facade's and go-to-implementation is asked of the bridge. Anything thrown then leaves here, so
+   * that the request is read again on TypeScript 6 and no `checker_threw` of tsrs's own is kept.
+   */
+  facade?: TsrsFacade;
 }
+
+/** What go-to-implementation names at a declaration's name, as file and span start. */
+type Locate = (name: ts.Node) => Array<{ fileName: string; textSpan: { start: number } }>;
 
 /** One answer per question, in request order. */
 export function findImplementations(options: ImplementationsOptions): ImplementationsAnswer[] {
-  const { loader, scanRoot, queries } = options;
+  const { loader, scanRoot, queries, facade } = options;
   const paths = new PathNames(scanRoot);
   const answers = new Array<ImplementationsAnswer>(queries.length);
 
@@ -78,7 +92,7 @@ export function findImplementations(options: ImplementationsOptions): Implementa
   });
 
   for (const [key, indexes] of groups) {
-    const service = loader.getProjectFor(key).getLanguageService().compilerObject;
+    const service = facade ? { getProgram: () => facade.programView() } : loader.getProjectFor(key).getLanguageService().compilerObject;
     const builtAt = performance.now();
     const program = service.getProgram();
     if (!program) throw new Error('the language service built no program');
@@ -86,7 +100,7 @@ export function findImplementations(options: ImplementationsOptions): Implementa
     const checkerAt = performance.now();
     program.getTypeChecker();
     const checkerMs = Math.round(performance.now() - checkerAt);
-    const finder = new ImplementationFinder(program, new PositionWalker(program, paths, loader));
+    const finder = new ImplementationFinder(program, new PositionWalker(program, paths, loader), facade);
     const counts = finder.counts;
     const askedAt = performance.now();
     for (const index of indexes) {
@@ -115,12 +129,23 @@ class ImplementationFinder {
   /** Searches by node, across declarations: within one program a search is a pure function of its node. */
   private readonly memo: WalkMemo = new Map();
   readonly counts: AskCounts = { questions: 0, declarations: 0, overCap: 0, searches: 0, saved: 0 };
+  private readonly locate: Locate;
 
   constructor(
     private readonly program: ts.Program,
-    private readonly walker: PositionWalker
+    private readonly walker: PositionWalker,
+    private readonly facade: TsrsFacade | undefined
   ) {
     this.checker = program.getTypeChecker();
+    this.locate = facade
+      ? (name) => {
+          this.counts.searches++;
+          return facade.implementations(name).map((node) => locationOf({ kind: NODE_ENTRY, node }));
+        }
+      : (name) => {
+          const file = name.getSourceFile();
+          return implementationLocations(program, file, name.getStart(file), { cap: IMPLEMENTATIONS_CAP, memo: this.memo, stats: this.counts });
+        };
   }
 
   answer(query: ImplementationsQuery): ImplementationsAnswer {
@@ -138,14 +163,16 @@ class ImplementationFinder {
       if (!declaration) return none('no_declaration');
       named = this.named(declaration, ts.symbolName(symbol));
       if (!isBodyless(declaration, this.checker)) return none('has_body', named);
-    } catch {
+    } catch (err) {
+      if (this.facade) throw err;
       return none('checker_threw', named);
     }
     let searched = this.searched.get(declaration);
     if (!searched) {
       try {
         searched = this.implementationsOf(declaration);
-      } catch {
+      } catch (err) {
+        if (this.facade) throw err;
         return none('checker_threw', named);
       }
       this.searched.set(declaration, searched);
@@ -168,13 +195,8 @@ class ImplementationFinder {
    */
   private implementationsOf(declaration: ts.Declaration): Pick<ImplementationsAnswer, 'implementations' | 'too_many'> {
     const name = ts.getNameOfDeclaration(declaration) ?? declaration;
-    const declaringFile = name.getSourceFile();
     const found = new Map<string, { file: ts.SourceFile; start: number }>();
-    for (const location of implementationLocations(this.program, declaringFile, name.getStart(declaringFile), {
-      cap: IMPLEMENTATIONS_CAP,
-      memo: this.memo,
-      stats: this.counts,
-    })) {
+    for (const location of this.locate(name)) {
       const file = this.program.getSourceFile(location.fileName);
       if (!file) continue;
       const start = location.textSpan.start;

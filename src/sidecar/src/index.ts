@@ -44,7 +44,7 @@ import { addProgramFiles, listProgramFiles } from './program-files.js';
 import { changedFileRefusals, setChangedTexts } from './changed-files.js';
 import { writeShadow } from './held-shadow.js';
 import { tsrsEngine, tsrsEngineSelected } from './tsrs-shadow.js';
-import { answerOnTsrs, signalName } from './tsrs/facade.js';
+import { answerOnTsrs, signalName, type TsrsFacade } from './tsrs/facade.js';
 import { bridgeStatsLines, saveFallbackResponse, type BridgeStats } from './tsrs-diagnostics.js';
 import { findSite } from './site-find.js';
 import {
@@ -90,6 +90,8 @@ import type {
   AddProgramFilesResponse,
   ApplyChangedFilesResponse,
   PositionRowsResponse,
+  ImplementationsAnswer,
+  ImplementationsQuery,
   ImplementationsResponse,
   ErrorResponse,
   ServerClaims,
@@ -1217,6 +1219,35 @@ function handleApplyChangedFiles(
 }
 
 /**
+ * An `implementations` under the tsrs engine: one signal hands back the whole request. The queries' files are
+ * not added to the program first (as `infer`'s are): a file outside it is an answer here (`not_in_program`).
+ */
+function implementationsOnTsrs(
+  loader: ProjectLoader,
+  queries: readonly ImplementationsQuery[],
+  find: (facade?: TsrsFacade) => ImplementationsAnswer[]
+): ImplementationsAnswer[] {
+  let signal: string;
+  // The shadow is the loader's default program: another project's program (a monorepo package) is not in it.
+  if (queries.some((query) => loader.projectKeyFor(path.resolve(query.file)) !== '')) signal = 'not_default_program';
+  else {
+    const used = tsrsEngine(loader, log);
+    if ('signal' in used) signal = used.signal;
+    else {
+      const answered = answerOnTsrs(used.facade, () => find(used.facade));
+      logBridgeStats(used.bridge);
+      if (!('signal' in answered)) {
+        log(`implementations engine: tsrs (${used.facade.calls} bridge call(s))`);
+        return answered.results;
+      }
+      signal = answered.signal;
+    }
+  }
+  log(`implementations engine: ts6 (${signalName(signal)})`);
+  return find();
+}
+
+/**
  * Handle the 'implementations' action - the implementations of the bodyless
  * declaration each call goes through (carrick#2432). Asked of the analysis
  * process: it reads the programs the service's other actions read, and
@@ -1231,15 +1262,20 @@ function handleImplementations(
     const report = atMostEvery(PROGRESS_INTERVAL_MS, () =>
       writeProgress(request.request_id, 'implementations', `${done} of ${request.queries.length}`)
     );
-    const answers = findImplementations({
-      loader,
-      scanRoot: request.scan_root,
-      queries: request.queries,
-      onAnswer: () => {
-        done += 1;
-        report();
-      },
-    });
+    const find = (facade?: TsrsFacade): ImplementationsAnswer[] => {
+      done = 0;
+      return findImplementations({
+        loader,
+        scanRoot: request.scan_root,
+        queries: request.queries,
+        onAnswer: () => {
+          done += 1;
+          report();
+        },
+        facade,
+      });
+    };
+    const answers = tsrsEngineSelected() ? implementationsOnTsrs(loader, request.queries, find) : find();
     return { request_id: request.request_id, status: 'success', result: { answers } };
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);

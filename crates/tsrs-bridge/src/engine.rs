@@ -654,6 +654,28 @@ impl Engine {
         Ok(Value::Array(list))
     }
 
+    /// Go-to-implementation at `name`. The language service takes the program's checker itself, through the pool's
+    /// lock, which is not reentrant: the engine gives its own hold up for the call and takes the same checker back
+    /// after it, so every handle stays good. Both are done inside the generation's `build_region`, the target the
+    /// checker's allocations escape to (see the module comment).
+    fn implementations(&mut self, name: P<Node>) -> R<Vec<P<Node>>> {
+        let program = self.program()?;
+        let file = source_file_of(name).ok_or_else(|| Signal::new("implementations_no_file"))?;
+        let region = self
+            .build_region
+            .clone()
+            .ok_or_else(|| Signal::new("no_program"))?;
+        let _scope = region.enter();
+        self.checker = None;
+        // A panic inside the service must not leave the engine without its checker: the next question needs it.
+        let found = guarded(|| {
+            crate::implementations::implementations(program, &self.ctx_api, file, name)
+                .map_err(Signal)
+        });
+        self.checker = Some(program.get_type_checker(&self.ctx_api));
+        found
+    }
+
     fn program(&self) -> R<&'static Program> {
         self.program.ok_or_else(|| Signal::new("no_program"))
     }
@@ -1194,6 +1216,12 @@ impl Engine {
                 let decls = crate::definitions::definitions(self.checker()?, n).map_err(Signal)?;
                 Value::Array(decls.into_iter().map(|d| self.loc(d)).collect())
             }
+            // Go-to-implementation at a declaration's name, as the nodes the walk reached (`implementations.rs`).
+            "implementations" => {
+                let name = self.node(a, 0)?;
+                let found = self.implementations(name)?;
+                Value::Array(found.into_iter().map(|n| self.loc(n)).collect())
+            }
             // Property reads the facade makes once per object.
             "@info" => self.info(a)?,
             "@prop" => self.prop(a)?,
@@ -1667,6 +1695,19 @@ mod tests {
     fn what_the_checker_moves_out_of_its_region_goes_to_one_the_next_build_frees() {
         let dir = shadow();
         let e = Engine::open(dir.path().to_str().unwrap(), HashMap::new()).unwrap();
+        let _out = tsrs_core::arena::escape_scratch_one_level();
+        let target = tsrs_core::arena::current_region().expect("a region, not the thread's arena");
+        assert!(target.ptr_eq(e.build_region.as_ref().unwrap()));
+    }
+
+    // The same after go-to-implementation, which gives the checker up and takes it back.
+    #[test]
+    fn the_checker_taken_back_after_implementations_still_moves_out_to_the_build_region() {
+        let dir = shadow();
+        let mut e = Engine::open(dir.path().to_str().unwrap(), HashMap::new()).unwrap();
+        let a = dir.path().canonicalize().unwrap().join("w/a.ts");
+        let name = serde_json::json!([{ "n": [a, 12, 14, "Identifier"] }]);
+        e.call_json("implementations", &name).unwrap();
         let _out = tsrs_core::arena::escape_scratch_one_level();
         let target = tsrs_core::arena::current_region().expect("a region, not the thread's arena");
         assert!(target.ptr_eq(e.build_region.as_ref().unwrap()));

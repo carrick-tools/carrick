@@ -1,6 +1,6 @@
 /**
  * The tsrs engine's shadow: under `CARRICK_TYPE_ENGINE=tsrs` (or `tsrs-all`), the first
- * `infer` of a process writes the shadow of its program (held-shadow.ts) in
+ * `infer` or `implementations` of a process writes the shadow of its program (held-shadow.ts) in
  * process, into a directory under the temp folder that the process deletes when
  * it exits, then opens the bridge on it. The scanner ends an engine process by
  * killing it as often as by `shutdown`, and a kill runs no exit handler, so a
