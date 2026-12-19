@@ -89,6 +89,35 @@ const ADDED: Record<string, string> = {
   ].join('\n'),
 };
 
+/**
+ * A callback whose return type depends on what its checker was asked first: `R<unknown, Error>` when it is asked
+ * itself, `R<never, Error>` once the member call it is chained on (`h.handle`) was looked up. Looking that member
+ * up is what go-to-implementation does.
+ */
+const ORDER = [
+  'interface R<T, E> {',
+  '  t: T;',
+  '  e: E;',
+  "  then<X extends R<unknown, unknown>>(f: (t: T) => X): R<X['t'], E | X['e']>;",
+  '  then<U, F>(f: (t: T) => R<U, F>): R<U, E | F>;',
+  '  mapErr<U>(f: (e: E) => U): R<T, U>;',
+  "  or<X extends R<unknown, unknown>>(f: (e: E) => X): R<X['t'] | T, X['e']>;",
+  '  or<U, A>(f: (e: E) => R<U, A>): R<U | T, A>;',
+  '}',
+  'declare function failed<T = never, E = unknown>(e: E): R<T, E>;',
+  'declare const mark: R<void, Error>;',
+  'export interface Handler { handle(): R<void, Error> }',
+  'export const none: Handler = { handle: () => mark };',
+  'export function run(handlers: R<Handler, Error>): R<void, Error> {',
+  '  return handlers.mapErr((c) => c).then((h) =>',
+  '    h.handle().or(',
+  '      (e) => mark.then(() => failed(e)).mapErr(String)',
+  '    )',
+  '  ).then(() => mark).mapErr(() => new Error());',
+  '}',
+  '',
+].join('\n');
+
 /** An installed package whose second file names the first: the shadow's copy of it has an edited specifier. */
 const PACKAGE: Record<string, string> = {
   'package.json': JSON.stringify({ name: 'sink', version: '1.0.0', types: './index.d.ts' }),
@@ -149,6 +178,7 @@ describe('implementations on the tsrs engine', { skip: !addon }, () => {
     fs.cpSync(FIXTURE, repo, { recursive: true });
     for (const [name, text] of Object.entries(ADDED)) fs.writeFileSync(path.join(repo, 'src', name), text);
     fs.writeFileSync(path.join(repo, 'src', 'sink.ts'), USES_PACKAGE);
+    fs.writeFileSync(path.join(repo, 'src', 'order.ts'), ORDER);
     const installed = path.join(repo, 'node_modules', 'sink');
     fs.mkdirSync(installed, { recursive: true });
     for (const [name, text] of Object.entries(PACKAGE)) fs.writeFileSync(path.join(installed, name), text);
@@ -215,6 +245,33 @@ describe('implementations on the tsrs engine', { skip: !addon }, () => {
     assert.match(back.stderr, /implementations engine: ts6 \(forced_at_call\)/);
     assert.doesNotMatch(back.stderr, /implementations engine: tsrs/);
     assert.deepStrictEqual(back.answers, ts6.answers);
+  });
+
+  it('a later request reads what it would have read had implementations not been asked', async () => {
+    const handlerType = async (first: boolean): Promise<string | undefined> => {
+      const client = new SidecarClient();
+      await client.start({ ...process.env, TMPDIR: tmp, [TYPE_ENGINE_ENV]: 'tsrs-all' });
+      try {
+        await client.send({ action: 'init', request_id: 'init', repo_root: repo, tsconfig_path: 'tsconfig.json', scan_root: repo }, ENGINE_WAIT_MS);
+        if (first) {
+          const queries = [span('src/order.ts', 'h.handle()')];
+          await client.send({ action: 'implementations', request_id: 'impl', queries, scan_root: repo }, ENGINE_WAIT_MS);
+          assert.match(client.stderr(), /implementations engine: tsrs/);
+        }
+        const line = ORDER.split('\n').findIndex((l) => l.includes('failed(e)')) + 1;
+        const item = { file_path: path.join(repo, 'src/order.ts'), line_number: line, infer_kind: 'signature_return', alias: 'Handler' };
+        const frame = await client.send<{ inferred_types?: Array<{ type_string: string }> }>(
+          { action: 'infer', request_id: 'infer', requests: [item] },
+          ENGINE_WAIT_MS
+        );
+        return frame.inferred_types?.[0]?.type_string;
+      } finally {
+        await client.stop();
+      }
+    };
+    const alone = await handlerType(false);
+    assert.match(alone ?? '', /^R</);
+    assert.strictEqual(await handlerType(true), alone);
   });
 
   it('the tripwire fires on a TypeScript 6 checker or language service asked while the engine answers, caught or not', () => {

@@ -527,6 +527,8 @@ export class TsrsFacade {
   private readonly rewrites = new Map<string, { text: string; insertions?: readonly Insertion[] }>();
   /** The rewrites differ from the generation the bridge holds. */
   private dirty = false;
+  /** The generation's checker was read by a request whose reading must not reach the next (`dropChecker`). */
+  private checkerRead = false;
   /** The overlay of the bridge's generation (shadow path to text). */
   private overlay: Record<string, string> = {};
   private nodeIndex = new WeakMap<ts.SourceFile, Map<string, ts.Node>>();
@@ -634,6 +636,17 @@ export class TsrsFacade {
     this.dirty = true;
   }
 
+  /**
+   * The next request starts on a checker of its own. A checker keeps the types it inferred, and a few depend on
+   * what was asked first (a callback's return type read before or after the call it is passed to), so an action
+   * that asks in an order of its own would change another's answers. The generation is built again, when asked.
+   */
+  dropChecker(): void {
+    if (this.calls === 0) return;
+    this.checkerRead = true;
+    this.dirty = true;
+  }
+
   /** The compiler node a name stands for now: a rewritten file's live one, else the program's. */
   private live(name: string): ts.SourceFile | undefined {
     return this.touched.get(name)?.compilerNode ?? this.base.get(name);
@@ -673,8 +686,9 @@ export class TsrsFacade {
     const same =
       Object.keys(overlay).length === Object.keys(this.overlay).length &&
       Object.entries(overlay).every(([k, v]) => this.overlay[k] === v);
-    if (!same) {
+    if (!same || this.checkerRead) {
       this.bridge.rebuild(overlay);
+      this.checkerRead = false;
       this.overlay = overlay;
       this.dropOldObjects();
     }
@@ -722,6 +736,7 @@ export class TsrsFacade {
     if (this.bridge.builds() < cap) return false;
     this.bridge.reopen();
     this.objects.clear();
+    this.checkerRead = false;
     this.overlay = {};
     this.edits = this.baseEdits;
     // The fresh engine holds the shadow as written: the rewrites standing now are laid over it again.

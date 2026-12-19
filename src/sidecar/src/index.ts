@@ -1235,6 +1235,8 @@ function implementationsOnTsrs(
     if ('signal' in used) signal = used.signal;
     else {
       const answered = answerOnTsrs(used.facade, () => find(used.facade));
+      // `infer` asks the same engine next: it must read what it would have read had this not been asked.
+      used.facade.dropChecker();
       logBridgeStats(used.bridge);
       if (!('signal' in answered)) {
         log(`implementations engine: tsrs (${used.facade.calls} bridge call(s))`);
