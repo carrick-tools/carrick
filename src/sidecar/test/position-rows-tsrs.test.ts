@@ -148,6 +148,35 @@ const SCRIPTS: Record<string, string> = {
   ].join('\n'),
 };
 
+/** Node's own module rules: a default import of a CommonJS file is its whole `module.exports`. */
+const NODE_FORMATS: Record<string, string> = {
+  'tsconfig.json': JSON.stringify({
+    compilerOptions: { strict: true, target: 'es2022', module: 'nodenext', moduleResolution: 'nodenext', types: ['ambient'], noEmit: true },
+    include: ['src'],
+  }),
+  'package.json': JSON.stringify({ name: 'formats', version: '1.0.0', type: 'module' }),
+  'node_modules/old/package.json': JSON.stringify({ name: 'old', version: '1.0.0', types: 'index.d.ts' }),
+  'node_modules/old/part.d.ts': 'export type Kept = number;\n',
+  'node_modules/old/index.d.ts': 'import { Kept } from "./part";\ninterface Plugin { (on: string): string; kept: Kept }\ndeclare const plugin: Plugin;\nexport default plugin;\nexport declare const other: number;\n',
+  // A name the program declares, installed too as a package without types.
+  'node_modules/@types/ambient/index.d.ts': "declare module 'signals' {\n  export class Emitter { on(name: string): this }\n}\n",
+  'node_modules/signals/package.json': JSON.stringify({ name: 'signals', version: '1.0.0', main: 'index.js' }),
+  'node_modules/signals/index.js': 'exports.Emitter = class {};\n',
+  'node_modules/client/package.json': JSON.stringify({ name: 'client', version: '1.0.0', types: 'index.d.ts' }),
+  'node_modules/client/index.d.ts': "import { Emitter } from 'signals';\nexport declare class Client extends Emitter { ready: boolean }\n",
+  'src/main.ts': [
+    "import old from 'old';",
+    "import { Client } from 'client';",
+    "import * as shapes from './shapes.js';",
+    'export const whole = old.other;',
+    "export const called = old.default('a');",
+    "export const ready = new Client().on('ready').ready;",
+    'export const held = shapes.one + shapes.two;',
+    '',
+  ].join('\n'),
+  'src/shapes.ts': 'export const one = 1;\nexport const two = 2;\n',
+};
+
 function sourcesIn(dir: string): string[] {
   return fs
     .readdirSync(dir, { withFileTypes: true, recursive: true })
@@ -173,7 +202,7 @@ describe('position rows on the tsrs engine', { skip: !addon }, () => {
       if (fs.existsSync(installed)) fs.cpSync(installed, path.join(root, name, 'node_modules'), { recursive: true });
       trees.push(name);
     }
-    for (const [tree, files] of Object.entries({ shapes: SHAPES, scripts: SCRIPTS })) {
+    for (const [tree, files] of Object.entries({ shapes: SHAPES, scripts: SCRIPTS, 'node-formats': NODE_FORMATS })) {
       for (const [name, text] of Object.entries(files)) {
         const file = path.join(root, tree, name);
         fs.mkdirSync(path.dirname(file), { recursive: true });

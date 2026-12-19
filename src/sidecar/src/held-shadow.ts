@@ -280,19 +280,16 @@ export function vendoredCopy(
   };
 }
 
-/** The extension bundler resolution adds to a name in `node_modules`; what it finds is then the link's target. */
-function linkExtension(target: string): string {
-  if (/\.d\.[cm]?ts$/.test(target)) return '.d.ts';
-  return path.extname(target).replace(/^\.[cm]/, '.');
-}
-
 /** How a shadow is written. */
 export interface ShadowOptions {
   /**
    * A bare specifier that own files in different folders resolve to different files (two installed copies of one
-   * package) goes to each folder's own file, through a link in a `node_modules` beside the importer, and not to the
-   * one file `paths` can name. And two installs of one package version are one file, as TypeScript 6 reads them
+   * package) goes to each folder's own file, through a package of links in a `node_modules` beside the importer, and
+   * not to the one file `paths` can name. And two installs of one package version are one file, as TypeScript 6 reads them
    * (`redirectInfo`): it resolves nothing from the second, so a name that led there would lose that copy's imports.
+   * And a name some file declares (`declare module "events"`) is that declaration, whatever file it resolves to.
+   * And under Node's module kinds each file keeps its format (its package's `type`), which says what a default import
+   * of a CommonJS file is.
    */
   importsAsRead?: boolean;
 }
@@ -326,7 +323,13 @@ export function writeShadow(
     const file = sf.fileName;
     if (isLibraryFile(program, file)) continue;
     const literals = moduleLiterals(program, sf);
-    if (importsAsRead) for (const lit of literals) if (lit.to) lit.to = redirectTarget(program, lit.to) ?? lit.to;
+    if (importsAsRead) {
+      for (const lit of literals) {
+        // The checker takes a declared `declare module "events"` before any file the name resolves to.
+        if (ambientModules.has(lit.text)) lit.to = undefined;
+        else if (lit.to) lit.to = redirectTarget(program, lit.to) ?? lit.to;
+      }
+    }
     if (isOwn(file)) {
       ownFiles.push(ownRelative(file));
       const out = shadowPath(file);
@@ -358,21 +361,43 @@ export function writeShadow(
   }
 
   if (importsAsRead) {
+    const linked = new Map<string, Record<string, string>>();
     for (const spec of new Set(pathConflicts.map((c) => c.spec))) {
       const folders = [...pins.get(spec)!];
       // Two files for one specifier in one folder (an `import` and a `require` condition) is no folder's to tell.
       if (folders.some(([, targets]) => targets.size > 1)) continue;
+      // A package beside the importer whose `exports` names a link to the file: what every resolution kind reads.
+      const name = spec.split('/').slice(0, spec.startsWith('@') ? 2 : 1).join('/');
       for (const [folder, [target]] of folders) {
-        const link = path.join(folder, 'node_modules', `${spec}${linkExtension(target)}`);
-        guard.mkdir(path.dirname(link));
-        guard.symlink(target, link);
+        const home = path.join(folder, 'node_modules', name);
+        const entries = linked.get(home) ?? {};
+        linked.set(home, entries);
+        const link = `./${Object.keys(entries).length}${/\.d\.[cm]?ts$/.exec(target)?.[0] ?? path.extname(target)}`;
+        entries[`.${spec.slice(name.length)}`] = link;
+        guard.mkdir(home);
+        guard.symlink(target, path.join(home, link));
       }
       delete paths[spec];
       pathConflicts = pathConflicts.filter((c) => c.spec !== spec);
     }
+    for (const [home, exports] of linked) guard.writeFile(path.join(home, 'package.json'), JSON.stringify({ exports }));
   }
 
   const options = program.getCompilerOptions();
+  const nodeFormats = importsAsRead && options.module !== undefined && options.module >= ts.ModuleKind.Node16 && options.module <= ts.ModuleKind.NodeNext;
+  if (nodeFormats) {
+    const packages = ts.createModuleResolutionCache(scanRoot, (name) => name, options).getPackageJsonInfoCache();
+    const types = new Map<string, string>();
+    for (const sf of program.getSourceFiles()) {
+      // A `.mts` or `.cts` file's own name says its format.
+      const folder = path.dirname(shadowPath(sf.fileName));
+      if (types.has(folder) || /\.[cm][jt]s$/.test(sf.fileName) || isLibraryFile(program, sf.fileName)) continue;
+      // Asked of the compiler's rule: ts-morph leaves the format off a file that imports nothing.
+      const format = ts.getImpliedNodeFormatForFile(sf.fileName, packages, ts.sys, options);
+      types.set(folder, format === ts.ModuleKind.ESNext ? 'module' : 'commonjs');
+    }
+    for (const [folder, type] of types) guard.writeFile(path.join(folder, 'package.json'), JSON.stringify({ type }));
+  }
   // The library files TypeScript 6 loaded, named one by one, whatever `lib` says: a name like `esnext` stands
   // for more files on TypeScript 7 (a newer year's), whose declarations TypeScript 6 never saw (golden-a,
   // 10 Dec: `Uint8Array.toBase64`). So the files that only reference others are left out, and their parts
@@ -397,7 +422,7 @@ export function writeShadow(
   ] as const;
   const compilerOptions = {
     // Options TypeScript 7 removed (baseUrl, node10 resolution, es5, esModuleInterop: false) are never carried.
-    target: 'esnext', module: 'esnext', moduleResolution: 'bundler', strict: options.strict ?? false,
+    target: 'esnext', module: nodeFormats ? 'nodenext' : 'esnext', moduleResolution: nodeFormats ? 'nodenext' : 'bundler', strict: options.strict ?? false,
     allowJs: !!options.allowJs, checkJs: !!options.checkJs, skipLibCheck: !!options.skipLibCheck,
     resolveJsonModule: !!options.resolveJsonModule,
     ...(jsx ? { jsx } : {}), ...(options.jsxImportSource ? { jsxImportSource: options.jsxImportSource } : {}),

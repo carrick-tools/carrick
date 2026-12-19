@@ -405,10 +405,10 @@ class FacadeSymbol extends FacadeObject {
     return this.f.symbolFlags.fromTsrs(this.info.flags);
   }
   get name(): string {
-    return this.info.name;
+    return this.f.unshadowed(this.info.name);
   }
   get escapedName(): ts.__String {
-    return this.info.escapedName as ts.__String;
+    return this.f.unshadowed(this.info.escapedName) as ts.__String;
   }
   get declarations(): ts.Declaration[] | undefined {
     if (this.declarationsCache === null) {
@@ -949,6 +949,11 @@ export class TsrsFacade {
       if (found !== undefined) return found;
     }
     return undefined;
+  }
+
+  /** A symbol's name; a module's is its file's path in quotes, which is the program's, not the shadow's. */
+  unshadowed(name: string): string {
+    return name.startsWith('"') ? `"${this.unshadow(name.slice(1))}` : name;
   }
 
   /** The TypeScript 6 node a declaration location names. */
