@@ -4,8 +4,9 @@
  * engine reads, all answered by the tsrs bridge (READY-tsrs-infer D2, T3).
  *
  * The facade is handed out where ts-morph hands out its checker (the
- * `TypeChecker.compilerObject` getter), and only while an `infer` request runs
- * under the engine (`withFacade`): every other action keeps TypeScript 6.
+ * `TypeChecker.compilerObject` getter), and only while an `infer` or
+ * `implementations` request runs under the engine (`withFacade`): every other
+ * action keeps TypeScript 6.
  *
  * What it covers was measured, not read: a census of one infer of an eval
  * repo's Deno service (T3 step 0) saw 29 checker methods, 21 fields and 14
@@ -44,6 +45,7 @@ import { PROGRAM_ASSEMBLY_CODES, type FileDiagnostic, type Insertion } from '../
 import { printForm, unshadowPaths, type Unshadow } from './print-form.js';
 import { buildCap, TypeEngineFallback, type FlagTable, type TsrsBridge } from '../tsrs-bridge.js';
 import { installDefinitions } from './definitions.js';
+import { guardLanguageService, guardProgram, tripwireSet, type Ts6Tripwire } from './tripwire.js';
 
 /**
  * Where a declaration is: file, UTF-16 start and end, kind, and in a default library file the nearest named
@@ -525,6 +527,8 @@ export class TsrsFacade {
   private readonly rewrites = new Map<string, { text: string; insertions?: readonly Insertion[] }>();
   /** The rewrites differ from the generation the bridge holds. */
   private dirty = false;
+  /** The generation's checker was read by a request whose reading must not reach the next (`dropChecker`). */
+  private checkerRead = false;
   /** The overlay of the bridge's generation (shadow path to text). */
   private overlay: Record<string, string> = {};
   private nodeIndex = new WeakMap<ts.SourceFile, Map<string, ts.Node>>();
@@ -632,6 +636,17 @@ export class TsrsFacade {
     this.dirty = true;
   }
 
+  /**
+   * The next request starts on a checker of its own. A checker keeps the types it inferred, and a few depend on
+   * what was asked first (a callback's return type read before or after the call it is passed to), so an action
+   * that asks in an order of its own would change another's answers. The generation is built again, when asked.
+   */
+  dropChecker(): void {
+    if (this.calls === 0) return;
+    this.checkerRead = true;
+    this.dirty = true;
+  }
+
   /** The compiler node a name stands for now: a rewritten file's live one, else the program's. */
   private live(name: string): ts.SourceFile | undefined {
     return this.touched.get(name)?.compilerNode ?? this.base.get(name);
@@ -671,8 +686,9 @@ export class TsrsFacade {
     const same =
       Object.keys(overlay).length === Object.keys(this.overlay).length &&
       Object.entries(overlay).every(([k, v]) => this.overlay[k] === v);
-    if (!same) {
+    if (!same || this.checkerRead) {
       this.bridge.rebuild(overlay);
+      this.checkerRead = false;
       this.overlay = overlay;
       this.dropOldObjects();
     }
@@ -720,6 +736,7 @@ export class TsrsFacade {
     if (this.bridge.builds() < cap) return false;
     this.bridge.reopen();
     this.objects.clear();
+    this.checkerRead = false;
     this.overlay = {};
     this.edits = this.baseEdits;
     // The fresh engine holds the shadow as written: the rewrites standing now are laid over it again.
@@ -821,6 +838,36 @@ export class TsrsFacade {
   /** The declarations go-to-definition answers for `node` (T6, `definitions.ts`), as TypeScript 6 nodes. */
   definitions(node: ts.Node): ts.Declaration[] {
     return this.call<Array<Loc | null>>('definitions', [this.nodeArg(node)]).map((loc) => this.declaration(loc));
+  }
+
+  /**
+   * The nodes go-to-implementation reaches from a declaration's name, as TypeScript 6 nodes: tsrs's own
+   * language service over the bridge's program. One in a default library file TypeScript 6's program does not
+   * have is left out, as its declarations are.
+   */
+  implementations(name: ts.Node): ts.Node[] {
+    return this.call<Array<Loc | null>>('implementations', [this.nodeArg(name)])
+      .filter((loc) => !this.isLibraryOnlyOnTsrs(loc))
+      .map((loc) => this.declaration(loc));
+  }
+
+  /**
+   * The program as this facade answers it, for code that reads a `ts.Program` and not ts-morph's project: the
+   * checker is the facade's, a file is the node its text stands at now, and the rest is the origin program's.
+   */
+  programView(): ts.Program {
+    const own: Partial<ts.Program> = {
+      getTypeChecker: () => this.checker,
+      getSourceFile: (name) => this.live(name),
+      getSourceFiles: () => this.program.getSourceFiles().map((sf) => this.live(sf.fileName) ?? sf),
+    };
+    return new Proxy(this.program, { get: (target, prop) => Reflect.get(prop in own ? own : target, prop) });
+  }
+
+  /** The tripwire on this facade's program and language service (`CARRICK_TS6_TRIPWIRE`, tests). */
+  guardTs6(): void {
+    guardProgram(this.program, answering, tripped);
+    guardLanguageService(this.project, answering, tripped);
   }
 
   // ---- declarations back to TypeScript 6 nodes ----
@@ -1050,6 +1097,11 @@ export function activeFacade(): TsrsFacade | undefined {
   return active;
 }
 
+/** The tripwire's error in the request running now: it fails the request even when the code it was thrown into catches it. */
+let trip: Ts6Tripwire | undefined;
+const answering = (): boolean => active !== undefined;
+const tripped = (err: Ts6Tripwire): void => void (trip ??= err);
+
 /** `run` as an unwidened pass: a TypeScript 6 program built meanwhile is counted (the engine's log line). */
 export function inUnwidenedPass<T>(run: () => T): T {
   const facade = active;
@@ -1081,6 +1133,7 @@ export function withFacade<T>(facade: TsrsFacade, run: () => T): T {
           programsSeen.add(program);
           (active ?? setAside)?.programBuilt();
         }
+        if (tripwireSet()) guardProgram(program, answering, tripped);
         return program;
       },
     });
@@ -1094,6 +1147,7 @@ export function withFacade<T>(facade: TsrsFacade, run: () => T): T {
     installDefinitions(() => active, fallback);
     installed = true;
   }
+  if (tripwireSet()) facade.guardTs6();
   const outer = active;
   active = facade;
   const stopListening = onFileTextReplaced((file, text, insertions) => facade.fileTextReplaced(file, text, insertions));
@@ -1161,14 +1215,17 @@ export function answerOnTsrs<T>(
   run: () => T
 ): { results: T; handedBack: HandBacks } | { signal: string; where?: string } {
   const outer = { signalled, signalledWhere, handBacks };
+  trip = undefined;
   signalled = undefined;
   signalledWhere = undefined;
   const handedBack: HandBacks = { questions: new Set(), readings: 0, signals: [] };
   handBacks = handedBack;
   try {
     const results = withFacade(facade, run);
+    if (trip !== undefined) throw trip;
     return signalled === undefined ? { results, handedBack } : { signal: signalled, where: signalledWhere };
   } catch (err) {
+    if (trip !== undefined) throw trip;
     if (err instanceof TypeEngineFallback) return { signal: signalled ?? err.signal, where: signalledWhere };
     return { signal: `error:${err instanceof Error ? err.message.slice(0, 80) : String(err)}` };
   } finally {

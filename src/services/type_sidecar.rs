@@ -3183,7 +3183,8 @@ fn is_program_built_line(line: &str) -> bool {
 }
 
 /// The compiler engine's lines saying which type engine answered
-/// (`infer engine: ...`, `tsrs shadow written|failed: ...`): printed only when
+/// (`infer engine: ...`, `implementations engine: ...`, `tsrs shadow
+/// written|failed: ...`): printed only when
 /// `CARRICK_TYPE_ENGINE` selects the tsrs engine (src/sidecar/src/index.ts,
 /// `tsrsEngineSelected`), logged at info so a run's log names the engine.
 fn is_engine_choice_line(line: &str) -> bool {
@@ -3193,7 +3194,9 @@ fn is_engine_choice_line(line: &str) -> bool {
         .strip_prefix('[')
         .and_then(|r| r.split_once("] "))
         .map_or(line, |(_, r)| r);
-    line.starts_with("infer engine:") || line.starts_with("tsrs shadow")
+    ["infer engine:", "implementations engine:", "tsrs shadow"]
+        .iter()
+        .any(|choice| line.starts_with(choice))
 }
 
 /// Whether one stderr line is V8's fatal heap-exhaustion line (`Reached heap
@@ -6933,6 +6936,7 @@ mod tests {
         for line in [
             "[sidecar:project-loader] infer engine: tsrs (12 bridge call(s), 0 TypeScript 6 program build(s) in the unwidened pass)",
             "infer engine: ts6 (not_deno)",
+            "[sidecar] implementations engine: tsrs (12 bridge call(s))",
             "infer engine: fall-back response saved to /tmp/carrick-tsrs-fallback-1.json",
             "tsrs shadow written: /tmp/carrick-tsrs-shadow-1-x (3 own file(s), 40ms)",
             "[sidecar] tsrs shadow failed: boom",
