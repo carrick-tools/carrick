@@ -39,16 +39,16 @@ addon = ["dep:napi", "dep:napi-derive", "dep:napi-build"]
 # internals (`Checker::*_exported`, `Program::get_type_checker`) that carry no
 # stability promise, so a floating version is not an option. A bump runs the
 # parity test and the golden-a replay first.
-tsrs_ast = "=7.1.0-rc.3"
-tsrs_astnav = "=7.1.0-rc.3"
-tsrs_checker = "=7.1.0-rc.3"
-tsrs_compiler = "=7.1.0-rc.3"
-tsrs_contentmapper = "=7.1.0-rc.3"
-tsrs_core = "=7.1.0-rc.3"
-tsrs_diagnostics = "=7.1.0-rc.3"
-tsrs_parser = "=7.1.0-rc.3"
-tsrs_tsoptions = "=7.1.0-rc.3"
-tsrs_vfs = "=7.1.0-rc.3"
+tsrs_ast = "=7.1.0-rc.5"
+tsrs_astnav = "=7.1.0-rc.5"
+tsrs_checker = "=7.1.0-rc.5"
+tsrs_compiler = "=7.1.0-rc.5"
+tsrs_contentmapper = "=7.1.0-rc.5"
+tsrs_core = "=7.1.0-rc.5"
+tsrs_diagnostics = "=7.1.0-rc.5"
+tsrs_parser = "=7.1.0-rc.5"
+tsrs_tsoptions = "=7.1.0-rc.5"
+tsrs_vfs = "=7.1.0-rc.5"
 # The facade's calls cross as JSON; the flag tables are read through bitflags' own list.
 serde_json = "1"
 bitflags = "2"
@@ -81,7 +81,7 @@ debug = "line-tables-only"
 # in part, so the addon's first build aborted the process (golden-a, 10 Dec).
 # Elsewhere the range is free and the compressed pointers stay.
 [target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
-tsrs_core = { version = "=7.1.0-rc.3", features = ["plain-ptrs"] }
+tsrs_core = { version = "=7.1.0-rc.5", features = ["plain-ptrs"] }
 
 # The one patch to the tsrs crates (READY-tsrs-infer D4, T4): `tsrs_checker`'s node builder takes TypeScript's
 # no-module-resolver-host branch when `Checker::no_host_module_specifiers` is set, so a print writes each module

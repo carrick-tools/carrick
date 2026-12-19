@@ -10,7 +10,7 @@
      pub(crate) program: &'static dyn Program,
      pub(crate) compiler_options: P<CompilerOptions>,
      pub(crate) files: &'static [P<SourceFile>],
-@@ -1671,6 +1674,7 @@
+@@ -1714,6 +1717,7 @@
      let (shared_results, shared_track) = crate::sharedresults::join(program);
      let mut c = Box::new(Checker {
          id: NEXT_CHECKER_ID.fetch_add(1, Ordering::Relaxed) + 1,
@@ -18,7 +18,7 @@
          program,
          compiler_options,
          files,
-@@ -2226,6 +2230,7 @@
+@@ -2283,6 +2287,7 @@
          let mut c = Box::new(Checker {
              // Relaxed: the counter only hands out distinct ids (as in new_checker).
              id: NEXT_CHECKER_ID.fetch_add(1, Ordering::Relaxed) + 1,
@@ -28,7 +28,7 @@
              files: base.files,
 --- a/src/nodebuilderimpl_1.rs
 +++ b/src/nodebuilderimpl_1.rs
-@@ -1726,7 +1726,9 @@
+@@ -1730,7 +1730,9 @@
                  return ModuleSpecifierResult { specifier, import_attributes_type: None };
              }
          }

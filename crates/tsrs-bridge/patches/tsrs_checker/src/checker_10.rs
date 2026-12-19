@@ -585,6 +585,7 @@ impl Checker {
     pub(crate) fn resolve_declared_members(&mut self, t: P<Type>) -> &'static InterfaceType {
         let d = t.as_interface_type();
         if !d.declared_members_resolved.get() {
+            self.member_tables_resolving += 1;
             let members = self.get_members_of_symbol(t.symbol().unwrap());
             d.declared_members_resolved.set(true);
             d.declared_members.set(members);
@@ -598,6 +599,7 @@ impl Checker {
             d.declared_construct_signatures.set(alloc_vec(construct_signatures));
             let index_infos = self.get_index_infos_of_symbol(t.symbol().unwrap());
             d.declared_index_infos.set(alloc_vec(index_infos));
+            self.member_tables_resolving -= 1;
         }
         d
     }
@@ -1152,8 +1154,10 @@ impl Checker {
                 None => {
                     if ast::node_is_missing(declaration.body()) {
                         self.any_type
-                    } else {
+                    } else if sig.mapper.get().is_some() {
                         self.get_return_type_from_body(declaration, CheckMode::Normal)
+                    } else {
+                        self.return_type_from_body_shared(declaration)
                     }
                 }
             };
@@ -2753,6 +2757,7 @@ impl Checker {
         if !Self::is_mapped_type_with_keyof_constraint_declaration(t) {
             return None;
         }
+        self.note_layout_part_resolution(t);
         // The same steps as resolveMappedTypeMembers before it creates members.
         let type_parameter = self.get_type_parameter_from_mapped_type(t);
         self.get_constraint_type_from_mapped_type(t);
@@ -2813,9 +2818,10 @@ impl Checker {
         // Recursive lookups see no member, as they would while resolveMappedTypeMembers runs, which counts as a member
         // resolution here too.
         lazy.members.borrow_mut().insert(name.to_string(), None);
+        self.note_layout_part_resolution(t);
         self.members_resolving += 1;
         let member = self.create_lazy_mapped_type_member(t, lazy, name);
-        self.members_resolving -= 1;
+        self.end_members_resolving();
         member
     }
 
@@ -2875,6 +2881,7 @@ impl Checker {
                 return &[];
             }
             lazy.resolving.set(true);
+            self.note_layout_part_resolution(t);
             self.members_resolving += 1;
             // Resolving the template can reach this type again (through an alias that refers back to it).
             // resolveMappedTypeMembers does it after setting empty members, so it is done here under the guard,
@@ -2900,7 +2907,7 @@ impl Checker {
                 },
             );
             lazy.resolving.set(false);
-            self.members_resolving -= 1;
+            self.end_members_resolving();
             if t.object_flags_lazy().intersects(ObjectFlags::MembersResolved) {
                 return t.as_structured_type().index_infos();
             }

@@ -14,7 +14,7 @@ import { loadTsrsAddon, tsrsAddonPresence, TSRS_ADDON_ENV, type TsrsAddonHost } 
 
 const host = (over: Partial<TsrsAddonHost>): TsrsAddonHost => ({
   isReadableFile: () => true,
-  dlopen: () => ({ version: () => '0.0.0+tsrs.7.1.0-rc.3' }),
+  dlopen: () => ({ version: () => '0.0.0+tsrs.7.1.0-rc.5' }),
   ...over,
 });
 
@@ -33,8 +33,8 @@ describe('loadTsrsAddon', () => {
     const status = loadTsrsAddon('/a/carrick-tsrs.node', host({}));
     assert.strictEqual(status.available, true);
     if (status.available) {
-      assert.strictEqual(status.version, '0.0.0+tsrs.7.1.0-rc.3');
-      assert.strictEqual(status.addon.version(), '0.0.0+tsrs.7.1.0-rc.3');
+      assert.strictEqual(status.version, '0.0.0+tsrs.7.1.0-rc.5');
+      assert.strictEqual(status.addon.version(), '0.0.0+tsrs.7.1.0-rc.5');
     }
   });
 
@@ -48,7 +48,7 @@ describe('loadTsrsAddon', () => {
   it('loads the built addon when CI names one', { skip: !process.env[TSRS_ADDON_ENV] }, () => {
     const status = loadTsrsAddon(process.env[TSRS_ADDON_ENV]);
     assert.strictEqual(status.available, true);
-    if (status.available) assert.match(status.version, /\+tsrs\.7\.1\.0-rc\.3$/);
+    if (status.available) assert.match(status.version, /\+tsrs\.7\.1\.0-rc\.5$/);
   });
 });
 

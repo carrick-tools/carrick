@@ -1070,8 +1070,14 @@ impl Checker {
                 // tsrs-only: a check leaf another checker may have freed; its answer is nil for any symbol this
                 // checker can name here. Its export table holds only symbols declared in it (no alias, `export *`
                 // or `export =`) and nothing outside it refers to it, so `symbol`, declared elsewhere, is neither
-                // its export nor re-exported by it (`is_unreadable_check_leaf`).
+                // its export nor re-exported by it (`is_unreadable_check_leaf`). Asking it would still resolve
+                // `symbol` when its table has an entry, which matters when `symbol` is an alias this loop is the
+                // first to resolve, or one whose resolution is in progress (the loop runs for both). That
+                // resolution is repeated here, where the reference resolves it.
                 if self.is_unreadable_check_leaf(file) {
+                    if file.check_leaf_has_exports() {
+                        self.get_symbol_target_for_alias_lookup(symbol);
+                    }
                     return None;
                 }
                 let sym = self.get_symbol_of_declaration(file.as_node()).unwrap();
@@ -1339,7 +1345,8 @@ impl Checker {
             // can name here. Its export table holds only symbols declared in it (no alias, `export *` or `export =`)
             // and nothing outside it refers to it, so `symbol`, declared elsewhere, is neither its export nor
             // re-exported by it (`is_unreadable_check_leaf`). It stays pending: if this checker checks it later, it is
-            // asked then, as before.
+            // asked then, as before. Unlike the loop in get_alternative_containing_modules, asking it would resolve
+            // nothing here: `symbol`'s target was resolved above.
             if self.is_unreadable_check_leaf(files[i as usize]) {
                 still_pending.push(i);
                 continue;
@@ -1382,12 +1389,27 @@ impl Checker {
     // - A leaf's export table holds only symbols declared in it: it has no alias export (`export { x }`, `export ...
     //   from`, `export import`, `export default <name>`), no `export *` and no `export =`. So no entry resolves to a
     //   symbol declared elsewhere, and `getAliasForSymbolInContainer(leaf, symbol)` is nil.
-    // - Asking has no effect that reaches output: the leaf's export table needs no `export *` merge (the only part
-    //   of `getExportsOfModule` that reports), and the module export index entries it would add are keyed by the
-    //   leaf's own symbols.
-    // The checker that checks the leaf asks it as before (`checking_file`).
+    // - Asking has one effect that can reach output: when the leaf's export table has an entry, comparing it with
+    //   `symbol` resolves `symbol`'s target (the leaf's own entries are not aliases, so resolving them does nothing).
+    //   The callers repeat that resolution where they skip the leaf (`SourceFile::check_leaf_has_exports`). The rest
+    //   creates no type and reports nothing: the leaf's export table needs no `export *` merge (the only part of
+    //   `getExportsOfModule` that reports), and the module export index entries it would add are keyed by the leaf's
+    //   own symbols.
+    // The checker that checks the leaf asks it as before (`checking_file`), and so does the one that runs its lint
+    // rules (`readable_leaf`). The first point does not hold for them: they name symbols declared in the leaf, the
+    // leaf is such a symbol's parent, and asking it then returns the symbol. A rule prints types without an enclosing
+    // declaration, which never runs these loops, but its type queries can report a relation error, and one whose two
+    // types print alike is printed again from each type's declaration (`get_type_names_for_error_display`), which
+    // does. Without the exception that answer, which is cached for the symbol, would lose the leaf. Reading the leaf
+    // is safe: the thread that runs its rules frees it only after them.
     fn is_unreadable_check_leaf(&self, file: P<SourceFile>) -> bool {
-        file.is_check_leaf() && self.checking_file != Some(file)
+        file.is_check_leaf() && self.checking_file != Some(file) && self.readable_leaf != Some(file)
+    }
+
+    /// tsrs-only: the check leaf whose tree this checker may read until the next call (`readable_leaf`): the linter
+    /// sets it around a leaf's rules and frees the leaf after them.
+    pub fn set_readable_leaf(&mut self, file: Option<P<SourceFile>>) {
+        self.readable_leaf = file;
     }
 
     // See modules_exporting; true when module `i` (symbol `sym`) is summarized.

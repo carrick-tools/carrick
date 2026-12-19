@@ -1136,8 +1136,10 @@ pub struct Checker {
     pub(crate) census: Option<Box<crate::workcensus::Census>>,
     /// `TSRS_UNION_CACHE` (unioncache.rs; on by default, off under Go-compatible history).
     pub(crate) union_front_cache: crate::unioncache::UnionFrontCache,
-    /// `TSRS_INFER_MEMO` (infermemo.rs; on by default, off under Go-compatible history).
+    /// `TSRS_INFER_MEMO` (infermemo.rs; on by default in every mode).
     pub(crate) infer_memo: crate::infermemo::InferMemo,
+    /// `TSRS_DEAD_RETURN_INFERENCE` (deadreturn.rs; a step budget in fast mode, `None` under Go-compatible history).
+    pub(crate) dead_return_budget: Option<u32>,
     /// `TSRS_SHARED_RESULTS` (sharedresults.rs; off by default, a research prototype).
     pub(crate) shared_results: crate::sharedresults::SharedResultsMode,
     pub(crate) shared_track: Box<crate::sharedresults::Track>,
@@ -1162,6 +1164,10 @@ pub struct Checker {
     /// tsrs-only: the file `check_source_file` is checking. The one check leaf (`SourceFile::is_check_leaf`) whose tree
     /// this checker may read.
     pub(crate) checking_file: Option<P<SourceFile>>,
+    /// tsrs-only: a check leaf this checker may read without checking it: the one whose lint rules it is running
+    /// (`set_readable_leaf`, and `is_unreadable_check_leaf` says why). Not `checking_file`, which would also change
+    /// what a rule's type queries defer.
+    pub(crate) readable_leaf: Option<P<SourceFile>>,
     /// tsrs-only: a file whose statements this checker and others already checked in pieces
     /// (`check_source_file_piece`); the next `check_source_file` of it runs only the file-level steps.
     pub(crate) statements_checked_in_pieces: Option<P<SourceFile>>,
@@ -1203,6 +1209,25 @@ pub struct Checker {
     pub(crate) indexed_access_types: crate::basedmap::Based<PackedMap<CacheHashKey, P<Type>>>,
     /// `get_indexed_access_type_by_union_memoized` (`checker_13.rs`).
     pub(crate) indexed_access_union_memo: FxHashMap<(P<Type>, P<Type>, u32), Option<P<Type>>>,
+    /// tsrs-only (`--fast`): cached `get_index_type` results for mapped and union types with steady-state instantiation cost.
+    pub(crate) index_type_memo: FxHashMap<u64, crate::checker_13::SteadyMemoEntry<P<Type>>>,
+    /// tsrs-only (`--fast`): cached `is_generic_mapped_type` results for mapped types with `as` clauses.
+    pub(crate) generic_mapped_memo: FxHashMap<P<Type>, crate::checker_13::SteadyMemoEntry<bool>>,
+    /// tsrs-only (`--fast`): depth-scoped `generic_mapped_memo` while `members_resolving > 0` (cleared as each depth exits).
+    pub(crate) resolving_generic_mapped_memo:
+        Vec<FxHashMap<P<Type>, crate::checker_13::SteadyMemoEntry<bool>>>,
+    /// tsrs-only (`--fast`): depth-scoped `alias_instantiation_memo` while `members_resolving > 0` (cleared as each depth exits).
+    pub(crate) resolving_alias_memo: Vec<
+        FxHashMap<
+            crate::checker_11::AliasInstantiationMemoKey,
+            crate::checker_13::SteadyMemoEntry<P<Type>>,
+        >,
+    >,
+    /// tsrs-only (`--fast`): expensive union/intersection/indexed-access types verified at creation to belong to a
+    /// top-level `TypeAlias` whose free type variables are completely determined by `t.alias().type_arguments()`.
+    pub(crate) verified_top_level_alias_types: Set<P<Type>>,
+    /// tsrs-only (`--fast`): bumped whenever a `members_resolving` frame exits, to detect nested member resolutions during a call.
+    pub(crate) members_resolving_gen: u32,
     /// How many times `forget_indexed_access_memo` emptied `indexed_access_union_memo`.
     pub(crate) indexed_access_memo_resets: u32,
     pub(crate) template_literal_types: PackedMap<CacheHashKey, P<Type>>,
@@ -1293,6 +1318,19 @@ pub struct Checker {
     pub(crate) layout_base_indices: Vec<i32>,
     /// `create_member_layout`'s buffer for `MemberLayout::base_slots`.
     pub(crate) layout_base_slots: Vec<u16>,
+    /// tsrs: bases of member layouts whose properties another base with the same shape repeats, by shape
+    /// (`get_layout_base_exemplar`).
+    pub(crate) layout_base_exemplars: FxHashMap<CacheHashKey, P<Type>>,
+    /// tsrs: member layouts created with exemplars in place of bases, by the key of those bases
+    /// (`create_member_layout_of_layout_bases`).
+    pub(crate) layout_base_exemplar_layouts: FxHashMap<CacheHashKey, P<MemberLayout>>,
+    /// tsrs: mapped types whose index infos are known to be empty before their members are resolved: the
+    /// mapped constituents of bases that `get_layout_base_exemplar` replaced.
+    pub(crate) mapped_types_without_index_infos: rustc_hash::FxHashSet<P<Type>>,
+    /// tsrs: the parts of the base `get_layout_base_types` is listing that it watches (`note_layout_part_resolution`),
+    /// empty when it lists none, and whether one was resolved while other work on members was in progress.
+    pub(crate) layout_listing_parts: Vec<P<Type>>,
+    pub(crate) layout_listing_tainted: bool,
     /// Symbols created by instantiating declared members of member layouts (`get_property_at`; the infer memo's
     /// shadow check allows them).
     pub(crate) layout_member_symbols_created: u64,
@@ -1352,6 +1390,11 @@ pub struct Checker {
     /// (`get_lazy_mapped_type_member`, `get_lazy_mapped_type_index_infos`) as one: while any is, a member table may be
     /// incomplete.
     pub(crate) members_resolving: u32,
+    /// tsrs: `get_base_types`, `resolve_declared_members` and `get_resolved_members_or_exports_of_symbol` calls in
+    /// progress, the work on members that `members_resolving` does not count. While any is, a member table can be read
+    /// before it is final: members resolved meanwhile are reset when the base types are done, declared members show
+    /// before their index infos, and a symbol's early-bound members before its late-bound ones (`get_member_layout`).
+    pub(crate) member_tables_resolving: u32,
     /// tsrs-only: in-progress resolutions `find_resolution_cycle_start_index` found (wrapping; `effect_free_since`).
     pub(crate) resolution_cycles: u32,
     /// The last `program.get_emit_module_format_of_file` answer (`emit_module_format_of_file`).
@@ -1688,6 +1731,7 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         census: crate::workcensus::census_path().map(|_| crate::workcensus::Census::new()),
         union_front_cache: crate::unioncache::UnionFrontCache::new(),
         infer_memo: crate::infermemo::InferMemo::new(),
+        dead_return_budget: crate::deadreturn::dead_return_budget(),
         shared_results,
         shared_track,
         diagnostic_adds: 0,
@@ -1701,6 +1745,7 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         serialization_level: 0,
         current_node: None,
         checking_file: None,
+        readable_leaf: None,
         statements_checked_in_pieces: None,
         tuple_elements: Vec::new(),
         deferred_type_argument_checks: FxHashMap::default(),
@@ -1742,6 +1787,12 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         enum_nan_literal_types: FxHashMap::default(),
         indexed_access_types: crate::basedmap::Based::default(),
         indexed_access_union_memo: FxHashMap::default(),
+        index_type_memo: FxHashMap::default(),
+        generic_mapped_memo: FxHashMap::default(),
+        resolving_generic_mapped_memo: Vec::new(),
+        resolving_alias_memo: Vec::new(),
+        verified_top_level_alias_types: Set::default(),
+        members_resolving_gen: 0,
         union_ref_arg_indices: FxHashMap::default(),
         indexed_access_memo_resets: 0,
         template_literal_types: PackedMap::default(),
@@ -1822,6 +1873,11 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         layout_members: SymbolTable::default(),
         layout_base_indices: Vec::new(),
         layout_base_slots: Vec::new(),
+        layout_base_exemplars: FxHashMap::default(),
+        layout_base_exemplar_layouts: FxHashMap::default(),
+        mapped_types_without_index_infos: rustc_hash::FxHashSet::default(),
+        layout_listing_parts: Vec::new(),
+        layout_listing_tainted: false,
         layout_member_symbols_created: 0,
         object_types_without_abstract_construct_signatures: FxHashMap::default(),
         structured_type_base_constraints: FxHashMap::default(),
@@ -1842,6 +1898,7 @@ pub fn new_checker(program: &'static dyn Program) -> Box<Checker> {
         intersection_recursion_ids: FxHashMap::default(),
         members_reset_epoch: 0,
         members_resolving: 0,
+        member_tables_resolving: 0,
         resolution_cycles: 0,
         last_emit_module_format: None,
         context_free_types: FxHashMap::default(),
@@ -2243,6 +2300,7 @@ impl Checker {
             census: crate::workcensus::census_path().map(|_| crate::workcensus::Census::new()),
             union_front_cache: crate::unioncache::UnionFrontCache::new(),
             infer_memo: crate::infermemo::InferMemo::new(),
+            dead_return_budget: crate::deadreturn::dead_return_budget(),
             shared_results,
             shared_track,
             // A fork's history is the seed's, then its own (`fork`): it continues the seed's TS2590 bookkeeping and
@@ -2259,6 +2317,7 @@ impl Checker {
             serialization_level: base.serialization_level,
             current_node: None,
             checking_file: None,
+            readable_leaf: None,
             statements_checked_in_pieces: None,
             // The seed's history: its checks deferred to files it did not check run in the fork that checks them.
             deferred_type_argument_checks: base.deferred_type_argument_checks.clone(),
@@ -2293,6 +2352,12 @@ impl Checker {
             node_file_cache: Vec::new(),
             last_emit_module_format: None,
             indexed_access_union_memo: FxHashMap::default(),
+            index_type_memo: FxHashMap::default(),
+            generic_mapped_memo: FxHashMap::default(),
+            resolving_generic_mapped_memo: Vec::new(),
+            resolving_alias_memo: Vec::new(),
+            verified_top_level_alias_types: base.verified_top_level_alias_types.clone(),
+            members_resolving_gen: 0,
             union_ref_arg_indices: FxHashMap::default(),
             indexed_access_memo_resets: 0,
             template_literal_types: base.template_literal_types.clone(),
@@ -2373,6 +2438,12 @@ impl Checker {
             layout_members: SymbolTable::default(),
             layout_base_indices: Vec::new(),
             layout_base_slots: Vec::new(),
+            // A fork starts without exemplars: the seed's layouts are reached through `member_layout_cache`.
+            layout_base_exemplars: FxHashMap::default(),
+            layout_base_exemplar_layouts: FxHashMap::default(),
+            mapped_types_without_index_infos: rustc_hash::FxHashSet::default(),
+            layout_listing_parts: Vec::new(),
+            layout_listing_tainted: false,
             layout_member_symbols_created: base.layout_member_symbols_created,
             object_types_without_abstract_construct_signatures: base
                 .object_types_without_abstract_construct_signatures
@@ -2397,6 +2468,7 @@ impl Checker {
             intersection_recursion_ids: FxHashMap::default(),
             members_reset_epoch: 0,
             members_resolving: 0,
+            member_tables_resolving: 0,
             resolution_cycles: 0,
             context_free_types: base.context_free_types.clone(),
             any_type: base.any_type,

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.100"
 name = "tsrs_checker"
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 build = false
 include = [
     "/src",
@@ -71,40 +71,40 @@ version = "1.16"
 features = ["union"]
 
 [dependencies.tsrs_ast]
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 
 [dependencies.tsrs_astnav]
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 
 [dependencies.tsrs_binder]
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 
 [dependencies.tsrs_core]
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 
 [dependencies.tsrs_diagnostics]
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 
 [dependencies.tsrs_module]
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 
 [dependencies.tsrs_modulespecifiers]
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 
 [dependencies.tsrs_parser]
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 
 [dependencies.tsrs_printer]
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 
 [dependencies.tsrs_pseudochecker]
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 
 [dependencies.tsrs_scanner]
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 
 [dependencies.tsrs_tsoptions]
-version = "7.1.0-rc.3"
+version = "7.1.0-rc.5"
 
 [dependencies.xxhash-rust]
 version = "0.8"
