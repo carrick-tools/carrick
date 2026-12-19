@@ -477,20 +477,8 @@ jobs:
         if: matrix.platform == 'linux'
         run: bash scripts/glibc-floor-start.sh target/${{ matrix.target }}/release/carrick
 
-      # The tsrs addon ships beside the binary on the three platforms it is
-      # built for (READY-tsrs-infer T2); darwin-x64 and win32 ship without it
-      # and the sidecar says `addon_missing`.
-      - name: Build the tsrs addon
-        id: addon
-        if: matrix.platform == 'linux' || (matrix.platform == 'darwin' && matrix.arch == 'arm64')
-        uses: ./.github/actions/build-addon
-        with:
-          target: ${{ matrix.target }}
-
       - name: Build the platform package
         shell: bash
-        env:
-          ADDON: ${{ steps.addon.outputs.path }}
         run: |
           set -euo pipefail
           BINARY="target/${{ matrix.target }}/release/carrick"
@@ -503,7 +491,6 @@ jobs:
             --arch "${{ matrix.arch }}" \
             --version "${{ steps.version.outputs.version }}" \
             --binary "$BINARY" \
-            ${ADDON:+--addon "$ADDON"} \
             --out dist/platform
           # Asserted rather than assumed: a script that writes nothing and
           # exits 0 is how the win32 leg of 0.3.52 passed this step with no
@@ -532,7 +519,16 @@ jobs:
           path: dist/tarballs/*.tgz
           retention-days: 1
 
-      # The same binary and addon for the cloud package (`publish-cloud`). Not
+      # Only the cloud package carries the tsrs addon (carrick#5701): nothing on
+      # a customer's machine loads it.
+      - name: Build the tsrs addon
+        id: addon
+        if: matrix.platform == 'linux' && matrix.arch == 'arm64'
+        uses: ./.github/actions/build-addon
+        with:
+          target: ${{ matrix.target }}
+
+      # The same binary, with that addon, for the cloud package (`publish-cloud`). Not
       # named platform-*: the customer publish takes every artifact that is.
       - name: Stage the cloud package's parts
         if: matrix.platform == 'linux' && matrix.arch == 'arm64'
