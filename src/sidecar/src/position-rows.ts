@@ -249,7 +249,7 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
     indexes: number[],
     hashes: Map<number, string>,
     extra: string[]
-  ): { missed: number[]; program: ts.Program } => {
+  ): { missed: number[]; declarations: string[] } => {
     const loadStarted = performance.now();
     const read = new Map<number, string | undefined>();
     for (const index of indexes) {
@@ -287,11 +287,12 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
       }
     }
     loadRequiredPackages(project, [...read.values()].filter((f): f is string => f !== undefined));
+    // What the language service's program has for roots: every file the project has loaded, in that order.
+    const loaded = (project as unknown as { _context: { compilerFactory: { getSourceFilePaths(): Iterable<string> } } })._context.compilerFactory;
+    const declarations = [...loaded.getSourceFilePaths()].filter(isDeclarationFileName);
     let walkStarted = 0;
-    let walked: ts.Program | undefined;
     const walk = (program: ts.Program, facade?: TsrsFacade): GroupWalk => {
       walkStarted = performance.now();
-      walked = program;
       const walker = new PositionWalker(program, paths, loader, facade);
       const group: GroupWalk = { lines: new Map(), missed: [], counts: { rows: 0, resolved: 0, any: 0, error_type: 0, jsx: 0 } };
       for (const [index, fileName] of read) {
@@ -326,17 +327,14 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
     for (const key of ['rows', 'resolved', 'any', 'error_type', 'jsx'] as const) counts[key] += group.counts[key];
     counts.load_ms += walkStarted - loadStarted;
     counts.walk_ms += performance.now() - walkStarted;
-    return { missed: group.missed, program: walked! };
+    return { missed: group.missed, declarations };
   };
 
   const hashes = new Map<number, string>();
   for (const [key, indexes] of groups) {
     const project = loader.getProjectFor(key);
-    const { missed, program } = walkGroup(project, key === '', indexes, hashes, programOnly.get(key) ?? []);
-    if (missed.length > 0) {
-      const declarations = program.getRootFileNames().filter(isDeclarationFileName);
-      untaken.set(key, { indexes: missed, declarations });
-    }
+    const { missed, declarations } = walkGroup(project, key === '', indexes, hashes, programOnly.get(key) ?? []);
+    if (missed.length > 0) untaken.set(key, { indexes: missed, declarations });
     // One owner's program at a time.
     loader.releaseProjectFor(key);
   }

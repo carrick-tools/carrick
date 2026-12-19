@@ -36,7 +36,10 @@ const SHAPES: Record<string, string> = {
   'package.json': JSON.stringify({ name: 'shapes', version: '1.0.0' }),
   // Not taken by the program: its options refuse JavaScript. What it imports is.
   'node_modules/rules/index.d.ts': 'export declare function rule(name: string): { on: boolean };\n',
-  'lint.config.mjs': 'import { rule } from "rules";\nexport const on = rule("a").on;\nexport default { rules: [] };\nexport const size = [1].map((n) => n + 1);\n',
+  'lint.config.mjs': 'import { rule } from "rules";\nexport const on = rule("a").on && ambient(1).made;\nexport default { rules: [] };\nexport const size = [1].map((n) => n + 1);\n',
+  // Loaded by a reference in a file of the program, and by nothing the config file names.
+  'node_modules/ambient/index.d.ts': 'declare function ambient(at: number): { made: boolean };\n',
+  'src/uses-ambient.ts': '/// <reference types="ambient" />\nexport const made = ambient(2).made;\n',
   // A script: no module symbol.
   'src/globals.ts': 'declare const VERSION: string;\ninterface Window { tag: string }\nfunction globalHelper(): string { return VERSION; }\n',
   'src/legacy.d.ts': 'declare function legacy(name: string): legacy.Handle;\ndeclare namespace legacy { interface Handle { close(): void } }\nexport = legacy;\n',
