@@ -570,7 +570,7 @@ export class TsrsFacade {
    * loaded after the shadow was written (or one added to the project since). Their types are not in the bridge's program.
    */
   lacks(project: Project): number {
-    return project.getSourceFiles().filter((sf) => !this.base.has(sf.compilerNode.fileName)).length;
+    return project.getSourceFiles().filter((sf) => !this.base.has(sf.compilerNode.fileName) && !refusedFile(project, sf)).length;
   }
 
   constructor(
@@ -635,7 +635,10 @@ export class TsrsFacade {
       const node = sf.compilerNode;
       const base = this.base.get(node.fileName);
       // A file the shadow was not written from (one added since): its types are not in the bridge's program.
-      if (base === undefined) fallback('program_files_changed', node.fileName);
+      if (base === undefined) {
+        if (refusedFile(this.project, sf)) continue;
+        fallback('program_files_changed', node.fileName);
+      }
       if (base === node && !this.touched.has(node.fileName)) continue;
       this.touched.set(node.fileName, sf);
       if (node.text === base.text) this.rewrites.delete(node.fileName);
@@ -1074,6 +1077,12 @@ export class TsrsFacade {
   formatFlags(flags: ts.TypeFormatFlags | undefined): number {
     return this.typeFormatFlags.toTsrs(flags ?? DEFAULT_TYPE_FORMAT);
   }
+}
+
+/** Whether `sf` is a JavaScript file that the project's options keep out of its program, though ts-morph holds it. */
+function refusedFile(project: Project, sf: SourceFile): boolean {
+  const { allowJs, checkJs } = project.getCompilerOptions();
+  return !(allowJs ?? checkJs) && /\.[cm]?jsx?$/.test(sf.compilerNode.fileName);
 }
 
 /** The `name` a CommonJS file's `exports.name = ...` assigns, for its `exports`: TypeScript 6 gives the two one symbol. */

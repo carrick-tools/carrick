@@ -34,8 +34,9 @@ const SHAPES: Record<string, string> = {
     include: ['src'],
   }),
   'package.json': JSON.stringify({ name: 'shapes', version: '1.0.0' }),
-  // Not taken by the program: its options refuse JavaScript.
-  'lint.config.mjs': 'export default { rules: [] };\nexport const size = [1].map((n) => n + 1);\n',
+  // Not taken by the program: its options refuse JavaScript. What it imports is.
+  'node_modules/rules/index.d.ts': 'export declare function rule(name: string): { on: boolean };\n',
+  'lint.config.mjs': 'import { rule } from "rules";\nexport const on = rule("a").on;\nexport default { rules: [] };\nexport const size = [1].map((n) => n + 1);\n',
   // A script: no module symbol.
   'src/globals.ts': 'declare const VERSION: string;\ninterface Window { tag: string }\nfunction globalHelper(): string { return VERSION; }\n',
   'src/legacy.d.ts': 'declare function legacy(name: string): legacy.Handle;\ndeclare namespace legacy { interface Handle { close(): void } }\nexport = legacy;\n',
@@ -43,8 +44,20 @@ const SHAPES: Record<string, string> = {
   // Two installed copies of one package: each folder's files read their own.
   'packages/ui/node_modules/kit/index.d.ts': 'export interface Kit { old: string }\nexport declare function use(): Kit;\n',
   'packages/ui/src/panel.ts': "import { use } from 'kit';\nexport const panel = use().old;\n",
-  'src/node_modules/kit/index.d.ts': 'export interface Kit { current: number }\nexport declare function use(): Kit;\n',
+  'src/node_modules/kit/index.d.ts': "import * as parts from './parts';\nexport interface Kit { current: parts.Count }\nexport declare function use(): Kit;\n",
+  'src/node_modules/kit/parts.d.ts': 'export type Count = number;\n',
   'src/deep/panel.ts': "import { use } from 'kit';\nimport { panel } from '../../packages/ui/src/panel';\nexport const both = [use().current, panel];\n",
+  // One package version installed twice: TypeScript 6 reads the second install as the first.
+  'packages/ui/node_modules/icons/package.json': JSON.stringify({ name: 'icons', version: '1.0.0', types: 'index.d.ts' }),
+  'packages/ui/node_modules/icons/index.d.ts': "import { Size } from 'base';\nexport declare const Plus: { size: Size };\n",
+  'packages/ui/node_modules/base/package.json': JSON.stringify({ name: 'base', version: '1.0.0', types: 'index.d.ts' }),
+  'packages/ui/node_modules/base/index.d.ts': 'export interface Size { wide: number }\n',
+  'src/node_modules/icons/package.json': JSON.stringify({ name: 'icons', version: '1.0.0', types: 'index.d.ts' }),
+  'src/node_modules/icons/index.d.ts': "import { Size } from 'base';\nexport declare const Plus: { size: Size };\n",
+  'src/node_modules/base/package.json': JSON.stringify({ name: 'base', version: '1.0.0', types: 'index.d.ts' }),
+  'src/node_modules/base/index.d.ts': 'export interface Size { wide: number }\n',
+  'packages/ui/src/icon.ts': "import { Plus } from 'icons';\nexport const wide = Plus.size.wide;\n",
+  'src/deep/icon.ts': "import { wide } from '../../packages/ui/src/icon';\nimport { Plus } from 'icons';\nexport const both = [Plus.size.wide, Plus.size, wide];\n",
   'src/env.ts': 'declare global {\n  interface Named<T> { [name: string]: T | undefined }\n  interface Flags { [name: string]: boolean }\n  interface Env extends Named<string> { TZ?: string }\n  var process: { env: Env; own: Named<string>; on: Flags; held: { [name: string]: 1 } };\n}\nexport {};\n',
   // A print whose length is mostly module paths, which the shadow holds under a longer folder than the tree's.
   'src/long/deeply/nested/module-of-values.ts': 'export const one = 1;\n',
@@ -158,10 +171,11 @@ describe('position rows on the tsrs engine', { skip: !addon }, () => {
         ENGINE_WAIT_MS
       );
       assert.strictEqual(frame.status, 'success', JSON.stringify(frame.errors));
-      return { rows: zlib.gunzipSync(fs.readFileSync(out)).toString('utf8'), stderr: client.stderr() };
     } finally {
       await client.stop();
     }
+    // Read once the process is gone: its last lines can arrive after its answer.
+    return { rows: zlib.gunzipSync(fs.readFileSync(out)).toString('utf8'), stderr: client.stderr() };
   };
   const engineLines = (stderr: string): string[] => stderr.split('\n').filter((l) => /position_rows engine|shadow|tripwire|signal/i.test(l));
 

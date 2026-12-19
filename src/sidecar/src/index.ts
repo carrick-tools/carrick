@@ -1296,7 +1296,7 @@ function positionRowsOnTsrs(
   // The shadow is the loader's default program: a monorepo package's own program, or a `scripts` one, is not in it.
   if (!defaultProgram) signal = 'not_default_program';
   else {
-    const used = tsrsEngine(loader, log, [], { pinPerFolder: true });
+    const used = tsrsEngine(loader, log, [], { importsAsRead: true });
     if ('signal' in used) signal = used.signal;
     else {
       const answered = answerOnTsrs(used.facade, () => walk(used.facade));

@@ -264,12 +264,6 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
         }
         hashes.set(index, crypto.createHash('sha256').update(bytes).digest('hex'));
       }
-      // A JavaScript file the project's options refuse is not in its program, added or not.
-      const { allowJs, checkJs } = project.getCompilerOptions();
-      if (!(allowJs ?? checkJs) && /\.[cm]?jsx?$/.test(file)) {
-        read.set(index, undefined);
-        continue;
-      }
       // A file no program lists is added, as `infer` adds one.
       let sourceFile = project.getSourceFile(file);
       if (!sourceFile) {

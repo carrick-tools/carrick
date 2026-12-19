@@ -132,9 +132,16 @@ interface InternalProgram {
 interface InternalSourceFile {
   imports?: ts.StringLiteralLike[];
   moduleAugmentations?: ts.StringLiteralLike[];
+  redirectInfo?: { redirectTarget: ts.SourceFile };
 }
 
 const MISSING = (spec: string): string => `__held_unresolved__/${spec.replace(/[^A-Za-z0-9@/._-]/g, '_')}`;
+
+/** The file TypeScript 6 reads in place of `file`: the first install of the same package version, when `file` is a later one. */
+function redirectTarget(program: ts.Program, file: string): string | undefined {
+  const sf = program.getSourceFile(file) as (ts.SourceFile & InternalSourceFile) | undefined;
+  return sf?.redirectInfo?.redirectTarget.fileName;
+}
 
 /** A `/// <reference types>` or import target written for a vendored file: relative, JS-spelled for declaration files. */
 function relativeSpecifier(fromFile: string, toFile: string): string {
@@ -284,16 +291,17 @@ export interface ShadowOptions {
   /**
    * A bare specifier that own files in different folders resolve to different files (two installed copies of one
    * package) goes to each folder's own file, through a link in a `node_modules` beside the importer, and not to the
-   * one file `paths` can name.
+   * one file `paths` can name. And two installs of one package version are one file, as TypeScript 6 reads them
+   * (`redirectInfo`): it resolves nothing from the second, so a name that led there would lose that copy's imports.
    */
-  pinPerFolder?: boolean;
+  importsAsRead?: boolean;
 }
 
 export function writeShadow(
   loader: ProjectLoader,
   outDir: string,
   graphql?: { types: GraphqlTypes; roots: GraphqlRoot[] },
-  { pinPerFolder = false }: ShadowOptions = {}
+  { importsAsRead = false }: ShadowOptions = {}
 ): ShadowResult {
   const scanRoot = loader.getScanRoot();
   const program = loader.getProject().getProgram().compilerObject;
@@ -318,6 +326,7 @@ export function writeShadow(
     const file = sf.fileName;
     if (isLibraryFile(program, file)) continue;
     const literals = moduleLiterals(program, sf);
+    if (importsAsRead) for (const lit of literals) if (lit.to) lit.to = redirectTarget(program, lit.to) ?? lit.to;
     if (isOwn(file)) {
       ownFiles.push(ownRelative(file));
       const out = shadowPath(file);
@@ -348,7 +357,7 @@ export function writeShadow(
     vendored++;
   }
 
-  if (pinPerFolder) {
+  if (importsAsRead) {
     for (const spec of new Set(pathConflicts.map((c) => c.spec))) {
       const folders = [...pins.get(spec)!];
       // Two files for one specifier in one folder (an `import` and a `require` condition) is no folder's to tell.
@@ -375,7 +384,10 @@ export function writeShadow(
     .filter((name) => !name.endsWith('.full'));
   // Every non-library program file is a root, so `@types` the loader included on its own and the
   // synthesised JSX runtime import's target stay in the program.
-  const files = program.getSourceFiles().filter((sf) => !isLibraryFile(program, sf.fileName)).map((sf) => shadowPath(sf.fileName));
+  const files = program
+    .getSourceFiles()
+    .filter((sf) => !isLibraryFile(program, sf.fileName) && !(importsAsRead && redirectTarget(program, sf.fileName)))
+    .map((sf) => shadowPath(sf.fileName));
   const jsx = ({ 1: 'preserve', 2: 'react', 3: 'react-native', 4: 'react-jsx', 5: 'react-jsxdev' } as Record<number, string>)[options.jsx ?? 0];
   const passed = [
     'noImplicitAny', 'strictNullChecks', 'noUnusedLocals', 'noUnusedParameters', 'exactOptionalPropertyTypes',
