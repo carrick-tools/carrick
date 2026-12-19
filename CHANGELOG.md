@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.228](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.227...carrick-v0.3.228) (2026-12-19)
+
+
+### Features
+
+* **pair-judge:** stored pair answer records what it read outside its packet (PR A of [#4737](https://github.com/carrick-tools/carrick/issues/4737)) ([#5702](https://github.com/carrick-tools/carrick/issues/5702)) ([3626dae](https://github.com/carrick-tools/carrick/commit/3626dae97224accfdfe61df80fd560294cec2e6a))
+
+
+### Bug Fixes
+
+* **scanner:** a call that writes its dispatch case as a literal keeps it ([#5161](https://github.com/carrick-tools/carrick/issues/5161)) ([#5698](https://github.com/carrick-tools/carrick/issues/5698)) ([13aa4a0](https://github.com/carrick-tools/carrick/commit/13aa4a093872f7d8c38d2da3fa0e6a7edc02bf83))
+
 ## [0.3.227](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.226...carrick-v0.3.227) (2026-12-19)
 
 
