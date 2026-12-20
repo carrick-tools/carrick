@@ -88,6 +88,6 @@ runs:
         version=$(node -e 'const m={exports:{}};process.dlopen(m,require("node:path").resolve(process.argv[1]));process.stdout.write(m.exports.version())' "$ADDON")
         echo "addon version: $version"
         case "$version" in
-          *+tsrs.7.1.0-rc.3) ;;
+          *+tsrs.7.1.0) ;;
           *) echo "::error::the addon reports '$version', not the tsrs pin in crates/tsrs-bridge/Cargo.toml"; exit 1 ;;
         esac
