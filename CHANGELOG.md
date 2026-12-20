@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.232](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.231...carrick-v0.3.232) (2026-12-20)
+
+
+### Features
+
+* **compiler engine:** the cloud package's compat judge runs on tsrs 7.1.0 ([#5726](https://github.com/carrick-tools/carrick/issues/5726)) ([8281e8b](https://github.com/carrick-tools/carrick/commit/8281e8b693ba7ff6142878eb0f8a904fa263b928))
+
 ## [0.3.231](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.230...carrick-v0.3.231) (2026-12-20)
 
 
