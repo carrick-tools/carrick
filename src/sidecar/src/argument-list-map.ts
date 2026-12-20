@@ -17,7 +17,7 @@
  * tuple a library uses as a sentinel) says nothing either way.
  */
 
-import * as ts from 'typescript';
+import ts from 'typescript';
 
 type Bindings = ReadonlyMap<ts.TypeParameterDeclaration, Bound>;
 interface Bound {

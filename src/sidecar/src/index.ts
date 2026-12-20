@@ -27,6 +27,7 @@ import { tsrsAddonPresence } from './tsrs-addon.js';
 import { TypeBundler } from './bundler.js';
 import { TypeInferrer } from './type-inferrer.js';
 import { DefinitionResolver } from './definition-resolver.js';
+import { answerThroughStops, answerThroughStopsAsync, compilerStopped } from './compiler-process.js';
 import {
   captureStub,
   warmCapture,
@@ -130,6 +131,17 @@ interface ProjectComponents {
  * the service's files (carrick#1604).
  */
 let components = new Map<string, ProjectComponents>();
+
+/** The `add_program_files` requests since `init`: what the program holds that no tsconfig names. */
+let addedFiles: (SidecarRequest & { action: 'add_program_files' })[] = [];
+
+/** Drop every program of a compiler that is gone, and put back the files earlier requests added. */
+function rebuildPrograms(): void {
+  projectLoader?.releaseAllProjects();
+  components = new Map();
+  forgetInstalledPackageExports();
+  for (const request of addedFiles) handleAddProgramFiles(request);
+}
 
 /**
  * Reads a capture stub's own declaration tree and nothing of the init'd
@@ -452,17 +464,25 @@ async function handleCheckV2Async(
   keepalive.unref();
   try {
     log(`check_v2: ${request.stubs.length} stub(s), ${request.pairs.length} pair(s)`);
-    const result = await runCheck(
-      {
-        stubs: request.stubs,
-        pairs: request.pairs,
-        workspaceRoot: request.workspace_root,
-        cleanup: request.keep_workspace !== true,
+    const result = await answerThroughStopsAsync({
+      answer: () =>
+        runCheck(
+          {
+            stubs: request.stubs,
+            pairs: request.pairs,
+            workspaceRoot: request.workspace_root,
+            cleanup: request.keep_workspace !== true,
+          },
+          (p) => {
+            phase = p;
+          }
+        ),
+      rebuild: rebuildPrograms,
+      failed: (reason) => {
+        throw new Error(reason);
       },
-      (p) => {
-        phase = p;
-      }
-    );
+      log: logError,
+    });
     clearInterval(keepalive);
     const response: CheckV2Response = {
       request_id: request.request_id,
@@ -732,7 +752,7 @@ function servedAnswer(key: AnswerKey): KeptAnswer | undefined {
 
 /** carrick#2843: keep `answer` for `key`, with the programs it was read in as they stand. */
 function keepAnswer(key: AnswerKey, programKeys: string[], answer: KeptAnswer): void {
-  if (!keepable(answer)) return;
+  if (!keepable(answer) || compilerStopped()) return;
   try {
     const loader = initializedLoader();
     writeEntry(
@@ -1544,9 +1564,17 @@ function processLine(line: string): void {
     return;
   }
 
-  // Handle request
-  const response = handleRequest(parseResult.request);
-  writeResponse(response);
+  const request = parseResult.request;
+  if (request.action === 'init') addedFiles = [];
+  writeResponse(
+    answerThroughStops<SidecarResponse>({
+      answer: () => handleRequest(request),
+      rebuild: rebuildPrograms,
+      failed: (reason) => ({ request_id: request.request_id, status: 'error', errors: [reason] }),
+      log: logError,
+    })
+  );
+  if (request.action === 'add_program_files') addedFiles.push(request);
 }
 
 /** How often the sidecar looks for the process that started it. */

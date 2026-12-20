@@ -22,6 +22,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.join(__dirname, '..', '..', 'src');
 const CAPTURE = path.join(SRC, 'capture');
 
+const COMPILER_LEAVES = ['../native-compiler.js', '../answer-watch.js'];
+
 function importsOf(file: string): string[] {
   // Strip comments first: doc prose legitimately mentions import("...").
   const text = fs
@@ -78,6 +80,14 @@ describe('capture bundle seam (pinned decision 11a)', () => {
         ) {
           const statement = fs.readFileSync(file, 'utf8').split('\n').find((l) => l.includes(`'${spec}'`));
           assert.match(statement ?? '', /^import type /, `${spec} is imported for more than its types`);
+          continue;
+        }
+        // Which compiler is installed, and the watch on its answers, are one
+        // answer for the judge and the compiler layer (src/ts7) alike. Both
+        // are leaves: node builtins, and the compiler's types, only.
+        if (COMPILER_LEAVES.includes(spec)) {
+          const leaf = path.join(SRC, path.basename(spec, '.js') + '.ts');
+          for (const its of importsOf(leaf)) assert.match(its, /^(node:|typescript-native\/)/, `${leaf} is no leaf`);
           continue;
         }
         // A relative specifier must RESOLVE inside capture/: a `./`-prefixed
