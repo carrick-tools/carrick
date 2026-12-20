@@ -476,7 +476,7 @@ export class LayerProgram implements Values {
     return this.#program
       .getSourceFileNames()
       .map(this.#given.fromDisk)
-      .filter((name: string) => /\.d\.([^/]+\.)?[cm]?ts$/.test(name) && !roots.has(name) && !name.startsWith(`${LIBRARY}/`) && declares(this.#host.readFile?.(name) ?? ts.sys.readFile(name)));
+      .filter((name: string) => /\.d\.([^/]+\.)?[cm]?ts$/.test(name) && !isAside(name) && !roots.has(name) && !name.startsWith(`${LIBRARY}/`) && declares(this.#host.readFile?.(name) ?? ts.sys.readFile(name)));
   }
   getCurrentDirectory = () => this.#host?.getCurrentDirectory?.() ?? process.cwd();
   getSourceFile = (name: string) => this.#redirects().get(name) ?? this.#file(this.#given.toDisk(name));
