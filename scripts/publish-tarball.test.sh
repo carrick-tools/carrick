@@ -11,8 +11,13 @@ pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; failures=$((failures + 1)); }
 
 mkdir -p "$work/package"
-echo '{"name":"@carrick-tools/cloud-linux-arm64","version":"9.9.9"}' > "$work/package/package.json"
+echo '{"name":"@carrick-tools/cloud-linux-arm64","version":"9.9.9","gitHead":"0123456789abcdef0123456789abcdef01234567"}' > "$work/package/package.json"
 tar -czf "$work/pkg.tgz" -C "$work" package
+# A tarball that states no commit: what `npm pack` writes unless the release
+# puts gitHead in the manifest first.
+mkdir -p "$work/bare/package"
+echo '{"name":"carrick","version":"9.9.9"}' > "$work/bare/package/package.json"
+tar -czf "$work/bare.tgz" -C "$work/bare" package
 
 # curl answers the next code in codes.txt, the last one for ever after.
 cat > "$work/curl" <<'STUB'
@@ -67,6 +72,12 @@ run 1 "403 Forbidden" 60 404 200
 run 0 "+ ok" 0 404
 [ "$code" = 1 ] && [[ "$out" == *"still not readable"* ]] && pass "a version never served fails" || fail "never served: $code $out"
 
+# npm writes gitHead only when it publishes a folder. carrick@0.3.232 went out
+# as a tarball without one, and the cloud's runner pin refused the release.
+tarball="$work/bare.tgz" run 0 "+ ok" 60 404 200
+[ "$code" = 1 ] && [ "$(published)" = 0 ] && [[ "$out" == *"gitHead"* ]] \
+  && pass "a tarball that states no commit is not published" || fail "no gitHead: $code $out"
+
 # The workflow: a cloud package that fails to publish must not stop or change
 # the customer packages, and the cloud hears of a release only once both
 # publish jobs are over.
@@ -90,6 +101,10 @@ if "ref: ${{ needs.target.outputs.sha }}" not in cloud: problems.append("publish
 # The customer package is installed and run before it can reach npm (carrick#5116).
 steps = [job("publish").find(f"scripts/{s}.sh ./pack/carrick-") for s in ("prove-cli-tarball", "publish-tarball")]
 if not 0 <= steps[0] < steps[1]: problems.append("publish does not prove the packed carrick before it publishes it")
+# The packed carrick states the tag's commit (the cloud's runner pin checks it).
+stamp = job("publish").find('npm pkg set "gitHead=$SHA"')
+if not 0 <= stamp < job("publish").find("npm pack --pack-destination") or "SHA: ${{ needs.target.outputs.sha }}" not in job("publish"):
+    problems.append("publish does not write the tag's commit as gitHead before it packs carrick")
 # The customer publish takes every artifact named platform-*.
 if "pattern: platform-*" not in job("publish"): problems.append("the customer publish no longer takes platform-*; check this test")
 part = re.search(r"name: (\S+)\n\s+path: cloud-parts", job("binaries"))

@@ -21,6 +21,13 @@ manifest="$(tar -xzOf "$tarball" package/package.json)"
 name="$(node -p 'JSON.parse(process.argv[1]).name' "$manifest")"
 version="$(node -p 'JSON.parse(process.argv[1]).version' "$manifest")"
 
+# npm writes gitHead only when it publishes a folder, and the cloud's runner
+# pin refuses a package that does not name its commit (0.3.232 had none).
+if ! node -e 'process.exit(/^[0-9a-f]{40}$/.test(JSON.parse(process.argv[1]).gitHead ?? "") ? 0 : 1)' "$manifest"; then
+  echo "::error::$name@$version names no commit: its package.json needs gitHead before it is packed. Nothing was published."
+  exit 1
+fi
+
 # The registry itself, not `npm view`, which answers inconsistently while a
 # version is being processed.
 served() {
