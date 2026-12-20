@@ -4894,12 +4894,31 @@ export class TypeInferrer {
     const read = this.argumentListEntryItem(node) ?? atCaller.type;
     // A place is read by what it quotes; a kind whose reader finds nothing at
     // the node names no type, and the node's own type never stands in.
-    const type = place ? this.typeAtPlace(node, read, place) : read;
+    let type = place ? this.typeAtPlace(node, read, place) : read;
     if (!type) {
       return this.placeRefused(
         request,
         `the quoted node holds no ${place?.kind.replace('_', ' ')} the engine can read`
       );
+    }
+    // carrick#5737: a serving side's declared type that names the framework's
+    // response type carries its body in a type argument. The body is read
+    // there, never the response object.
+    if (
+      place &&
+      place.role === 'producer' &&
+      place.part === 'response' &&
+      (place.kind === 'annotation' || place.kind === 'type_argument') &&
+      this.isFrameworkMachinery(this.unwrapPromiseType(type))
+    ) {
+      const body = this.bodyTypeOfResponseType(this.unwrapPromiseType(type));
+      if (!body) {
+        return this.placeRefused(
+          request,
+          'the quoted type is the framework response object and states no one body type'
+        );
+      }
+      type = body;
     }
     let typeString = typeText(type, node);
 
@@ -13618,6 +13637,32 @@ export class TypeInferrer {
    * The answer to a model-found place the engine will not read: unknown, with
    * the reason `question_failed_check` and why.
    */
+  /**
+   * The body a response type carries (carrick#5737), by structure: the one
+   * type argument of the type that a zero-argument member of it yields as a
+   * promise (`json(): Promise<T>`). No member or type name is consulted. A
+   * type with no such argument, or with two distinct ones, states no one body
+   * type and reads as `undefined`.
+   */
+  private bodyTypeOfResponseType(type: Type): Type | undefined {
+    const args = [...type.getTypeArguments(), ...type.getAliasTypeArguments()];
+    if (args.length === 0) return undefined;
+    const found = new Set<ts.Type>();
+    for (const property of type.getProperties()) {
+      const declaration = property.getValueDeclaration() ?? property.getDeclarations()[0];
+      if (!declaration) continue;
+      for (const signature of property.getTypeAtLocation(declaration).getCallSignatures()) {
+        if (signature.getParameters().length !== 0) continue;
+        const yielded = this.unwrapPromiseType(signature.getReturnType());
+        if (yielded === signature.getReturnType()) continue;
+        if (args.some((arg) => arg.compilerType === yielded.compilerType)) found.add(yielded.compilerType);
+      }
+    }
+    if (found.size !== 1) return undefined;
+    const [only] = [...found];
+    return args.find((arg) => arg.compilerType === only);
+  }
+
   private placeRefused(request: InferRequestItem, detail: string): InferredType {
     return this.decidedAbstain(
       request,
