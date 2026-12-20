@@ -179,7 +179,9 @@ describe('the compiler layer says what TypeScript 6 says', () => {
     assert.deepStrictEqual([expected.tokens.length, expected.printed[0]], [9, "declare module 'n' { const a: 1; }"]);
     assert.deepStrictEqual(read(layer as Compiler), expected);
     const file = layer.createSourceFile('a.ts', 'let a; let b;', layer.ScriptTarget.Latest, true);
-    assert.throws(() => layer.factory.updateSourceFile(file, []), /does not answer ts.factory.updateSourceFile yet/);
+    const updated = layer.factory.updateSourceFile(file, [file.statements[1]]);
+    assert.strictEqual(layer.createPrinter().printFile(updated), 'let b;\n');
+    assert.strictEqual(layer.createPrinter().printFile(file), 'let a; let b;');
   });
 
   it('marks `declare global` and a namespace, which TypeScript 7 does not', () => {
@@ -237,15 +239,6 @@ describe('a question the compiler refuses', () => {
   });
 });
 
-/** Names this PR leaves unanswered, each with the job whose PR brings it. A call of one throws. */
-const LATER = [
-  'getEmitModuleResolutionKind', // modules
-  'getFileMatcherPatterns', // config files
-  'getOutputFileNames', // capture
-  'matchFiles', // config files
-  'resolveTypeReferenceDirective', // modules
-];
-
 describe('the compiler layer answers every name the engine uses', () => {
   const engine = path.dirname(SIDECAR_PATH);
   const sources = (dir: string): string[] =>
@@ -258,11 +251,10 @@ describe('the compiler layer answers every name the engine uses', () => {
   const text = [...sources(engine), fs.readFileSync(require.resolve('ts-morph'), 'utf8'), fs.readFileSync(require.resolve('@ts-morph/common'), 'utf8')].join('\n');
   const inSix = six as unknown as Record<string, any>;
 
-  it('and fails loudly at the ones still to come', () => {
+  it('and leaves none out', () => {
     const used = new Set([...text.matchAll(/\bts\.([A-Za-z]\w*)/g)].map((match) => match[1]).filter((name) => name in inSix));
     assert.ok(used.size > 150, `${used.size} names`);
     assert.deepStrictEqual([...used].filter((name) => layer[name] === undefined).sort(), []);
-    for (const name of LATER) assert.throws(() => layer[name](), /does not answer/, name);
   });
 
   it('and every enum member, each with a number of its own', () => {

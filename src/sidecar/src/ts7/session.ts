@@ -57,6 +57,37 @@ export class CompilerStopped extends Error {}
 /** What the layer asked, for the log and the tests. */
 export const asked = { starts: 0, requests: 0, refused: 0 };
 
+/** How one program's files are read: `serverFS.useOS` of the API for a file the compiler is to read itself. */
+export interface FileCallbacks {
+  readFile(name: string): any;
+  fileExists(name: string): any;
+  directoryExists(name: string): any;
+  realpath(name: string): any;
+}
+const { serverFS } = apiModule('api/fs.js');
+let reading: FileCallbacks | undefined;
+/** Ask what reads files, with `files` to read them by. No other question reads any but the disk's. */
+export function readingThrough<T>(files: FileCallbacks, ask: () => T): T {
+  const outer = reading;
+  reading = files;
+  try {
+    return ask();
+  } finally {
+    reading = outer;
+  }
+}
+const through = (name: keyof FileCallbacks) => (file: string) => (reading ? reading[name](file) : serverFS.useOS);
+const callbacks = {
+  readFile: through('readFile'),
+  fileExists: through('fileExists'),
+  directoryExists: through('directoryExists'),
+  realpath: through('realpath'),
+  getAccessibleEntries: serverFS.useOS,
+  stat: serverFS.useOS,
+  writeFile: serverFS.useOS,
+  removeFile: serverFS.useOS,
+};
+
 let session: native.API | undefined;
 let watch: AnswerWatch | undefined;
 let stopped: string | undefined;
@@ -65,7 +96,7 @@ let stopped: string | undefined;
 export function compiler(): native.API {
   if (stopped) throw new CompilerStopped(stopped);
   if (session) return session;
-  const started = new API({ tsserverPath: installed!.executable });
+  const started = new API({ tsserverPath: installed!.executable, fs: callbacks as any });
   const channel = channelOf(started);
   watch = watchAnswers(channel, ANSWER_LIMIT_MS);
   /** An object of a compiler since replaced asks one that is gone, and says nothing about the one that runs. */

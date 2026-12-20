@@ -91,6 +91,48 @@ function aboutNodes(native: any, within: Values, question: string, one: (node: a
   };
 }
 
+/**
+ * A built type's text literals in double quotes, as TypeScript 6 writes them.
+ * Its 7 keeps the quotes of the source the literal was read from. A member's
+ * name keeps its own in both.
+ */
+function inDoubleQuotes(node: any): any {
+  const visit = (at: any) => {
+    if (at.kind === SyntaxKind.LiteralType && at.literal.kind === SyntaxKind.StringLiteral) {
+      Object.defineProperty(at.literal, 'tokenFlags', { value: at.literal.tokenFlags & ~ts.TokenFlags.SingleQuote });
+    }
+    at.forEachChild?.(visit);
+  };
+  if (node) visit(node);
+  return node;
+}
+/**
+ * The same for a type already printed: a quoted name follows what opens or
+ * parts members, and a `}` that ends a template literal type's `${` is read on
+ * as the template.
+ */
+function textInDoubleQuotes(text: string): string {
+  if (!text.includes("'")) return text;
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, text);
+  const beforeName = new Set([SyntaxKind.OpenBraceToken, SyntaxKind.SemicolonToken, SyntaxKind.ReadonlyKeyword, SyntaxKind.GetKeyword, SyntaxKind.SetKeyword]);
+  /** What each open brace opened. */
+  const open: ('template' | 'members')[] = [];
+  let written = '';
+  let last: number | undefined;
+  for (let token = scanner.scan(); token !== SyntaxKind.EndOfFile; token = scanner.scan()) {
+    const opened = token === SyntaxKind.CloseBraceToken ? open.pop() : undefined;
+    if (opened === 'template') token = scanner.reScanTemplateToken(false);
+    if (token === SyntaxKind.TemplateHead || token === SyntaxKind.TemplateMiddle) open.push('template');
+    else if (token === SyntaxKind.OpenBraceToken) open.push('members');
+    const part = scanner.getTokenText();
+    const turns = token === SyntaxKind.StringLiteral && part.startsWith("'") && !beforeName.has(last);
+    // The text is escaped already, but for the quote.
+    written += turns ? `"${part.slice(1, -1).replace(/\\'/g, "'").replace(/"/g, '\\"')}"` : part;
+    if (token !== SyntaxKind.WhitespaceTrivia && token !== SyntaxKind.NewLineTrivia) last = token;
+  }
+  return written;
+}
+
 const leftmost = (name: any): string | undefined => (name?.left ? leftmost(name.left) : name?.text);
 
 export function createChecker(native: any, within: Values, program: { fileId(file: any): string; roots: readonly string[]; declaringFile(specifier: string, from: any, name: string | undefined): string | undefined }): any {
@@ -158,10 +200,11 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
         toNodes([...new Set([type, ...wanted])], flags);
         if (printed.has(key)) return printed.get(key);
       }
-      const node = native.typeToTypeNode(unwrap(type), unwrap(at), flags);
+      const node = inDoubleQuotes(native.typeToTypeNode(unwrap(type), unwrap(at), flags));
       printed.set(key, node);
       return node;
     },
+    typeToString: (type: LayerType, at?: any, flags?: number) => textInDoubleQuotes(native.typeToString(unwrap(type), unwrap(at), flags)),
     // The compiler fails on a type that is no reference.
     getTypeArguments: (type: LayerType) =>
       type.objectFlags & ObjectFlags.Reference ? wrap(native.getTypeArguments(unwrap(type))) : [],

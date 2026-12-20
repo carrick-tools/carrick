@@ -1,17 +1,14 @@
 /**
- * What the core needs of module resolution and tsconfig files: enough to open
- * a project as TypeScript 6 opens it.
- *
- * Not the whole of it. `paths` and project references, a Deno module graph and
- * `sys.readDirectory` are still to come; what is missing throws
- * (`NotAnswered`) instead of resolving to something else.
+ * The compiler options as the native compiler takes them, and the imports a
+ * text names. What a name means is `resolution.ts`; tsconfig files are
+ * `tsconfig.ts`.
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { perCompiler } from './session.js';
+import { pathsBase } from './resolution.js';
 import { NotAnswered, ts } from './syntax.js';
-
+import './tsconfig.js';
 
 /** Options that name this process's own state, and not how a program is compiled. */
 const NOT_OPTIONS = new Set(['configFilePath', 'configFile', 'pathsBasePath', 'suppressOutputPathCheck']);
@@ -32,9 +29,33 @@ const projectFolder = (options: any, roots: readonly string[]): string =>
 const plain = (options: any): any =>
   Object.fromEntries(Object.entries(options ?? {}).filter(([name, value]) => value !== undefined && !NOT_OPTIONS.has(name)));
 
+/**
+ * Whether a project puts a library of its own (`@typescript/lib-dom`) in place
+ * of the compiler's. With the option on, TypeScript 7.1.2 fails at its first
+ * diagnostics where its caller's resolver finds no replacement, so it never gets the
+ * option, and a project that has such a library is refused.
+ */
+function replacesLibrary(options: any, folder: string): boolean {
+  if (!options.libReplacement) return false;
+  for (let at = folder; ; at = path.dirname(at)) {
+    if (ts.sys.getDirectories(path.join(at, 'node_modules', '@typescript')).some((name: string) => name.startsWith('lib-'))) return true;
+    if (at === path.dirname(at)) return false;
+  }
+}
+
 /** The engine's compiler options in the words TypeScript 7 takes. */
 export function optionsFor(options: any, roots: readonly string[]): any {
   const given = plain(options);
+  if (replacesLibrary(options, projectFolder(options, roots))) {
+    throw new NotAnswered('the compiler layer does not answer for a project with its own @typescript/lib-* package');
+  }
+  delete given.libReplacement;
+  // TypeScript 7 dropped `baseUrl`. The resolver answers it (`resolution.ts`), and `paths` is then read only to print a name.
+  if (given.paths) {
+    const base = pathsBase(options);
+    given.paths = Object.fromEntries(Object.entries<string[]>(given.paths).map(([name, places]) => [name, places.map((place) => path.resolve(base, place))]));
+  }
+  delete given.baseUrl;
   if (!given.typeRoots) {
     const typeRoots = typeRootsFrom(projectFolder(options, roots));
     if (typeRoots.length > 0) given.typeRoots = typeRoots;
@@ -42,114 +63,6 @@ export function optionsFor(options: any, roots: readonly string[]): any {
   if (Array.isArray(given.lib)) given.lib = given.lib.map((lib: string) => path.basename(lib));
   return given;
 }
-
-// ---- moduleResolution `node` (node10), which TypeScript 7 no longer has
-
-const isNode10 = (options: any): boolean =>
-  options.moduleResolution === ts.ModuleResolutionKind.Node10 ||
-  options.moduleResolution === ts.ModuleResolutionKind.Classic ||
-  (options.moduleResolution === undefined && options.module === ts.ModuleKind.CommonJS);
-
-const readJson = (file: string): any => {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return undefined;
-  }
-};
-const DECLARED = ['.ts', '.tsx', '.d.ts', '/index.ts', '/index.tsx', '/index.d.ts'];
-function declarationsAt(target: string): string | undefined {
-  const beside = target.replace(/\.(js|jsx|mjs|cjs)$/, '');
-  const tries = [...DECLARED.map((end) => target + end), ...(beside === target ? [] : DECLARED.slice(0, 3).map((end) => beside + end))];
-  return [...tries, ...(/\.tsx?$/.test(target) ? [target] : [])].find(ts.sys.fileExists);
-}
-
-/** The file node10 reads for `name` imported in `folder`: `types`, `typings`, `main` or the index, and never `exports`. */
-function node10(name: string, folder: string): any {
-  const scoped = name.startsWith('@');
-  const pkg = name.split('/').slice(0, scoped ? 2 : 1).join('/');
-  const inside = name.slice(pkg.length + 1);
-  for (let at = folder; ; at = path.dirname(at)) {
-    for (const root of [path.join(at, 'node_modules', pkg), path.join(at, 'node_modules/@types', pkg.replace(/^@/, '').replace('/', '__'))]) {
-      const manifest = readJson(path.join(root, 'package.json'));
-      if (!manifest) continue;
-      const versioned = manifest.typesVersions?.['*']?.[inside || '.']?.[0];
-      const entries = inside ? [inside, versioned] : [versioned, manifest.types, manifest.typings, manifest.main, 'index'];
-      const found = entries.filter(Boolean).map((entry) => declarationsAt(path.join(root, entry))).find(Boolean);
-      if (!found) continue;
-      const real = ts.sys.realpath(found);
-      return {
-        resolvedFileName: real,
-        ...(real === found ? {} : { originalPath: found }),
-        packageId: { name: manifest.name, subModuleName: path.relative(root, found), version: manifest.version ?? '', peerDependencies: '' },
-      };
-    }
-    if (at === path.dirname(at)) return undefined;
-  }
-}
-
-/**
- * The packages `folder`'s manifest names that have an `exports` map, each with
- * the file node10 reads. TypeScript 7 resolves everything else the same way,
- * and takes fixed answers for these.
- */
-function node10Entries(folder: string): any[] {
-  let at = folder;
-  while (!fs.existsSync(path.join(at, 'package.json')) && at !== path.dirname(at)) at = path.dirname(at);
-  const manifest = readJson(path.join(at, 'package.json'));
-  return Object.keys({ ...manifest?.dependencies, ...manifest?.devDependencies }).flatMap((moduleName) => {
-    if (!readJson(path.join(at, 'node_modules', moduleName, 'package.json'))?.exports) return [];
-    const found = node10(moduleName, at);
-    return found ? [{ moduleName, result: { resolvedFileName: found.resolvedFileName, packageId: found.packageId } }] : [];
-  });
-}
-
-const resolvers = perCompiler((api) => ({ api, made: new Map<string, any>() }));
-
-/** The compiler's module resolver for a program of these options and roots. */
-export function resolverFor(options: any, roots: readonly string[]): any {
-  const { api, made } = resolvers();
-  const given = optionsFor(options, roots);
-  const folder = projectFolder(options, roots);
-  const key = JSON.stringify([given, folder]);
-  if (!made.has(key)) {
-    // TypeScript 7 fails on a resolver callback that answers nothing, so the answers are given beforehand.
-    const fixed = isNode10(options) ? { moduleResolutions: { fallback: 'resolve', entries: node10Entries(folder) } } : undefined;
-    made.set(key, api.createModuleResolver(given, fixed as any));
-  }
-  return made.get(key);
-}
-
-ts.resolveModuleName = (name: string, from: string, options: any, _host?: unknown, _cache?: unknown, _redirect?: unknown, mode?: unknown) => {
-  const found = resolverFor(options, [from]).resolveModuleName(name, path.dirname(from), mode);
-  return { resolvedModule: found?.resolvedModule ?? (found?.resolvedFileName ? found : undefined), failedLookupLocations: [] };
-};
-ts.createModuleResolutionCache = () => ({ getPackageJsonInfoCache: () => ({}) });
-ts.createModuleSpecifierResolutionHost = () => ({});
-// A file's format is the program's to say (`Program.getModeForUsageLocation`).
-ts.getImpliedNodeFormatForFile = () => undefined;
-ts.getModeForUsageLocation = () => undefined;
-// What a resolution cache is keyed by (`capture/deno-project.ts`).
-ts.getKeyForCompilerOptions = (options: any) => JSON.stringify(plain(options));
-ts.moduleResolutionOptionDeclarations = [];
-
-// ---- tsconfig files
-
-const parsed = (result: any) => ({ ...result, errors: result.errors ?? [], fileNames: result.fileNames, options: result.options });
-const config = perCompiler((api) => api);
-ts.parseConfigFileTextToJson = (file: string, text: string) => {
-  const result = config().parseConfigFileTextToJson(file, text) as any;
-  return { config: result.config ?? result, error: result.error };
-};
-ts.readConfigFile = (file: string, read: (file: string) => string | undefined) => {
-  const text = read(file);
-  return text === undefined ? { error: { messageText: `Cannot read file '${file}'.` } } : ts.parseConfigFileTextToJson(file, text);
-};
-ts.parseJsonConfigFileContent = (json: unknown, _host: unknown, folder: string, _options?: unknown, file?: string) =>
-  parsed(file && fs.existsSync(file) ? config().parseConfigFile(file) : config().parseJsonConfigFileContent(json, { configDirectory: folder }));
-ts.getParsedCommandLineOfConfigFile = (file: string) => parsed(config().parseConfigFile(file));
-ts.resolveProjectReferencePath = (reference: { path: string }) =>
-  reference.path.endsWith('.json') ? reference.path : path.join(reference.path, 'tsconfig.json');
 
 ts.preProcessFile = (text: string) => {
   const file = ts.createSourceFile('imports.ts', text);
@@ -162,13 +75,7 @@ ts.preProcessFile = (text: string) => {
   };
 };
 
-// ---- still to come
-
-for (const name of ['resolveTypeReferenceDirective', 'getOutputFileNames', 'getFileMatcherPatterns', 'matchFiles', 'getEmitModuleResolutionKind']) {
-  ts[name] = () => {
-    throw new NotAnswered(`the compiler layer does not answer ts.${name} yet`);
-  };
-}
-ts.sys.readDirectory = () => {
-  throw new NotAnswered('the compiler layer does not answer ts.sys.readDirectory yet');
-};
+ts.createModuleSpecifierResolutionHost = () => ({});
+// What a resolution cache is keyed by (`capture/deno-project.ts`).
+ts.getKeyForCompilerOptions = (options: any) => JSON.stringify(plain(options));
+ts.moduleResolutionOptionDeclarations = [];

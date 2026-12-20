@@ -30,8 +30,7 @@ ts.createLanguageService = (host: any, documents?: any) => {
           ? documents.acquireDocument(name, options, snapshot, version, host.getScriptKind?.(name))
           : ts.createLanguageServiceSourceFile(name, snapshot, options, version, true, host.getScriptKind?.(name));
       };
-      const currentDirectory = () => host.getCurrentDirectory?.() ?? process.cwd();
-      built = { of, by: compiler(), program: new LayerProgram(names, options, { getSourceFile, getCurrentDirectory: currentDirectory }) };
+      built = { of, by: compiler(), program: new LayerProgram(names, options, Object.assign(Object.create(host), { getSourceFile }), built?.program) };
     }
     return built.program;
   };
@@ -48,7 +47,12 @@ ts.createLanguageService = (host: any, documents?: any) => {
       if (!named) return undefined;
       const target = named.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(named) : undefined;
       const symbol = target?.declarations ? target : named;
-      return (symbol.declarations ?? []).map((declaration: any) => ({ ...spanOf(declaration), name: symbol.name, kind: '' }));
+      return (symbol.declarations ?? []).map((declaration: any) => ({
+        ...spanOf(declaration),
+        name: symbol.name,
+        // ts-morph takes a whole file for a definition only where it is called a module.
+        kind: symbol.flags & ts.SymbolFlags.Module ? 'module' : '',
+      }));
     },
     findReferences(file: string, pos: number) {
       const at = nameAt(file, pos);
