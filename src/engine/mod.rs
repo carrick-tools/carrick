@@ -2014,16 +2014,17 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             // locators it stored may name other lines here: its calls are
             // not typed again (F1-D7). No finding naming it is compared with
             // main.
-            if !matches!(
+            let main_changed = matches!(
                 scopes.get(index),
                 Some(crate::change_scope::Scope::Carried {
                     main_changed: true,
                     ..
                 })
-            ) {
+            );
+            if !main_changed {
                 record_carried_consumer(repo_path, service, &stored);
             }
-            runs.push(ServiceRun::carried(service, stored));
+            runs.push(ServiceRun::carried(service, stored, main_changed));
             continue;
         };
         match outcomes[at]
@@ -3205,16 +3206,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             .map(|run| &run.data)
             .chain(sibling_peers.iter())
             .collect();
-        let in_checkout: std::collections::BTreeSet<String> = runs
-            .iter()
-            .filter(|run| !run.carried)
-            .map(|run| {
-                run.data
-                    .service_name
-                    .clone()
-                    .unwrap_or_else(|| run.data.repo_name.clone())
-            })
-            .collect();
+        let in_checkout = pair_queue_in_checkout(&runs);
         let pair_queues = type_compat_v2::pair_queue::build(
             analyzer.pair_outcomes(),
             &analysed,
@@ -3680,7 +3672,7 @@ struct ServiceScan {
 }
 
 /// One service's analysis in this run, and what it still owes.
-struct ServiceRun {
+pub(crate) struct ServiceRun {
     /// The name every log line and the summary use for it.
     label: String,
     data: CloudRepoData,
@@ -3694,6 +3686,10 @@ struct ServiceRun {
     /// Not analysed: `data` is its stored generation (`--changed-only`,
     /// carrick#2227).
     carried: bool,
+    /// Carried, and main changed something it reads since its stored copy
+    /// (`Scope::Carried { main_changed: true }`): the copy is not this tree's
+    /// code. Always false for an analysed service.
+    main_changed: bool,
     /// The definitions each of its model call rows goes through, for the
     /// pass that settles them once every service is read (carrick#1146).
     call_through: crate::call_through::CallThroughSites,
@@ -3721,7 +3717,7 @@ impl ServiceRun {
     /// A service `--changed-only` carries: its stored generation stands in
     /// for it, with the call-through facts it stored (carrick#2378), and it
     /// owes nothing.
-    fn carried(service: &Config, stored: CloudRepoData) -> Self {
+    fn carried(service: &Config, stored: CloudRepoData, main_changed: bool) -> Self {
         let call_through = stored
             .call_through
             .as_ref()
@@ -3739,6 +3735,7 @@ impl ServiceRun {
             held_back: false,
             types_held: false,
             carried: true,
+            main_changed,
             call_through,
             boundaries,
             fallbacks: None,
@@ -3747,6 +3744,22 @@ impl ServiceRun {
             discovered_edges: Default::default(),
         }
     }
+}
+
+/// The services whose source the pair queue may read from this checkout:
+/// every analysed run, and a carried one whose stored generation is this
+/// tree's code. A carried copy main changed since is not, as its locators
+/// may name other lines (carrick#5762).
+pub(crate) fn pair_queue_in_checkout(runs: &[ServiceRun]) -> std::collections::BTreeSet<String> {
+    runs.iter()
+        .filter(|run| !run.carried || !run.main_changed)
+        .map(|run| {
+            run.data
+                .service_name
+                .clone()
+                .unwrap_or_else(|| run.data.repo_name.clone())
+        })
+        .collect()
 }
 
 // Each service is analysed on a thread of its own, which shares the scan and
@@ -4333,6 +4346,7 @@ impl ServiceScan {
             held_back: false,
             types_held: false,
             carried: false,
+            main_changed: false,
             call_through: analysis.call_through,
             boundaries: analysis.route_boundaries,
             fallbacks: analysis.fallbacks,
