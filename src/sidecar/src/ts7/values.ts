@@ -104,6 +104,19 @@ export class LayerType extends Asked {
   get type() {
     return this.#has(TypeFlags.Index | TypeFlags.StringMapping) ? this.#get('getTarget') : undefined;
   }
+  /** What a class or interface declares: its outer and its own type parameters, and its `this` type. */
+  get typeParameters() {
+    return this.isClassOrInterface() ? orNone(this.#get('getTypeParameters')) : undefined;
+  }
+  get outerTypeParameters() {
+    return this.isClassOrInterface() ? orNone(this.#get('getOuterTypeParameters')) : undefined;
+  }
+  get localTypeParameters() {
+    return this.isClassOrInterface() ? orNone(this.#get('getLocalTypeParameters')) : undefined;
+  }
+  get thisType() {
+    return this.isClassOrInterface() ? this.#get('getThisType') : undefined;
+  }
   get typeArguments() {
     return this.#in.checker.getTypeArguments(this);
   }
@@ -134,7 +147,18 @@ export class LayerType extends Asked {
   /** A conditional type's own declaration, which every instantiation of it shares. */
   get root() {
     if (!this.#has(TypeFlags.Conditional)) return undefined;
-    return this.ask('root', () => ({ node: this.#in.wrap(this.#type.getRoot().node) }));
+    return this.ask('root', () => {
+      const root = this.#type.getRoot();
+      const within = this.#in;
+      return {
+        node: within.wrap(root.node),
+        checkType: within.wrap(root.checkType),
+        extendsType: within.wrap(root.extendsType),
+        isDistributive: root.isDistributive,
+        inferTypeParameters: orNone(within.wrap(root.inferTypeParameters)),
+        outerTypeParameters: orNone(within.wrap(root.outerTypeParameters)),
+      };
+    });
   }
   getFlags() {
     return this.flags;
