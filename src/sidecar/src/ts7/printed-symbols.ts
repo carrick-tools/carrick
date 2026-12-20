@@ -26,7 +26,7 @@ export type Names = Map<any, any>;
 export interface Printed {
   /** As TypeScript 6 has them on its nodes. The first name of a chain is the import that brings it, where one does. */
   names: Names;
-  /** What every name that refers to something stands for: undefined where the program has no such thing. */
+  /** What every name that refers to something stands for: undefined where the program has no such thing. An `import("…")` with no name after it is here itself, for its module. */
   known: Names;
   /** The property each written member is, by its name. No part of `names`: TypeScript 6 gives these no symbol. */
   members: Names;
@@ -68,6 +68,15 @@ export const writtenName = (symbol: any): string => (symbol.name === 'default' ?
 const isSame = (one: any, other: any): boolean => one === other || (one.name === other.name && !!one.valueDeclaration && one.valueDeclaration === other.valueDeclaration);
 const isWritten = (symbol: any, name: string): boolean => symbol.name === name || writtenName(symbol) === name;
 
+/** The symbol of that name in a list the checker gave. It gives the same list each time, and a module can export thousands. */
+const byName = new WeakMap<readonly any[], Map<string, any>>();
+export function named(symbols: readonly any[], name: string): any {
+  let known = byName.get(symbols);
+  // The first of a name, as a search of the list finds it.
+  if (!known) byName.set(symbols, (known = new Map([...symbols].reverse().map((each) => [each.name, each]))));
+  return known.get(name);
+}
+
 export function namesIn(node: any, type: any, at: any, within: Values): Printed {
   const members: Names = new Map();
   let cut = false;
@@ -91,7 +100,7 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
   const byAnnotation = (chain: any[], type: any): Fit => {
     for (const { symbol: start } of inScope(chain[0].text) ?? []) {
       const path = [start];
-      for (const id of chain.slice(1)) path.push(path.at(-1) && checker.getExportsOfModule(path.at(-1)).find((each: any) => each.name === id.text));
+      for (const id of chain.slice(1)) path.push(path.at(-1) && named(checker.getExportsOfModule(path.at(-1)), id.text));
       const alias = path.at(-1);
       if (!alias || !(alias.flags & SymbolFlags.TypeAlias)) continue;
       if (checker.getDeclaredTypeOfSymbol(alias) === type) return fit(true, new Map(chain.map((id, i) => [id, path[i]])));
@@ -161,7 +170,37 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
     ]);
   };
 
-  const membersOf = (written: readonly any[], type: any): Fit => {
+  /**
+   * How many unions deep a written part is being tried against each of several types. Nothing is
+   * kept of a try that does not fit, so there the first member that does not ends it, and those
+   * with nothing to read further are tried first: a union of large objects that hold unions
+   * otherwise has every part of it read beside every type, at every depth.
+   */
+  let trying = 0;
+  /** Each type's properties by name, and what each written object says, read once: a large one is tried beside many of the other. */
+  const owned = new Map<any, Map<string, any>>();
+  const propertiesOf = (type: any): Map<string, any> => {
+    let own = owned.get(type);
+    if (!own) owned.set(type, (own = new Map(type.getProperties().map((each: any) => [each.name, each]))));
+    return own;
+  };
+  const objects = new Map<any, { names: string[]; ordered: any[] }>();
+  const writtenIn = (node: any) => {
+    let found = objects.get(node);
+    if (!found) {
+      const members = [...node.members];
+      const isPlain = (member: any): boolean => member.kind === SyntaxKind.PropertySignature && (member.type?.kind in KEYWORDS || member.type?.kind === SyntaxKind.LiteralType);
+      found = {
+        names: members.map((member) => member.name?.text).filter((name) => typeof name === 'string'),
+        ordered: [...members.filter(isPlain), ...members.filter((each) => !isPlain(each))],
+      };
+      objects.set(node, found);
+    }
+    return found;
+  };
+  const membersOf = (node: any, type: any): Fit => {
+    const { names, ordered } = writtenIn(node);
+    if (trying > 0 && names.some((name) => !propertiesOf(type).has(name))) return fit(false);
     const seen = new Map<string, number>();
     const nth = (key: string) => {
       const n = seen.get(key) ?? 0;
@@ -178,7 +217,7 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
       if (own) keys.set(key, own.symbol);
       return found.length === 1 ? found[0] : undefined;
     };
-    const parts = written.map((member): Fit => {
+    const partOf = (member: any): Fit => {
       if (member.kind === SyntaxKind.CallSignature) return signature(member, type.getCallSignatures()[nth('()')]);
       if (member.kind === SyntaxKind.ConstructSignature) return signature(member, type.getConstructSignatures()[nth('new')]);
       if (member.kind === SyntaxKind.IndexSignature) {
@@ -190,7 +229,7 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
       const name = member.name.text ?? key?.name;
       if (name === undefined) return fit(true);
       named.add(name);
-      const property = checker.getPropertyOfType(type, name) ?? type.getProperties().find((each: any) => each.name === name);
+      const property = propertiesOf(type).get(name) ?? checker.getPropertyOfType(type, name);
       if (!property) return fit(false);
       members.set(member.name, property);
       if (member.kind === SyntaxKind.MethodSignature) {
@@ -198,8 +237,14 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
         return signature(member, of.getCallSignatures()[nth(name)]);
       }
       return member.type ? read(member.type, typeOf(property)) : fit(true);
-    });
-    return all([...parts, fit(true, keys)], named.size === type.getProperties().length);
+    };
+    const parts: Fit[] = [];
+    for (const member of trying > 0 ? ordered : node.members) {
+      const part = partOf(member);
+      if (trying > 0 && !part.fits) return part;
+      parts.push(part);
+    }
+    return all([...parts, fit(true, keys)], named.size === propertiesOf(type).size);
   };
 
   const tuple = (elements: readonly any[], type: any): Fit => {
@@ -229,13 +274,13 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
       case SyntaxKind.TypeReference:
         return reference(chainOf(node.typeName), node.typeArguments, type);
       case SyntaxKind.ImportType:
-        return node.qualifier ? reference(chainOf(node.qualifier), node.typeArguments, type) : fit(true);
+        return node.qualifier ? reference(chainOf(node.qualifier), node.typeArguments, type) : fit(true, new Map([[node, type.symbol]]));
       case SyntaxKind.TypeQuery:
         return node.exprName.kind === SyntaxKind.ImportType ? one(node.exprName, type) : reference(chainOf(node.exprName), node.typeArguments, type, true);
       case SyntaxKind.LiteralType:
         return fit(literal(node.literal, type));
       case SyntaxKind.TypeLiteral:
-        return type.flags & (TypeFlags.Object | TypeFlags.Intersection) ? membersOf(node.members, type) : fit(false);
+        return type.flags & (TypeFlags.Object | TypeFlags.Intersection) ? membersOf(node, type) : fit(false);
       case SyntaxKind.FunctionType:
       case SyntaxKind.ConstructorType: {
         const signatures = node.kind === SyntaxKind.FunctionType ? type.getCallSignatures() : type.getConstructSignatures();
@@ -277,8 +322,12 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
         if (!(type.flags & (node.kind === SyntaxKind.UnionType ? TypeFlags.Union : TypeFlags.Intersection))) return fit(false);
         const parts = partsOf(type);
         const written = node.types.map((part: any) => (part.kind === SyntaxKind.ParenthesizedType ? part.type : part));
-        const said = written.map(spelled);
-        return all(written.map((part: any, i: number) => among(part, parts, said.indexOf(said[i]) !== said.lastIndexOf(said[i]))));
+        let said: string[] | undefined;
+        const twice = (i: number): boolean => {
+          const all = (said ??= written.map(spelled) as string[]);
+          return all.indexOf(all[i]) !== all.lastIndexOf(all[i]);
+        };
+        return all(written.map((part: any, i: number) => among(part, parts, () => twice(i))));
       }
       default:
         // `any` also stands for what a print leaves out.
@@ -293,10 +342,13 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
     ...(type.origin ? [type.origin, ...partsOf(type.origin)] : []),
   ];
   /** A tree that is the print of one of `types`: what every one it fits says of its names. */
-  const among = (node: any, types: any[], twice = false): Fit => {
+  const among = (node: any, types: any[], twice = () => false): Fit => {
+    trying += 1;
     const fitting = types.map((type) => one(node, type)).filter((each) => each.fits);
+    trying -= 1;
     // Two parts written alike cannot be told apart by what their names mean here.
-    const exact = twice ? [] : fitting.filter((each) => !each.loose);
+    const close = fitting.filter((each) => !each.loose);
+    const exact = close.length > 0 && close.length < fitting.length && twice() ? [] : close;
     const found = exact.length > 0 ? exact : fitting;
     if (found.length === 0) return fit(false);
     const agreed = [...found[0].names].filter(([id, symbol]) => found.every((each) => each.names.get(id) === symbol));
@@ -312,7 +364,7 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
     return direct.fits || !type.isUnion() ? direct : among(node, partsOf(type));
   };
   const { names: known, loose } = read(node, type);
-  const names = new Map([...known].flatMap(([id, symbol]) => (symbol && !isEnumMember(id, symbol) ? [[id, first.get(id) ?? symbol]] : [])));
+  const names = new Map([...known].flatMap(([id, symbol]) => (symbol && id.kind !== SyntaxKind.ImportType && !isEnumMember(id, symbol) ? [[id, first.get(id) ?? symbol]] : [])));
   return { names, known, members, loose, cut };
 }
 /** `Level.Low` is written as the enum, with the member's name after it and no symbol on that. */

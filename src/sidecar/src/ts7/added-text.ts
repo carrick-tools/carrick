@@ -289,8 +289,10 @@ export function typeMaker(within: Values, withText: (added: AddedText) => TextPr
       if (held) return held;
       const empty = parts.filter((type) => type.flags & (TypeFlags.Null | TypeFlags.Undefined));
       const rest = types.filter((type) => !(type.flags & (TypeFlags.Null | TypeFlags.Undefined | TypeFlags.Never)));
-      if (new Set(rest).size === 1 && empty.every((type) => types.includes(type))) {
-        return within.wrap(within.nativeChecker.getNullableType(within.unwrap(rest[0]), empty.reduce((flags, type) => flags | type.flags, 0)));
+      // `undefined | T`, also where T holds a null or undefined of its own: those it was given are asked for.
+      const given = empty.filter((type) => types.includes(type));
+      if (new Set(rest).size === 1 && given.length > 0) {
+        return within.wrap(within.nativeChecker.getNullableType(within.unwrap(rest[0]), given.reduce((flags, type) => flags | type.flags, 0)));
       }
       if (!near) throw no('a union of it is asked for at no place');
       const file = near.getSourceFile();
