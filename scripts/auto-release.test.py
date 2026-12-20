@@ -12,7 +12,8 @@ spec = importlib.util.spec_from_file_location(
 ar = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ar)
 
-PASS = {"pr": {"number": 1}, "status": "success", "diff_exit": 0, "held_prs": [], "enabled": "true"}
+PASS = {"pr": {"number": 1}, "status": "success", "diff_exit": 0, "held_prs": [], "to_release": ["fix: a"],
+        "enabled": "true"}
 
 
 def facts(**kw):
@@ -38,6 +39,13 @@ class Decide(unittest.TestCase):
         action, reasons = ar.decide(facts(held_prs=[7, 9]))
         self.assertEqual(action, "hold")
         self.assertTrue(any("#7, #9" in r for r in reasons))
+
+    def test_nothing_to_release_holds(self):
+        # 20 Dec 2026: a 0.3.232 PR written before the 0.3.231 tag existed was enqueued over one chore commit.
+        for none in ([], None):
+            action, reasons = ar.decide(facts(to_release=none))
+            self.assertEqual(action, "hold")
+            self.assertTrue(any("nothing to release" in r for r in reasons))
 
     def test_diff_exit_2_holds_with_reason(self):
         action, reasons = ar.decide(facts(diff_exit=2, diff_note="unknown revision"))
@@ -161,6 +169,39 @@ class ReleaseDiff(unittest.TestCase):
         git(self.root, "commit", "-q", "-m", "stray")
         head = git(self.root, "rev-parse", "HEAD")
         self.assertEqual(ar.release_diff(git(self.root, "rev-parse", "main"), head, cwd=self.root)[0], 1)
+
+
+class ToRelease(unittest.TestCase):
+    """The commits since the tag that release-please would put in the notes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        r = self.root = self.tmp.name
+        git(r, "init", "-q", "-b", "main")
+        git(r, "config", "user.email", "t@example.com")
+        git(r, "config", "user.name", "t")
+        config = pathlib.Path(__file__).resolve().parent.parent / "release-please-config.json"
+        write(r, {"release-please-config.json": config.read_text()})
+        git(r, "add", "-A")
+        git(r, "commit", "-q", "-m", "feat: the release")
+        git(r, "tag", "carrick-v1.0.0")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def after(self, *messages):
+        for message in messages:
+            git(self.root, "commit", "-q", "--allow-empty", "-m", message)
+        return ar.to_release("carrick-v1.0.0", "main", cwd=self.root)
+
+    def test_hidden_and_unlisted_types_release_nothing(self):
+        self.assertEqual(self.after("chore(ci): a", "ci: b", "test(seeds): c", "no type"), [])
+
+    def test_a_shown_type_is_released(self):
+        self.assertEqual(self.after("chore: a", "fix(scanner): b", "feat: c"), ["feat: c", "fix(scanner): b"])
+
+    def test_a_breaking_change_is_released_whatever_its_type(self):
+        self.assertEqual(self.after("chore!: a", "test: b\n\nBREAKING CHANGE: c"), ["test: b", "chore!: a"])
 
 
 class EnqueueRefusal(unittest.TestCase):
