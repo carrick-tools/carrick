@@ -250,6 +250,36 @@ export async function submit(done: boolean, id: string, checkpoint: string, erro
     return result;
   }
 }
+
+export interface Item {
+  sku: string;
+  qty: number;
+}
+
+declare function get(path: string): Promise<{ ok: boolean; data: unknown }>;
+declare function use(value: unknown): void;
+
+export async function loadItem() {
+  const r = await get("/item");
+  use(r.data as Item);
+}
+
+export async function loadStock() {
+  const s = await get("/stock");
+  use(s.data satisfies Item);
+  use(s.data);
+}
+
+export async function loadInline() {
+  use((await get("/inline")).data as Item);
+}
+
+export async function loadOther() {
+  const first = await get("/first");
+  const second = await get("/second");
+  use(first.ok);
+  use(second.data as Item);
+}
 `;
 
 /** A file the side's program does not hold (outside the tsconfig include). */
@@ -298,6 +328,7 @@ interface Inferred {
   alias: string;
   type_string: string;
   any_provenance?: { path: string; reason: string }[];
+  place_member_read?: true;
 }
 
 type Place = {
@@ -669,6 +700,58 @@ describe('model-built index T3: the read at a model-found place', () => {
     it('keeps string for a body that is a real string', async () => {
       const read = await readAt('noteText', sends, 'places', 2);
       assert.strictEqual(collapse(read.type_string), 'string', read.type_string);
+    });
+  });
+
+  describe('a place that reads a member of the call result (carrick#5738)', () => {
+    const lineOfCall = (call: string): number =>
+      PLACES_TS.slice(0, PLACES_TS.indexOf(call)).split('\n').length;
+    const response = (call: string): Place => ({
+      kind: 'expression',
+      role: 'consumer',
+      part: 'response',
+      site_line: lineOfCall(call),
+    });
+
+    it('marks `x.data as T` as a member read of the bound result', async () => {
+      const read = await readAt('r.data as Item', response('const r = await get("/item")'), 'places');
+      assert.strictEqual(read.place_member_read, true);
+      assert.strictEqual(collapse(read.type_string), 'Item');
+    });
+
+    it('marks `x.data satisfies T` and the bare member', async () => {
+      const call = 'const s = await get("/stock")';
+      const satisfied = await readAt('s.data satisfies Item', response(call), 'places');
+      assert.strictEqual(satisfied.place_member_read, true);
+      const bare = await readAt('s.data', response(call), 'places', 2);
+      assert.strictEqual(bare.place_member_read, true);
+    });
+
+    it('marks a member read straight off the awaited call', async () => {
+      const read = await readAt(
+        '(await get("/inline")).data as Item',
+        response('use((await get("/inline"))'),
+        'places'
+      );
+      assert.strictEqual(read.place_member_read, true);
+    });
+
+    it('does not mark the call itself, whose type is the envelope', async () => {
+      const read = await readAt('await get("/item")', response('const r = await get("/item")'), 'places');
+      assert.strictEqual(read.place_member_read, undefined);
+    });
+
+    it('does not mark a member of a result another call bound', async () => {
+      const read = await readAt('second.data as Item', response('const first = await get("/first")'), 'places');
+      assert.strictEqual(read.place_member_read, undefined);
+    });
+
+    it('does not mark a request place or an unplaced read', async () => {
+      const call = 'const r = await get("/item")';
+      const request = await readAt('r.data as Item', { ...response(call), part: 'request' }, 'places');
+      assert.strictEqual(request.place_member_read, undefined);
+      const none = await readAt('r.data as Item', undefined, 'places');
+      assert.strictEqual(none.place_member_read, undefined);
     });
   });
 

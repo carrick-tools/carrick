@@ -946,7 +946,7 @@ fn a_decided_no_contract_is_not_a_gap() {
         assert!(adopt(&mut res, &requests).adopted.is_empty(), "flag {flag}");
     }
     // Unknown for a reason the queue never asks: declared, a missing input.
-    for reason in ["declared", "unresolved_import", "body_member_undecided"] {
+    for reason in ["declared", "body_member_undecided"] {
         let mut res = own_and_place("unknown", Some(reason));
         assert!(adopt(&mut res, &requests).adopted.is_empty(), "{reason}");
     }
@@ -982,6 +982,85 @@ fn a_retype_class_takes_the_declared_result_as_its_gap() {
             .adopted
             .is_empty()
     );
+}
+
+/// A consumer response side whose own read is `projected_value_only`, with
+/// the place read beside it, marked or not as a member read of the call's
+/// result.
+fn projected_and_place(member_read: bool) -> TypeResolutionResult {
+    let mut res = own_and_place("unknown", Some("projected_value_only"));
+    res.inferred_types[0].infer_kind = InferKind::CallResult;
+    res.inferred_types[1].type_string = "Item".to_string();
+    res.inferred_types[1].place_member_read = member_read;
+    res
+}
+
+#[test]
+fn a_projected_side_takes_a_member_read_place() {
+    let requests = [place_request(PlaceGap::RetypeClass)];
+    let mut res = projected_and_place(true);
+    assert_eq!(
+        adopt(&mut res, &requests).adopted,
+        ["P_audit".to_string()].into()
+    );
+    // The place's read is the side's alone.
+    assert_eq!(res.inferred_types.len(), 1);
+    assert_eq!(res.inferred_types[0].alias, "P_audit");
+    assert_eq!(res.inferred_types[0].type_string, "Item");
+}
+
+#[test]
+fn a_projected_side_keeps_its_word_against_a_place_that_is_not_a_member_read() {
+    // A place quoting the call itself reads the envelope.
+    let mut res = projected_and_place(false);
+    assert!(
+        adopt(&mut res, &[place_request(PlaceGap::RetypeClass)])
+            .adopted
+            .is_empty()
+    );
+    // A member read does not lift a projection on a side queued for a root
+    // reason: the lift is the retype class's.
+    let mut res = projected_and_place(true);
+    assert!(
+        adopt(&mut res, &[place_request(PlaceGap::RootReason)])
+            .adopted
+            .is_empty()
+    );
+    // Another decided reason stays decided, member read or not.
+    let mut res = projected_and_place(true);
+    res.inferred_types[0].any_provenance[0].reason = "no_request_body".to_string();
+    assert!(
+        adopt(&mut res, &[place_request(PlaceGap::RetypeClass)])
+            .adopted
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_unresolved_import_side_takes_a_closed_place() {
+    for gap in [PlaceGap::RootReason, PlaceGap::RetypeClass] {
+        let mut res = own_and_place("unknown", Some("unresolved_import"));
+        res.inferred_types[1].type_string = "{ on: boolean }".to_string();
+        assert_eq!(
+            adopt(&mut res, &[place_request(gap)]).adopted,
+            ["P_audit".to_string()].into(),
+            "{gap:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unresolved_import_side_drops_an_open_place() {
+    for open in ["{ on: any }", "{ on: { id: unknown } }", "unknown"] {
+        let mut res = own_and_place("unknown", Some("unresolved_import"));
+        res.inferred_types[1].type_string = open.to_string();
+        assert!(
+            adopt(&mut res, &[place_request(PlaceGap::RootReason)])
+                .adopted
+                .is_empty(),
+            "{open}"
+        );
+    }
 }
 
 #[test]

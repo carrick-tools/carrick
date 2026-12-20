@@ -712,11 +712,26 @@ fn root_reason(inf: &InferredType) -> Option<&str> {
 /// Every other own read stands untouched: one that read a type, one the
 /// engine decided states no contract (a decided root reason, a body the
 /// handler works without, a body read as text), and one unknown for a
-/// reason the queue never asks for (declared `any` or `unknown`, an
-/// unresolved import). A side the queue asked for a consumer retype class
-/// takes `declared` as its gap too: the judge found the call's own declared
-/// result states no body, which is the class.
-fn own_reads_leave_a_gap(own: &[&InferredType], gap: PlaceGap) -> bool {
+/// reason the queue never asks for (declared `any` or `unknown`). A side the
+/// queue asked for a consumer retype class takes `declared` as its gap too:
+/// the judge found the call's own declared result states no body, which is
+/// the class.
+///
+/// Two decided or unasked reasons are lifted for the place alone, which is
+/// usable (`usable_place`) by the time this runs (carrick#5738):
+/// - `projected_value_only` on a retype-class side, where the place reads a
+///   member of the call's result (the engine marks it,
+///   `InferredType::place_member_read`): the caller reads only a member, and
+///   this is that member. A place that quotes the call reads the envelope and
+///   is not marked.
+/// - `unresolved_import`: a usable read has no top type at any depth, so no
+///   member of it came from the module that did not resolve.
+fn own_reads_leave_a_gap(
+    own: &[&InferredType],
+    gap: PlaceGap,
+    place: Option<&InferredType>,
+) -> bool {
+    let member_read = place.is_some_and(|place| place.place_member_read);
     own.iter().all(|inf| {
         if super::usable_inferred_text(&inf.type_string).is_some()
             || inf.absent_body_tolerated
@@ -726,6 +741,14 @@ fn own_reads_leave_a_gap(own: &[&InferredType], gap: PlaceGap) -> bool {
         }
         match root_reason(inf) {
             None => true,
+            Some("unresolved_import") => true,
+            Some("projected_value_only")
+                if gap == PlaceGap::RetypeClass
+                    && member_read
+                    && inf.infer_kind == InferKind::CallResult =>
+            {
+                true
+            }
             Some(reason) if super::reason_decided(reason, &inf.infer_kind) => false,
             Some(reason) => {
                 super::type_queue::is_asked_root_reason(reason)
@@ -809,9 +832,17 @@ pub(crate) fn adopt(
                 .iter()
                 .filter(|inf| inf.alias == **side)
                 .collect();
+            let place_read = resolution
+                .inferred_types
+                .iter()
+                .find(|inf| placed_side(&inf.alias) == Some(side.as_str()));
             usable_place.contains(side.as_str())
                 && !typed_by_explicit.contains(side.as_str())
-                && own_reads_leave_a_gap(&own, gaps.get(side.as_str()).copied().unwrap_or_default())
+                && own_reads_leave_a_gap(
+                    &own,
+                    gaps.get(side.as_str()).copied().unwrap_or_default(),
+                    place_read,
+                )
         })
         .cloned()
         .collect();

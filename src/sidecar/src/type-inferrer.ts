@@ -4941,7 +4941,7 @@ export class TypeInferrer {
         'json'
       );
     }
-    return this.unwidenedAtCaller(node, atCaller, this.createInferredType(
+    const placed = this.unwidenedAtCaller(node, atCaller, this.createInferredType(
       request,
       typeString,
       false,
@@ -4953,6 +4953,45 @@ export class TypeInferrer {
       this.unwrapPromiseType(anchorSource),
       anchor.element
     ));
+    if (place && this.placeReadsResultMember(node, place)) placed.place_member_read = true;
+    return placed;
+  }
+
+  /**
+   * carrick#5738: a consumer response place whose quote is a member of the
+   * value its side's call returned (`r.data as T`, `r.data satisfies T`,
+   * `r.data`), `r` being bound to `await call(...)` on the side's call line,
+   * or the awaited call itself in parentheses. The scanner reads the mark
+   * where a side's own read is `projected_value_only`: that member is the
+   * one the caller reads. The call itself is not a member read, so a place
+   * that quotes it (whose type is the envelope) is never marked.
+   */
+  private placeReadsResultMember(node: Node, place: PlaceRead): boolean {
+    if (place.role !== 'consumer' || place.part !== 'response' || !place.site_line) return false;
+    const access = peelValueWrappers(node);
+    if (!Node.isPropertyAccessExpression(access) && !Node.isElementAccessExpression(access)) {
+      return false;
+    }
+    const holder = peelValueWrappers(access.getExpression());
+    const callOf = (value: Node | undefined): Node | undefined => {
+      let current = value && peelValueWrappers(value);
+      while (current && Node.isAwaitExpression(current)) {
+        current = peelValueWrappers(current.getExpression());
+      }
+      return current && Node.isCallExpression(current) ? current : undefined;
+    };
+    let call: Node | undefined;
+    let statementLine: number | undefined;
+    if (Node.isIdentifier(holder)) {
+      const declaration = holder.getSymbol()?.getValueDeclaration();
+      if (!declaration || !Node.isVariableDeclaration(declaration)) return false;
+      call = callOf(declaration.getInitializer());
+      statementLine = declaration.getStartLineNumber();
+    } else {
+      call = callOf(holder);
+    }
+    if (!call) return false;
+    return call.getStartLineNumber() === place.site_line || statementLine === place.site_line;
   }
 
   /**

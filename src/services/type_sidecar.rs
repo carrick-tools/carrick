@@ -2481,6 +2481,14 @@ pub struct InferredType {
     /// the check phase reads the pair unverifiable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub raw_text_read: bool,
+    /// carrick#5738, a model place read of a consumer's response: the quoted
+    /// node is a member of the value the side's call returned (`r.data as T`,
+    /// `r.data`), never the call. The side's own read, when it is
+    /// `projected_value_only`, took that member out too, so this is the member
+    /// the caller reads. Set by the compiler engine; the scanner never reads
+    /// the quote's text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub place_member_read: bool,
     /// carrick#2814, a route's request body or a subscriber's payload: the
     /// handler is in reach and works when nothing is sent (it defaults the
     /// body or reads it only through `?.` / `?? {}`). `derive_capture_anchors`
@@ -2529,6 +2537,7 @@ impl Default for InferredType {
             stated_body: None,
             printed_names: Vec::new(),
             raw_text_read: false,
+            place_member_read: false,
             absent_body_tolerated: false,
             response_modes: None,
             model_symbol_relation: None,

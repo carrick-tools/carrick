@@ -2128,6 +2128,12 @@ export interface InferredType {
    */
   raw_text_read?: true;
   /**
+   * carrick#5738, a model place read of a consumer's response: the quoted
+   * node is a member of the value the side's call returned (`r.data as T`,
+   * `r.data`), never the call. Absent for every other read.
+   */
+  place_member_read?: true;
+  /**
    * carrick#2814, a route's request body or a subscriber's payload: the
    * handler is in reach and works when nothing is sent, because it defaults
    * the body or reads it only in ways `undefined` survives (`?.`, `?? {}`).
