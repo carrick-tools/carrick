@@ -780,6 +780,8 @@ jobs:
       # prepack builds the emit and bundles the sidecar, and fails when the
       # sidecar imports something the package does not declare.
       - name: Pack carrick as it is published
+        env:
+          SHA: ${{ needs.target.outputs.sha }}
         run: |
           set -euo pipefail
           # The checked-in manifest and lockfile name no platform package
@@ -795,6 +797,10 @@ jobs:
           # than a release that waits for it.
           node npm/platform/stamp-optional-dependencies.mjs npm/carrick/package.json \
             --expect-version "${{ needs.target.outputs.version }}" --registry https://registry.npmjs.org
+          # npm writes gitHead only when it publishes a folder. The tarball is
+          # what is published, and the cloud's runner pin checks the commit,
+          # so it is stated here (publish-tarball.sh refuses one without it).
+          (cd npm/carrick && npm pkg set "gitHead=$SHA")
           mkdir -p pack
           (cd npm/carrick && npm pack --pack-destination "$GITHUB_WORKSPACE/pack")
 
