@@ -15,7 +15,10 @@ import * as path from 'node:path';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import ours from '../src/ts7/index.js';
+import { channelOf } from '../src/answer-watch.js';
+import { answerThroughStops } from '../src/compiler-process.js';
 import { snapshotsHeld } from '../src/ts7/program.js';
+import { compiler } from '../src/ts7/session.js';
 import { NotAnswered } from '../src/ts7/syntax.js';
 
 const ts = ours as any;
@@ -138,15 +141,15 @@ describe("the compiler's copy of a program", () => {
     build(root, first);
     assert.doesNotThrow(() => first.getSemanticDiagnostics());
   });
+  const settle = async (until: (held: number) => boolean) => {
+    for (let i = 0; i < 40 && !until(snapshotsHeld()); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      gc();
+    }
+  };
   it('is let go when nothing holds the program', async () => {
     const root = tree({ 'a.ts': 'export const a = 1;\n' });
     // What earlier tests left is collected first, so that the count starts from what is held for good.
-    const settle = async (until: (held: number) => boolean) => {
-      for (let i = 0; i < 40 && !until(snapshotsHeld()); i++) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        gc();
-      }
-    };
     let previous = -1;
     while (previous !== snapshotsHeld()) {
       previous = snapshotsHeld();
@@ -160,5 +163,19 @@ describe("the compiler's copy of a program", () => {
     assert.strictEqual(snapshotsHeld() - base, 10, 'ten programs, ten snapshots while they can be reached');
     await settle((held) => held <= base);
     assert.strictEqual(snapshotsHeld() - base, 0);
+  });
+  it('and ends nothing when the compiler that held it is gone', async () => {
+    const root = tree({ 'a.ts': 'export const a = 1;\n' });
+    const base = snapshotsHeld();
+    (() => {
+      for (let i = 0; i < 3; i++) build(root);
+    })();
+    // The process dies. The API's own `close` would let go of every snapshot first.
+    (channelOf(compiler()) as unknown as { close(): void }).close();
+    const files = answerThroughStops({ answer: () => build(root).getSourceFiles().length, rebuild: () => {}, failed: () => 0, log: () => {} });
+    assert.ok(files > 0, 'the next compiler answers');
+    // An error in the clean-up is no request's: it would end this process, and the test with it.
+    await settle((held) => held <= base);
+    assert.ok(snapshotsHeld() <= base + 1);
   });
 });
