@@ -693,14 +693,24 @@ jobs:
       - name: Scanner key and release-diff check tests
         run: bash scripts/scanner-key.test.sh
 
+      # The package customers install names the five platform packages and the
+      # checked-in one does not (carrick#5116). Packs the package and compares
+      # it with what 0.3.229 published. Here, not only in plugin.yml, because
+      # that workflow skips a pull request that touches nothing under npm/, and
+      # the release job it protects is only seen at the next release.
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Published package names the platform packages as 0.3.229 did
+        run: node --test npm/carrick/test/published-manifest.test.ts
+
       - name: Auto-release decision tests
         run: python3 scripts/auto-release.test.py
 
       - name: Release cut decision tests
         run: python3 scripts/release-cut-check.test.py
-
-      - name: Lockfile refresh tests and CI wiring
-        run: python3 scripts/npm-lock-refresh.test.py
 
       - name: Check formatting
         run: cargo fmt --all -- --check

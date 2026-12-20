@@ -72,13 +72,16 @@ def needs(name):
     m = re.search(r"^    needs: (.*)$", job(name), re.M)
     return re.findall(r"[a-z-]+", m.group(1)) if m else []
 problems = []
-for name in ("publish", "lock-refresh", "action-tarball", "wasm-artifact"):
+for name in ("publish", "action-tarball", "wasm-artifact"):
     if not job(name): problems.append(f"no job {name}")
     if "publish-cloud" in needs(name): problems.append(f"{name} waits for the cloud package")
 cloud = job("publish-cloud")
 if "scripts/publish-tarball.sh" not in cloud: problems.append("publish-cloud does not publish through publish-tarball.sh")
 if "./.github/actions/build-cloud-package" not in cloud: problems.append("publish-cloud does not build through build-cloud-package")
 if "ref: ${{ needs.target.outputs.sha }}" not in cloud: problems.append("publish-cloud does not build the tag's commit")
+# The customer package is installed and run before it can reach npm (carrick#5116).
+steps = [job("publish").find(f"scripts/{s}.sh pack/carrick-") for s in ("prove-cli-tarball", "publish-tarball")]
+if not 0 <= steps[0] < steps[1]: problems.append("publish does not prove the packed carrick before it publishes it")
 # The customer publish takes every artifact named platform-*.
 if "pattern: platform-*" not in job("publish"): problems.append("the customer publish no longer takes platform-*; check this test")
 part = re.search(r"name: (\S+)\n\s+path: cloud-parts", job("binaries"))

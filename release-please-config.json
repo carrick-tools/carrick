@@ -22,17 +22,7 @@
         { "type": "json", "path": "plugin/vscode/package-lock.json", "jsonpath": "$.version" },
         { "type": "json", "path": "plugin/vscode/package-lock.json", "jsonpath": "$.packages[''].version" },
         { "type": "json", "path": "plugin/.claude-plugin/plugin.json", "jsonpath": "$.version" },
-        { "type": "json", "path": ".claude-plugin/marketplace.json", "jsonpath": "$.plugins[0].version" },
-        { "type": "json", "path": "npm/carrick/package.json", "jsonpath": "$.optionalDependencies['@carrick-tools/cli-darwin-arm64']" },
-        { "type": "json", "path": "npm/carrick/package.json", "jsonpath": "$.optionalDependencies['@carrick-tools/cli-darwin-x64']" },
-        { "type": "json", "path": "npm/carrick/package.json", "jsonpath": "$.optionalDependencies['@carrick-tools/cli-linux-arm64']" },
-        { "type": "json", "path": "npm/carrick/package.json", "jsonpath": "$.optionalDependencies['@carrick-tools/cli-linux-x64']" },
-        { "type": "json", "path": "npm/carrick/package.json", "jsonpath": "$.optionalDependencies['@carrick-tools/cli-win32-x64']" },
-        { "type": "json", "path": "npm/carrick/package-lock.json", "jsonpath": "$.packages[''].optionalDependencies['@carrick-tools/cli-darwin-arm64']" },
-        { "type": "json", "path": "npm/carrick/package-lock.json", "jsonpath": "$.packages[''].optionalDependencies['@carrick-tools/cli-darwin-x64']" },
-        { "type": "json", "path": "npm/carrick/package-lock.json", "jsonpath": "$.packages[''].optionalDependencies['@carrick-tools/cli-linux-arm64']" },
-        { "type": "json", "path": "npm/carrick/package-lock.json", "jsonpath": "$.packages[''].optionalDependencies['@carrick-tools/cli-linux-x64']" },
-        { "type": "json", "path": "npm/carrick/package-lock.json", "jsonpath": "$.packages[''].optionalDependencies['@carrick-tools/cli-win32-x64']" }
+        { "type": "json", "path": ".claude-plugin/marketplace.json", "jsonpath": "$.plugins[0].version" }
       ]
     }
   },

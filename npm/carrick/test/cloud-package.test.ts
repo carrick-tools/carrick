@@ -50,7 +50,7 @@ test("its dependencies are the compiler engine's, at the customer package's vers
 test("it is for linux-arm64 alone, and no customer package names it", () => {
   const cloud = manifest({ sha });
   assert.deepEqual([cloud.os, cloud.cpu], [["linux"], ["arm64"]]);
-  for (const field of ["dependencies", "optionalDependencies"]) assert.ok(!(CLOUD_PACKAGE in customer[field]), field);
+  for (const field of ["dependencies", "optionalDependencies"]) assert.ok(!(CLOUD_PACKAGE in (customer[field] ?? {})), field);
 });
 
 test("the engine and the addon sit where the scanner looks from its own path", (t) => {

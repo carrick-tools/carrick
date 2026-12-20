@@ -203,13 +203,14 @@ jobs:
       - name: Build sidecar
         run: cd src/sidecar && npm ci && npm run build
 
-      # `npm install`, not `npm ci`, for the reason plugin.yml's `pack` job
-      # gives. `npm pack` runs prepack, which builds the emit and bundles the
-      # sidecar built above.
+      # The package as it is published: the five platform packages are named
+      # by the same step the publish job runs (carrick#5116). `npm pack` runs
+      # prepack, which builds the emit and bundles the sidecar built above.
       - name: Pack the CLI
         run: |
           set -euo pipefail
-          (cd npm/carrick && npm install --ignore-scripts --no-audit --no-fund)
+          (cd npm/carrick && npm ci --ignore-scripts --no-audit --no-fund)
+          node npm/platform/stamp-optional-dependencies.mjs npm/carrick/package.json
           mkdir -p pack
           (cd npm/carrick && npm pack --pack-destination "$GITHUB_WORKSPACE/pack")
           ls -l pack
