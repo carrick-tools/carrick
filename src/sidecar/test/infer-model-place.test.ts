@@ -972,3 +972,158 @@ describe('model-built index T3: the read at a model-found place', () => {
     });
   });
 });
+
+/**
+ * A type place on a serving side that names a framework response type reads
+ * the body type that response type carries (carrick#5737). The stub package
+ * stands for a framework: `Reply<T>` is its response type, and the body type
+ * is the argument its body read yields, found by structure.
+ */
+const REPLY_STUB_DTS = `export interface Reply<T> {
+  ok: boolean;
+  statusText: string;
+  redirected: boolean;
+  json(): Promise<T>;
+  text(): Promise<string>;
+}
+export interface Plain {
+  ok: boolean;
+  statusText: string;
+  redirected: boolean;
+  json(): Promise<unknown>;
+}
+export interface Both<A, B> {
+  ok: boolean;
+  statusText: string;
+  redirected: boolean;
+  first(): Promise<A>;
+  second(): Promise<B>;
+}
+`;
+
+const REPLY_TS = `import type { Reply, Plain, Both } from 'reply-kit';
+
+export type Item = { id: string; done: boolean };
+export type Loose = { id: string; meta: unknown };
+
+export async function load(): Promise<Reply<Item>> {
+  return undefined as never;
+}
+
+export async function loadLoose(): Promise<Reply<Loose>> {
+  return undefined as never;
+}
+
+export async function loadPlain(): Promise<Plain> {
+  return undefined as never;
+}
+
+export async function loadBoth(): Promise<Both<Item, Loose>> {
+  return undefined as never;
+}
+
+declare function wrap<T>(): Promise<T>;
+export const viaArgument = wrap<Reply<Item>>();
+`;
+
+describe('a type place on a framework response type (carrick#5737)', () => {
+  let client: SidecarClient;
+  let repoDir: string;
+  let file: string;
+
+  before(async () => {
+    repoDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-5737-')));
+    fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, 'node_modules', 'reply-kit'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, 'node_modules', 'reply-kit', 'package.json'),
+      JSON.stringify({ name: 'reply-kit', version: '1.0.0', types: 'index.d.ts' })
+    );
+    fs.writeFileSync(path.join(repoDir, 'node_modules', 'reply-kit', 'index.d.ts'), REPLY_STUB_DTS);
+    fs.writeFileSync(
+      path.join(repoDir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          module: 'esnext',
+          moduleResolution: 'bundler',
+          target: 'es2022',
+          lib: ['es2022', 'dom'],
+          skipLibCheck: true,
+        },
+        include: ['src'],
+      })
+    );
+    file = path.join(repoDir, 'src', 'reply.ts');
+    fs.writeFileSync(file, REPLY_TS);
+    client = new SidecarClient();
+    await client.start();
+    await client.send({ action: 'init', request_id: 'init', repo_root: repoDir });
+  });
+
+  after(async () => {
+    await client.stop();
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  async function read(quote: string, kind: Place['kind'], role: Place['role'] = 'producer') {
+    const start = REPLY_TS.indexOf(quote);
+    assert.ok(start >= 0, `${quote} must be in the fixture`);
+    const line = REPLY_TS.slice(0, start).split('\n').length;
+    const alias = `reply:${quote}:${kind}:${role}`;
+    const res = await client.send<{ inferred_types?: (Inferred & { machinery?: true })[] }>({
+      action: 'infer',
+      request_id: alias,
+      requests: [
+        {
+          file_path: file,
+          line_number: line,
+          span_start: start,
+          span_end: start + quote.length,
+          infer_kind: 'expression',
+          alias,
+          place: { kind, role, part: 'response' },
+        },
+      ],
+    });
+    const inferred = (res.inferred_types ?? []).find((t) => t.alias === alias);
+    assert.ok(inferred, `${alias} must be answered`);
+    return inferred;
+  }
+
+  const refusedWith = (got: Inferred, pattern: RegExp): void => {
+    assert.strictEqual(got.type_string, 'unknown', got.type_string);
+    assert.strictEqual(got.any_provenance?.[0]?.reason, 'question_failed_check');
+    assert.match(JSON.stringify(got), pattern);
+  };
+
+  it('an annotation place on a framework response type reads the body type', async () => {
+    const got = await read('Promise<Reply<Item>>', 'annotation');
+    assert.strictEqual(collapse(got.type_string), '{ id: string; done: boolean; }', got.type_string);
+    assert.strictEqual(got.machinery, undefined);
+  });
+
+  it('a type argument place on a framework response type reads the body type', async () => {
+    const got = await read('wrap<Reply<Item>>()', 'type_argument');
+    assert.strictEqual(collapse(got.type_string), '{ id: string; done: boolean; }', got.type_string);
+  });
+
+  it('keeps an open member of the body open', async () => {
+    const got = await read('Promise<Reply<Loose>>', 'annotation');
+    assert.match(collapse(got.type_string), /meta: unknown/);
+    assert.strictEqual(got.machinery, undefined);
+  });
+
+  it('refuses a response type that carries no body type', async () => {
+    refusedWith(await read('Promise<Plain>', 'annotation'), /body/);
+  });
+
+  it('refuses a response type with two candidate body types', async () => {
+    refusedWith(await read('Promise<Both<Item, Loose>>', 'annotation'), /body/);
+  });
+
+  it('reads a consuming side as before: the response object, not a body', async () => {
+    const got = await read('Promise<Reply<Item>>', 'annotation', 'consumer');
+    assert.doesNotMatch(collapse(got.type_string), /^\{ id: string; done: boolean; \}$/);
+  });
+});
