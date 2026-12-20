@@ -26,6 +26,11 @@ const NO_MODULE = 2307;
 /** "Could not find a declaration file for module '{0}'. '{1}' implicitly has an 'any' type." */
 const UNTYPED_MODULE = 7016;
 
+/** "Option '{0}' has been removed. Please remove it from your configuration." */
+const REMOVED_OPTION = 5108;
+/** The values the engine's TypeScript 5 defaults set, which TypeScript 6 deprecates and TypeScript 7 removed. */
+const DEPRECATED_IN_6 = /Option '(esModuleInterop=false|allowSyntheticDefaultImports=false|alwaysStrict=false|moduleResolution=node10)'/;
+
 /** A file named by no path (a probe text) still needs one to be parsed. */
 const NOWHERE = '/__carrick';
 
@@ -50,8 +55,25 @@ ts.createLanguageServiceSourceFile = (name: string, snapshot: any, target: unkno
   return file;
 };
 
+/**
+ * The native snapshots the compiler still holds for a program of this layer.
+ *
+ * A snapshot is the compiler's own copy of the program, and it keeps it until it is let go or the
+ * compiler ends. Capture builds several programs for one service, so a program nothing uses must
+ * not keep its snapshot: it is let go when the program that takes its place is built, and when the
+ * program itself is collected.
+ */
+const held = new Set<object>();
+/** How many snapshots are held now: what a test counts. */
+export const snapshotsHeld = (): number => held.size;
+function letGo(snapshot: object): void {
+  if (!held.delete(snapshot)) return;
+  (snapshot as any).dispose();
+}
+const collected = new FinalizationRegistry<object>(letGo);
+
 /** The program as the compiler holds it, built of what the host gives (`program-files.ts`). */
-function nativeProgram(files: ProgramFiles): any {
+function nativeProgram(files: ProgramFiles): { program: any; snapshot: any } {
   const { roots, options } = files;
   const added = new Set<string>();
   for (;;) {
@@ -65,7 +87,7 @@ function nativeProgram(files: ProgramFiles): any {
     const apart = files.separate();
     const held = new Set<string>(program.getSourceFileNames());
     const missing = files.typeFiles().filter((name) => !held.has(files.toDisk(name)) && !added.has(name));
-    if (!apart && missing.length === 0) return program;
+    if (!apart && missing.length === 0) return { program, snapshot };
     for (const name of missing) added.add(name);
     snapshot.dispose();
   }
@@ -79,6 +101,7 @@ export class LayerProgram implements Values {
   readonly #roots: readonly string[];
   readonly #host: any;
   readonly #given: ProgramFiles;
+  readonly #snapshot: object;
   readonly #files = new Map<string, any>();
   readonly #types = new Map<number, LayerType>();
   readonly #symbols = new Map<number, LayerSymbol>();
@@ -94,7 +117,13 @@ export class LayerProgram implements Values {
     this.#options = options;
     this.#host = host;
     this.#given = new ProgramFiles(roots, options, host, before && before.#given);
-    this.#program = nativeProgram(this.#given);
+    const { program, snapshot } = nativeProgram(this.#given);
+    this.#program = program;
+    this.#snapshot = snapshot;
+    held.add(snapshot);
+    collected.register(this, snapshot, snapshot);
+    // The program this one takes the place of is not asked again: its snapshot goes now, not when it is collected.
+    if (before) before.release();
     this.structureIsReused = this.#given.built();
     this.nativeChecker = this.#program.getProject().checker;
     this.checker = createChecker(this.nativeChecker, this, {
@@ -102,6 +131,12 @@ export class LayerProgram implements Values {
       fileId: (file) => this.#given.toDisk(file.fileName),
       declaringFile: (specifier, from, name) => this.#declaringFile(specifier, from, name),
     });
+  }
+
+  /** Lets go of the compiler's copy of this program. Whatever is asked of it afterwards the compiler refuses. */
+  release(): void {
+    collected.unregister(this.#snapshot);
+    letGo(this.#snapshot);
   }
 
   /**
@@ -234,6 +269,7 @@ export class LayerProgram implements Values {
     this.getResolvedModule(file, literal.text, ts.getModeForUsageLocation(file, literal, this.#options));
   #diagnostics(list: readonly any[]): any[] {
     return list.flatMap((d) => {
+      if (this.#silencedByDeprecations(d)) return [];
       const file = d.fileName && this.#given.fromDisk(d.fileName);
       const name = /'([^']*)'/.exec(d.text)?.[1] ?? '';
       // A `types` name the host found and the disk does not have.
@@ -261,17 +297,39 @@ export class LayerProgram implements Values {
   getDeclarationDiagnostics = (file?: any) => this.#reported('getDeclarationDiagnostics', file);
   getGlobalDiagnostics = () => this.#reported('getGlobalDiagnostics');
   getOptionsDiagnostics = () => this.#reported('getProgramDiagnostics');
+  /**
+   * "Option '{0}' has been removed" for a value TypeScript 6 only deprecates, in
+   * a program that sets `ignoreDeprecations: "6.0"` (as every program the
+   * engine builds does): TypeScript 6 is silent there, and `noEmitOnError` would
+   * otherwise block a capture on it. The types these values give differ
+   * (carrick#5735); the error is not how that is told.
+   */
+  #silencedByDeprecations(d: any): boolean {
+    return this.#options.ignoreDeprecations === '6.0' && d.code === REMOVED_OPTION && DEPRECATED_IN_6.test(String(d.text));
+  }
   getConfigFileParsingDiagnostics = () => [];
-  /** Declarations only: nothing in the engine emits JavaScript. */
+  /**
+   * Declarations only: nothing in the engine emits JavaScript.
+   *
+   * TypeScript 6 writes nothing for a file whose declaration has an error (a
+   * name it "cannot be named") and reports `emitSkipped` for the program; every
+   * other file is written. The compiler here writes the file and reports the
+   * error beside it, so the file is dropped in this process.
+   */
   emit = (target: any, write: any) => {
     const result = this.#program.getDeclarationEmit(target ? [this.#given.toDisk(target.fileName)] : undefined);
+    const failed = new Set<string>();
+    for (const d of result.diagnostics) if (d.category === ts.DiagnosticCategory.Error && d.fileName) failed.add(d.fileName);
+    const written: string[] = [];
     for (const [name, output] of result.outputFiles) {
+      if (output.sourceFileName && failed.has(output.sourceFileName)) continue;
+      written.push(name);
       write(this.#given.fromDisk(name), output.text, false, undefined, output.sourceFileName ? [this.#file(output.sourceFileName)] : []);
     }
     return {
-      emitSkipped: result.emitSkipped,
+      emitSkipped: result.emitSkipped || written.length < result.outputFiles.size,
       diagnostics: this.#diagnostics(result.diagnostics),
-      emittedFiles: [...result.outputFiles.keys()],
+      emittedFiles: written,
     };
   };
 }

@@ -1,16 +1,4 @@
 {
-  "capture: declaration emit, its self-check, and the judge tests that start from a capture": [
-    "capture-v2-backfill-fold",
-    "capture-v2-closure-emit",
-    "capture-v2-partial-emit",
-    "capture-v2-partial-emit-specifiers",
-    "capture-v2-printed-names",
-    "capture-v2-unresolved-in-tree",
-    "capture-v2-warm-capture",
-    "check-v2",
-    "check-v2-abnormal-tsc",
-    "check-v2-walk-ts7"
-  ],
   "library claims: the two are TypeScript 7's own (esModuleInterop false is removed; the compiler takes no symbol-count tracker)": [
     "library-surface",
     "library-surface-bounded-print"

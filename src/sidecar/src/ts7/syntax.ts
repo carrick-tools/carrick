@@ -7,7 +7,8 @@
  * written here, and nothing else.
  */
 
-import * as fs from 'node:fs';
+// The default export: the object a caller's own `mock.method(fs, ...)` patches.
+import fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { apiModule, libraryVersion } from './session.js';
@@ -111,9 +112,11 @@ export const rewritten = new WeakSet<object>();
 const { createScanner } = ts;
 ts.createScanner = (_target: number, skipTrivia: boolean, variant?: number, text?: string, _onError?: unknown, start?: number, length?: number) =>
   createScanner(skipTrivia, variant, text, start, length);
-const { createImportTypeNode, createStringLiteral, updateModuleDeclaration } = ts.factory;
+const { createIdentifier, createImportTypeNode, createQualifiedName, createStringLiteral, updateModuleDeclaration } = ts.factory;
 ts.factory = {
   ...ts.factory,
+  // TypeScript 6 takes the right-hand name as text; TypeScript 7 takes only a node, and the compiler cannot print a text there.
+  createQualifiedName: (left: any, right: string | any) => createQualifiedName(left, typeof right === 'string' ? createIdentifier(right) : right),
   createStringLiteral: (text: string, single?: boolean) => createStringLiteral(text, single ? ts.TokenFlags.SingleQuote : ts.TokenFlags.None),
   updateModuleDeclaration: (node: any, modifiers: any, name: any, body: any) =>
     updateModuleDeclaration(node, modifiers, name, node.attributes, body),

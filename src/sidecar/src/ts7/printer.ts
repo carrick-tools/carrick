@@ -8,7 +8,7 @@
  */
 
 import { compiler } from './session.js';
-import { rewritten, ts } from './syntax.js';
+import { NotAnswered, rewritten, ts } from './syntax.js';
 
 const { SyntaxKind } = ts;
 const ON_ONE_LINE = new Set<number>([
@@ -25,6 +25,10 @@ const texts = new WeakMap<object, string>();
 function marks(root: any): any {
   const context = compiler().printer.createEmitContext();
   const visit = (node: any) => {
+    // The compiler stops the whole process on a name that is not a node, so it is never asked for one.
+    if (node === null || typeof node !== 'object' || typeof node.kind !== 'number') {
+      throw new NotAnswered(`the compiler layer cannot print a built node that holds ${typeof node} where a node belongs`);
+    }
     if (ON_ONE_LINE.has(node.kind)) context.setEmitFlags(node, ts.EmitFlags.SingleLine);
     node.forEachChild?.(visit);
   };

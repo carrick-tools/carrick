@@ -18,11 +18,13 @@ import { pathToFileURL } from 'node:url';
 import { runCheck } from '../src/capture/index.js';
 import { judgeCompiler, judgeTscPath } from '../src/capture/check.js';
 import { resolveVendored } from '../src/native-compiler.js';
+import { skipWithoutTypeScriptSix } from './typescript-six-subject.js';
 import type { CheckPairSpec, CheckResult, CheckStubInput } from '../src/capture/api.js';
 
 const SURFACES: Record<string, string[]> = {
   orders: [
-    "export type Lib_P = { mode: 'json' };",
+    // A member of the default library's union that every release has: 'json' joined it with TypeScript 7.1, and the compiler layer's run reads TypeScript 6's library files.
+    "export type Lib_P = { mode: 'document' };",
     'export type Deep_P = { id: string; rows: Array<{ payload: any }>; late: { [k: string]: unknown } };',
     'export type Fields_P = { id: string; a?: number; data: { reason: string; kind: "x" | "y" }; extra: 1 };',
     'export type Union_P = { first: string } | { third: string };',
@@ -120,7 +122,8 @@ describe('the walks run on the compiler that judged', () => {
     GlobalSocket: 'foreign:consumer',
   };
 
-  it('reads every shape as the TypeScript 6 walk does', async () => {
+  it('reads every shape as the TypeScript 6 walk does', async (t) => {
+    if (skipWithoutTypeScriptSix(t)) return;
     const seven = await runCheck({ stubs, pairs: PAIRS });
     const six = await runCheck({ stubs, pairs: PAIRS, tscPath: ts6 });
     assert.match(seven.judge ?? '', /^(TypeScript 7|tsrs 7)/);
