@@ -142,54 +142,79 @@ describe('the walks run on the compiler that judged', () => {
     }
   });
 
-  it('asks for many pairs in little more than the requests of one', async () => {
-    const alike = 40;
-    const key = (i: number) => `Alike${i}`;
-    const type = (i: number, id: string) =>
-      `{ id: ${id}; n${i}: number; owner: { name: string; tags${i}: string[] }; lines: { sku${i}: string }[] }`;
-    const write = (service_name: string, side: string, id: string): CheckStubInput => {
-      const stub_dir = path.join(root, `alike-${service_name}`);
+  const ALIKE = 40;
+  const alike = (i: number): CheckPairSpec => pair(`Alike${i}`);
+  /** Two services of `ALIKE` types, one pair each, that differ in `id`. */
+  const alikeStubs = (name: string, type: (i: number, id: string) => string, declared = ''): CheckStubInput[] =>
+    [['orders', 'P', 'string'], ['web', 'C', 'number']].map(([service_name, side, id]) => {
+      const stub_dir = path.join(root, `${name}-${service_name}`);
       fs.mkdirSync(path.join(stub_dir, 'types'), { recursive: true });
       fs.writeFileSync(
         path.join(stub_dir, 'package.json'),
         JSON.stringify({ name: `@carrick/${service_name}`, version: '0.0.0-carrick', types: './types/surface.d.ts' })
       );
-      fs.writeFileSync(
-        path.join(stub_dir, 'types', 'surface.d.ts'),
-        Array.from({ length: alike }, (_, i) => `export type ${key(i)}_${side} = ${type(i, id)};\n`).join('')
-      );
+      const lines = Array.from({ length: ALIKE }, (_, i) => `export type Alike${i}_${side} = ${type(i, id)};`);
+      fs.writeFileSync(path.join(stub_dir, 'types', 'surface.d.ts'), [declared, ...lines, ''].join('\n'));
       return { service_name, stub_dir };
-    };
-    const input = [write('orders', 'P', 'string'), write('web', 'C', 'number')];
-
+    });
+  /** The requests the walks send for `pairs`, each as the questions it holds. */
+  const requestsOf = async (input: CheckStubInput[], pairs: CheckPairSpec[]) => {
     const module = path.join(resolveVendored('typescript-native'), 'dist', 'api', 'syncChannel.js');
-    const { SyncRpcChannel } = await import(pathToFileURL(module).href);
-    const channel = SyncRpcChannel.prototype;
-    const original = { requestSync: channel.requestSync, requestBinarySync: channel.requestBinarySync };
-    const requestsFor = async (pairs: number): Promise<number> => {
-      let requests = 0;
-      for (const name of ['requestSync', 'requestBinarySync'] as const) {
-        channel[name] = function (...args: unknown[]) {
-          requests += 1;
-          return original[name].apply(this, args);
-        };
-      }
-      try {
-        const specs = Array.from({ length: pairs }, (_, i) => pair(key(i)));
-        const result = await runCheck({ stubs: input, pairs: specs });
-        assert.deepStrictEqual(
-          result.verdicts.map((v) => v.bucket),
-          specs.map(() => 'incompatible')
-        );
-      } finally {
-        Object.assign(channel, original);
-      }
-      return requests;
+    const channel = (await import(pathToFileURL(module).href)).SyncRpcChannel.prototype;
+    const { requestSync, requestBinarySync } = channel;
+    const requests: { method: string; params: Record<string, unknown> }[][] = [];
+    const record = (method: string, payload: string | Uint8Array) => {
+      const params = JSON.parse(typeof payload === 'string' ? payload : Buffer.from(payload).toString());
+      requests.push(method === 'batchRequests' ? params.requests : [{ method, params }]);
     };
-    const one = await requestsFor(1);
-    const many = await requestsFor(alike);
+    channel.requestSync = function (method: string, payload: string) {
+      record(method, payload);
+      return requestSync.call(this, method, payload);
+    };
+    channel.requestBinarySync = function (method: string, payload: Uint8Array) {
+      record(method, payload);
+      return requestBinarySync.call(this, method, payload);
+    };
+    try {
+      const { verdicts } = await runCheck({ stubs: input, pairs });
+      assert.deepStrictEqual(verdicts.map((v) => v.bucket), pairs.map(() => 'incompatible'));
+    } finally {
+      Object.assign(channel, { requestSync, requestBinarySync });
+    }
+    return requests;
+  };
+
+  it('asks for many pairs in little more than the requests of one', async () => {
+    const input = alikeStubs(
+      'own',
+      (i, id) => `{ id: ${id}; n${i}: number; owner: { name: string; tags${i}: string[] }; lines: { sku${i}: string }[] }`
+    );
+    const pairs = Array.from({ length: ALIKE }, (_, i) => alike(i));
+    const one = (await requestsOf(input, [pairs[0]])).length;
+    const many = (await requestsOf(input, pairs)).length;
     assert.ok(one > 20, `one pair takes ${one} requests`);
-    assert.ok(many < 2 * one, `${alike} pairs take ${many} requests and one takes ${one}`);
+    assert.ok(many < 2 * one, `${ALIKE} pairs take ${many} requests and one takes ${one}`);
+  });
+
+  it('asks once about what many pairs share', async () => {
+    const input = alikeStubs(
+      'shared',
+      (_, id) => `{ id: ${id}; order: Order; s: Shared }`,
+      'interface Order { name: string; lines: { sku: string; at: Date }[] }\ndeclare global { interface Shared { a: string } }'
+    );
+    const pairs = Array.from({ length: ALIKE }, (_, i) => alike(i));
+    const asked = new Map<string, number>();
+    for (const { method, params } of (await requestsOf(input, pairs)).flat()) {
+      if (!/^get((?:Cached)?SourceFile|PropertiesOfType|TypeOfSymbolAtLocation|TypeArguments)$/.test(method)) continue;
+      // A member has one type wherever it is read from.
+      const { location: _, ...about } = params;
+      const question = `${method} ${JSON.stringify(about)}`;
+      asked.set(question, (asked.get(question) ?? 0) + 1);
+    }
+    for (const method of ['getSourceFile', 'getPropertiesOfType', 'getTypeOfSymbolAtLocation']) {
+      assert.ok([...asked.keys()].some((q) => q.startsWith(method)), `${method} is asked`);
+    }
+    assert.deepStrictEqual([...asked].filter(([, times]) => times > 1), []);
   });
 
   /** A platform package whose `tsc` judges as the real one does, and whose API

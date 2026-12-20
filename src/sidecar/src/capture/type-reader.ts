@@ -483,6 +483,35 @@ async function endOf(child: ChildProcess | undefined): Promise<WalkFailure['end'
   return { exitCode: child.exitCode, signal: child.signalCode };
 }
 
+/**
+ * `ask`, put to the compiler once for each `about`, whichever walk gets there
+ * first; a walk that gets there before the answer does waits for it. Many pairs
+ * read the same types, and walks side by side reach one together: without this
+ * each would fetch the file that declares it. Only for what does not depend on
+ * who asks. `keyOf` tells two of them apart where the object itself does not.
+ */
+function once<K, R>(
+  ask: (about: K) => Asks<R>,
+  keyOf: (about: K) => unknown = (about) => about
+): (about: K) => Asks<R> {
+  const answers = new Map<unknown, { answer: R } | 'asked'>();
+  return function* (about) {
+    const key = keyOf(about);
+    let found = answers.get(key);
+    if (found === undefined) {
+      answers.set(key, 'asked');
+      found = { answer: yield* ask(about) };
+      answers.set(key, found);
+    }
+    while (found === 'asked') {
+      // No question of its own: back when the others have their answers.
+      yield [];
+      found = answers.get(key)!;
+    }
+    return found.answer;
+  };
+}
+
 function nativeProbes(
   compiler: NativeApi,
   session: native.API,
@@ -498,52 +527,64 @@ function nativeProbes(
   const asNative = (node: ts.Node) => node as unknown as NativeNode;
 
   type Handle = native.Symbol['declarations'][number];
-  // Kept for all the walks: what one walk finds here is true for every other,
-  // and two that ask at once get the same answer.
-  const libraryFile = new Map<string, boolean>();
-  function* inLibrary(d: Handle): Asks<boolean> {
-    let known = libraryFile.get(d.path);
-    if (known === undefined) {
-      known = (yield* program.getSourceFileMetadataByPath.gen(d.path))?.isDefaultLibrary === true;
-      libraryFile.set(d.path, known);
-    }
-    return known;
-  }
+  const inLibrary = once(
+    function* (d: Handle) {
+      return (yield* program.getSourceFileMetadataByPath.gen(d.path))?.isDefaultLibrary === true;
+    },
+    (d) => d.path
+  );
   // A handle carries its file's canonical path, lower-cased where the file
   // system ignores case, so the name is looked up rather than read off it.
-  let names: Map<string, string> | undefined;
-  function* fileNames(): Asks<Map<string, string>> {
-    return (names ??= new Map(
-      (yield* program.getSourceFileNames.gen()).map((name) => [program.getCanonicalFileName(name), name])
-    ));
-  }
+  const fileNames = once(function* (of: native.Program) {
+    const names = yield* of.getSourceFileNames.gen();
+    return new Map<string, string>(names.map((name) => [of.getCanonicalFileName(name), name]));
+  });
+  // Reading one node fetches its whole file, which can be megabytes; the next
+  // node of that file is then read without a question.
+  const fetchFile = once((d: Handle) => d.resolve.gen(project), (d) => d.path);
   function* nodeOf(d: Handle): Asks<ts.Node> {
+    yield* fetchFile(d);
     const node = yield* d.resolve.gen(project);
     if (!node) throw new Error('a declaration did not resolve to its node');
     return asSyntax(node);
   }
 
+  // `at` is the name of a probe's const or import, never an expression, and at
+  // a name the compiler gives a member the type it was declared with. So the
+  // place does not change the answer, and any one does.
+  const memberType = once(
+    ({ member, at }: { member: native.Symbol; at: NativeNode }) =>
+      checker.getTypeOfSymbolAtLocation.gen(member, at),
+    ({ member }) => member
+  );
+
+  const assignable = once(
+    ([source, target]: readonly [native.Type, native.Type]) =>
+      checker.isTypeAssignableTo.gen(source, target),
+    ([source, target]) => `${source.id} ${target.id}`
+  );
+
   const types: TypeReader<native.Type, native.Symbol, NativeNode> = {
     flags: TypeFlags,
     isErrorPlaceholder: (t) => t.isErrorType(),
-    partsOf: (t) => (t as native.UnionType).getTypes.gen(),
-    *returnTypes(t) {
+    partsOf: once((t) => (t as native.UnionType).getTypes.gen()),
+    returnTypes: once(function* (t) {
       const returned: native.Type[] = [];
       for (const s of [...(yield* t.getCallSignatures.gen()), ...(yield* t.getConstructSignatures.gen())]) {
         returned.push(yield* checker.getReturnTypeOfSignature.gen(s));
       }
       return returned;
-    },
-    *typeArguments(t) {
+    }),
+    typeArguments: once(function* (t) {
       return t.isTypeReference() ? yield* checker.getTypeArguments.gen(t) : [];
-    },
-    *indexInfos(t) {
+    }),
+    indexInfos: once(function* (t) {
       return (yield* t.getIndexInfos.gen()).map((info) => ({ key: info.keyType, value: info.valueType }));
-    },
-    properties: (t) => t.getProperties.gen(),
-    aliasSymbol: (t) => t.getAliasSymbol.gen(),
-    symbol: (t) => t.getSymbol.gen(),
-    typeOf: (member, at) => checker.getTypeOfSymbolAtLocation.gen(member, at),
+    }),
+    properties: once((t) => t.getProperties.gen()),
+    aliasSymbol: once((t) => t.getAliasSymbol.gen()),
+    symbol: once((t) => t.getSymbol.gen()),
+    typeOf: (member, at) => memberType({ member, at }),
     isOptional: (member) => (member.flags & SymbolFlags.Optional) !== 0,
     *symbolKey(member) {
       return member.escapedName.startsWith('__@') ? yield* checker.symbolToString.gen(member) : undefined;
@@ -555,7 +596,7 @@ function nativeProbes(
     *declarations(symbol) {
       const { declarations } = symbol;
       if (declarations.length === 0) return [];
-      const nameOf = yield* fileNames();
+      const nameOf = yield* fileNames(program);
       return declarations.map((d) => ({
         fileName: nameOf.get(d.path) ?? d.path,
         *text() {
@@ -579,7 +620,7 @@ function nativeProbes(
       return t === (yield* checker.getTrueType.gen());
     },
     numberIndexType: (t) => checker.getIndexTypeOfType.gen(t, IndexKind.Number),
-    isAssignableTo: (source, target) => checker.isTypeAssignableTo.gen(source, target),
+    isAssignableTo: (source, target) => assignable([source, target]),
     print: (t) =>
       checker.typeToString.gen(
         t,
@@ -594,22 +635,30 @@ function nativeProbes(
     if (!file) throw new Error(`the program does not hold the probe ${name}`);
     return asSyntax(file) as ts.SourceFile;
   }
+  // Two walks read each of these.
+  interface ProbeName {
+    fileName: string;
+    name: string;
+  }
+  const probeNameKey = ({ fileName, name }: ProbeName): string => `${fileName} ${name}`;
+  const importedAlias = once(function* ({ fileName, name }: ProbeName): Asks<TypeAt | undefined> {
+    const found = importName(yield* probe(fileName), is, name);
+    const at = found && asNative(found);
+    const local = at && (yield* checker.getSymbolAtLocation.gen(at));
+    if (!local) return undefined;
+    const target =
+      local.flags & SymbolFlags.Alias ? yield* checker.getAliasedSymbol.gen(local) : local;
+    return { type: yield* checker.getDeclaredTypeOfSymbol.gen(target), at };
+  }, probeNameKey);
+  const declaredConst = once(function* ({ fileName, name }: ProbeName): Asks<TypeAt | undefined> {
+    const found = constName(yield* probe(fileName), is, name);
+    const at = found && asNative(found);
+    return at && { type: yield* checker.getTypeAtLocation.gen(at), at };
+  }, probeNameKey);
   return {
     types,
-    *importedAlias(fileName, localName) {
-      const name = importName(yield* probe(fileName), is, localName);
-      const at = name && asNative(name);
-      const local = at && (yield* checker.getSymbolAtLocation.gen(at));
-      if (!local) return undefined;
-      const target =
-        local.flags & SymbolFlags.Alias ? yield* checker.getAliasedSymbol.gen(local) : local;
-      return { type: yield* checker.getDeclaredTypeOfSymbol.gen(target), at };
-    },
-    *declaredConst(fileName, name) {
-      const found = constName(yield* probe(fileName), is, name);
-      const at = found && asNative(found);
-      return at && { type: yield* checker.getTypeAtLocation.gen(at), at };
-    },
+    importedAlias: (fileName, localName) => importedAlias({ fileName, name: localName }),
+    declaredConst: (fileName, name) => declaredConst({ fileName, name }),
     walkEach: <P, R>(pairs: readonly P[], walk: (pair: P) => native.APIRequestGenerator<R>): R[] => {
       const results: R[] = [];
       for (let from = 0; from < pairs.length; from += PAIRS_IN_STEP) {

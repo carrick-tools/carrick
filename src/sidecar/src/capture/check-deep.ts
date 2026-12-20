@@ -140,8 +140,13 @@ export function pairForeignFindings(
     path.join(r, 'packages').split(path.sep).join('/') + '/'
   );
   const stubDirs = new Set(ws.stubs.map((s) => s.packageDir));
+  const dirOfFile = new Map<string, string | undefined>();
   /** The stub package dir a file lies in, outside its installed packages. */
   const stubDirOf = (fileName: string): string | undefined => {
+    if (!dirOfFile.has(fileName)) dirOfFile.set(fileName, readStubDir(fileName));
+    return dirOfFile.get(fileName);
+  };
+  const readStubDir = (fileName: string): string | undefined => {
     const normal = fileName.split(path.sep).join('/');
     for (const root of roots) {
       if (!normal.startsWith(root)) continue;
@@ -188,6 +193,8 @@ export function pairForeignFindings(
       const other = dirOfService.get(sideOf(plan, side === 'producer' ? 'consumer' : 'producer'));
       const foreignOf = function* (symbol: ReadSymbol): Asks<string | undefined> {
         const declarations = yield* opened.types.declarations(symbol);
+        // Nearly every symbol is only its own service's, and has no text to compare.
+        if (declarations.every((d) => [undefined, own].includes(stubDirOf(d.fileName)))) return undefined;
         const ownTexts = new Set<string>();
         for (const d of declarations) {
           if (stubDirOf(d.fileName) === own) ownTexts.add(yield* normalText(d));
