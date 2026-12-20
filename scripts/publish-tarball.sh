@@ -13,6 +13,8 @@ NPM="${NPM:-npm}"
 CURL="${CURL:-curl}"
 SLEEP="${SLEEP:-sleep}"
 tarball="${1:?usage: publish-tarball.sh <tarball>}"
+# By its full path: npm reads `pack/x.tgz` as a GitHub repository.
+tarball="$(cd "$(dirname "$tarball")" && pwd)/$(basename "$tarball")"
 
 # From the tarball itself, so the check asks about exactly what is published.
 manifest="$(tar -xzOf "$tarball" package/package.json)"

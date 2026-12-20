@@ -36,7 +36,7 @@ run() {
   printf '%s\n' "$@" > "$work/codes.txt"
   : > "$work/calls"
   out="$(WORK="$work" NPM_EXIT="$npm_exit" NPM_SAYS="$says" NPM="$work/npm" CURL="$work/curl" SLEEP="$work/sleep" \
-    DEADLINE_SECS="$deadline" bash "$here/publish-tarball.sh" "$work/pkg.tgz" 2>&1)"
+    DEADLINE_SECS="$deadline" bash "$here/publish-tarball.sh" "${tarball:-$work/pkg.tgz}" 2>&1)"
   code=$?
 }
 published() { grep -c '^npm publish' "$work/calls"; }
@@ -49,6 +49,14 @@ grep -qF "https://registry.npmjs.org/@carrick-tools%2Fcloud-linux-arm64/9.9.9" "
 run 0 "+ ok" 60 404 404 200
 [ "$code" = 0 ] && [ "$(published)" = 1 ] && [[ "$out" == *"is readable"* ]] \
   && pass "a new version is published once and waited for" || fail "new: $code $out"
+
+# npm reads `pack/x.tgz` as the GitHub repository pack/x.tgz and refuses it,
+# which is how 0.3.231 published five platform packages and no `carrick`.
+mkdir -p "$work/pack" && cp "$work/pkg.tgz" "$work/pack/pkg.tgz"
+cd "$work" && tarball=pack/pkg.tgz run 0 "+ ok" 60 404 200
+cd "$here"
+given="$(sed -n 's/^npm publish .* //p' "$work/calls")"
+[ "$code" = 0 ] && [[ "$given" == /*/pack/pkg.tgz ]] && pass "npm is given the tarball by its full path" || fail "path: $code '$given' $out"
 
 run 1 "cannot publish over the previously staged version" 60 404 200
 [ "$code" = 0 ] && pass "a version still being processed is waited for" || fail "staged: $code $out"
@@ -80,7 +88,7 @@ if "scripts/publish-tarball.sh" not in cloud: problems.append("publish-cloud doe
 if "./.github/actions/build-cloud-package" not in cloud: problems.append("publish-cloud does not build through build-cloud-package")
 if "ref: ${{ needs.target.outputs.sha }}" not in cloud: problems.append("publish-cloud does not build the tag's commit")
 # The customer package is installed and run before it can reach npm (carrick#5116).
-steps = [job("publish").find(f"scripts/{s}.sh pack/carrick-") for s in ("prove-cli-tarball", "publish-tarball")]
+steps = [job("publish").find(f"scripts/{s}.sh ./pack/carrick-") for s in ("prove-cli-tarball", "publish-tarball")]
 if not 0 <= steps[0] < steps[1]: problems.append("publish does not prove the packed carrick before it publishes it")
 # The customer publish takes every artifact named platform-*.
 if "pattern: platform-*" not in job("publish"): problems.append("the customer publish no longer takes platform-*; check this test")
