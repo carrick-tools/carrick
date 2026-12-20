@@ -5,7 +5,8 @@
  * default library: `RequestDestination` holds `'json'` in 7's and not in 6's,
  * so the field report named a field the judge had accepted. The walks now run
  * on TypeScript 7's API, and a compiler that fails there leaves the pairs
- * unchecked.
+ * unchecked. Each question is a round trip, so the walks of many pairs go side
+ * by side and share them.
  */
 
 import { describe, it, before, after } from 'node:test';
@@ -13,6 +14,7 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { runCheck } from '../src/capture/index.js';
 import { judgeTscPath, resolveVendored } from '../src/capture/check.js';
 import type { CheckPairSpec, CheckResult, CheckStubInput } from '../src/capture/api.js';
@@ -127,6 +129,67 @@ describe('the walks run on the compiler that judged', () => {
       assert.strictEqual(bodies(seven)[key].bucket, 'unverifiable', key);
     }
     assert.deepStrictEqual(bodies(seven), bodies(six));
+  });
+
+  it('reads a pair the same alone as beside pairs with findings', async () => {
+    const together = bodies(await runCheck({ stubs, pairs: PAIRS }));
+    const third = PAIRS.filter((p) => p.pair_key === 'third');
+    for (const spec of PAIRS) {
+      // `Global` reads what `third` adds, and a stub no pair names is not in the program.
+      const pairs = spec.pair_key.startsWith('Global') ? [spec, ...third] : [spec];
+      const alone = bodies(await runCheck({ stubs, pairs }));
+      assert.deepStrictEqual(alone[spec.pair_key], together[spec.pair_key], spec.pair_key);
+    }
+  });
+
+  it('asks for many pairs in little more than the requests of one', async () => {
+    const alike = 40;
+    const key = (i: number) => `Alike${i}`;
+    const type = (i: number, id: string) =>
+      `{ id: ${id}; n${i}: number; owner: { name: string; tags${i}: string[] }; lines: { sku${i}: string }[] }`;
+    const write = (service_name: string, side: string, id: string): CheckStubInput => {
+      const stub_dir = path.join(root, `alike-${service_name}`);
+      fs.mkdirSync(path.join(stub_dir, 'types'), { recursive: true });
+      fs.writeFileSync(
+        path.join(stub_dir, 'package.json'),
+        JSON.stringify({ name: `@carrick/${service_name}`, version: '0.0.0-carrick', types: './types/surface.d.ts' })
+      );
+      fs.writeFileSync(
+        path.join(stub_dir, 'types', 'surface.d.ts'),
+        Array.from({ length: alike }, (_, i) => `export type ${key(i)}_${side} = ${type(i, id)};\n`).join('')
+      );
+      return { service_name, stub_dir };
+    };
+    const input = [write('orders', 'P', 'string'), write('web', 'C', 'number')];
+
+    const module = path.join(resolveVendored('typescript-native'), 'dist', 'api', 'syncChannel.js');
+    const { SyncRpcChannel } = await import(pathToFileURL(module).href);
+    const channel = SyncRpcChannel.prototype;
+    const original = { requestSync: channel.requestSync, requestBinarySync: channel.requestBinarySync };
+    const requestsFor = async (pairs: number): Promise<number> => {
+      let requests = 0;
+      for (const name of ['requestSync', 'requestBinarySync'] as const) {
+        channel[name] = function (...args: unknown[]) {
+          requests += 1;
+          return original[name].apply(this, args);
+        };
+      }
+      try {
+        const specs = Array.from({ length: pairs }, (_, i) => pair(key(i)));
+        const result = await runCheck({ stubs: input, pairs: specs });
+        assert.deepStrictEqual(
+          result.verdicts.map((v) => v.bucket),
+          specs.map(() => 'incompatible')
+        );
+      } finally {
+        Object.assign(channel, original);
+      }
+      return requests;
+    };
+    const one = await requestsFor(1);
+    const many = await requestsFor(alike);
+    assert.ok(one > 20, `one pair takes ${one} requests`);
+    assert.ok(many < 2 * one, `${alike} pairs take ${many} requests and one takes ${one}`);
   });
 
   /** A platform package whose `tsc` judges as the real one does, and whose API

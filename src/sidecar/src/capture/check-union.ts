@@ -28,7 +28,7 @@
 
 import type { ProbePlan } from './check-probe.js';
 import { comparedTypes } from './check-fields.js';
-import type { ProbeProgram, ReadType, TypeReader } from './type-reader.js';
+import type { Asks, ProbeProgram, ReadType, TypeReader } from './type-reader.js';
 
 export interface DispatchUnion {
   /** Members of the sent union. */
@@ -44,32 +44,34 @@ export function pairDispatchUnions(
 ): Map<string, DispatchUnion> {
   const results = new Map<string, DispatchUnion>();
   if (!opened) return results;
-  for (const plan of plans) {
-    const pair = comparedTypes(opened, plan);
-    if (!pair) continue;
-    const finding = dispatchUnion(pair.compared, pair.expected.type, opened.types);
+  const findings = opened.walkEach(plans, function* (plan) {
+    const pair = yield* comparedTypes(opened, plan);
+    return pair && (yield* dispatchUnion(pair.compared, pair.expected.type, opened.types));
+  });
+  plans.forEach((plan, i) => {
+    const finding = findings[i];
     if (finding) results.set(plan.pairId, finding);
-  }
+  });
   return results;
 }
 
 /** The shape above for one compared pair, or `undefined` when it does not hold. */
-export function dispatchUnion(
+export function* dispatchUnion(
   sent: ReadType,
   expected: ReadType,
   types: TypeReader
-): DispatchUnion | undefined {
+): Asks<DispatchUnion | undefined> {
   if (!(sent.flags & types.flags.Union)) return undefined;
-  const names = weakPropertyNames(expected, types);
+  const names = yield* weakPropertyNames(expected, types);
   if (!names) return undefined;
-  const members = types.partsOf(sent);
+  const members = yield* types.partsOf(sent);
   let agreeing = 0;
   for (const member of members) {
-    if (types.isAssignableTo(member, expected)) {
+    if (yield* types.isAssignableTo(member, expected)) {
       agreeing += 1;
       continue;
     }
-    if (!sharesNoProperty(member, names, types)) return undefined;
+    if (!(yield* sharesNoProperty(member, names, types))) return undefined;
   }
   if (agreeing === 0 || agreeing === members.length) return undefined;
   return { members: members.length, agreeing };
@@ -80,22 +82,22 @@ export function dispatchUnion(
  * property, every property optional, no index signature and no call or
  * construct signature. `undefined` for any other type.
  */
-function weakPropertyNames(type: ReadType, types: TypeReader): Set<string> | undefined {
+function* weakPropertyNames(type: ReadType, types: TypeReader): Asks<Set<string> | undefined> {
   if (!(type.flags & types.flags.Object)) return undefined;
-  if (types.returnTypes(type).length > 0 || types.indexInfos(type).length > 0) return undefined;
-  const properties = types.properties(type);
+  if ((yield* types.returnTypes(type)).length > 0 || (yield* types.indexInfos(type)).length > 0) return undefined;
+  const properties = yield* types.properties(type);
   if (properties.length === 0) return undefined;
   if (!properties.every((property) => types.isOptional(property))) return undefined;
   return new Set(properties.map((property) => property.name));
 }
 
 /** Whether `member` is an object with properties, none of them in `names`. */
-function sharesNoProperty(
+function* sharesNoProperty(
   member: ReadType,
   names: Set<string>,
   types: TypeReader
-): boolean {
+): Asks<boolean> {
   if (!(member.flags & types.flags.Object)) return false;
-  const properties = types.properties(member);
+  const properties = yield* types.properties(member);
   return properties.length > 0 && properties.every((property) => !names.has(property.name));
 }

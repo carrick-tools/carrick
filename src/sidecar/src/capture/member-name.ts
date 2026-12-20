@@ -16,11 +16,11 @@
  * is already stable.
  */
 
-import type { ReadSymbol, TypeReader } from './type-reader.js';
+import type { Asks, ReadSymbol, TypeReader } from './type-reader.js';
 
 /** `parent.name`, or `parent[KEY]` for a member keyed by a unique symbol. */
-export function memberPath(parent: string, member: ReadSymbol, types: TypeReader): string {
-  const key = types.symbolKey(member);
+export function* memberPath(parent: string, member: ReadSymbol, types: TypeReader): Asks<string> {
+  const key = yield* types.symbolKey(member);
   if (key !== undefined) return `${parent}${key}`;
   return parent === '' ? member.name : `${parent}.${member.name}`;
 }

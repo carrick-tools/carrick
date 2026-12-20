@@ -43,7 +43,7 @@ import { classifyPair } from '../src/capture/check-classify.js';
 import { assembleWorkspace } from '../src/capture/check-workspace.js';
 import { pairForeignFindings } from '../src/capture/check-deep.js';
 import { findForeignDeclarationPositions } from '../src/capture/deep-walk.js';
-import { typescriptReader } from '../src/capture/type-reader.js';
+import { finish, known, typescriptReader } from '../src/capture/type-reader.js';
 import ts from 'typescript';
 import type {
   CaptureAnchorRequest,
@@ -431,7 +431,9 @@ describe('the foreign walk at the root (carrick#1047 J1-1)', () => {
     const alias = program.getSourceFile(file)!.statements[0] as ts.TypeAliasDeclaration;
     const type = checker.getTypeAtLocation(alias.name);
     assert.deepStrictEqual(
-      findForeignDeclarationPositions(type, typescriptReader(program, checker), alias.name, () => undefined),
+      finish(
+        findForeignDeclarationPositions(type, typescriptReader(program, checker), alias.name, () => known(undefined))
+      ),
       { exhaustedAt: '<root>' }
     );
   });

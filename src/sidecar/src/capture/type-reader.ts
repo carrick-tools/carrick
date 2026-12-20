@@ -15,6 +15,13 @@
  * Each compiler numbers its own flags and node kinds, and TypeScript 7 hands a
  * declaration over as a handle, so a walk never reads one of those itself.
  *
+ * Asking TypeScript 7 is a round trip to its process, about a hundred a pair,
+ * so a walk is a generator (`Asks`) that hands each question out and takes the
+ * answer back. `ProbeProgram.walkEach` runs the walks of many pairs side by
+ * side and sends the next question of each in one request. TypeScript 6 has
+ * every answer in this process: the same walks run over it to their end, one
+ * after the other, without handing anything out.
+ *
  * Seam: node builtins + `typescript` + this bundle. TypeScript 7's API is
  * imported for its types only, and loaded at run time from the package beside
  * the executable: the surface lister is one file bundled from this code, and
@@ -30,6 +37,30 @@ import ts from 'typescript';
 import type { Node as NativeNode } from 'typescript-native/ast';
 import type * as native from 'typescript-native/sync';
 import { sidecarCompilerOptions } from './compiler-options.js';
+
+/** A walk, or one question of a walk: what it hands out on the way is for the
+ * compiler's process, and what it returns is the answer. */
+export type Asks<R> = Iterable<native.APIRequestGeneratorYield, R, any>;
+
+/** An answer this process already has. The capture walks whole surfaces over
+ * TypeScript 6, where a generator for every question doubles the walks' time. */
+class Known<R> {
+  constructor(private readonly value: R) {}
+  [Symbol.iterator](): this {
+    return this;
+  }
+  next(): IteratorReturnResult<R> {
+    return { done: true, value: this.value };
+  }
+}
+export const known = <R>(value: R): Asks<R> => new Known(value);
+
+/** Run a walk over TypeScript 6, which hands nothing out, to its end. */
+export function finish<R>(walk: Asks<R>): R {
+  const step = walk[Symbol.iterator]().next();
+  if (!step.done) throw new Error('a walk in this process asked another one');
+  return step.value;
+}
 
 /** A type, as a walk holds one. One type is one object, so `===` tells two apart. */
 export interface ReadType {
@@ -49,11 +80,11 @@ export interface ReadNode {
 export interface ReadDeclaration {
   readonly fileName: string;
   /** Its source text. */
-  text(): string;
+  text(): Asks<string>;
   /** Whether it is, or is written inside, an interface or class that merges
    * into a symbol the default library declares: the augmentation itself, a
    * member it adds, or a type literal written in that member. */
-  mergesIntoDefaultLibrary(): boolean;
+  mergesIntoDefaultLibrary(): Asks<boolean>;
 }
 
 /** The `TypeFlags` a walk tests, in the reader's own numbers. */
@@ -87,30 +118,30 @@ export interface TypeReader<
    * flag but is nobody's `any`. */
   isErrorPlaceholder(type: T): boolean;
   /** The members of a union or an intersection. */
-  partsOf(type: T): readonly T[];
+  partsOf(type: T): Asks<readonly T[]>;
   /** What each call signature, then each construct signature, returns. */
-  returnTypes(type: T): readonly T[];
-  typeArguments(type: T): readonly T[];
-  indexInfos(type: T): readonly { readonly key: T; readonly value: T }[];
-  properties(type: T): readonly S[];
-  aliasSymbol(type: T): S | undefined;
-  symbol(type: T): S | undefined;
+  returnTypes(type: T): Asks<readonly T[]>;
+  typeArguments(type: T): Asks<readonly T[]>;
+  indexInfos(type: T): Asks<readonly { readonly key: T; readonly value: T }[]>;
+  properties(type: T): Asks<readonly S[]>;
+  aliasSymbol(type: T): Asks<S | undefined>;
+  symbol(type: T): Asks<S | undefined>;
   /** The type of a member, read at `at`. */
-  typeOf(member: S, at: N): T;
+  typeOf(member: S, at: N): Asks<T>;
   isOptional(member: S): boolean;
   /** The printed key of a member keyed by a unique symbol, `[Symbol.iterator]`. */
-  symbolKey(member: S): string | undefined;
-  declaredInDefaultLibrary(symbol: S): boolean;
-  declarations(symbol: S): readonly ReadDeclaration[];
-  nonNullable(type: T): T;
-  isArrayLike(type: T): boolean;
+  symbolKey(member: S): Asks<string | undefined>;
+  declaredInDefaultLibrary(symbol: S): Asks<boolean>;
+  declarations(symbol: S): Asks<readonly ReadDeclaration[]>;
+  nonNullable(type: T): Asks<T>;
+  isArrayLike(type: T): Asks<boolean>;
   isTuple(type: T): boolean;
-  isTrueLiteral(type: T): boolean;
-  numberIndexType(type: T): T | undefined;
+  isTrueLiteral(type: T): Asks<boolean>;
+  numberIndexType(type: T): Asks<T | undefined>;
   /** The compiler's assignability relation, the one `tsc` checks the probe's
    * own assignment with. */
-  isAssignableTo(source: T, target: T): boolean;
-  print(type: T): string;
+  isAssignableTo(source: T, target: T): Asks<boolean>;
+  print(type: T): Asks<string>;
 }
 
 /** A type and the node of the probe it was read at. */
@@ -123,11 +154,14 @@ export interface TypeAt {
 export interface ProbeProgram {
   types: TypeReader;
   /** The declared type of one of a probe's imported surface aliases. */
-  importedAlias(fileName: string, localName: string): TypeAt | undefined;
+  importedAlias(fileName: string, localName: string): Asks<TypeAt | undefined>;
   /** The type of one of a probe's declared consts. */
-  declaredConst(fileName: string, name: string): TypeAt | undefined;
+  declaredConst(fileName: string, name: string): Asks<TypeAt | undefined>;
   /** The files `wanted` names, parsed. */
   sourceFiles(wanted: (fileName: string) => boolean): ts.SourceFile[];
+  /** What `walk` returns for each of `pairs`, in their order. The walks may run
+   * side by side, so one must not read what another leaves behind. */
+  walkEach<P, R>(pairs: readonly P[], walk: (pair: P) => native.APIRequestGenerator<R>): R[];
 }
 
 // ---- Shared by the two -----------------------------------------------------
@@ -168,14 +202,14 @@ function constName(file: ts.SourceFile, is: NodeTests, name: string): ts.Identif
 
 /** `ReadDeclaration.mergesIntoDefaultLibrary`, given whether the symbol a
  * name declares has a declaration in the default library. */
-function mergesIntoDefaultLibrary(
+function* mergesIntoDefaultLibrary(
   declaration: ts.Node,
   is: NodeTests,
-  nameIsLibrary: (name: ts.Identifier) => boolean
-): boolean {
+  nameIsLibrary: (name: ts.Identifier) => Asks<boolean>
+): Asks<boolean> {
   for (let n: ts.Node | undefined = declaration; n && !is.isSourceFile(n); n = n.parent) {
     if (!is.isInterfaceDeclaration(n) && !is.isClassDeclaration(n)) continue;
-    return n.name !== undefined && nameIsLibrary(n.name);
+    return n.name !== undefined && (yield* nameIsLibrary(n.name));
   }
   return false;
 }
@@ -200,47 +234,57 @@ export function typescriptReader(
     isErrorPlaceholder: (t) =>
       (t.flags & ts.TypeFlags.Any) !== 0 &&
       (t as unknown as { intrinsicName?: string }).intrinsicName === 'error',
-    partsOf: (t) => (t as ts.UnionOrIntersectionType).types,
+    partsOf: (t) => known((t as ts.UnionOrIntersectionType).types),
     returnTypes: (t) =>
-      [...t.getCallSignatures(), ...t.getConstructSignatures()].map((s) => s.getReturnType()),
+      known(
+        [...t.getCallSignatures(), ...t.getConstructSignatures()].map((s) => s.getReturnType())
+      ),
     typeArguments: (t) =>
-      (t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference
-        ? checker.getTypeArguments(t as ts.TypeReference)
-        : [],
+      known(
+        (t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference
+          ? checker.getTypeArguments(t as ts.TypeReference)
+          : []
+      ),
     indexInfos: (t) =>
-      checker.getIndexInfosOfType(t).map((info) => ({ key: info.keyType, value: info.type })),
-    properties: (t) => t.getProperties(),
-    aliasSymbol: (t) => t.aliasSymbol,
-    symbol: (t) => t.getSymbol(),
-    typeOf: (member, at) => checker.getTypeOfSymbolAtLocation(member, at),
+      known(checker.getIndexInfosOfType(t).map((info) => ({ key: info.keyType, value: info.type }))),
+    properties: (t) => known(t.getProperties()),
+    aliasSymbol: (t) => known(t.aliasSymbol),
+    symbol: (t) => known(t.getSymbol()),
+    typeOf: (member, at) => known(checker.getTypeOfSymbolAtLocation(member, at)),
     isOptional: (member) => (member.flags & ts.SymbolFlags.Optional) !== 0,
     symbolKey: (member) =>
-      (member.escapedName as string).startsWith('__@') ? checker.symbolToString(member) : undefined,
+      known(
+        (member.escapedName as string).startsWith('__@') ? checker.symbolToString(member) : undefined
+      ),
     declaredInDefaultLibrary: (symbol) => {
       const declaration = symbol.valueDeclaration ?? symbol.declarations?.[0];
-      return declaration !== undefined && inLibrary(declaration);
+      return known(declaration !== undefined && inLibrary(declaration));
     },
     declarations: (symbol) =>
-      (symbol.declarations ?? []).map((d) => ({
-        fileName: d.getSourceFile().fileName,
-        text: () => d.getText(),
-        mergesIntoDefaultLibrary: () =>
-          mergesIntoDefaultLibrary(d, ts, (name) =>
-            (checker.getSymbolAtLocation(name)?.declarations ?? []).some(inLibrary)
-          ),
-      })),
-    nonNullable: (t) => checker.getNonNullableType(t),
-    isArrayLike: (t) => checker.isArrayLikeType(t),
+      known(
+        (symbol.declarations ?? []).map((d) => ({
+          fileName: d.getSourceFile().fileName,
+          text: () => known(d.getText()),
+          mergesIntoDefaultLibrary: () =>
+            mergesIntoDefaultLibrary(d, ts, (name) =>
+              known((checker.getSymbolAtLocation(name)?.declarations ?? []).some(inLibrary))
+            ),
+        }))
+      ),
+    nonNullable: (t) => known(checker.getNonNullableType(t)),
+    isArrayLike: (t) => known(checker.isArrayLikeType(t)),
     isTuple: (t) => checker.isTupleType(t),
-    isTrueLiteral: (t) => t === checker.getTrueType(),
-    numberIndexType: (t) => checker.getIndexTypeOfType(t, ts.IndexKind.Number),
+    isTrueLiteral: (t) => known(t === checker.getTrueType()),
+    numberIndexType: (t) => known(checker.getIndexTypeOfType(t, ts.IndexKind.Number)),
     isAssignableTo: (source, target) =>
-      (checker as CheckerWithRelation).isTypeAssignableTo(source, target),
+      known((checker as CheckerWithRelation).isTypeAssignableTo(source, target)),
     print: (t) =>
-      checker.typeToString(
-        t,
-        undefined,
-        ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.InTypeAlias
+      known(
+        checker.typeToString(
+          t,
+          undefined,
+          ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.InTypeAlias
+        )
       ),
   };
 }
@@ -268,7 +312,7 @@ export function openProbeProgram(
     const probe = (name: string) => program.getSourceFile(path.join(probesDir, 'probes', name));
     return {
       types: typescriptReader(program, checker),
-      importedAlias: (fileName, localName) => {
+      *importedAlias(fileName, localName) {
         const file = probe(fileName);
         const at = file && importName(file, ts, localName);
         const local = at && checker.getSymbolAtLocation(at);
@@ -277,12 +321,13 @@ export function openProbeProgram(
           local.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(local) : local;
         return { type: checker.getDeclaredTypeOfSymbol(target), at };
       },
-      declaredConst: (fileName, name) => {
+      *declaredConst(fileName, name) {
         const file = probe(fileName);
         const at = file && constName(file, ts, name);
         return at && { type: checker.getTypeAtLocation(at), at };
       },
       sourceFiles: (wanted) => program.getSourceFiles().filter((sf) => wanted(sf.fileName)),
+      walkEach: (pairs, walk) => pairs.map((pair) => finish(walk(pair))),
     };
   } catch {
     return undefined;
@@ -292,6 +337,9 @@ export function openProbeProgram(
 // ---- TypeScript 7 ----------------------------------------------------------
 
 type NativeApi = typeof native;
+
+/** How many pairs are walked side by side. */
+const PAIRS_IN_STEP = 100;
 
 /** How long one answer may take before the compiler counts as hung. The
  * slowest answer measured, opening 944 probes, took 0.4 s. */
@@ -346,7 +394,7 @@ export async function readNativeProbes<R>(
     });
     const [project] = snapshot.getProjects();
     if (!project) throw new Error('the probes opened as no project');
-    return read(nativeProbes(compiler, is, project, probesDir));
+    return read(nativeProbes(compiler, session, is, project, probesDir));
   } catch (e) {
     const hung = watch?.timedOut() === true;
     throw new WalkFailure(
@@ -437,6 +485,7 @@ async function endOf(child: ChildProcess | undefined): Promise<WalkFailure['end'
 
 function nativeProbes(
   compiler: NativeApi,
+  session: native.API,
   is: NodeTests,
   project: native.Project,
   probesDir: string
@@ -449,70 +498,90 @@ function nativeProbes(
   const asNative = (node: ts.Node) => node as unknown as NativeNode;
 
   type Handle = native.Symbol['declarations'][number];
+  // Kept for all the walks: what one walk finds here is true for every other,
+  // and two that ask at once get the same answer.
   const libraryFile = new Map<string, boolean>();
-  const inLibrary = (d: Handle): boolean => {
+  function* inLibrary(d: Handle): Asks<boolean> {
     let known = libraryFile.get(d.path);
     if (known === undefined) {
-      known = program.getSourceFileMetadataByPath(d.path)?.isDefaultLibrary === true;
+      known = (yield* program.getSourceFileMetadataByPath.gen(d.path))?.isDefaultLibrary === true;
       libraryFile.set(d.path, known);
     }
     return known;
-  };
+  }
   // A handle carries its file's canonical path, lower-cased where the file
   // system ignores case, so the name is looked up rather than read off it.
   let names: Map<string, string> | undefined;
-  const fileNameOf = (d: Handle): string => {
-    names ??= new Map(
-      program.getSourceFileNames().map((name) => [program.getCanonicalFileName(name), name])
-    );
-    return names.get(d.path) ?? d.path;
-  };
-  const nodeOf = (d: Handle): ts.Node => {
-    const node = d.resolve(project);
+  function* fileNames(): Asks<Map<string, string>> {
+    return (names ??= new Map(
+      (yield* program.getSourceFileNames.gen()).map((name) => [program.getCanonicalFileName(name), name])
+    ));
+  }
+  function* nodeOf(d: Handle): Asks<ts.Node> {
+    const node = yield* d.resolve.gen(project);
     if (!node) throw new Error('a declaration did not resolve to its node');
     return asSyntax(node);
-  };
+  }
 
   const types: TypeReader<native.Type, native.Symbol, NativeNode> = {
     flags: TypeFlags,
     isErrorPlaceholder: (t) => t.isErrorType(),
-    partsOf: (t) => (t as native.UnionType).getTypes(),
-    returnTypes: (t) =>
-      [...t.getCallSignatures(), ...t.getConstructSignatures()].map((s) =>
-        checker.getReturnTypeOfSignature(s)
-      ),
-    typeArguments: (t) =>
-      t.isTypeReference() ? checker.getTypeArguments(t) : [],
-    indexInfos: (t) =>
-      t.getIndexInfos().map((info) => ({ key: info.keyType, value: info.valueType })),
-    properties: (t) => t.getProperties(),
-    aliasSymbol: (t) => t.getAliasSymbol(),
-    symbol: (t) => t.getSymbol(),
-    typeOf: (member, at) => checker.getTypeOfSymbolAtLocation(member, at),
-    isOptional: (member) => (member.flags & SymbolFlags.Optional) !== 0,
-    symbolKey: (member) =>
-      member.escapedName.startsWith('__@') ? checker.symbolToString(member) : undefined,
-    declaredInDefaultLibrary: (symbol) => {
-      const declaration = symbol.valueDeclaration ?? symbol.declarations[0];
-      return declaration !== undefined && inLibrary(declaration);
+    partsOf: (t) => (t as native.UnionType).getTypes.gen(),
+    *returnTypes(t) {
+      const returned: native.Type[] = [];
+      for (const s of [...(yield* t.getCallSignatures.gen()), ...(yield* t.getConstructSignatures.gen())]) {
+        returned.push(yield* checker.getReturnTypeOfSignature.gen(s));
+      }
+      return returned;
     },
-    declarations: (symbol) =>
-      symbol.declarations.map((d) => ({
-        fileName: fileNameOf(d),
-        text: () => nodeOf(d).getText(),
-        mergesIntoDefaultLibrary: () =>
-          mergesIntoDefaultLibrary(nodeOf(d), is, (name) =>
-            (checker.getSymbolAtLocation(asNative(name))?.declarations ?? []).some(inLibrary)
-          ),
-      })),
-    nonNullable: (t) => t.getNonNullableType(),
-    isArrayLike: (t) => checker.isArrayLikeType(t),
+    *typeArguments(t) {
+      return t.isTypeReference() ? yield* checker.getTypeArguments.gen(t) : [];
+    },
+    *indexInfos(t) {
+      return (yield* t.getIndexInfos.gen()).map((info) => ({ key: info.keyType, value: info.valueType }));
+    },
+    properties: (t) => t.getProperties.gen(),
+    aliasSymbol: (t) => t.getAliasSymbol.gen(),
+    symbol: (t) => t.getSymbol.gen(),
+    typeOf: (member, at) => checker.getTypeOfSymbolAtLocation.gen(member, at),
+    isOptional: (member) => (member.flags & SymbolFlags.Optional) !== 0,
+    *symbolKey(member) {
+      return member.escapedName.startsWith('__@') ? yield* checker.symbolToString.gen(member) : undefined;
+    },
+    *declaredInDefaultLibrary(symbol) {
+      const declaration = symbol.valueDeclaration ?? symbol.declarations[0];
+      return declaration !== undefined && (yield* inLibrary(declaration));
+    },
+    *declarations(symbol) {
+      const { declarations } = symbol;
+      if (declarations.length === 0) return [];
+      const nameOf = yield* fileNames();
+      return declarations.map((d) => ({
+        fileName: nameOf.get(d.path) ?? d.path,
+        *text() {
+          return (yield* nodeOf(d)).getText();
+        },
+        *mergesIntoDefaultLibrary() {
+          return yield* mergesIntoDefaultLibrary(yield* nodeOf(d), is, function* (name) {
+            const named = yield* checker.getSymbolAtLocation.gen(asNative(name));
+            for (const declaration of named?.declarations ?? []) {
+              if (yield* inLibrary(declaration)) return true;
+            }
+            return false;
+          });
+        },
+      }));
+    },
+    nonNullable: (t) => t.getNonNullableType.gen(),
+    isArrayLike: (t) => checker.isArrayLikeType.gen(t),
     isTuple: (t) => checker.isTupleType(t),
-    isTrueLiteral: (t) => t === checker.getTrueType(),
-    numberIndexType: (t) => checker.getIndexTypeOfType(t, IndexKind.Number),
-    isAssignableTo: (source, target) => checker.isTypeAssignableTo(source, target),
+    *isTrueLiteral(t) {
+      return t === (yield* checker.getTrueType.gen());
+    },
+    numberIndexType: (t) => checker.getIndexTypeOfType.gen(t, IndexKind.Number),
+    isAssignableTo: (source, target) => checker.isTypeAssignableTo.gen(source, target),
     print: (t) =>
-      checker.typeToString(
+      checker.typeToString.gen(
         t,
         undefined,
         TypeFormatFlags.NoTruncation | TypeFormatFlags.InTypeAlias
@@ -520,25 +589,33 @@ function nativeProbes(
   };
 
   // A probe the program does not hold would read as a pair with no finding.
-  const probe = (name: string): ts.SourceFile => {
-    const file = program.getSourceFile(path.join(probesDir, 'probes', name));
+  function* probe(name: string): Asks<ts.SourceFile> {
+    const file = yield* program.getSourceFile.gen(path.join(probesDir, 'probes', name));
     if (!file) throw new Error(`the program does not hold the probe ${name}`);
     return asSyntax(file) as ts.SourceFile;
-  };
+  }
   return {
     types,
-    importedAlias: (fileName, localName) => {
-      const name = importName(probe(fileName), is, localName);
+    *importedAlias(fileName, localName) {
+      const name = importName(yield* probe(fileName), is, localName);
       const at = name && asNative(name);
-      const local = at && checker.getSymbolAtLocation(at);
+      const local = at && (yield* checker.getSymbolAtLocation.gen(at));
       if (!local) return undefined;
-      const target = local.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(local) : local;
-      return { type: checker.getDeclaredTypeOfSymbol(target), at };
+      const target =
+        local.flags & SymbolFlags.Alias ? yield* checker.getAliasedSymbol.gen(local) : local;
+      return { type: yield* checker.getDeclaredTypeOfSymbol.gen(target), at };
     },
-    declaredConst: (fileName, name) => {
-      const found = constName(probe(fileName), is, name);
+    *declaredConst(fileName, name) {
+      const found = constName(yield* probe(fileName), is, name);
       const at = found && asNative(found);
-      return at && { type: checker.getTypeAtLocation(at), at };
+      return at && { type: yield* checker.getTypeAtLocation.gen(at), at };
+    },
+    walkEach: <P, R>(pairs: readonly P[], walk: (pair: P) => native.APIRequestGenerator<R>): R[] => {
+      const results: R[] = [];
+      for (let from = 0; from < pairs.length; from += PAIRS_IN_STEP) {
+        results.push(...session.batch(...pairs.slice(from, from + PAIRS_IN_STEP).map(walk)));
+      }
+      return results;
     },
     // Syntax only, so TypeScript 6's parser reads the text.
     sourceFiles: (wanted) =>

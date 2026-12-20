@@ -30,7 +30,7 @@ import { disqualifyingTopTypes, findForeignDeclarationPositions, provenanceOf } 
 import { UNWIDENED_LOCAL_NAME, type ProbePlan, type Side } from './check-probe.js';
 import type { AssembledWorkspace } from './check-workspace.js';
 import { isGlobalScopeFile } from './self-check.js';
-import type { ProbeProgram, ReadDeclaration, ReadSymbol } from './type-reader.js';
+import type { Asks, ProbeProgram, ReadDeclaration, ReadSymbol } from './type-reader.js';
 
 /** Deep findings for one pair, per probe side. */
 export interface PairDeepFindings {
@@ -56,20 +56,20 @@ export function probeDeepFindings(
 ): Map<string, PairDeepFindings> {
   const results = new Map<string, PairDeepFindings>();
   if (!opened) return results;
-  for (const plan of plans) {
-    const sent = walkImportedAlias(opened, plan, 'Sent');
-    const expected = walkImportedAlias(opened, plan, 'Expected');
-    if (sent === undefined || expected === undefined) continue;
+  const findings = opened.walkEach(plans, function* (plan) {
+    const sent = yield* walkImportedAlias(opened, plan, 'Sent');
+    const expected = yield* walkImportedAlias(opened, plan, 'Expected');
+    if (sent === undefined || expected === undefined) return undefined;
     const sentUnwidened =
       plan.unwidenedFromLine === undefined
         ? undefined
-        : walkImportedAlias(opened, plan, UNWIDENED_LOCAL_NAME);
-    results.set(plan.pairId, {
-      sent,
-      expected,
-      ...(sentUnwidened === undefined ? {} : { sentUnwidened }),
-    });
-  }
+        : yield* walkImportedAlias(opened, plan, UNWIDENED_LOCAL_NAME);
+    return { sent, expected, ...(sentUnwidened === undefined ? {} : { sentUnwidened }) };
+  });
+  plans.forEach((plan, i) => {
+    const found = findings[i];
+    if (found) results.set(plan.pairId, found);
+  });
   return results;
 }
 
@@ -78,16 +78,15 @@ export function probeDeepFindings(
  * when the alias cannot be resolved at all (the import-error path, which the
  * classifier already reports; there is nothing to add here).
  */
-function walkImportedAlias(
+function* walkImportedAlias(
   opened: ProbeProgram,
   plan: ProbePlan,
   localName: ProbeLocalName
-): TypeProvenance[] | undefined {
-  const imported = opened.importedAlias(plan.fileName, localName);
+): Asks<TypeProvenance[] | undefined> {
+  const imported = yield* opened.importedAlias(plan.fileName, localName);
   if (!imported) return undefined;
-  return disqualifyingTopTypes(imported.type, opened.types, imported.at).map((finding) =>
-    provenanceOf(finding)
-  );
+  const found = yield* disqualifyingTopTypes(imported.type, opened.types, imported.at);
+  return found.map((finding) => provenanceOf(finding));
 }
 
 type ProbeLocalName = 'Sent' | 'Expected' | typeof UNWIDENED_LOCAL_NAME;
@@ -178,22 +177,25 @@ export function pairForeignFindings(
     return results;
   }
 
-  const normalText = (d: ReadDeclaration): string => d.text().replace(/\s+/g, ' ');
-  for (const plan of plans) {
+  function* normalText(d: ReadDeclaration): Asks<string> {
+    return (yield* d.text()).replace(/\s+/g, ' ');
+  }
+  const perPlan = opened.walkEach(plans, function* (plan) {
     const found: PairForeignFindings = {};
     for (const side of ['producer', 'consumer'] as const) {
       const own = dirOfService.get(sideOf(plan, side));
       if (!reachable(own)) continue;
       const other = dirOfService.get(sideOf(plan, side === 'producer' ? 'consumer' : 'producer'));
-      const foreignOf = (symbol: ReadSymbol): string | undefined => {
-        const declarations = opened.types.declarations(symbol);
-        const ownTexts = new Set(
-          declarations.filter((d) => stubDirOf(d.fileName) === own).map(normalText)
-        );
+      const foreignOf = function* (symbol: ReadSymbol): Asks<string | undefined> {
+        const declarations = yield* opened.types.declarations(symbol);
+        const ownTexts = new Set<string>();
+        for (const d of declarations) {
+          if (stubDirOf(d.fileName) === own) ownTexts.add(yield* normalText(d));
+        }
         for (const d of declarations) {
           const dir = stubDirOf(d.fileName);
-          if (dir === undefined || dir === own || ownTexts.has(normalText(d))) continue;
-          if (dir !== other && d.mergesIntoDefaultLibrary()) continue;
+          if (dir === undefined || dir === own || ownTexts.has(yield* normalText(d))) continue;
+          if (dir !== other && (yield* d.mergesIntoDefaultLibrary())) continue;
           return ws.serviceOfPackageDir(dir) ?? dir;
         }
         return undefined;
@@ -207,9 +209,14 @@ export function pairForeignFindings(
             : ['Sent', UNWIDENED_LOCAL_NAME]
           : ['Expected'];
       for (const name of names) {
-        const imported = opened.importedAlias(plan.fileName, name);
+        const imported = yield* opened.importedAlias(plan.fileName, name);
         if (!imported) continue;
-        const walk = findForeignDeclarationPositions(imported.type, opened.types, imported.at, foreignOf);
+        const walk = yield* findForeignDeclarationPositions(
+          imported.type,
+          opened.types,
+          imported.at,
+          foreignOf
+        );
         if (walk.hit) {
           found[side] = walk.hit;
           break;
@@ -217,8 +224,11 @@ export function pairForeignFindings(
         if (walk.exhaustedAt !== undefined) found[side] = { exhaustedAt: walk.exhaustedAt };
       }
     }
-    if (Object.keys(found).length > 0) results.set(plan.pairId, found);
-  }
+    return found;
+  });
+  plans.forEach((plan, i) => {
+    if (Object.keys(perPlan[i]).length > 0) results.set(plan.pairId, perPlan[i]);
+  });
   return results;
 }
 
