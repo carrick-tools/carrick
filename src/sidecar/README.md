@@ -1265,9 +1265,8 @@ TypeScript 6. No engine source imports it: a build puts it in place of
   `compiler layer: ...` at exit counts the requests and names what it lacked.
 - A declaration emit writes nothing for a file whose declaration has an error
   and reports `emitSkipped`, as TypeScript 6 does; every other file is written.
-- A program keeps the compiler's copy of itself until the program that takes its
-  place is built or it is collected (`snapshotsHeld`); a question put to it after
-  that fails with the compiler's "snapshot not found".
+- A program keeps the compiler's copy of itself until it is collected
+  (`snapshotsHeld` counts them); a program that takes its place does not end it.
 - It states `ts.version` as the version of the library files (`lib.*.d.ts`)
   beside the compiler, because the library store keys its answers by it.
   `scripts/lay-compiler.mjs` lays TypeScript 6's there.

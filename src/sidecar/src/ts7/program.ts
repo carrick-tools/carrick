@@ -60,8 +60,9 @@ ts.createLanguageServiceSourceFile = (name: string, snapshot: any, target: unkno
  *
  * A snapshot is the compiler's own copy of the program, and it keeps it until it is let go or the
  * compiler ends. Capture builds several programs for one service, so a program nothing uses must
- * not keep its snapshot: it is let go when the program that takes its place is built, and when the
- * program itself is collected.
+ * not keep its snapshot: it is let go when the program is collected. It is not let go when a
+ * program takes its place: the engine still asks the old one (a retype reads the program the
+ * project built before an edit), and the compiler refuses a question about a snapshot let go.
  */
 const held = new Set<object>();
 /** How many snapshots are held now: what a test counts. */
@@ -123,8 +124,6 @@ export class LayerProgram implements Values {
     this.#snapshot = snapshot;
     held.add(snapshot);
     collected.register(this, snapshot, snapshot);
-    // The program this one takes the place of is not asked again: its snapshot goes now, not when it is collected.
-    if (before) before.release();
     this.structureIsReused = this.#given.built();
     this.nativeChecker = this.#program.getProject().checker;
     this.checker = createChecker(this.nativeChecker, this, {
@@ -132,12 +131,6 @@ export class LayerProgram implements Values {
       fileId: (file) => this.#given.toDisk(file.fileName),
       declaringFile: (specifier, from, name) => this.#declaringFile(specifier, from, name),
     });
-  }
-
-  /** Lets go of the compiler's copy of this program. Whatever is asked of it afterwards the compiler refuses. */
-  release(): void {
-    collected.unregister(this.#snapshot);
-    letGo(this.#snapshot);
   }
 
   /**
