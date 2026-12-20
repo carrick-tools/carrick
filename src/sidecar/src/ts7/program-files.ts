@@ -29,6 +29,15 @@ export const LIBRARY = '/node_modules/typescript/lib';
 /** The folder of a file that shares an import's name with its neighbour and not its meaning. */
 const OWN_FOLDER = '.carrick-own';
 
+/**
+ * Where a declaration file of the layer's own is, one in every program, which
+ * declares nothing. With another text of it the compiler makes another program
+ * of the same files, with a checker of its own. With another name, it asks for
+ * every import again.
+ */
+const ASIDE = `/${OWN_FOLDER}/aside`;
+export const isAside = (file: string): boolean => file.startsWith(ASIDE);
+
 const isLibrary = (file: string): boolean => file.startsWith(`${libraryFolder}/`);
 const isInstalled = (file: string): boolean => file.includes('/node_modules/') || isLibrary(file);
 
@@ -61,24 +70,34 @@ const sameOptions = (a: any, b: any): boolean => {
   return names.every((name) => a[name] === b[name] || JSON.stringify(a[name]) === JSON.stringify(b[name]));
 };
 
+/**
+ * What of a host answers for an import. ts-morph puts the same functions on the
+ * host of its program and on its language service's.
+ */
+const ANSWERS = ['fileExists', 'readFile', 'realpath', 'resolveModuleNames', 'resolveModuleNameLiterals', 'resolveTypeReferenceDirectives', 'resolveTypeReferenceDirectiveReferences'];
+export const sameHost = (a: any, b: any): boolean => ANSWERS.every((name) => a[name] === b[name]);
+const sameFile = (a: Answer | undefined, b: Answer | undefined): boolean => a?.resolvedFileName === b?.resolvedFileName;
+
 export class ProgramFiles implements FileCallbacks {
   /** The files that were read through the host, with what their imports mean. */
   readonly #read = new Map<string, { file: any; imports: Import[]; types: (Answer | undefined)[] } | undefined>();
   /** The files read in each folder that import each name. */
   readonly #importers = new Map<string, string[]>();
   /** What was asked for a file that is not read here: an installed one. */
-  readonly #asked = new Map<string, Answer | undefined>();
-  readonly #lastIn = new Map<string, string>();
-  readonly #own = new Map<string, string>();
-  readonly #byOwn = new Map<string, string>();
+  #asked = new Map<string, Answer | undefined>();
+  #lastIn = new Map<string, string>();
+  #own = new Map<string, string>();
+  #byOwn = new Map<string, string>();
   readonly #packages: Map<string, any>;
   readonly #cache: any;
   /** The files the program was named, or an import's answer names. */
-  readonly #named: Set<string>;
+  #named: Set<string>;
   /** The files found for each package, version and path in it: one install's, or more. */
-  readonly #installs = new Map<string, Set<string>>();
+  #installs = new Map<string, Set<string>>();
+  /** The folders installs are linked in, by where the host says it found a file and where that is. */
+  #links = new Map<string, string>();
   /** The imports whose answer is JavaScript the options do not read. */
-  readonly #untyped = new Map<string, string>();
+  #untyped = new Map<string, string>();
   #automatic: (Answer | undefined)[] | undefined;
   #internal: Set<string> | undefined;
   /** A host's own failure. The compiler would report it as its own. */
@@ -87,10 +106,18 @@ export class ProgramFiles implements FileCallbacks {
   /** The program this one takes the place of, where an import of it still means what it did. Let go of once this one is built. */
   #before: ProgramFiles | undefined;
   #changed = false;
+  /** The name of the layer's own file (`ASIDE`), and which text it has. */
+  aside: string;
+  #turns: number;
 
-  constructor(readonly roots: readonly string[], readonly options: any, readonly host: any, before?: ProgramFiles) {
+  /** `instead`: a tree to read in the place of the host's own of that file. */
+  constructor(readonly roots: readonly string[], readonly options: any, readonly host: any, before?: ProgramFiles, readonly instead?: any) {
     this.#named = new Set(roots);
+    this.aside = before?.aside ?? `${ASIDE}0.d.ts`;
+    this.#turns = before ? before.#turns : 0;
     this.#before = before && sameOptions(before.options, options) ? before : undefined;
+    // What an installed file's import found stays found, as it does for a file of the project (`read`).
+    if (this.#before && sameHost(this.#before.host, host)) for (const [key, answer] of this.#before.#asked) if (answer) this.#asked.set(key, answer);
     const kept = host.getModuleResolutionCache?.()?.packages;
     this.#packages = kept instanceof Map ? kept : new Map();
     this.#cache = ts.createModuleResolutionCache(undefined, undefined, options, this.#packages);
@@ -115,6 +142,7 @@ export class ProgramFiles implements FileCallbacks {
   }
   readFile = (name: string): any =>
     this.#ask(() => {
+      if (isAside(name)) return `export {};\n// ${this.#turns}\n`;
       const file = this.fromDisk(name);
       if (isLibrary(name)) return serverFS.useOS;
       if (path.basename(name) === 'package.json') return packageIn(path.dirname(name), this.host, this.#packages)?.text;
@@ -125,6 +153,7 @@ export class ProgramFiles implements FileCallbacks {
     }, undefined);
   fileExists = (name: string): any =>
     this.#ask(() => {
+      if (isAside(name)) return name === this.aside;
       if (isLibrary(name) || !this.host.fileExists) return serverFS.useOS;
       if (path.basename(name) === 'package.json') return packageIn(path.dirname(name), this.host, this.#packages) !== undefined;
       // TypeScript 6 does not ask for a file it was named: a host may have its text and not say it exists.
@@ -132,7 +161,17 @@ export class ProgramFiles implements FileCallbacks {
       return this.host.fileExists(file) || (this.#named.has(file) && this.read(file) !== undefined);
     }, false);
   directoryExists = (name: string): any => this.#ask(() => (this.host.directoryExists && !libraryFolder.startsWith(name) ? this.host.directoryExists(name) : serverFS.useOS), false);
-  realpath = (name: string): any => this.#ask(() => (this.#byOwn.has(name) || !this.host.realpath || isLibrary(name) ? (this.#byOwn.has(name) ? name : serverFS.useOS) : this.host.realpath(name)), name);
+  realpath = (name: string): any => this.#ask(() => (isAside(name) || this.#byOwn.has(name) || !this.host.realpath || isLibrary(name) ? (isAside(name) || this.#byOwn.has(name) ? name : serverFS.useOS) : this.host.realpath(name)), name);
+
+  /** The layer's own file gets a text it did not have. */
+  turnAside(): void {
+    this.#turns += 1;
+  }
+  /** It gets a name it did not have. */
+  renameAside(): void {
+    this.turnAside();
+    this.aside = `${ASIDE}${this.#turns}.d.ts`;
+  }
 
   /** Throws what the host threw while the compiler was asking. */
   check(): void {
@@ -141,6 +180,7 @@ export class ProgramFiles implements FileCallbacks {
 
   /** The host's file, asked for with the module format TypeScript 6's program says it has. A host of its own may leave that out. */
   #given(name: string): any {
+    if (name === this.instead?.fileName) return this.instead;
     const languageVersion = this.options.target ?? ts.ScriptTarget.Latest;
     return this.host.getSourceFile(name, { languageVersion, impliedNodeFormat: ts.getImpliedNodeFormatForFile(name, this.#packages, this.host, this.options) });
   }
@@ -159,8 +199,9 @@ export class ProgramFiles implements FileCallbacks {
     const kept = before && before.file === file && before.imports.every((each) => each.answer) ? before : undefined;
     const answers = kept ? kept.imports.map((each) => each.answer) : literals.length === 0 ? [] : this.#modules(literals, name, file);
     const imports = literals.map((literal, i) => ({ name: literal.text, mode: ts.getModeForUsageLocation(file, literal, this.options), answer: answers[i] }));
-    if (before && !kept) this.#changed ||= imports.some((each, i) => each.answer?.resolvedFileName !== before.imports[i]?.answer?.resolvedFileName);
+    if (before && !kept) this.#changed ||= imports.some((each, i) => !sameFile(each.answer, before.imports[i]?.answer));
     const known = { file, imports, types: this.#types(file.typeReferenceDirectives ?? [], name, file) };
+    if (before) this.#changed ||= known.types.some((each, i) => !sameFile(each, before.types[i]));
     this.#read.set(name, known);
     for (const each of new Set(imports.map((one) => one.name))) {
       const key = `${path.dirname(name)}\0${each}`;
@@ -194,6 +235,39 @@ export class ProgramFiles implements FileCallbacks {
       const imported = known.imports.slice(0, known.file.imports?.length ?? 0).map((each) => each.answer?.resolvedFileName);
       next.push(...[...referenced, ...imported].filter((file) => file && isRead(file)).reverse());
     }
+  }
+  /** Whether the host still says what it said when these files were read. */
+  stand(options: any, host: any): boolean {
+    return sameOptions(this.options, options) && sameHost(this.host, host) && [...this.#read].every(([name, known]) => host.getSourceFile(name) === known?.file);
+  }
+  /**
+   * What differs from the program this one takes the place of: the files with
+   * another text, and whether an import or a file does too (`asks`). Where none
+   * does, the compiler asks nothing about the rest, so what it asked about then
+   * is taken over here. Undefined: a file is gone or the host is another one,
+   * and the program is built anew.
+   */
+  moved(): { texts: string[]; asks: boolean } | undefined {
+    const before = this.#before;
+    if (!before || !sameHost(before.host, this.host)) return undefined;
+    const texts: string[] = [];
+    for (const [name, known] of before.#read) {
+      // A file the compiler asked for by itself is not in `readAhead`.
+      const now = this.read(name)?.file;
+      if (!now !== !known) return undefined;
+      if (now && now.text !== known!.file.text) texts.push(name);
+    }
+    for (const [key, script] of this.#untyped) before.#untyped.set(key, script);
+    for (const name of this.#named) before.#named.add(name);
+    this.#untyped = before.#untyped;
+    this.#named = before.#named;
+    this.#asked = before.#asked;
+    this.#lastIn = before.#lastIn;
+    this.#own = new Map(before.#own);
+    this.#byOwn = new Map(before.#byOwn);
+    this.#installs = before.#installs;
+    this.#links = before.#links;
+    return { texts, asks: this.#changed };
   }
   /** The program is built. Returns TypeScript 6's word for how much of the one before still holds: 2 all of its files and imports, 1 some, 0 none. */
   built(): number {
@@ -269,6 +343,7 @@ export class ProgramFiles implements FileCallbacks {
       if (!answer) return {};
       const { resolvedFileName, originalPath, packageId } = answer;
       this.#named.add(resolvedFileName);
+      if (originalPath) this.#link(originalPath.split('/'), resolvedFileName.split('/'));
       if (packageId) {
         const id = JSON.stringify([packageId.name, packageId.subModuleName, packageId.version, packageId.peerDependencies]);
         this.#installs.set(id, (this.#installs.get(id) ?? new Set()).add(resolvedFileName));
@@ -279,8 +354,23 @@ export class ProgramFiles implements FileCallbacks {
         ...(packageId ? { packageId: { ...packageId, peerDependencies: packageId.peerDependencies ?? '' } } : {}),
       };
     }, {});
+  #link(linked: string[], real: string[]): void {
+    while (linked.length > 1 && linked.at(-1) === real.at(-1)) {
+      linked.pop();
+      real.pop();
+    }
+    this.#links.set(linked.join('/'), real.join('/'));
+  }
+  /** Where a path the compiler wrote leads. It writes one through the folder an install is linked in, which can be on no disk. */
+  behindLinks(file: string): string {
+    for (let at = file; at !== path.dirname(at); at = path.dirname(at)) {
+      const real = this.#links.get(at);
+      if (real !== undefined) return real + file.slice(at.length);
+    }
+    return file;
+  }
   #byFolder(folder: string, name: string): string[] {
-    const alone = [...this.#own].find(([, own]) => path.dirname(own) === folder)?.[0];
+    const alone = folder.includes(OWN_FOLDER) ? [...this.#own].find(([, own]) => path.dirname(own) === folder)?.[0] : undefined;
     if (alone) return this.#read.get(alone)?.imports.some((each) => each.name === name) ? [alone] : [];
     return (this.#importers.get(`${folder}\0${name}`) ?? []).filter((file) => !this.#own.has(file));
   }

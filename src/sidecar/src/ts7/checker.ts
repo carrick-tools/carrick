@@ -49,35 +49,46 @@ const READ: Record<string, (node: any) => boolean> = {
 
 /**
  * `question` about a node, kept by node. Once `WALK` nodes of a file have been
- * asked about, every node of it the question is usually put to goes in one
- * request. A request the compiler refuses is put again node by node, so one
- * place it fails at costs that place and not the file.
+ * asked about, the next nodes the question is usually put to go in the same
+ * request: as many as one carries, and no more, for a generated file holds a
+ * hundred thousand and a walk may want one function of it. Where the compiler
+ * refuses a request, each place in it is asked about by itself when it is
+ * reached, so a place it fails at costs that place and not the others.
  */
 function aboutNodes(native: any, within: Values, question: string, one: (node: any) => any, onBatch: (answers: any[]) => void) {
   const answers = new Map<any, any>();
   const singles = new Map<any, number>();
-  const askFile = (file: any) => {
-    const nodes: any[] = [];
-    const visit = (node: any) => {
-      if (READ[question](node) && !answers.has(node)) nodes.push(node);
-      node.forEachChild(visit);
-    };
-    visit(file);
-    const given: any[] = [];
-    for (let from = 0; from < nodes.length; from += IN_ONE) {
-      const part = nodes.slice(from, from + IN_ONE);
-      try {
-        native[question](within.unwrap(part)).forEach((answer: any, i: number) => {
-          const wrapped = within.wrap(answer);
-          answers.set(part[i], wrapped);
-          given.push(wrapped);
-        });
-      } catch (error) {
-        if (error instanceof CompilerStopped) throw error;
-        // Left for the single question each place puts when it is reached.
-      }
+  const refused = new Set<any>();
+  /** The nodes of a walked file the question is put to, in their order, and where each is in it. */
+  const walked = new Map<any, { nodes: any[]; at: Map<any, number> }>();
+  const nodesOf = (file: any) => {
+    let found = walked.get(file);
+    if (!found) {
+      const nodes: any[] = [];
+      const visit = (node: any) => {
+        if (READ[question](node)) nodes.push(node);
+        node.forEachChild(visit);
+      };
+      visit(file);
+      walked.set(file, (found = { nodes, at: new Map(nodes.map((node, i) => [node, i])) }));
     }
-    onBatch(given);
+    return found;
+  };
+  const askFrom = (node: any, file: any) => {
+    const { nodes, at } = nodesOf(file);
+    const part: any[] = [];
+    for (let i = at.get(node) ?? nodes.length; i < nodes.length && part.length < IN_ONE; i += 1) {
+      if (!answers.has(nodes[i]) && !refused.has(nodes[i])) part.push(nodes[i]);
+    }
+    if (part.length === 0) return;
+    try {
+      const given = native[question](within.unwrap(part)).map(within.wrap);
+      part.forEach((each, i) => answers.set(each, given[i]));
+      onBatch(given);
+    } catch (error) {
+      if (error instanceof CompilerStopped) throw error;
+      for (const each of part) refused.add(each);
+    }
   };
   return (node: any) => {
     if (answers.has(node)) return answers.get(node);
@@ -85,7 +96,7 @@ function aboutNodes(native: any, within: Values, question: string, one: (node: a
     if (file) {
       const put = (singles.get(file) ?? 0) + 1;
       singles.set(file, put);
-      if (put === WALK) askFile(file);
+      if (put >= WALK && !refused.has(node)) askFrom(node, file);
       if (answers.has(node)) return answers.get(node);
     }
     const answer = one(node);
@@ -142,9 +153,16 @@ interface Tracker {
   trackSymbol?(symbol: any, at: any, meaning: number): boolean;
 }
 
-const leftmost = (name: any): string | undefined => (name?.left ? leftmost(name.left) : name?.text);
+const leftmost = (name: any): any => (name?.left ? leftmost(name.left) : name);
+/** A file as a printed type names it: without its extension. */
+export const asModule = (file: string): string => file.replace(/(\.d)?\.[cm]?tsx?$/, '');
+/** The file a symbol is declared in, as a module. Absent for what an ambient module declares. */
+const fileOf = (symbol: any): string | undefined => {
+  const file = symbol?.declarations?.[0]?.getSourceFile();
+  return file?.externalModuleIndicator ? asModule(file.fileName) : undefined;
+};
 
-export function createChecker(native: any, within: Values, program: { fileId(file: any): string; roots: readonly string[]; declaringFile(specifier: string, from: any, name: string | undefined): string | undefined; withText(added: AddedText): any }): any {
+export function createChecker(native: any, within: Values, program: { fileId(file: any): string; roots: readonly string[]; declaringFile(specifier: string, from: any, name: string | undefined): string | undefined; withText(added: AddedText): any; successor(): Values | undefined }): any {
   const { wrap, unwrap } = within;
   /** Types a walk was just given and has not printed: the next print asks for all of them. */
   let unprinted: LayerType[] = [];
@@ -174,12 +192,15 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
    * A built node with each module it names written as the file that declares
    * it. TypeScript 7 takes no tracker to say so, and writes a specifier that
    * `from` would import the module by; resolving it there gives the file back.
+   * A specifier made for a place no file of the project is in (`program-files.ts`
+   * gives some files a folder of their own), or that the project's own resolver
+   * does not take, leads nowhere. The name after it still says what it is of.
    */
   const byDeclaringFile = (node: any, from: any): any => {
     const visit = (at: any): any => {
       const visited = ts.visitEachChild(at, visit);
       const specifier = visited.kind === SyntaxKind.ImportType && visited.argument?.literal?.text;
-      const file = specifier && program.declaringFile(specifier, from, leftmost(visited.qualifier));
+      const file = specifier && (program.declaringFile(specifier, from, leftmost(visited.qualifier)?.text) ?? fileOf(printedFrom.get(node)?.().known.get(leftmost(at.qualifier) ?? at)));
       if (!file) return visited;
       const argument = ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(file));
       return ts.factory.updateImportTypeNode(visited, argument, visited.attributes, visited.qualifier, visited.typeArguments);
@@ -297,11 +318,11 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
   }
   const { getTypeAtLocation } = answered;
   answered.getTypeAtLocation = (node: any) => getTypeAtLocation((near = node));
-  /** A type made in another program is asked about there. */
+  /** A type made in another program is asked about there, and what is of no program at the one that stands. */
   const whereItIs = (name: string, put: (...args: any[]) => any) => (...args: any[]) => {
     const owners = new Set(args.flat().map(ownerOf).filter(Boolean));
     if (owners.size > 1) throw new NotAnswered(`the compiler layer does not answer checker.${name} about a type it made and one of the program`);
-    const [owner] = owners;
+    const owner = [...owners][0] ?? program.successor();
     return owner && owner !== within ? owner.checker[name](...args) : put(...args);
   };
   for (const name of Object.keys(answered)) answered[name] = whereItIs(name, answered[name]);

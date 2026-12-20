@@ -4,7 +4,7 @@
  */
 
 import { compiler } from './session.js';
-import { LayerProgram } from './program.js';
+import { type LayerProgram, programFor } from './program.js';
 import { ts } from './syntax.js';
 
 /** Where a declaration is named, as the language service points at it. */
@@ -17,9 +17,9 @@ ts.createLanguageService = (host: any, documents?: any) => {
   let built: { of: string; by: unknown; program: LayerProgram } | undefined;
   /** The host's program as it stands: built again when a file was added, dropped or edited, or the compiler was started again. */
   const program = (): LayerProgram => {
-    const names: string[] = host.getScriptFileNames();
-    const of = names.map((name) => `${name}:${host.getScriptVersion(name)}`).join('|');
-    if (built?.of !== of || built.by !== compiler()) {
+    // As TypeScript 6 has it: a host that numbers its states is believed. Its files are asked one by one where it does not.
+    const of = host.getProjectVersion?.() ?? host.getScriptFileNames().map((name: string) => `${name}:${host.getScriptVersion(name)}`).join('|');
+    if (!built || built.of !== of || built.by !== compiler()) {
       const options = host.getCompilationSettings();
       const getSourceFile = (name: string) => {
         const snapshot = host.getScriptSnapshot(name);
@@ -30,7 +30,7 @@ ts.createLanguageService = (host: any, documents?: any) => {
           ? documents.acquireDocument(name, options, snapshot, version, host.getScriptKind?.(name))
           : ts.createLanguageServiceSourceFile(name, snapshot, options, version, true, host.getScriptKind?.(name));
       };
-      built = { of, by: compiler(), program: new LayerProgram(names, options, Object.assign(Object.create(host), { getSourceFile }), built?.program) };
+      built = { of, by: compiler(), program: programFor(host.getScriptFileNames(), options, Object.assign(Object.create(host), { getSourceFile }), built?.program) };
     }
     return built.program;
   };
@@ -43,7 +43,9 @@ ts.createLanguageService = (host: any, documents?: any) => {
     getDefinitionAtPosition(file: string, pos: number) {
       const at = nameAt(file, pos);
       const { checker } = program();
-      const named = at && checker.getSymbolAtLocation(at);
+      // `{ body }` names a property and the value it is given. TypeScript 6 goes to the value.
+      const value = at?.parent?.kind === ts.SyntaxKind.ShorthandPropertyAssignment ? checker.getShorthandAssignmentValueSymbol(at.parent) : undefined;
+      const named = value ?? (at && checker.getSymbolAtLocation(at));
       if (!named) return undefined;
       const target = named.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(named) : undefined;
       const symbol = target?.declarations ? target : named;
