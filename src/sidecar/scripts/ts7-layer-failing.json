@@ -3,18 +3,8 @@
     "library-surface",
     "library-surface-bounded-print"
   ],
-  "infer and retype: symbols on built nodes, compiler options": [
-    "compiler-options",
-    "expander-synthesised-member",
-    "infer-built-body-at-caller",
-    "infer-call-result-at-maker",
-    "infer-call-result-below-wrapper",
-    "infer-call-result-library-floor",
-    "infer-conditional-serialised-body-4285",
-    "infer-printed-names",
-    "print-type",
-    "result-label",
-    "retype-producer-wider"
+  "TypeScript 7's own: it lists a type's members in its stable order, where TypeScript 6 lists them as written (the types are the same)": [
+    "expander-synthesised-member"
   ],
   "position rows: unbuilt workspaces, CommonJS names, the version in the header": [
     "position-rows",

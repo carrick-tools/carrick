@@ -49,6 +49,7 @@ export const TSRS_JUDGE_FILES = [
   "ts7-layer-modules",
   "ts7-layer-capture",
   "ts7-layer-implementations",
+  "ts7-layer-infer",
 ].map((n) => `dist/test/${n}.test.js`);
 
 /**

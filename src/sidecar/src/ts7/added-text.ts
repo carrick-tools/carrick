@@ -226,8 +226,7 @@ export function typeMaker(within: Values, withText: (added: AddedText) => Values
       const last = holder.typeParameters.at(-1);
       return { at: last.end, open: ', ', close: '' };
     }
-    // The comma tells the list of an arrow function from a tag, in a file that can hold both.
-    const open = { open: '<', close: ',>' };
+    const open = { open: '<', close: '>' };
     if (ts.isClassDeclaration(holder) || ts.isClassExpression(holder)) {
       if (holder.name) return { at: holder.name.end, ...open };
       throw no('the class it is for has no name');

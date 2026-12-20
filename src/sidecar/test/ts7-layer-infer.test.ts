@@ -124,6 +124,16 @@ describe('the compiler layer instantiates a type at a call', () => {
     assert.strictEqual(opened[1], true);
   });
 
+  it('gives the argument itself for the parameter itself', () => {
+    const opened = open(layer, folder({ 'main.ts': `${DECLARED}declare const some: User | null;\nfunction send<T>(body: T) { const held = body; sink(held) }\nconst result = send(some);\nexport {};\n` }));
+    const { checker, find } = opened;
+    assert.strictEqual(atCall(opened, checker.getTypeAtLocation(find('held')), find('send(some)')), checker.getTypeAtLocation(find('some')));
+  });
+  it('in an arrow function of a generic class, in a .tsx file', () => {
+    const home = folder({ 'main.tsx': `${DECLARED}class Api<T> { constructor(readonly seed: T) {} send = (id: string) => { const held = { id, seed: this.seed }; sink(held) } }\nconst result = new Api(user).send('a');\nexport {};\n` });
+    assert.deepStrictEqual(read(open(layer, home, 'main.tsx')), read(open(six, home, 'main.tsx')));
+  });
+
   const refused = (source: string, file = 'main.ts', options: object = {}) => {
     const home = folder({ [file]: `${source}\nexport {};\n` });
     const opened = open(layer, home, file, options);
@@ -169,6 +179,15 @@ export {};
   }
   it('gives back what a type is made of', () => {
     for (const names of [['a', 'none'], ['a', 'b'], ['a', 'both']]) assert.strictEqual(join(here, names)[3], true, names.join());
+  });
+  it('numbers the types it makes apart from the program\'s, and from each other', () => {
+    const of = (names: string[]) => here.checker.getUnionType(names.map((name) => here.checker.getTypeAtLocation(here.find(name))));
+    const made = [of(['made', 'b']), of(['made', 'a'])];
+    const numbers = made.flatMap((type) => [type.id, ...type.types.map((each: any) => each.id)]);
+    const own = new Set(here.all.map((node) => here.checker.getTypeAtLocation(node)?.id));
+    assert.deepStrictEqual(made.filter((type) => own.has(type.id)), []);
+    assert.strictEqual(new Set(made.map((type) => type.id)).size, 2);
+    assert.ok(numbers.length >= 6);
   });
   it('refuses to relate a type it made to one of the program', () => {
     const union = here.checker.getUnionType([here.checker.getTypeAtLocation(here.find('made')), here.checker.getTypeAtLocation(here.find('b'))]);
@@ -248,6 +267,14 @@ export declare const held: Held;
       assert.deepStrictEqual(ours.names, theirs.names);
     });
   }
+  it('does not say which of two types written alike a tracker is told of', () => {
+    const alike = folder({ 'main.ts': 'interface Same { a: 1 }\nfunction make() { interface Same { b: 1 } return null! as Same }\nexport const held = null! as Same | ReturnType<typeof make>;\n' });
+    const { checker, source, find, ts } = open(layer, alike);
+    const type = checker.getTypeAtLocation(find('held'));
+    const { NoTruncation } = ts.NodeBuilderFlags;
+    assert.strictEqual(checker.typeToString(type, source), 'Same | Same');
+    assert.throws(() => checker.typeToTypeNode(type, source, NoTruncation, undefined, { trackSymbol: () => false }), /does not answer which 'Same'/);
+  });
   it('leaves out a name that two parts of a union disagree about', () => {
     const ambiguous = folder({
       'a.ts': 'export interface Same { a: 1 }\n',
