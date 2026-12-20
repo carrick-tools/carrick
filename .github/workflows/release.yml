@@ -799,7 +799,7 @@ jobs:
       # Before the publish, not after: customers' machines upgrade themselves
       # to the newest version on npm.
       - name: Install the package as a customer would and run it
-        run: bash scripts/prove-cli-tarball.sh pack/carrick-*.tgz
+        run: bash scripts/prove-cli-tarball.sh ./pack/carrick-*.tgz
 
       # A green job means `npx carrick@<version>` resolves, and a stall is a red
       # job that a re-run resumes.
@@ -807,7 +807,7 @@ jobs:
         timeout-minutes: 50
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: bash scripts/publish-tarball.sh pack/carrick-*.tgz
+        run: bash scripts/publish-tarball.sh ./pack/carrick-*.tgz
 
   # The second package of the release (carrick#5701): what Carrick's cloud
   # runner installs, from the same commit and the same linux-arm64 binary as the
