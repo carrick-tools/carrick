@@ -98,6 +98,20 @@ announce = job("announce-cli")
 if not {"publish", "publish-cloud"} <= set(needs("announce-cli")): problems.append("announce-cli does not wait for both publish jobs")
 if "!cancelled()" not in announce or "needs.publish.result == 'success'" not in announce:
     problems.append("announce-cli must run after a failed publish-cloud and never after a failed publish")
+# Publishing an existing tag skips `cut`, and GitHub then skips every job below
+# it whose `if` calls no status function. 0.3.231 was "published" that way: a
+# green run in which nothing ran. A job that does call one no longer waits for
+# its needs to succeed, so it must say so for each.
+names = re.findall(r"^  ([a-z][a-z-]*):$", text[text.index("\njobs:"):], re.M)
+def below_cut(name): return any(n == "cut" or below_cut(n) for n in needs(name))
+for name in names:
+    if not below_cut(name): continue
+    m = re.search(r"^    if: (.*)$", job(name), re.M)
+    cond = m.group(1) if m else ""
+    if not re.search(r"always\(\)|!cancelled\(\)", cond): problems.append(f"{name} is skipped when an existing tag is published")
+    for n in needs(name):
+        if f"needs.{n}.result" not in cond and (name, n) != ("announce-cli", "publish-cloud") and (name, n) != ("announce-cli", "target"):
+            problems.append(f"{name} does not ask whether {n} succeeded")
 for p in problems: print(p)
 sys.exit(1 if problems else 0)
 PY
