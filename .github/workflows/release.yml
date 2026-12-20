@@ -225,7 +225,9 @@ jobs:
   # `always()` because on the tag rescue path `cut` is skipped, and a skipped
   # dependency would skip this job too. A `cut` that FAILED must not publish
   # anything, hence the explicit results; a skipped `cut` counts only on the
-  # tag path.
+  # tag path. The same holds for every job below: GitHub looks at all the jobs
+  # before it, not only at `needs`, so each names a status function and asks for
+  # its own needs' results (scripts/publish-tarball.test.sh checks it).
   target:
     needs: cut
     if: ${{ always() && (needs.cut.result == 'success' || (needs.cut.result == 'skipped' && github.event_name == 'workflow_dispatch' && inputs.tag != '')) }}
@@ -372,7 +374,7 @@ jobs:
   # (npm/carrick/src/native.ts) — a rust target triple is a detail of this job.
   binaries:
     needs: target
-    if: ${{ needs.target.outputs.publish == 'true' }}
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.publish == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -554,7 +556,7 @@ jobs:
   # Its own job, so a failed publish cannot stop the asset being attached.
   action-tarball:
     needs: target
-    if: ${{ needs.target.outputs.publish == 'true' }}
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -659,7 +661,7 @@ jobs:
   # generated from it, token or no token.
   publish:
     needs: [target, binaries]
-    if: ${{ needs.target.outputs.publish == 'true' }}
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.binaries.result == 'success' && needs.target.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -815,7 +817,7 @@ jobs:
   # publish alone. Re-running a failed job resumes it.
   publish-cloud:
     needs: [target, binaries]
-    if: ${{ needs.target.outputs.publish == 'true' }}
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.binaries.result == 'success' && needs.target.outputs.publish == 'true' }}
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
@@ -858,7 +860,7 @@ jobs:
   # which never fires `release:`-triggered workflows.
   wasm-artifact:
     needs: target
-    if: ${{ needs.target.outputs.publish == 'true' }}
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.publish == 'true' }}
     uses: ./.github/workflows/wasm-artifact.yml
     with:
       tag: ${{ needs.target.outputs.tag_name }}
@@ -899,7 +901,7 @@ jobs:
   # already carries it and `vsce package` names the file from it.
   extension:
     needs: target
-    if: ${{ needs.target.outputs.publish == 'true' }}
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
