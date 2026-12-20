@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.3.231](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.230...carrick-v0.3.231) (2026-12-20)
+
+
+### Features
+
+* **compiler engine:** the compat judge's type walk runs on TypeScript 7 ([#5717](https://github.com/carrick-tools/carrick/issues/5717)) ([fd88558](https://github.com/carrick-tools/carrick/commit/fd88558e8473626437fb51ff5678f503ce356dbd))
+
+
+### CI/CD
+
+* **npm:** name the platform packages in the package only when it is packed ([#5116](https://github.com/carrick-tools/carrick/issues/5116)) ([#5716](https://github.com/carrick-tools/carrick/issues/5716)) ([44a9976](https://github.com/carrick-tools/carrick/commit/44a997677b5c2171f15fa1db240b2d954901f8f6))
+
 ## [0.3.230](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.229...carrick-v0.3.230) (2026-12-19)
 
 
