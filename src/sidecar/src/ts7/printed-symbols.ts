@@ -83,7 +83,22 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
     return [...new Set(meanings)].filter(Boolean).map((named) => ({ named, symbol: named.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(named) : named }));
   };
 
-  const reference = (chain: any[], args: readonly any[] = [], type: any): Fit => {
+  /**
+   * A type written as the file that declares it wrote it: `type Id = string`
+   * leaves no trace on the type itself. The alias the names reach must be of
+   * this very type.
+   */
+  const byAnnotation = (chain: any[], type: any): Fit => {
+    for (const { symbol: start } of inScope(chain[0].text) ?? []) {
+      const path = [start];
+      for (const id of chain.slice(1)) path.push(path.at(-1) && checker.getExportsOfModule(path.at(-1)).find((each: any) => each.name === id.text));
+      const alias = path.at(-1);
+      if (!alias || !(alias.flags & SymbolFlags.TypeAlias)) continue;
+      if (checker.getDeclaredTypeOfSymbol(alias) === type) return fit(true, new Map(chain.map((id, i) => [id, path[i]])));
+    }
+    return fit(false);
+  };
+  const reference = (chain: any[], args: readonly any[] = [], type: any, isQuery = false): Fit => {
     const own = type.symbol;
     const candidates: { symbol: any; types: readonly any[] }[] = [];
     if (type.aliasSymbol) candidates.push({ symbol: type.aliasSymbol, types: type.aliasTypeArguments ?? [] });
@@ -99,7 +114,7 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
     const able = candidates.filter((each) => args.length <= each.types.length);
     const alone = chain.length === 1 ? able.filter((each) => reached(each.symbol)) : [];
     const meant = alone.length > 0 ? alone : able.filter((each) => isWritten(each.symbol, name));
-    if (meant.length === 0) return fit(false);
+    if (meant.length === 0) return args.length === 0 ? byAnnotation(chain, type) : fit(false);
     if (meant.some((each) => each.symbol !== meant[0].symbol)) return fit(true);
     const [{ symbol, types }] = meant;
     // A name nothing was found for is the alias of an error type, and is written with no symbol.
@@ -109,6 +124,9 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
       if (!isWritten(outer, chain[i].text) && !(i === 0 && reached(outer))) break;
       names.set(chain[i], outer);
     }
+    // `typeof Symbol.iterator`: the value's type has the member, and is no namespace it is in.
+    const holder = isQuery && chain.length === 2 && !names.has(chain[0]) ? scoped?.find((each) => checker.getPropertyOfType(typeOf(each.symbol), name) === symbol) : undefined;
+    if (holder) names.set(chain[0], holder.symbol);
     const start = names.get(chain[0]);
     const brings = start && reached(start);
     if (brings) first.set(chain[0], brings.named);
@@ -126,14 +144,19 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
   const signature = (written: any, of: any): Fit => {
     if (!of) return fit(false);
     const params = written.parameters.filter((each: any) => each.name?.text !== 'this');
+    const receiver = written.parameters.find((each: any) => each.name?.text === 'this');
+    const received = receiver && wrap(nativeOf(of).getThisParameter());
     // A rest parameter of a tuple is written as one for each element.
-    const paired = params.length === of.parameters.length;
+    let given = of.parameters.map(typeOf);
+    const rest = given.at(-1);
+    if (params.length !== given.length && rest?.objectFlags & ObjectFlags.Reference && rest.target.objectFlags & ObjectFlags.Tuple) given = [...given.slice(0, -1), ...checker.getTypeArguments(rest)];
     const returned = written.type;
     const says = returned?.kind === SyntaxKind.TypePredicate ? checker.getTypePredicateOfSignature(of)?.type : of.getReturnType();
     const result = returned?.kind === SyntaxKind.TypePredicate ? returned.type : returned;
     return all([
       ...parameters(written.typeParameters, of.typeParameters),
-      ...(paired ? params.flatMap((each: any, i: number) => (each.type ? [read(each.type, typeOf(of.parameters[i]))] : [])) : []),
+      ...(params.length === given.length ? params.flatMap((each: any, i: number) => (each.type ? [read(each.type, given[i])] : [])) : []),
+      ...(receiver?.type && received ? [read(receiver.type, typeOf(received))] : []),
       ...(result && says ? [read(result, says)] : []),
     ]);
   };
@@ -146,6 +169,15 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
       return n;
     };
     const named = new Set<string>();
+    const keys: Names = new Map();
+    /** The member `[Symbol.iterator]` writes: one's own name for it has a number after the symbol's. */
+    const keyed = (key: any): any => {
+      const found = type.getProperties().filter((each: any) => each.name.startsWith(`__@${(key.name ?? key).text}@`));
+      // A key of the program's own is the one in reach whose type is that very symbol.
+      const own = found.length === 1 && key.kind === SyntaxKind.Identifier ? inScope(key.text)?.find((each) => nativeOf(typeOf(each.symbol)).escapedName === found[0].escapedName) : undefined;
+      if (own) keys.set(key, own.symbol);
+      return found.length === 1 ? found[0] : undefined;
+    };
     const parts = written.map((member): Fit => {
       if (member.kind === SyntaxKind.CallSignature) return signature(member, type.getCallSignatures()[nth('()')]);
       if (member.kind === SyntaxKind.ConstructSignature) return signature(member, type.getConstructSignatures()[nth('new')]);
@@ -154,11 +186,11 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
         const info = checker.getIndexInfosOfType(type).find((each: any) => read(key, each.keyType).fits);
         return info ? all([read(key, info.keyType), read(member.type, info.type)]) : fit(false);
       }
-      const name = member.name?.text;
-      // A name that is a unique symbol is not looked for.
+      const key = member.name.text === undefined ? keyed(member.name.expression) : undefined;
+      const name = member.name.text ?? key?.name;
       if (name === undefined) return fit(true);
       named.add(name);
-      const property = checker.getPropertyOfType(type, name);
+      const property = checker.getPropertyOfType(type, name) ?? type.getProperties().find((each: any) => each.name === name);
       if (!property) return fit(false);
       members.set(member.name, property);
       if (member.kind === SyntaxKind.MethodSignature) {
@@ -167,8 +199,7 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
       }
       return member.type ? read(member.type, typeOf(property)) : fit(true);
     });
-    const unnamed = written.some((member) => member.name && member.name.text === undefined);
-    return all(parts, unnamed || named.size === type.getProperties().length);
+    return all([...parts, fit(true, keys)], named.size === type.getProperties().length);
   };
 
   const tuple = (elements: readonly any[], type: any): Fit => {
@@ -200,7 +231,7 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
       case SyntaxKind.ImportType:
         return node.qualifier ? reference(chainOf(node.qualifier), node.typeArguments, type) : fit(true);
       case SyntaxKind.TypeQuery:
-        return node.exprName.kind === SyntaxKind.ImportType ? one(node.exprName, type) : reference(chainOf(node.exprName), node.typeArguments, type);
+        return node.exprName.kind === SyntaxKind.ImportType ? one(node.exprName, type) : reference(chainOf(node.exprName), node.typeArguments, type, true);
       case SyntaxKind.LiteralType:
         return fit(literal(node.literal, type));
       case SyntaxKind.TypeLiteral:
@@ -241,6 +272,14 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
         return type.flags & TypeFlags.TemplateLiteral ? all(node.templateSpans.map((span: any, i: number) => read(span.type, type.types[i]))) : fit(false);
       case SyntaxKind.ThisType:
         return fit(!!type.isThisType);
+      case SyntaxKind.UnionType:
+      case SyntaxKind.IntersectionType: {
+        if (!(type.flags & (node.kind === SyntaxKind.UnionType ? TypeFlags.Union : TypeFlags.Intersection))) return fit(false);
+        const parts = partsOf(type);
+        const written = node.types.map((part: any) => (part.kind === SyntaxKind.ParenthesizedType ? part.type : part));
+        const said = written.map(spelled);
+        return all(written.map((part: any, i: number) => among(part, parts, said.indexOf(said[i]) !== said.lastIndexOf(said[i]))));
+      }
       default:
         // `any` also stands for what a print leaves out.
         cut ||= node.kind !== SyntaxKind.AnyKeyword || !(type.flags & TypeFlags.Any);
@@ -249,7 +288,10 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
   };
 
   /** The types a union or an intersection is written as: its own, and the named groups it was put together from. */
-  const partsOf = (type: any): any[] => [...(type.types ?? []), ...(type.origin ? [type.origin, ...partsOf(type.origin)] : [])];
+  const partsOf = (type: any): any[] => [
+    ...(type.types ?? []).flatMap((each: any) => (each.isUnion() ? [each, ...partsOf(each)] : [each])),
+    ...(type.origin ? [type.origin, ...partsOf(type.origin)] : []),
+  ];
   /** A tree that is the print of one of `types`: what every one it fits says of its names. */
   const among = (node: any, types: any[], twice = false): Fit => {
     const fitting = types.map((type) => one(node, type)).filter((each) => each.fits);
@@ -265,12 +307,6 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
     if (node.kind === SyntaxKind.ParenthesizedType) return read(node.type, type);
     // What a conditional type's branch is known to be besides: written as the type alone.
     if (type.flags & TypeFlags.Substitution) return read(node, native(type, 'getBaseType'));
-    if (node.kind === SyntaxKind.UnionType || node.kind === SyntaxKind.IntersectionType) {
-      const parts = partsOf(type);
-      const written = node.types.map((part: any) => (part.kind === SyntaxKind.ParenthesizedType ? part.type : part));
-      const said = written.map(spelled);
-      return all(written.map((part: any, i: number) => among(part, parts, said.indexOf(said[i]) !== said.lastIndexOf(said[i]))));
-    }
     const direct = one(node, type);
     // `x?: T` is written without the `undefined` its type has.
     return direct.fits || !type.isUnion() ? direct : among(node, partsOf(type));
@@ -296,6 +332,9 @@ const spelled = (node: any): string => {
 function chainsIn(node: any): any[][] {
   const found: any[][] = [];
   const visit = (at: any) => {
+    const key = at.name?.kind === SyntaxKind.ComputedPropertyName && at.name.expression;
+    // `[Symbol.iterator]` is in reach everywhere.
+    if (key && key.expression?.text !== 'Symbol') found.push([key]);
     const name = at.kind === SyntaxKind.TypeReference ? at.typeName : at.kind === SyntaxKind.ImportType ? at.qualifier : at.kind === SyntaxKind.TypeQuery ? at.exprName : undefined;
     if (name && name.kind !== SyntaxKind.ImportType) found.push(chainOf(name));
     at.forEachChild(visit);
@@ -320,6 +359,6 @@ export function trackedIn(node: any, { names, known }: Printed): { symbol: any; 
     at.forEachChild(visit);
   };
   visit(node);
-  const isValue = (id: any): boolean => (id.parent?.kind === SyntaxKind.QualifiedName ? isValue(id.parent) : id.parent?.kind === SyntaxKind.TypeQuery);
+  const isValue = (id: any): boolean => (id.parent?.kind === SyntaxKind.QualifiedName ? isValue(id.parent) : id.parent?.kind === SyntaxKind.TypeQuery || id.parent?.kind === SyntaxKind.ComputedPropertyName);
   return [...ends, ...inferred].map((id) => ({ symbol: known.get(id), meaning: isValue(id) ? SymbolFlags.Value : SymbolFlags.Type }));
 }

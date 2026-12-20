@@ -79,6 +79,7 @@ const CALLS: Record<string, string> = {
   'a constructor': 'class Api<T> { constructor(body: T) { const held = { body }; sink(held) } } const result = new Api(user);',
   'a mapped and a conditional type': 'function send<T>(body: T) { const held = null! as { some: Partial<T>; what: T extends { id: infer I } ? I : never; key: keyof T; one: T[keyof T] }; sink(held) } const result = send(user);',
   'functions in it': 'function send<T>(body: T) { const held = { get: () => body, set(next: T) {}, map: <U>(to: (value: T) => U) => to(body) }; sink(held) } const result = send(user);',
+  'a key that is a symbol of the function': 'function send<T>(body: T) { const key = Symbol(); const held = { [key]: body, body }; sink(held) } const result = send(user);',
   'a call that leaves it open': 'function send<T>(body: T) { const held = { body }; sink(held) } const result = send(null! as unknown);',
 };
 
@@ -90,7 +91,7 @@ describe('the compiler layer instantiates a type at a call', () => {
     const own = type.symbol?.name === 'Array' ? [] : type.getProperties();
     const members = own.map((property: six.Symbol) => {
       const of = opened.checker.getTypeOfSymbolAtLocation(property, declaration);
-      return [property.name, show(opened, of), opened.checker.typeToString(opened.checker.getAwaitedType(of) ?? of), property.declarations?.map((d) => d.getSourceFile().fileName)];
+      return [property.name.replace(/@\d+$/, '@'), show(opened, of), opened.checker.typeToString(opened.checker.getAwaitedType(of) ?? of), property.declarations?.map((d) => d.getSourceFile().fileName)];
     });
     return { type: show(opened, type), members, arguments: opened.checker.getTypeArguments(type).map((each: six.Type) => show(opened, each)) };
   };
@@ -152,7 +153,6 @@ describe('the compiler layer instantiates a type at a call', () => {
   it('refuses a type only the body of the function can name', () => refused(`${DECLARED}function send<T>(body: T) { interface Own { a: T } const held = { body, own: null! as Own }; sink(held) } const result = send(user);`));
   it('refuses a name the function has for something else', () => refused(`${DECLARED}function send<User>(body: User) { const held = { body, own: user }; sink(held) } const result = send(1 as number);`));
   it('refuses a type whose print leaves a part out', () => refused(`${DECLARED}function send<T>(body: T) { const held = { body, self: () => held }; sink(held) } const result = send(user);`, 'main.ts', { noImplicitAny: false }));
-  it('refuses a key only the body of the function holds', () => refused(`${DECLARED}function send<T>(body: T) { const key = Symbol(); const held = { [key]: body, body }; sink(held) } const result = send(user);`));
   it('refuses `this` of the class a constructor makes', () => refused(`${DECLARED}class Api<T> { constructor(body: T) { const held = null! as { self: this; body: T }; sink(held) } } const result = new Api(user);`));
   it('refuses a JavaScript file', () =>
     refused('/** @template T\n @param {T} body */\nfunction send(body) { const held = { body }; globalThis.sink(held) }\nconst result = send(new Date());', 'main.js', { allowJs: true, checkJs: true }));
@@ -234,7 +234,20 @@ export interface Held {
   when: <T>() => T extends Item ? Second : T;
   gone: Gone;
   index: { [key: string]: Item };
+  receiver(this: Second, of: Item): void;
+  iterated: { [Symbol.iterator](): Iterator<Item> };
+  keyed: { [key]: Item };
+  keys?: keyof Item;
+  joined?: Item & Second;
+  id: () => Id;
+  ids: (of: Ids | null) => void;
+  symbol: typeof Symbol.iterator;
+  spread: Later<[Item, Second]>;
 }
+declare const key: unique symbol;
+type Id = string;
+type Later<A extends unknown[]> = { run: (id: Id, ...args: A) => void }['run'];
+type Ids = string | number;
 export declare const held: Held;
 `,
     'space.ts': `import * as one from './one';
@@ -272,16 +285,54 @@ export declare const held: Held;
     return { names, heard: [...new Set(heard)].sort() };
   };
   const opened = new Map(['main.ts', 'space.ts'].map((file) => [file, [open(layer, home, file), open(six, home, file)] as const]));
-  for (const name of ['plain', 'renamed', 'alias', 'listed', 'mixed', 'nested', 'call', 'method', 'inner', 'level', 'low', 'kind', 'asked', 'tuple', 'mapped', 'when', 'gone', 'index']) {
+  for (const name of ['plain', 'renamed', 'alias', 'listed', 'mixed', 'nested', 'call', 'method', 'inner', 'level', 'low', 'kind', 'asked', 'tuple', 'mapped', 'when', 'gone', 'index', 'receiver', 'iterated', 'keyed', 'keys', 'joined', 'id', 'ids', 'symbol', 'spread']) {
     it(name, () => {
       const flags = six.NodeBuilderFlags.NoTruncation | six.NodeBuilderFlags.UseStructuralFallback;
       const [here, there] = opened.get(['inner', 'level', 'low', 'kind', 'asked'].includes(name) ? 'space.ts' : 'main.ts')!;
       const ours = said(here, name, flags);
       const theirs = said(there, name, flags);
-      assert.deepStrictEqual(ours.heard, theirs.heard);
-      assert.deepStrictEqual(ours.names, theirs.names);
+      // The layer leaves out the `Symbol.iterator` of a key: it is in reach everywhere.
+      const told = (said: { names: Say[]; heard: string[] }) =>
+        name === 'iterated' ? [said.heard.filter((each) => !/^(Symbol|iterator) in/.test(each)), said.names.filter(([text]) => text !== 'Symbol' && text !== 'iterator')] : [said.heard, said.names];
+      assert.deepStrictEqual(told(ours), told(theirs));
     });
   }
+  it('for every declaration of the standard library', () => {
+    const empty = folder({ 'main.ts': 'export {};\n' });
+    const sweep = (opened: Opened) => {
+      const { ts, checker, program, source } = opened;
+      const flags = ts.NodeBuilderFlags.NoTruncation | ts.NodeBuilderFlags.UseStructuralFallback;
+      const heard = new Map<string, string[]>();
+      for (const file of program.getSourceFiles().filter((each) => /lib\.(es5|es2015\.\w+|es2020\.intl)\.d\.ts$/.test(each.fileName))) {
+        const visit = (node: six.Node, within: string): void => {
+          const name = (node as six.NamedDeclaration).name?.getText(file);
+          const here = name ? `${within} ${name}` : within;
+          // A type met again, TypeScript 6 takes from its earlier print.
+          if (name && !heard.has(here) && (ts.isTypeElement(node) || ts.isVariableDeclaration(node) || ts.isFunctionDeclaration(node))) {
+            const type = checker.getTypeOfSymbol(checker.getSymbolAtLocation((node as six.NamedDeclaration).name!));
+            const names = new Set<string>();
+            checker.typeToTypeNode(type, source, flags, undefined, {
+              trackSymbol(symbol: six.Symbol) {
+                const { flags, name } = symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+                // Of a name it copies from an annotation, TypeScript 6 tells only of the namespace it starts with.
+                if (!(flags & ts.SymbolFlags.TypeParameter) && !['Intl', 'Symbol'].includes(name)) names.add(name);
+                return false;
+              },
+            });
+            heard.set(here, [...names].sort());
+          }
+          ts.forEachChild(node, (child) => visit(child, here));
+        };
+        visit(file, path.basename(file.fileName));
+      }
+      return heard;
+    };
+    const ours = sweep(open(layer, empty));
+    const theirs = sweep(open(six, empty));
+    const common = [...ours].filter(([name]) => theirs.has(name));
+    assert.ok(common.length > 1000, String(common.length));
+    assert.deepStrictEqual(common.filter(([name, heard]) => !theirs.get(name)!.every((each) => heard.includes(each))).map(([name, heard]) => [name, heard, theirs.get(name)]), []);
+  });
   it('does not say which of two types written alike a tracker is told of', () => {
     const alike = folder({ 'main.ts': 'interface Same { a: 1 }\nfunction make() { interface Same { b: 1 } return null! as Same }\nexport const held = null! as Same | ReturnType<typeof make>;\n' });
     const { checker, source, find, ts } = open(layer, alike);
