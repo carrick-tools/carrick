@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.234](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.233...carrick-v0.3.234) (2026-12-20)
+
+
+### Features
+
+* **compiler engine:** the TypeScript 7 layer keeps one program through a service's edits ([#5759](https://github.com/carrick-tools/carrick/issues/5759)) ([95ee1c2](https://github.com/carrick-tools/carrick/commit/95ee1c27e403bfbefcdde78ce04df6fb510d63a0))
+
+
+### Bug Fixes
+
+* **compiler engine:** a type place on a framework response type reads the body type inside it ([#5761](https://github.com/carrick-tools/carrick/issues/5761)) ([61ea5e4](https://github.com/carrick-tools/carrick/commit/61ea5e4a31fe97d7225828c5ca8987a513d29dea))
+* **compiler engine:** list a carried service's pair parts when its stored copy is this tree's code ([#5764](https://github.com/carrick-tools/carrick/issues/5764)) ([03bc480](https://github.com/carrick-tools/carrick/commit/03bc480e6b419df5923727c300e77da42e4e6c92))
+* **engine:** the type queue asks only sides a place can fill ([#5763](https://github.com/carrick-tools/carrick/issues/5763)) ([8979ad1](https://github.com/carrick-tools/carrick/commit/8979ad11fa66ed290b7ab38e092537eb07613ebd)), closes [#5739](https://github.com/carrick-tools/carrick/issues/5739)
+
 ## [0.3.233](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.232...carrick-v0.3.233) (2026-12-20)
 
 
