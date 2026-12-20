@@ -30,6 +30,9 @@ const UNTYPED_MODULE = 7016;
 /** "Option '{0}={1}' has been removed." Only `target=ES5` still reaches the compiler (`modules.ts`). */
 const REMOVED_VALUE = 5108;
 
+/** "'{0}' is declared but its value is never read", and the same of a type, a type parameter or a whole statement. */
+const UNUSED = new Set([6133, 6192, 6196, 6198, 6199, 6205]);
+
 /** What a diagnostic says, with what follows from it: TypeScript 6's chain. */
 const partOf = (d: any): any => ({ messageText: d.text, category: d.category, code: d.code, next: d.messageChain?.length > 0 ? d.messageChain.map(partOf) : undefined });
 /** One that stands alone is plain text in TypeScript 6. */
@@ -212,6 +215,13 @@ export class LayerProgram implements Values {
       throw new Error(`the program holds another text of ${file.fileName}`);
     }
     return found;
+  }
+  /** What the compiler finds wrong between two places of its own text of a file. A name nobody uses is not wrong. */
+  errorsIn(file: any, from: number, to: number): string[] {
+    const name = this.#given.toDisk(file.fileName);
+    return [...this.#program.getSyntacticDiagnostics(name), ...this.#program.getSemanticDiagnostics(name)]
+      .filter((d: any) => d.pos < to && d.end > from && !UNUSED.has(d.code))
+      .map((d: any) => d.text);
   }
   /** The layer's node for one of the compiler's, or for its handle to one. */
   toLayer(handle: any): any {

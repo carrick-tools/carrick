@@ -3,7 +3,7 @@
     "library-surface",
     "library-surface-bounded-print"
   ],
-  "TypeScript 7's own: it lists a type's members in its stable order, where TypeScript 6 lists them as written (the types are the same)": [
+  "TypeScript 7's own: a type mapped over a union has its members in the union's order, and TypeScript 7 sorts a union (the types are the same)": [
     "expander-synthesised-member"
   ],
   "position rows: unbuilt workspaces, CommonJS names, the version in the header": [

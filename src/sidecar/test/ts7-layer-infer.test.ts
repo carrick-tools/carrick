@@ -134,6 +134,13 @@ describe('the compiler layer instantiates a type at a call', () => {
     assert.deepStrictEqual(read(open(layer, home, 'main.tsx')), read(open(six, home, 'main.tsx')));
   });
 
+  it('where a name nobody uses is an error', () => {
+    const home = folder({ 'main.ts': `${DECLARED}${CALLS['inside an object']}\nexport {};\n` });
+    const unused = { noUnusedLocals: true, noUnusedParameters: true };
+    const opened = open(layer, home, 'main.ts', unused);
+    assert.deepStrictEqual(read(opened), read(open(six, home, 'main.ts', unused)));
+    assert.ok(opened.checker.getUnionType([opened.checker.getTypeAtLocation(opened.find('user')), opened.checker.getTypeAtLocation(opened.find('held'))]).isUnion());
+  });
   const refused = (source: string, file = 'main.ts', options: object = {}) => {
     const home = folder({ [file]: `${source}\nexport {};\n` });
     const opened = open(layer, home, file, options);
@@ -145,6 +152,8 @@ describe('the compiler layer instantiates a type at a call', () => {
   it('refuses a type only the body of the function can name', () => refused(`${DECLARED}function send<T>(body: T) { interface Own { a: T } const held = { body, own: null! as Own }; sink(held) } const result = send(user);`));
   it('refuses a name the function has for something else', () => refused(`${DECLARED}function send<User>(body: User) { const held = { body, own: user }; sink(held) } const result = send(1 as number);`));
   it('refuses a type whose print leaves a part out', () => refused(`${DECLARED}function send<T>(body: T) { const held = { body, self: () => held }; sink(held) } const result = send(user);`, 'main.ts', { noImplicitAny: false }));
+  it('refuses a key only the body of the function holds', () => refused(`${DECLARED}function send<T>(body: T) { const key = Symbol(); const held = { [key]: body, body }; sink(held) } const result = send(user);`));
+  it('refuses `this` of the class a constructor makes', () => refused(`${DECLARED}class Api<T> { constructor(body: T) { const held = null! as { self: this; body: T }; sink(held) } } const result = new Api(user);`));
   it('refuses a JavaScript file', () =>
     refused('/** @template T\n @param {T} body */\nfunction send(body) { const held = { body }; globalThis.sink(held) }\nconst result = send(new Date());', 'main.js', { allowJs: true, checkJs: true }));
   it('has no arguments to put in for a call that binds none', () => {
@@ -188,6 +197,12 @@ export {};
     assert.deepStrictEqual(made.filter((type) => own.has(type.id)), []);
     assert.strictEqual(new Set(made.map((type) => type.id)).size, 2);
     assert.ok(numbers.length >= 6);
+  });
+  it('makes a type or none of it in the program itself', () => {
+    const of = (name: string) => here.checker.getTypeAtLocation(here.find(name));
+    const union = here.checker.getUnionType([of('a'), of('none')]);
+    assert.strictEqual(here.checker.isTypeAssignableTo(of('a'), union), true);
+    assert.strictEqual(here.checker.isTypeAssignableTo(union, of('a')), false);
   });
   it('refuses to relate a type it made to one of the program', () => {
     const union = here.checker.getUnionType([here.checker.getTypeAtLocation(here.find('made')), here.checker.getTypeAtLocation(here.find('b'))]);
@@ -288,6 +303,53 @@ export declare const held: Held;
   });
 });
 
+describe('the compiler layer says whether a symbol can be reached', () => {
+  const home = folder({
+    'other.ts': `export interface Shown { a: 1 }
+interface Hidden { b: 1 }
+interface Later { c: 1 }
+export { Later as Renamed };
+export default class Main { d = 1 }
+export namespace Space { export interface Member { e: 1 } interface Secret { f: 1 } export declare const secret: Secret }
+namespace Closed { export interface In { l: 1 } }
+export declare const closed: Closed.In;
+export declare const hidden: Hidden;
+`,
+    'ambient.d.ts': "declare module 'ambient' { export interface Inside { g: 1 } interface Kept { h: 1 } export const kept: Kept }\ninterface Everywhere { i: 1 }\n",
+    'main.ts': `/// <reference path="./ambient.d.ts" />
+import type { Shown } from './other';
+import { closed, hidden, Space } from './other';
+import { kept } from 'ambient';
+export declare const shown: Shown;
+export declare const later: import('./other').Renamed;
+export declare const main: import('./other').default;
+export declare const member: Space.Member;
+export declare const inside: import('ambient').Inside;
+export declare const everywhere: Everywhere;
+export declare const date: Date;
+interface Own { j: 1 }
+export declare const own: Own;
+function make() { interface Local { k: 1 } return null! as Local }
+export const local = make();
+export const secret = Space.secret;
+export const unexported = hidden;
+export const shut = closed;
+export const ambient = kept;
+`,
+  });
+  const read = (opened: Opened) =>
+    ['shown', 'later', 'main', 'member', 'inside', 'everywhere', 'date', 'own', 'local', 'secret', 'unexported', 'shut', 'ambient'].map((name) => {
+      const at = opened.all.find((node) => opened.ts.isVariableDeclaration(node) && node.name.getText(opened.source) === name) as six.VariableDeclaration;
+      const { symbol } = opened.checker.getTypeAtLocation(at.name);
+      return [name, symbol.name, opened.checker.isSymbolAccessible(symbol, opened.source, opened.ts.SymbolFlags.Type, false).accessibility === 0];
+    });
+  it('as TypeScript 6 does', () => {
+    const said = read(open(layer, home));
+    assert.deepStrictEqual(said, read(open(six, home)));
+    assert.deepStrictEqual([...new Set(said.map((each) => each[2]))].sort(), [false, true]);
+  });
+});
+
 // ---- errors and options
 
 describe('the compiler layer reports as TypeScript 6 does', () => {
@@ -346,6 +408,17 @@ describe('the compiler layer reports as TypeScript 6 does', () => {
     for (const name of ['ScriptTarget', 'ModuleKind', 'ModuleResolutionKind', 'JsxEmit', 'NewLineKind'] as const) {
       for (const [key, value] of Object.entries(six[name])) if (Number.isNaN(Number(key))) assert.strictEqual((layer[name] as any)[key], value, `${name}.${key}`);
     }
+  });
+  it('reads the members of a computed type', () => {
+    const home = folder({ 'main.ts': "type Column = 'id' | 'name' | 'createdAt';\ntype ValueOf<K extends Column> = K extends 'createdAt' ? Date : string;\nexport declare const held: { [K in Column]: ValueOf<K> };\n" });
+    const read = (opened: Opened) => {
+      const properties = opened.checker.getTypeAtLocation(opened.find('held')).getProperties();
+      return properties.map((each: six.Symbol) => [each.name, show(opened, opened.checker.getTypeOfSymbol(each))]);
+    };
+    const said = read(open(layer, home));
+    assert.deepStrictEqual(said, read(open(six, home)));
+    // In the order of the union it maps, which TypeScript 7 sorts and TypeScript 6 sorts only by option.
+    assert.deepStrictEqual(said, [['createdAt', 'Date'], ['id', 'string'], ['name', 'string']]);
   });
   it('resolves a conditional over an open parameter to unknown where nothing can be named', () => {
     const home = folder({ 'main.ts': 'declare function parse<J = any>(): Promise<J>;\nexport const held = parse;\n' });

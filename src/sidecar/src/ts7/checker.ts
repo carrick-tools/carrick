@@ -255,9 +255,8 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
     const named = answered.resolveName(writtenName(symbol), at, meaning | ts.SymbolFlags.Alias, false);
     if (named && aliased(named) === aliased(symbol)) return true;
     if (isModule(symbol)) return true;
-    if (symbol.flags & ts.SymbolFlags.TypeParameter) return false;
-    const { parent } = symbol;
-    if (parent) return exportsOf(parent).some((each) => each === symbol) && isReached(parent, at, ts.SymbolFlags.Namespace);
+    // Only what is exported has a parent.
+    if (symbol.parent) return isReached(symbol.parent, at, ts.SymbolFlags.Namespace);
     // Declared without `export`, and exported by a line of its own.
     return !!symbol.declarations?.some((d: any) => {
       const module = d.parent?.kind === SyntaxKind.SourceFile && answered.getSymbolAtLocation(d.parent);

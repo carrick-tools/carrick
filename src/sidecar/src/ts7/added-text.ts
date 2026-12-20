@@ -12,8 +12,9 @@
  * What is written is a print of the type, and a print can say something else
  * than its type: a name that means another thing where it is written, or an
  * `any` in the place of what could not be. Each name is looked up where it was
- * written and must be the symbol it was printed for. If one is not, the
- * question is not answered (`NotAnswered`).
+ * written and must be the symbol it was printed for, and the compiler must find
+ * nothing wrong in the text. Otherwise the question is not answered
+ * (`NotAnswered`).
  */
 
 import { apiModule } from './session.js';
@@ -92,7 +93,7 @@ export function homeOf(value: any, home: Values, wrap: (value: any) => any): any
   }
   if (!(value instanceof LayerType)) return undefined;
   const plain = INTRINSIC[value.intrinsicName];
-  if (plain) return home.wrap((home.nativeChecker as any)[plain]());
+  if (plain) return home.wrap(home.nativeChecker[plain]());
   if (value.aliasSymbol || value.isThisType) return undefined;
   const declares = value.isTypeParameter() || (value.isClassOrInterface() && !(value.objectFlags & ts.ObjectFlags.Tuple));
   const symbol = declares ? wrap(nativeOf(value).getSymbol()) : undefined;
@@ -138,6 +139,14 @@ const unanswered = (error: NotAnswered): any =>
     },
   });
 
+/** A program with added text. */
+export interface TextProgram extends Values {
+  /** The compiler's own tree of a file. */
+  native(file: any): any;
+  /** What the compiler finds wrong between two places of a file. */
+  errorsIn(file: any, from: number, to: number): string[];
+}
+
 export interface TypeMaker {
   /** The type of a made symbol. */
   typeOf(symbol: MadeSymbol): any;
@@ -145,8 +154,8 @@ export interface TypeMaker {
   union(types: readonly any[], near: any): any;
 }
 
-export function typeMaker(within: Values, withText: (added: AddedText) => Values & { getSourceFile(name: string): any }): TypeMaker {
-  const programs = new Map<string, { added: AddedText; program: Values }>();
+export function typeMaker(within: Values, withText: (added: AddedText) => TextProgram): TypeMaker {
+  const programs = new Map<string, { added: AddedText; program: TextProgram }>();
   const no = (why: string): NotAnswered => new NotAnswered(`the compiler layer cannot make this type: ${why}`);
 
   const programWith = (file: any, at: number, text: string) => {
@@ -155,7 +164,10 @@ export function typeMaker(within: Values, withText: (added: AddedText) => Values
     let made = programs.get(key);
     if (!made) {
       const added = new AddedText(file, at, text);
-      programs.set(key, (made = { added, program: withText(added) }));
+      const program = withText(added);
+      const [error] = program.errorsIn(file, at, at + text.length);
+      if (error) throw no(`${text.trim()} is an error where it is written: ${error}`);
+      programs.set(key, (made = { added, program }));
     }
     return made;
   };
@@ -179,11 +191,11 @@ export function typeMaker(within: Values, withText: (added: AddedText) => Values
     return { node, text: print(node), uses, members: printed.members };
   };
   /** Holds the text to what its print was of, and gives its members the declarations of the ones they were printed from. */
-  const checked = (prints: ReturnType<typeof written>[], nodes: any[], at: any, { added, program }: { added: AddedText; program: Values }) => {
+  const checked = (prints: ReturnType<typeof written>[], nodes: any[], at: any, { added, program }: { added: AddedText; program: TextProgram }) => {
     prints.forEach(({ node, uses, members }, i) => {
       const ids = referencesIn(nodes[i]);
       const wrong = uses.findIndex((use, n) => {
-        const found = meant(program.checker, program.wrap((program.nativeChecker as any).getSymbolAtLocation(inProgram(program, added, ids[n]))));
+        const found = meant(program.checker, program.wrap(program.nativeChecker.getSymbolAtLocation(inProgram(program, added, ids[n]))));
         const own = meant(within.checker, use.symbol);
         if (ids[n]?.text !== use.text || !found) return true;
         // The type's own parameters (`infer I`, `<U>`) are declared again in the text, and nothing else is.
@@ -200,10 +212,7 @@ export function typeMaker(within: Values, withText: (added: AddedText) => Values
       pair(node, nodes[i]);
     });
   };
-  const inProgram = (program: Values, added: AddedText, node: any): any => {
-    const file = (program as any).native(added.file);
-    return node && file.getOrCreateNodeAtIndex(node.index);
-  };
+  const inProgram = (program: TextProgram, added: AddedText, node: any): any => node && program.native(added.file).getOrCreateNodeAtIndex(node.index);
   /** The node of the text that starts at `pos` and is written as `text`. */
   const nodeAt = (tree: any, pos: number, text: string): any => {
     const find = (node: any): any => {
@@ -252,7 +261,7 @@ export function typeMaker(within: Values, withText: (added: AddedText) => Values
     const made = programWith(file, list.at, head + print.text + list.close);
     checked([print], [nodeAt(made.added.tree, list.at + head.length, print.text)], declaration, made);
     const { program } = made;
-    const resolved = (program.nativeChecker as any).getResolvedSignature(program.unwrap(call));
+    const resolved = program.nativeChecker.getResolvedSignature(program.unwrap(call));
     const given = resolved?.getTypeArguments() ?? [];
     // The call must be read as it was: the same arguments, and the one that was added.
     const said = (checker: any, types: any[]) => types.map((each) => checker.typeToString(each, undefined, ts.TypeFormatFlags.NoTruncation)).join('\n');
@@ -281,7 +290,7 @@ export function typeMaker(within: Values, withText: (added: AddedText) => Values
       const empty = parts.filter((type) => type.flags & (TypeFlags.Null | TypeFlags.Undefined));
       const rest = types.filter((type) => !(type.flags & (TypeFlags.Null | TypeFlags.Undefined | TypeFlags.Never)));
       if (new Set(rest).size === 1 && empty.every((type) => types.includes(type))) {
-        return within.wrap((within.nativeChecker as any).getNullableType(within.unwrap(rest[0]), empty.reduce((flags, type) => flags | type.flags, 0)));
+        return within.wrap(within.nativeChecker.getNullableType(within.unwrap(rest[0]), empty.reduce((flags, type) => flags | type.flags, 0)));
       }
       if (!near) throw no('a union of it is asked for at no place');
       const file = near.getSourceFile();
@@ -298,7 +307,7 @@ export function typeMaker(within: Values, withText: (added: AddedText) => Values
       const { tree } = made.added;
       checked(prints, prints.map((each, i) => nodeAt(tree, starts[i], each.text)), statement, made);
       const whole = nodeAt(tree, at + head.length, texts.join(' | '));
-      return made.program.wrap((made.program.nativeChecker as any).getTypeFromTypeNode(inProgram(made.program, made.added, whole)));
+      return made.program.wrap(made.program.nativeChecker.getTypeFromTypeNode(inProgram(made.program, made.added, whole)));
     },
   };
 }
