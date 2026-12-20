@@ -53,6 +53,7 @@ ts.createLanguageServiceSourceFile = (name: string, snapshot: any, target: unkno
 /** The program as the compiler holds it, built of what the host gives (`program-files.ts`). */
 function nativeProgram(files: ProgramFiles): any {
   const { roots, options } = files;
+  files.readAhead();
   const added = new Set<string>();
   for (;;) {
     const rootFiles = [...roots.filter((root) => !root.startsWith(`${LIBRARY}/`)), ...added].map(files.toDisk);
