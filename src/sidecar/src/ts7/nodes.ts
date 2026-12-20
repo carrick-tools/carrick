@@ -8,6 +8,7 @@
  */
 
 import { apiModule } from './session.js';
+import type { Printed } from './printed-symbols.js';
 import { ts } from './syntax.js';
 
 const { RemoteNode, RemoteNodeList } = apiModule('api/node/node.generated.js');
@@ -18,7 +19,7 @@ const { SyntaxKind } = ts;
 export const boundBy = new WeakMap<object, { symbolOf(node: any): any }>();
 
 /** The symbols of the names in a tree the checker built, by its top node. Set by `checker.ts`. */
-export const printedFrom = new WeakMap<object, () => Map<any, any>>();
+export const printedFrom = new WeakMap<object, () => Printed>();
 const topOf = (node: any): any => {
   let top = node;
   while (top.parent) top = top.parent;
@@ -104,7 +105,7 @@ onNode('flags', function () {
 });
 onNode('symbol', function () {
   const top = topOf(this);
-  return printedFrom.has(top) ? printedFrom.get(top)!().get(this) : boundBy.get(this.getSourceFile())?.symbolOf(this);
+  return printedFrom.has(top) ? printedFrom.get(top)!().names.get(this) : boundBy.get(this.getSourceFile())?.symbolOf(this);
 });
 onNode('modifierFlagsCache', function () {
   return this.modifierFlags ?? 0;

@@ -8,6 +8,7 @@
  */
 
 import * as path from 'node:path';
+import { AddedText, homeOf } from './added-text.js';
 import { createChecker } from './checker.js';
 import { optionsFor } from './modules.js';
 import { boundBy } from './nodes.js';
@@ -80,6 +81,16 @@ const collected = new FinalizationRegistry<object>((snapshot) => {
   }
 });
 
+/** A host that gives the file with the text in it, and everything else as it was. */
+const withFile = (host: any, added: AddedText): any =>
+  new Proxy(host, {
+    get(_, name) {
+      if (name === 'getSourceFile') return (file: string, ...rest: unknown[]) => (file === added.file.fileName ? added.tree : host.getSourceFile(file, ...rest));
+      const member = host[name];
+      return typeof member === 'function' ? member.bind(host) : member;
+    },
+  });
+
 /** The program as the compiler holds it, built of what the host gives (`program-files.ts`). */
 function nativeProgram(files: ProgramFiles): { program: any; snapshot: any } {
   const { roots, options } = files;
@@ -118,10 +129,19 @@ export class LayerProgram implements Values {
   #all: any[] | undefined;
   #redirected: Map<string, any> | undefined;
 
+  /** The program this one is, but for a line of text (`added-text.ts`). Its trees are that one's. */
+  readonly #of: LayerProgram | undefined;
+  readonly #added: AddedText | undefined;
+  readonly firstId: number;
+  static #withText = 0;
+
   /** TypeScript 6's `StructureIsReused`. */
   readonly structureIsReused: number;
 
-  constructor(roots: readonly string[], options: any, host: any, before?: LayerProgram) {
+  constructor(roots: readonly string[], options: any, host: any, before?: LayerProgram, added?: AddedText) {
+    this.#of = added && before;
+    this.#added = added;
+    this.firstId = added ? (LayerProgram.#withText += 1) * 2 ** 32 : 0;
     this.#roots = roots;
     this.#options = options;
     this.#host = host;
@@ -137,7 +157,14 @@ export class LayerProgram implements Values {
       roots,
       fileId: (file) => this.#given.toDisk(file.fileName),
       declaringFile: (specifier, from, name) => this.#declaringFile(specifier, from, name),
+      withText: (added) => new LayerProgram(roots, options, withFile(host, added), this, added),
     });
+  }
+  /** The compiler's own tree of one of the layer's files. */
+  native(file: any): any {
+    const inProgram = this.#program.getSourceFile(this.#given.toDisk(file.fileName));
+    if (!inProgram) throw new Error(`${file.fileName} is not in the program`);
+    return inProgram;
   }
 
   /**
@@ -161,6 +188,7 @@ export class LayerProgram implements Values {
   /** The layer's tree of a file of the program: the host's own where its text is the one the program read. */
   #file(diskName: string): any {
     const name = this.#given.fromDisk(diskName);
+    if (this.#of) return this.#of.getSourceFile(name);
     if (this.#files.has(name)) return this.#files.get(name);
     const inProgram = this.#program.getSourceFile(diskName);
     let file = inProgram && this.#given.tree(name);
@@ -174,10 +202,11 @@ export class LayerProgram implements Values {
     const file = node.getSourceFile?.();
     // A node the checker built is in no file.
     if (typeof file?.text !== 'string') return node;
-    const inProgram = this.#program.getSourceFile(this.#given.toDisk(file.fileName));
-    if (!inProgram) throw new Error(`${file.fileName} is not in the program`);
-    if (boundBy.get(file) !== this) boundBy.set(file, this);
+    const inProgram = this.native(file);
+    if (!this.#of && boundBy.get(file) !== this) boundBy.set(file, this);
     if (node === file) return inProgram;
+    // The places were held together when the text was added.
+    if (this.#added && file === this.#added.file) return inProgram.getOrCreateNodeAtIndex(this.#added.toAdded(node.index));
     const found = inProgram.getOrCreateNodeAtIndex(node.index);
     if (found.kind !== node.kind || found.pos !== node.pos || found.end !== node.end) {
       throw new Error(`the program holds another text of ${file.fileName}`);
@@ -190,7 +219,9 @@ export class LayerProgram implements Values {
     const inProgram = node?.getSourceFile?.();
     if (typeof inProgram?.text !== 'string') return handle.resolve ? undefined : node;
     const file = this.#file(inProgram.fileName);
-    return node === inProgram ? file : file?.getOrCreateNodeAtIndex(node.index);
+    if (node === inProgram) return file;
+    const index = this.#added && file === this.#added.file ? this.#added.fromAdded(node.index) : node.index;
+    return index === undefined ? this.#added!.stands.get(node.index) : file?.getOrCreateNodeAtIndex(index);
   }
   symbolOf(node: any): any {
     return this.checker.getSymbolOfNode(node);
@@ -219,7 +250,12 @@ export class LayerProgram implements Values {
 
   #once(kept: Map<number, any>, Made: new (value: any, within: Values) => any, value: any): any {
     let made = kept.get(value.id);
-    if (!made) kept.set(value.id, (made = new Made(value, this)));
+    if (!made) {
+      made = new Made(value, this);
+      // What this program has in common with the one it was made from is that one's.
+      made = (this.#of && homeOf(made, this.#of, this.wrap)) ?? made;
+      kept.set(value.id, made);
+    }
     return made;
   }
   wrap = (value: any): any => {

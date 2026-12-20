@@ -24,6 +24,8 @@ export interface Values {
   checker: any;
   /** The compiler's own checker, which its symbols read their comments through. */
   nativeChecker: any;
+  /** Added to the number of each type, which the compiler counts anew in every program. */
+  firstId: number;
 }
 
 /** Answers kept by question, on the object they are about. */
@@ -48,11 +50,14 @@ export class LayerType extends Asked {
     super();
     this.#type = type;
     this.#in = within;
-    this.id = type.id;
+    this.id = within.firstId + type.id;
     this.flags = type.flags;
   }
   static native(type: LayerType): any {
     return type.#type;
+  }
+  static owner(type: LayerType): Values {
+    return type.#in;
   }
   /** The answer to one of the native type's own questions, kept. */
   #get(method: string, ...args: unknown[]): any {
@@ -260,6 +265,9 @@ export class LayerSymbol extends Asked {
   static native(symbol: LayerSymbol): any {
     return symbol.#symbol;
   }
+  static owner(symbol: LayerSymbol): Values {
+    return symbol.#in;
+  }
   #table(method: 'getMembers' | 'getExports'): Map<string, any> {
     return this.ask(method, () => {
       const entries: Iterable<[string, unknown]> = this.#symbol[method]() ?? [];
@@ -312,6 +320,11 @@ export class LayerSignature extends Asked {
   static native(signature: LayerSignature): any {
     return signature.#signature;
   }
+  static owner(signature: LayerSignature): Values {
+    return signature.#in;
+  }
+  /** The call it was resolved for, and absent where that puts in no type arguments. Set by the checker. */
+  mapper: { signature: LayerSignature; call: any } | undefined;
   #get(method: string, ...args: unknown[]): any {
     return this.ask([method, ...args].join(' '), () => this.#in.wrap(this.#signature[method](...args)));
   }

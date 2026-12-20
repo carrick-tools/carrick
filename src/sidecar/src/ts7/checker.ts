@@ -8,11 +8,12 @@
  *   then asked for in one request. Nothing in it depends on an earlier answer.
  */
 
+import { MadeSymbol, ownerOf, typeMaker, type AddedText } from './added-text.js';
 import { compiler, CompilerStopped } from './session.js';
 import { printAll } from './printer.js';
 import { namesIn, trackedIn, writtenName } from './printed-symbols.js';
 import { printedFrom } from './nodes.js';
-import { ts } from './syntax.js';
+import { NotAnswered, ts } from './syntax.js';
 import { LayerType, type Values } from './values.js';
 
 const { SyntaxKind, TypeFlags, ObjectFlags } = ts;
@@ -143,7 +144,7 @@ interface Tracker {
 
 const leftmost = (name: any): string | undefined => (name?.left ? leftmost(name.left) : name?.text);
 
-export function createChecker(native: any, within: Values, program: { fileId(file: any): string; roots: readonly string[]; declaringFile(specifier: string, from: any, name: string | undefined): string | undefined }): any {
+export function createChecker(native: any, within: Values, program: { fileId(file: any): string; roots: readonly string[]; declaringFile(specifier: string, from: any, name: string | undefined): string | undefined; withText(added: AddedText): any }): any {
   const { wrap, unwrap } = within;
   /** Types a walk was just given and has not printed: the next print asks for all of them. */
   let unprinted: LayerType[] = [];
@@ -203,7 +204,7 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
       if (tracker?.trackSymbol) {
         const { moduleResolverHost } = tracker;
         const node = answered.typeToTypeNode(type, at, flags, internal, { moduleResolverHost });
-        const names = printedFrom.get(answered.typeToTypeNode(type, at, flags))?.() ?? new Map();
+        const names = printedFrom.get(answered.typeToTypeNode(type, at, flags))?.().names ?? new Map();
         for (const { symbol, meaning } of trackedIn(names)) tracker.trackSymbol(symbol, at, meaning);
         return node;
       }
@@ -275,6 +276,37 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
   };
   for (const name of Object.keys(answered)) if (!keepsItsOwn.has(name)) answered[name] = once(answered[name]);
 
+  // ---- types the compiler has no question for
+
+  answered.getResolvedSignature = once((call: any, ...rest: unknown[]) => {
+    const signature = wrap(native.getResolvedSignature(unwrap(call), ...rest.map(unwrap)));
+    if (signature && !signature.mapper && signature.target) signature.mapper = { signature, call };
+    return signature;
+  });
+  /** The place last asked about: where a type that is made of those answers is written. */
+  let near: any;
+  const maker = typeMaker(within, program.withText);
+  answered.createSymbol = (flags: number, name: string, checkFlags?: number) => new MadeSymbol(flags, name, checkFlags);
+  answered.getUnionType = (types: LayerType[]) => maker.union(types, near);
+  for (const name of ['getTypeOfSymbol', 'getTypeOfSymbolAtLocation']) {
+    const ofDeclared = once((...args) => wrap(native[name](...args.map(unwrap))));
+    answered[name] = (symbol: any, at?: any) => {
+      if (symbol instanceof MadeSymbol) return maker.typeOf(symbol);
+      near = at ?? near;
+      return at ? ofDeclared(symbol, at) : ofDeclared(symbol);
+    };
+  }
+  const { getTypeAtLocation } = answered;
+  answered.getTypeAtLocation = (node: any) => getTypeAtLocation((near = node));
+  /** A type made in another program is asked about there. */
+  const whereItIs = (name: string, put: (...args: any[]) => any) => (...args: any[]) => {
+    const owners = new Set(args.flat().map(ownerOf).filter(Boolean));
+    if (owners.size > 1) throw new NotAnswered(`the compiler layer does not answer checker.${name} about a type it made and one of the program`);
+    const [owner] = owners;
+    return owner && owner !== within ? owner.checker[name](...args) : put(...args);
+  };
+  for (const name of Object.keys(answered)) answered[name] = whereItIs(name, answered[name]);
+
   return new Proxy(answered, {
     get(known, name) {
       if (typeof name !== 'string' || name in known) return known[name as string];
@@ -282,7 +314,7 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
         lacking.add(`checker.${name}`);
         return undefined;
       }
-      return (known[name] = once((...args) => wrap(native[name](...args.map(unwrap)))));
+      return (known[name] = whereItIs(name, once((...args) => wrap(native[name](...args.map(unwrap))))));
     },
   });
 }

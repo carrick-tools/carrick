@@ -22,6 +22,13 @@ const { SyntaxKind, TypeFlags, ObjectFlags, SymbolFlags } = ts;
 
 /** The symbol of each name, by the printed identifier. */
 export type Names = Map<any, any>;
+export interface Printed {
+  names: Names;
+  /** The property each written member is, by its name. No part of `names`: TypeScript 6 gives these no symbol. */
+  members: Names;
+  /** Some part is written as `any` and is not one. */
+  cut: boolean;
+}
 /** `fits`: the tree can be a print of the type. The names hold where it is known to be one. */
 interface Fit {
   fits: boolean;
@@ -48,7 +55,9 @@ const chainOf = (name: any): any[] => (name.kind === SyntaxKind.QualifiedName ? 
 /** A symbol's name as it is written: a default export's is its declaration's. */
 export const writtenName = (symbol: any): string => (symbol.name === 'default' ? symbol.declarations?.find((d: any) => d.name)?.name.text ?? symbol.name : symbol.name);
 
-export function namesIn(node: any, type: any, at: any, within: Values): Names {
+export function namesIn(node: any, type: any, at: any, within: Values): Printed {
+  const members: Names = new Map();
+  let cut = false;
   const { checker, wrap } = within;
   const typeOf = (symbol: any): any => checker.getTypeOfSymbol(symbol);
   const native = (of: any, question: string): any => wrap(nativeOf(of)[question]?.());
@@ -79,6 +88,8 @@ export function namesIn(node: any, type: any, at: any, within: Values): Names {
     if (meant.length === 0) return fit(false);
     if (meant.some((each) => each.symbol !== meant[0].symbol)) return fit(true);
     const [{ symbol, types }] = meant;
+    // A name nothing was found for is the alias of an error type, and is written with no symbol.
+    if (type.flags & TypeFlags.Any) return all(args.map((arg, i) => read(arg, types[i])));
     const names: Names = new Map([[chain.at(-1), symbol]]);
     for (let i = chain.length - 2, outer = symbol.parent; i >= 0 && outer; i -= 1, outer = outer.parent) {
       if (writtenName(outer) !== chain[i].text && !(i === 0 && inScope(chain[0].text) === outer)) break;
@@ -110,7 +121,7 @@ export function namesIn(node: any, type: any, at: any, within: Values): Names {
     ]);
   };
 
-  const members = (written: readonly any[], type: any): Fit => {
+  const membersOf = (written: readonly any[], type: any): Fit => {
     const seen = new Map<string, number>();
     const nth = (key: string) => {
       const n = seen.get(key) ?? 0;
@@ -132,6 +143,7 @@ export function namesIn(node: any, type: any, at: any, within: Values): Names {
       named.add(name);
       const property = checker.getPropertyOfType(type, name);
       if (!property) return fit(false);
+      members.set(member.name, property);
       if (member.kind === SyntaxKind.MethodSignature) {
         const of = typeOf(property).getNonNullableType();
         return signature(member, of.getCallSignatures()[nth(name)]);
@@ -175,7 +187,7 @@ export function namesIn(node: any, type: any, at: any, within: Values): Names {
       case SyntaxKind.LiteralType:
         return fit(literal(node.literal, type));
       case SyntaxKind.TypeLiteral:
-        return type.flags & (TypeFlags.Object | TypeFlags.Intersection) ? members(node.members, type) : fit(false);
+        return type.flags & (TypeFlags.Object | TypeFlags.Intersection) ? membersOf(node.members, type) : fit(false);
       case SyntaxKind.FunctionType:
       case SyntaxKind.ConstructorType: {
         const signatures = node.kind === SyntaxKind.FunctionType ? type.getCallSignatures() : type.getConstructSignatures();
@@ -214,6 +226,7 @@ export function namesIn(node: any, type: any, at: any, within: Values): Names {
         return fit(!!type.isThisType);
       default:
         // `any` also stands for what a print leaves out.
+        cut ||= node.kind !== SyntaxKind.AnyKeyword || !(type.flags & TypeFlags.Any);
         return fit(true);
     }
   };
@@ -237,7 +250,21 @@ export function namesIn(node: any, type: any, at: any, within: Values): Names {
     // `x?: T` is written without the `undefined` its type has.
     return direct.fits || !type.isUnion() ? direct : among(node, partsOf(type));
   };
-  return read(node, type).names;
+  const { names } = read(node, type);
+  return { names, members, cut };
+}
+
+/** The names in a tree that refer to something, in the order they are written. */
+export function referencesIn(node: any): any[] {
+  const found: any[] = [];
+  const visit = (at: any) => {
+    if (at.kind === SyntaxKind.TypeReference) found.push(...chainOf(at.typeName));
+    else if (at.kind === SyntaxKind.ImportType && at.qualifier) found.push(...chainOf(at.qualifier));
+    else if (at.kind === SyntaxKind.TypeQuery && at.exprName.kind !== SyntaxKind.ImportType) found.push(...chainOf(at.exprName));
+    at.forEachChild(visit);
+  };
+  visit(node);
+  return found;
 }
 
 /** The names a tracker hears of: the last of each chain, and not the namespaces it is reached through. */
