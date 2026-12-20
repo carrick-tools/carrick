@@ -28,27 +28,10 @@
     "check-v2-sent-wider",
     "check-v2-walk-ts7"
   ],
-  "library claims: ts.transform, and the operations checked against a declaration": [
+  "library claims: the operations checked against a declaration (a layer difference: TypeScript 7's own, or modules)": [
     "client-semantics",
-    "library-claims-forms",
-    "library-claims-mounts-generic",
-    "library-claims-or-file",
-    "library-claims-routes",
-    "library-globals",
-    "library-runtime-globals",
     "library-surface",
-    "library-surface-abstract-construct",
-    "library-surface-bounded-print",
-    "library-surface-conditional-options",
-    "library-surface-foreign-makers",
-    "library-surface-handler-caches",
-    "library-surface-handler-params",
-    "library-surface-handlers-opt-in",
-    "library-surface-receiver-properties",
-    "library-surface-results",
-    "library-surface-runtime-emitter",
-    "library-surface-scope-receivers",
-    "library-surface-types"
+    "library-surface-bounded-print"
   ],
   "modules and config: paths, project references, the Deno graph, reuse of a program": [
     "definition-resolver-installed-package",

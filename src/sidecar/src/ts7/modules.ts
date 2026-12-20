@@ -164,7 +164,7 @@ ts.preProcessFile = (text: string) => {
 
 // ---- still to come
 
-for (const name of ['transform', 'resolveTypeReferenceDirective', 'getOutputFileNames', 'getFileMatcherPatterns', 'matchFiles', 'getEmitModuleResolutionKind']) {
+for (const name of ['resolveTypeReferenceDirective', 'getOutputFileNames', 'getFileMatcherPatterns', 'matchFiles', 'getEmitModuleResolutionKind']) {
   ts[name] = () => {
     throw new NotAnswered(`the compiler layer does not answer ts.${name} yet`);
   };

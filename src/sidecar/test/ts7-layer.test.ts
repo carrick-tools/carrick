@@ -244,7 +244,6 @@ const LATER = [
   'getOutputFileNames', // capture
   'matchFiles', // config files
   'resolveTypeReferenceDirective', // modules
-  'transform', // capture
 ];
 
 describe('the compiler layer answers every name the engine uses', () => {

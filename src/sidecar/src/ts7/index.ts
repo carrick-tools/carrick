@@ -14,6 +14,7 @@ import './language-service.js';
 import './modules.js';
 import './printer.js';
 import './program.js';
+import './transform.js';
 import { asked, version } from './session.js';
 import { ts } from './syntax.js';
 
