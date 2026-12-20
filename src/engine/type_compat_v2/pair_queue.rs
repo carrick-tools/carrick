@@ -1892,4 +1892,88 @@ export const WidgetShape = schema.object({ id: schema.string() });\n",
         // An HTTP call with no procedure keeps its word.
         assert_eq!(fixture().only().pair.operation, "http|POST|/widgets");
     }
+
+    /// A run set as the engine builds it: the caller's and the route's
+    /// service, each analysed (`None`) or carried (`Some(main_changed)`).
+    fn runs_of(
+        f: &Fixture,
+        web: Option<bool>,
+        api: Option<bool>,
+    ) -> Vec<crate::engine::ServiceRun> {
+        let run = |data: &CloudRepoData, carried: Option<bool>| {
+            let mut run = crate::engine::ServiceRun::carried(
+                &crate::config::Config::default(),
+                data.clone(),
+                carried.unwrap_or(false),
+            );
+            run.carried = carried.is_some();
+            run
+        };
+        vec![run(&f.web, web), run(&f.api, api)]
+    }
+
+    fn queue_of(f: &Fixture, runs: &[crate::engine::ServiceRun]) -> PairQueues {
+        f.queue(&crate::engine::pair_queue_in_checkout(runs))
+    }
+
+    /// carrick#5762: a push that changed neither service carries both, and
+    /// their parts are listed as they are on a run that analysed them.
+    #[test]
+    fn a_carried_services_parts_are_listed() {
+        let f = fixture();
+        let analysed = queue_of(&f, &runs_of(&f, None, None));
+        assert_eq!(analysed.by_service["orders-web"].entries.len(), 1);
+        let q = queue_of(&f, &runs_of(&f, Some(false), Some(false)));
+        assert_eq!(q.by_service["orders-web"].entries.len(), 1, "{q:#?}");
+        assert_eq!(q.other_checkout, 0);
+        assert_eq!(
+            q.by_service["orders-web"].entries[0].packet_sha256,
+            analysed.by_service["orders-web"].entries[0].packet_sha256
+        );
+    }
+
+    /// The route's service was analysed again and its caller's carried: the
+    /// part is listed from the carried caller.
+    #[test]
+    fn a_part_with_a_changed_route_and_a_carried_caller_is_listed() {
+        let f = fixture();
+        let q = queue_of(&f, &runs_of(&f, Some(false), None));
+        assert_eq!(q.by_service["orders-web"].entries.len(), 1, "{q:#?}");
+        assert_eq!(q.other_checkout, 0);
+    }
+
+    /// A carried copy main changed since is not this tree's code: its
+    /// locators may name other lines, so its parts stay unlisted, whichever
+    /// end it is.
+    #[test]
+    fn a_carried_copy_main_changed_since_is_not_listed() {
+        let f = fixture();
+        for (web, api) in [(Some(true), Some(false)), (Some(false), Some(true))] {
+            let q = queue_of(&f, &runs_of(&f, web, api));
+            assert!(q.by_service.is_empty(), "{q:#?}");
+            assert_eq!(q.other_checkout, 1);
+        }
+    }
+
+    /// A carried service whose stored line no longer fits the file fails
+    /// closed: counted unreadable, never listed with other lines. Code that
+    /// moved but still fits reads the lines now there, so the packet hash
+    /// moves and a stored answer goes stale.
+    #[test]
+    fn a_carried_span_that_no_longer_fits_the_file_is_unreadable_not_listed() {
+        let f = fixture();
+        let runs = runs_of(&f, Some(false), Some(false));
+        let before = queue_of(&f, &runs);
+        write(f.dir.path(), CLIENT_FILE, "export const a = 1;\n");
+        let q = queue_of(&f, &runs);
+        assert!(q.by_service.is_empty(), "{q:#?}");
+        assert_eq!(q.unreadable, 1);
+        write(f.dir.path(), CLIENT_FILE, &format!("\n{}", client("1")));
+        let moved = queue_of(&f, &runs);
+        assert_eq!(moved.by_service["orders-web"].entries.len(), 1);
+        assert_ne!(
+            moved.by_service["orders-web"].entries[0].packet_sha256,
+            before.by_service["orders-web"].entries[0].packet_sha256
+        );
+    }
 }
