@@ -406,6 +406,46 @@ describe('a program is built of what its host gives', () => {
     }
   });
 
+  it('each file once, in one order, none inside the reading of another, and only those of the program', () => {
+    // Inside another: each such file waits in this process's stack, and a project of 782 files ran it out.
+    const many = Array.from({ length: 80 }, (_, i) => `m${i}`);
+    const root = tree({
+      'entry.ts': `/// <reference path="./named.ts" />\n${many.map((name) => `import './wide/${name}';`).join('\n')}\nimport './view';\nimport './plain.js';`,
+      'named.ts': 'declare const named: 1;',
+      ...Object.fromEntries(many.map((name) => [`wide/${name}.ts`, `import '../deep/${name}'; export const x = 1;`])),
+      ...Object.fromEntries(many.map((name) => [`deep/${name}.ts`, "import '../entry'; export const x = 1;"])),
+      'view.tsx': 'export const view = 1;',
+      'plain.js': 'export const plain = 1;',
+    });
+    const read = (ts: Compiler, extra: object) => {
+      const set = { ...options, ...extra };
+      const host = ts.createCompilerHost(set);
+      const get = host.getSourceFile;
+      const files: string[] = [];
+      let inside = 0;
+      host.getSourceFile = (name, ...rest) => {
+        assert.strictEqual(inside, 0, `${name} is read inside another`);
+        inside += 1;
+        try {
+          if (!name.includes('/lib.')) files.push(path.relative(root, name));
+          return get(name, ...rest);
+        } finally {
+          inside -= 1;
+        }
+      };
+      const program = ts.createProgram([path.join(root, 'entry.ts')], set, host);
+      const held = program.getSourceFiles().map((file) => path.relative(root, file.fileName));
+      assert.deepStrictEqual([...files].sort(), held.filter((name) => !name.includes('lib.')).sort());
+      return files;
+    };
+    const settings: [object, number][] = [[{ allowJs: false }, 162], [{ allowJs: false, jsx: 1 }, 163], [{ allowJs: false, noResolve: true }, 1]];
+    for (const [extra, size] of settings) {
+      const files = read(layer, extra);
+      assert.strictEqual(files.length, size, JSON.stringify(extra));
+      assert.deepStrictEqual(files, read(six, extra), JSON.stringify(extra));
+    }
+  });
+
   it('and its library files stay the compiler’s own, with replacement on or off', () => {
     const root = tree({ 'a.ts': 'export const a = [1].map(String);' });
     for (const libReplacement of [true, false]) assert.deepStrictEqual(agree(root, ['a.ts'], () => {}, { libReplacement }).types, ['a: string[]']);

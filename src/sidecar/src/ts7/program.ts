@@ -75,6 +75,7 @@ const collected = new FinalizationRegistry<object>(letGo);
 /** The program as the compiler holds it, built of what the host gives (`program-files.ts`). */
 function nativeProgram(files: ProgramFiles): { program: any; snapshot: any } {
   const { roots, options } = files;
+  files.readAhead();
   const added = new Set<string>();
   for (;;) {
     const rootFiles = [...roots.filter((root) => !root.startsWith(`${LIBRARY}/`)), ...added].map(files.toDisk);
