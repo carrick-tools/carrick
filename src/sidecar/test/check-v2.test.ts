@@ -16,6 +16,7 @@ import * as path from 'node:path';
 import { runCheck } from '../src/capture/index.js';
 import { judgeCompiler, judgeLabel } from '../src/capture/check.js';
 import { resolveVendored } from '../src/native-compiler.js';
+import { skipWithoutTypeScriptSix } from './typescript-six-subject.js';
 import type { CheckPairSpec, CheckStubInput, CheckVerdict } from '../src/capture/api.js';
 
 let root: string;
@@ -539,7 +540,8 @@ describe('check_v2 core: four buckets + determinism (real pnpm + tsc)', () => {
   // (TS2322, then the missing members) where TypeScript 6 names the members
   // at once (TS2740). That pair is decided by the bytes gate, so only its
   // `codes` move.
-  it('the native judge reads every pair as TypeScript 6 does', async () => {
+  it('the native judge reads every pair as TypeScript 6 does', async (t) => {
+    if (skipWithoutTypeScriptSix(t)) return;
     // The native compiler the alias installs: TypeScript 7 here, tsrs in the
     // cloud package (the tsrs-judge shard runs this file on it).
     const native = judgeCompiler();
