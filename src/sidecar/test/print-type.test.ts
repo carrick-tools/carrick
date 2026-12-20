@@ -194,7 +194,8 @@ describe('carrick#2019: no print at an enclosing node leaves the module host to 
   function* sources(dir: string): Generator<string> {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const abs = path.join(dir, entry.name);
-      if (entry.isDirectory()) yield* sources(abs);
+      // src/ts7 answers these prints; it makes none of its own.
+      if (entry.isDirectory()) yield* entry.name === 'ts7' ? [] : sources(abs);
       else if (entry.name.endsWith('.ts')) yield abs;
     }
   }

@@ -29,8 +29,9 @@ import {
   carriesHeapLimitLine,
   childHeap,
   judgeTscPath,
-  resolveVendored,
 } from '../src/capture/check.js';
+import { resolveVendored } from '../src/native-compiler.js';
+import { skipWithoutTypeScriptSix } from './typescript-six-subject.js';
 import { buildProbe, decisiveAssignmentLine } from '../src/capture/check-probe.js';
 import type { CheckPairSpec, CheckStubInput } from '../src/capture/api.js';
 
@@ -269,7 +270,8 @@ describe('check_v2: abnormal tsc termination is never read as compatible', () =>
     ['TypeScript 6', () => resolveVendored(path.join('typescript', 'bin', 'tsc'))],
     ['the native judge', () => judgeTscPath()],
   ] as const) {
-    it(`${label}, handed a tsconfig it rejects, clears no pair`, async () => {
+    it(`${label}, handed a tsconfig it rejects, clears no pair`, async (t) => {
+      if (label === 'TypeScript 6' && skipWithoutTypeScriptSix(t)) return;
       const tscPath = fakeTsc(
         `tsc-bad-config-${label.replace(/\W+/g, '-')}`,
         [
@@ -324,7 +326,8 @@ describe('check_v2: abnormal tsc termination is never read as compatible', () =>
     }
   });
 
-  it('a host with no native compiler is judged by TypeScript 6, and says so', async () => {
+  it('a host with no native compiler is judged by TypeScript 6, and says so', async (t) => {
+    if (skipWithoutTypeScriptSix(t)) return;
     const tscPath = judgeTscPath(undefined, 'aix', 'ppc64');
     const result = await runCheck({ stubs, pairs: PAIRS, tscPath });
     assert.strictEqual(result.success, true, JSON.stringify(result.errors));

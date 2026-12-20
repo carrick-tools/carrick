@@ -8,11 +8,12 @@
 // `run` gives every file its own `node --test` process and a time limit, so a
 // file that never finishes is killed and named instead of stalling the job
 // silently (carrick#4752: one CI shard printed nothing for 42 minutes).
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
+import { layCompiler } from "./lay-compiler.mjs";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -32,8 +33,8 @@ export function allTestFiles(dir = join(root, "dist", "test")) {
     .map((f) => `dist/test/${f}`);
 }
 
-// The judge's test files that run the compiler end to end (the six that walk),
-// run a second time with `typescript-native` pointing at tsrs, the compiler the
+// The judge's test files that run the compiler end to end (the six that walk)
+// and the compiler layer's own, run a second time with `typescript-native` pointing at tsrs, the compiler the
 // cloud package installs (carrick#5701). The rest shards run them on TypeScript 7.
 export const TSRS_JUDGE_FILES = [
   "check-v2",
@@ -42,37 +43,107 @@ export const TSRS_JUDGE_FILES = [
   "check-v2-foreign-declaration",
   "check-v2-sent-wider",
   "check-v2-walk-ts7",
+  "ts7-layer",
+  "ts7-layer-transform",
+  "ts7-layer-type-reads",
+  "ts7-layer-modules",
+  "ts7-layer-capture",
+  "ts7-layer-implementations",
+  "ts7-layer-infer",
 ].map((n) => `dist/test/${n}.test.js`);
 
 /**
- * A copy of the built engine whose `node_modules` is the real one, except that
- * `typescript-native` is tsrs, with its platform package beside it. The engine
- * finds its compiler from its own place, so a copy elsewhere judges on tsrs.
- * Returns the folder; the caller removes it.
+ * A copy of the built engine whose `node_modules` is the real one, except for
+ * the packages `replace` names: each is a folder made by its function, or left
+ * out. The engine finds its packages and its compiler from its own place, so a
+ * copy elsewhere runs on the replacements. Everything else of the repo is
+ * linked around the copy, where the tests read fixtures and sources by their
+ * place. Returns the engine's folder and `remove`.
  */
-export function tsrsLayout() {
+export async function engineLayout(prefix, replace) {
   const nm = join(root, "node_modules");
-  if (!existsSync(join(nm, "tsrs", "package.json")) || !existsSync(join(nm, "@tsrs"))) {
-    throw new Error("tsrs is not installed in src/sidecar/node_modules (devDependencies.tsrs)");
-  }
-  const dir = mkdtempSync(join(tmpdir(), "carrick-tsrs-judge-"));
+  const top = mkdtempSync(join(tmpdir(), prefix));
+  const dir = join(top, "src", "sidecar");
+  mkdirSync(dir, { recursive: true });
+  const linkBeside = (from, to, except) => {
+    for (const entry of readdirSync(from)) if (!except.includes(entry)) symlinkSync(join(from, entry), join(to, entry));
+  };
+  linkBeside(join(root, "..", ".."), top, ["src", ".git", "node_modules"]);
+  linkBeside(join(root, ".."), join(top, "src"), ["sidecar"]);
+  linkBeside(root, dir, ["dist", "package.json", "node_modules"]);
   cpSync(join(root, "dist"), join(dir, "dist"), { recursive: true });
   cpSync(join(root, "package.json"), join(dir, "package.json"));
-  // Fixtures the compiled tests read by their place beside `dist`.
-  symlinkSync(join(root, "test"), join(dir, "test"));
   mkdirSync(join(dir, "node_modules"));
   for (const entry of readdirSync(nm)) {
-    if (entry === "typescript-native") continue;
-    symlinkSync(join(nm, entry), join(dir, "node_modules", entry));
+    if (!(entry in replace)) symlinkSync(join(nm, entry), join(dir, "node_modules", entry));
   }
-  symlinkSync(join(nm, "tsrs"), join(dir, "node_modules", "typescript-native"));
-  return dir;
+  for (const [name, make] of Object.entries(replace)) await make(join(dir, "node_modules", name), nm);
+  return { dir, remove: () => rmSync(top, { recursive: true, force: true }) };
+}
+
+/** The engine with tsrs under `typescript-native`, as the cloud package installs it. */
+const onTsrs = {
+  "typescript-native": (at, nm) => {
+    if (!existsSync(join(nm, "tsrs", "package.json")) || !existsSync(join(nm, "@tsrs"))) {
+      throw new Error("tsrs is not installed in src/sidecar/node_modules (devDependencies.tsrs)");
+    }
+    symlinkSync(join(nm, "tsrs"), at);
+  },
+};
+
+/**
+ * The engine with the compiler layer (src/ts7) as its `typescript`, and as the
+ * copy inside `@ts-morph/common`: what the customer bundle does, over the
+ * files the tests run. TypeScript 6 is in no folder the engine looks in.
+ */
+const onLayer = {
+  // Laid with the typescript-native beside it, over the library files the engine reads today.
+  "@typescript": (at, nm) => layCompiler(nm, dirname(at)),
+  "typescript-native": () => {},
+  typescript: (at) => {
+    mkdirSync(at);
+    writeFileSync(join(at, "package.json"), JSON.stringify({ name: "typescript", version: "0.0.0-layer", main: "index.cjs" }));
+    writeFileSync(join(at, "index.cjs"), 'module.exports = require("../../dist/src/ts7/index.js").default;\n');
+  },
+  // Copied, not linked: a linked package resolves its own imports beside the real one.
+  "ts-morph": (at, nm) => cpSync(join(nm, "ts-morph"), at, { recursive: true }),
+  "@ts-morph": (at, nm) => {
+    cpSync(join(nm, "@ts-morph"), at, { recursive: true });
+    writeFileSync(join(at, "common", "dist", "typescript.js"), 'module.exports = require("typescript");\n');
+  },
+};
+
+/** The packages each shard's run replaces; a shard not named runs in place. */
+export const LAYOUTS = {
+  "tsrs-judge": onTsrs,
+  "ts7-layer-1": onLayer,
+  "ts7-layer-2": onLayer,
+  "ts7-layer-3": onLayer,
+};
+
+/**
+ * The test files that still fail on the compiler layer, by what each waits
+ * for. The list only shrinks: a file that fails and is not on it fails the
+ * run, and so does a file on it that passes, until its line is taken out.
+ */
+export const LAYER_FAILING = join(root, "scripts", "ts7-layer-failing.json");
+export const listedFailing = () => Object.values(JSON.parse(readFileSync(LAYER_FAILING, "utf8"))).flat().map((n) => `dist/test/${n}.test.js`);
+
+/** What is wrong with a run of `files` in which `failed` failed, where `listed` may: one line for each file. */
+export function againstList(files, failed, listed) {
+  return [
+    ...failed.filter((f) => !listed.includes(f)).map((f) => `${f} fails on the compiler layer and is not on the list`),
+    ...listed.filter((f) => files.includes(f) && !failed.includes(f)).map((f) => `${f} passes on the compiler layer: take it off the list`),
+  ].sort();
 }
 
 export function shardFiles(shard, files = allTestFiles()) {
   const name = (f) => f.slice("dist/test/".length);
   if (shard === "all") return files;
   if (shard === "tsrs-judge") return TSRS_JUDGE_FILES;
+  // Every file again on the compiler layer (src/ts7), in three parts.
+  const layer = /^ts7-layer-([123])$/.exec(shard);
+  if (layer) return files.filter((_, i) => i % 3 === Number(layer[1]) - 1);
   if (shard === "heavy") return files.filter((f) => HEAVY.test(name(f)));
   const m = /^rest-([123])$/.exec(shard);
   if (!m) throw new Error(`unknown shard: ${shard}`);
@@ -129,14 +200,19 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.log(files.join("\n"));
   } else {
     console.error(`${shard}: ${files.length} files`);
-    const layout = shard === "tsrs-judge" ? tsrsLayout() : undefined;
+    const layout = LAYOUTS[shard] && (await engineLayout(`carrick-${shard}-`, LAYOUTS[shard]));
     let failed;
     try {
-      failed = await runFiles(files, { extra, ...(layout ? { cwd: layout } : {}) });
+      failed = await runFiles(files, { extra, ...(layout ? { cwd: layout.dir } : {}) });
     } finally {
-      if (layout) rmSync(layout, { recursive: true, force: true });
+      layout?.remove();
     }
     if (failed.length) console.error(`${failed.length} file(s) failed: ${failed.join(", ")}`);
+    if (shard.startsWith("ts7-layer")) {
+      const wrong = againstList(files, failed, listedFailing());
+      for (const line of wrong) console.error(line);
+      process.exit(wrong.length ? 1 : 0);
+    }
     process.exit(failed.length ? 1 : 0);
   }
 }

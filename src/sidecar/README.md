@@ -1248,6 +1248,38 @@ Response, written before the process exits:
 └─────────────────────────────────────────────────────────────────┘
 ```
 
+## The compiler layer (built and tested, not shipped)
+
+`src/ts7/` answers the `typescript` package's calls from the native compiler
+the package installs (TypeScript 7, or tsrs), so the engine can run with no
+TypeScript 6. No engine source imports it: a build puts it in place of
+`typescript` and of the copy inside `@ts-morph/common`. Nothing ships with it yet.
+
+- A program never changes, so each question is put once and its answer kept. A
+  file that is being walked is asked about in one request.
+- The compiler is a process of its own. When it dies or does not answer in time,
+  the engine starts it again and answers that request once more; a second stop
+  fails the request with a reason. A question it refuses is put once more and
+  then fails alone. Nothing falls back to TypeScript 6.
+- A name it does not answer yet throws where it would change an answer; the line
+  `compiler layer: ...` at exit counts the requests and names what it lacked.
+- A declaration emit writes nothing for a file whose declaration has an error
+  and reports `emitSkipped`, as TypeScript 6 does; every other file is written.
+- A program keeps the compiler's copy of itself until it is collected
+  (`snapshotsHeld` counts them); a program that takes its place does not end it.
+- It states `ts.version` as the version of the library files (`lib.*.d.ts`)
+  beside the compiler, because the library store keys its answers by it.
+  `scripts/lay-compiler.mjs` lays TypeScript 6's there.
+
+`node scripts/test-files.mjs run ts7-layer-1` (to `-3`) runs the test files on it.
+`scripts/ts7-layer-failing.json` lists the ones that still fail, by what each
+waits for. A file not on the list that fails, or one on it that passes, fails CI,
+so the list only shrinks.
+
+`node lister/ts7-bundle.mjs` builds the one-file engine on the layer, with its
+compiler beside it, into `dist/ts7-bundle`. `tests/check_changed_layer_test.rs`
+compares its `check --changed` answers with today's engine.
+
 ## Files
 
 | File | Description |

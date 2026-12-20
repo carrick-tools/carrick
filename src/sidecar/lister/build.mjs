@@ -44,7 +44,7 @@ const sidecarRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // `require`, `__filename` and `__dirname` when they load. An ESM file has none
 // of the three, so the bundle defines them from its own location. The names
 // are only ever read by the CommonJS modules esbuild wraps.
-const BANNER = [
+export const BANNER = [
   "import { createRequire as __carrickCreateRequire } from 'node:module';",
   "import { fileURLToPath as __carrickFileURLToPath } from 'node:url';",
   "import { dirname as __carrickDirname } from 'node:path';",
