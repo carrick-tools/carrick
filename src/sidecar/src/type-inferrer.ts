@@ -13537,7 +13537,9 @@ export class TypeInferrer {
   /**
    * An `annotation` quote that is a signature's tail (`): Promise<Reply> {`):
    * the one return or declaration type node wholly inside it. Two such nodes
-   * (a parameter's and a return type's) name no place.
+   * (a parameter's and a return type's) name no place. A type node nested in
+   * another candidate (a member's type inside `{ id: string }`) is part of that
+   * candidate, not a second one.
    */
   private typeNodeInside(sourceFile: SourceFile, start: number, end: number): Node | undefined {
     const stated = descendantsOf(sourceFile).filter((entry) => {
@@ -13545,7 +13547,10 @@ export class TypeInferrer {
       const parent = entry.node.parent as { type?: ts.Node } | undefined;
       return parent !== undefined && parent.type === entry.node;
     });
-    return stated.length === 1 ? wrap(sourceFile, stated[0]) : undefined;
+    const outermost = stated.filter(
+      (entry) => !stated.some((other) => other !== entry && other.start <= entry.start && entry.end <= other.end),
+    );
+    return outermost.length === 1 ? wrap(sourceFile, outermost[0]) : undefined;
   }
 
   /**

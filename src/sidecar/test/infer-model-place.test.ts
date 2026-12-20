@@ -146,6 +146,18 @@ export async function fetchIt(): Promise<Reply> {
 
 export const typed = send<Sibling>('/sibling');
 
+export async function inlineTail(): Promise<{ id: string }> {
+  return { id: 'a' };
+}
+
+export function mixedTail(item: Reply): Reply & { flag: boolean } {
+  return { ...item, flag: true };
+}
+
+export function shapedParams(a: { id: string }, b: Input) {
+  return [a, b];
+}
+
 export function twoTypes(a: Reply, b: Input) {
   return [a, b];
 }
@@ -766,6 +778,20 @@ describe('model-built index T3: the read at a model-found place', () => {
 
     it('signature tail: a quote holding two type nodes is refused', async () => {
       refused(await places('(a: Reply, b: Input)', consumes('annotation')));
+    });
+
+    it('signature tail: a tail with an inline object type reads its return type', async () => {
+      const read = await places('): Promise<{ id: string }> {', consumes('annotation'));
+      assert.strictEqual(collapse(read.type_string), '{ id: string; }');
+    });
+
+    it('signature tail: a tail holding an intersection reads the intersection', async () => {
+      const read = await places('): Reply & { flag: boolean } {', consumes('annotation'));
+      assert.strictEqual(collapse(read.type_string), 'Reply & { flag: boolean; }');
+    });
+
+    it('signature tail: two siblings stay refused even when one holds an inline object', async () => {
+      refused(await places('(a: { id: string }, b: Input)', consumes('annotation')));
     });
 
     it('type argument with no call: callee<T> reads T', async () => {
