@@ -30,7 +30,13 @@ ts.createLanguageService = (host: any, documents?: any) => {
           ? documents.acquireDocument(name, options, snapshot, version, host.getScriptKind?.(name))
           : ts.createLanguageServiceSourceFile(name, snapshot, options, version, true, host.getScriptKind?.(name));
       };
-      built = { of, by: compiler(), program: programFor(host.getScriptFileNames(), options, Object.assign(Object.create(host), { getSourceFile }), built?.program) };
+      const names: string[] = host.getScriptFileNames();
+      const next = programFor(names, options, Object.assign(Object.create(host), { getSourceFile }), built?.program);
+      // ts-morph keeps each file TypeScript 6 asks it for, and names it as a
+      // root from then on. The compiler here reads installed files itself, so
+      // those a walk of other files would miss are named with the roots.
+      next.getRootFileNames = () => [...names, ...next.globalDeclarations()];
+      built = { of, by: compiler(), program: next };
     }
     return built.program;
   };

@@ -81,10 +81,8 @@ export function optionsFor(options: any, roots: readonly string[]): any {
     given.paths = Object.fromEntries(Object.entries<string[]>(given.paths).map(([name, places]) => [name, places.map((place) => path.resolve(base, place))]));
   }
   delete given.baseUrl;
-  if (!given.typeRoots) {
-    const typeRoots = typeRootsFrom(projectFolder(options, roots));
-    if (typeRoots.length > 0) given.typeRoots = typeRoots;
-  }
+  // Said where there is none too: the compiler would look above the folder this process runs in.
+  given.typeRoots ??= typeRootsFrom(projectFolder(options, roots));
   if (Array.isArray(given.lib)) given.lib = given.lib.map((lib: string) => path.basename(lib));
   return given;
 }

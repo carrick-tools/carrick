@@ -5,10 +5,5 @@
   ],
   "TypeScript 7's own: a type mapped over a union has its members in the union's order, and TypeScript 7 sorts a union (the types are the same)": [
     "expander-synthesised-member"
-  ],
-  "position rows: unbuilt workspaces, CommonJS names, the version in the header": [
-    "position-rows",
-    "position-rows-impl",
-    "position-rows-require"
   ]
 }
