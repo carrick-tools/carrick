@@ -11,8 +11,8 @@
     "ran": "extraction",
     "elapsed_ms": 812,
     "new_functions": [
-      { "name": "slugify", "line": 12 },
-      { "name": "titleCase", "line": 31 }
+      { "name": "slugify", "line": 12, "end_line": 29 },
+      { "name": "titleCase", "line": 31, "end_line": 38 }
     ]
   }
 }

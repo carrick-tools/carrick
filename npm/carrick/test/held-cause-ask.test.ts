@@ -4,7 +4,7 @@
 // plain text; an answer with no break makes no lookup and no extra `set`.
 // Every name is invented: service `orders`, route `GET /a`.
 
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -17,6 +17,10 @@ import type { Diag, Engine, Place } from "../src/held/engine.ts";
 import { createRuntime } from "../src/held/runtime.ts";
 import { causesOf, MAX_LOOKUPS, type Plan } from "../src/held/cause.ts";
 import { buildFacts, factsPath } from "../src/facts/store.ts";
+import { lend, startParser } from "./held-parser-rig.ts";
+
+const parserRig = startParser();
+after(() => parserRig.close());
 
 const ON = { CARRICK_COMPILER_LINES: "1", CARRICK_CONTRACT_LINES: "1" };
 const REPO = "shop";
@@ -129,7 +133,7 @@ async function rig(t: { after: (fn: () => void | Promise<void>) => void }) {
   await buildFacts([header, row].map((l) => JSON.stringify(l)).join("\n") + "\n", factsPath(root), [{ repo: REPO, path: root }], new Date().toISOString());
   const entry = path.join(dir, "engine.mjs");
   fs.writeFileSync(entry, FAKE_ENGINE);
-  const compiler = new FakeCompiler();
+  const compiler = lend(new FakeCompiler(), parserRig);
   const init: ServiceInit = { repo: REPO, service: SERVICE, repo_path: root, sidecar_root: root, tsconfig: null, scan_root: root };
   const env = { ...process.env, ...ON };
   const runtime = createRuntime({ root, home, entry, env, makeEngine: () => compiler });

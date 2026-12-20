@@ -984,6 +984,11 @@ fn a_re_check_names_the_functions_the_index_does_not_hold() {
             entry["line"].as_u64().is_some_and(|line| line > 0),
             "each one says where it starts:\n{fresh:#}"
         );
+        // carrick#5745: and where it ends, from the same parse.
+        assert!(
+            entry["end_line"].as_u64() >= entry["line"].as_u64(),
+            "each one says where it ends, at or below its start:\n{fresh:#}"
+        );
     }
 
     // The terminal says the same thing, against the commit it compared with.

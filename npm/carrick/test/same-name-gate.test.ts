@@ -29,7 +29,7 @@ const answer = (rows: Array<{ name: string; repo: string; file: string; intent?:
     schema: "carrick.check/0",
     file: "src/hook.ts",
     items: [],
-    recheck: { ran: "none", new_functions: [{ name: "readStdin", line: 6, similar: rows.map((row) => ({ ...row, line: 3, end_line: 5, score: 0.9, exported: true, called_from: 0 })) }] },
+    recheck: { ran: "none", new_functions: [{ name: "readStdin", line: 6, end_line: 8, similar: rows.map((row) => ({ ...row, line: 3, end_line: 5, score: 0.9, exported: true, called_from: 0 })) }] },
   }) as unknown as CheckResult;
 
 function gate(pending: NameCandidate[], result: CheckResult | null, block: SimilarBlock | null = null, limit = 3) {

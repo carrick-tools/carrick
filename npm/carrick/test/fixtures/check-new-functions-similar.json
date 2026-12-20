@@ -15,6 +15,7 @@
       {
         "name": "slugify",
         "line": 12,
+        "end_line": 29,
         "similar": [
           {
             "name": "toSlug",
@@ -42,7 +43,8 @@
       },
       {
         "name": "titleCase",
-        "line": 31
+        "line": 31,
+        "end_line": 38
       }
     ]
   }

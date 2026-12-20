@@ -2,30 +2,34 @@
 // differ. The row's stated type is split per top-level property (one `__carrick_Only` check each, one pull); the
 // properties whose check speaks are the row's "dropped" list, and the row is armed as ONE check whose stated type is
 // the expected type without them (`__carrick_Omit`). Pure text: the runtime holds the state and asks the compiler.
-// place.ts stays parse-free; this file parses a stated type with the `typescript` package, as anchor.ts does.
+// place.ts stays parse-free; this file parses a stated type through the running compiler (parser.ts), as anchor.ts does.
 
-import ts from "typescript";
+import { SyntaxKind, isArrayTypeNode, isIdentifier, isIndexSignatureDeclaration, isIntersectionTypeNode, isLiteralTypeNode, isParenthesizedTypeNode, isPropertySignatureDeclaration, isStringLiteral, isTypeAliasDeclaration, isTypeLiteralNode, isUnionTypeNode } from "typescript-native/ast";
+import type { TypeNode } from "typescript-native/ast";
+import type { Parser } from "./parser.ts";
 
 /**
  * The top-level property names of a stated type's text: type literals, their unions (`null` and `undefined` members
  * are fine), arrays, intersections and parentheses. Null when any other node appears (a named type, a primitive, a
- * method signature, a computed name) or when no name is found: such a row is never split.
+ * method signature, a computed name) or when no name is found: such a row is never split. A compiler that is gone
+ * cannot parse the type: the row is not split either, and keeps the reason it was left open with.
  */
-export function topKeys(type: string): string[] | null {
-  const sf = ts.createSourceFile("narrow.ts", `type __X = ${type};`, ts.ScriptTarget.Latest, true);
+export async function topKeys(parser: Parser, type: string): Promise<string[] | null> {
+  const sf = await parser.parse("narrow.ts", `type __X = ${type};`);
+  if (sf === null) return null;
   const alias = sf.statements[0];
-  if (alias === undefined || !ts.isTypeAliasDeclaration(alias) || sf.statements.length !== 1) return null;
+  if (alias === undefined || !isTypeAliasDeclaration(alias) || sf.statements.length !== 1) return null;
   const names = new Set<string>();
-  const walk = (node: ts.TypeNode): boolean => {
-    if (ts.isParenthesizedTypeNode(node)) return walk(node.type);
-    if (ts.isUnionTypeNode(node) || ts.isIntersectionTypeNode(node)) return node.types.every(walk);
-    if (ts.isArrayTypeNode(node)) return walk(node.elementType);
-    if (ts.isLiteralTypeNode(node) && node.literal.kind === ts.SyntaxKind.NullKeyword) return true;
-    if (node.kind === ts.SyntaxKind.UndefinedKeyword) return true;
-    if (!ts.isTypeLiteralNode(node)) return false;
+  const walk = (node: TypeNode): boolean => {
+    if (isParenthesizedTypeNode(node)) return walk(node.type);
+    if (isUnionTypeNode(node) || isIntersectionTypeNode(node)) return node.types.every(walk);
+    if (isArrayTypeNode(node)) return walk(node.elementType);
+    if (isLiteralTypeNode(node) && node.literal.kind === SyntaxKind.NullKeyword) return true;
+    if (node.kind === SyntaxKind.UndefinedKeyword) return true;
+    if (!isTypeLiteralNode(node)) return false;
     for (const member of node.members) {
-      if (ts.isIndexSignatureDeclaration(member)) continue;
-      if (!ts.isPropertySignature(member) || !(ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))) return false;
+      if (isIndexSignatureDeclaration(member)) continue;
+      if (!isPropertySignatureDeclaration(member) || !(isIdentifier(member.name) || isStringLiteral(member.name))) return false;
       names.add(member.name.text);
     }
     return true;

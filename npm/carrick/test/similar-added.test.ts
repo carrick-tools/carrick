@@ -19,7 +19,7 @@ function answerFor(root: string, functions: Array<[string, number]>): CheckResul
   return {
     repo: root,
     file: "a.ts",
-    recheck: { new_functions: functions.map(([name, line]) => ({ name, line, similar: [SIMILAR] })) },
+    recheck: { new_functions: functions.map(([name, line]) => ({ name, line, end_line: line + 2, similar: [SIMILAR] })) },
   } as unknown as CheckResult;
 }
 

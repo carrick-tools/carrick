@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { endLines, functionAt, similarAt } from "../src/similar.ts";
+import { functionAt, similarAt } from "../src/similar.ts";
 import { LspClient } from "./lsp-client.ts";
 import { fakeEnv, fixture, fixturePath, makeWorkspace, sourceText, type Workspace } from "./helpers.ts";
 
@@ -70,20 +70,19 @@ test("position rule: the nearest new function that starts at or above the positi
   assert.equal(functionAt(withNew, IN_SLUGIFY)?.name, "slugify");
   assert.equal(functionAt(withNew, 11)?.name, "slugify", "line 12 (1-based) is the function's own first line");
   assert.equal(functionAt(withNew, IN_TITLE_CASE)?.name, "titleCase", "past the next start, the next function holds it");
-  assert.equal(functionAt(withNew, 29)?.name, "slugify", "the line above the next start is still the first function's");
+  assert.equal(functionAt(withNew, 28)?.name, "slugify", "line 29 (1-based) is the function's own last line");
+  assert.equal(functionAt(withNew, 29), null, "the blank line below it is in no new function");
   assert.equal(functionAt(withNew, ABOVE_BOTH), null);
 });
 
-test("a position below a new function's end is in no new function, when the file's syntax gives the end", async () => {
-  const text = ["// head", "export function made(a: number): number {", "  return a + 1;", "}", "", "export function older(): void {", "  return;", "}", "", "class Box {", "  size(): number {", "    return 1;", "  }", "}", ""].join("\n");
-  const ends = await endLines("x.ts", text, [2, 11, 40]);
-  assert.deepEqual([...ends], [[2, 4], [11, 13]], "a top-level function and a class member; a start nothing begins on is left out");
-  const result = { recheck: { ran: "none", new_functions: [{ name: "made", line: 2 }, { name: "Box.size", line: 11 }] } } as never;
-  assert.equal(functionAt(result, 2, ends)?.name, "made", "inside it");
-  assert.equal(functionAt(result, 6, ends), null, "in the older function below it");
-  assert.equal(functionAt(result, 6)?.name, "made", "without ends the old rule holds");
-  assert.equal(functionAt(result, 11, ends)?.name, "Box.size");
-  assert.equal(functionAt(result, 13, ends), null, "the class's closing line is past the member's end");
+test("a position below a new function's end_line is in no new function", () => {
+  const result = { recheck: { ran: "none", new_functions: [{ name: "made", line: 2, end_line: 4 }, { name: "Box.size", line: 11, end_line: 13 }] } } as never;
+  assert.equal(functionAt(result, 1)?.name, "made", "inside it: line 2 (1-based) is its first line");
+  assert.equal(functionAt(result, 3)?.name, "made", "line 4 is its last line");
+  assert.equal(functionAt(result, 5), null, "in the older function below it");
+  assert.equal(functionAt(result, 10)?.name, "Box.size");
+  assert.equal(functionAt(result, 12)?.name, "Box.size", "line 13 is the member's last line");
+  assert.equal(functionAt(result, 13), null, "the class's closing line is past the member's end");
 });
 
 test("an answer carries the function and its candidates, a path only where the file is on this disk", () => {
@@ -121,7 +120,7 @@ test("the real answer's shape: a call asked not to scan is `deferred` and still 
 
 test("an answer holds at most six candidates", () => {
   const row = { name: "a", repo: "user-service", file: "a.ts", line: 1, end_line: 2, score: 0.5, exported: true, called_from: 0 };
-  const many = { ...withNew, recheck: { ...withNew.recheck!, new_functions: [{ name: "f", line: 1, similar: Array.from({ length: 9 }, () => row) }] } };
+  const many = { ...withNew, recheck: { ...withNew.recheck!, new_functions: [{ name: "f", line: 1, end_line: 3, similar: Array.from({ length: 9 }, () => row) }] } };
   assert.equal(similarAt(many, 0).similar.length, 6);
 });
 

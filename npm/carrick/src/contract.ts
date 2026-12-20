@@ -436,6 +436,8 @@ export type NewFunction = {
   name: string;
   /** Where it starts, so a reader can open it without searching. */
   line: number;
+  /** The last line of its definition (1-based), from the parse that named it: a position below it is in older code (carrick#5745). */
+  end_line: number;
   /**
    * Indexed functions this one may already exist as, best first, at most six.
    * Empty or absent when none shares a word with it, or when the best row

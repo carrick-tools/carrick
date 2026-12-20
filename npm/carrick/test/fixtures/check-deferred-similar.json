@@ -18,6 +18,7 @@
       {
         "name": "slugify",
         "line": 12,
+        "end_line": 29,
         "similar": [
           {
             "name": "toSlug",

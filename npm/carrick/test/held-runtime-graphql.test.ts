@@ -4,7 +4,7 @@
 // diagnostics from the overlay text, so no TypeScript 7 is needed. The rows and
 // the SDL table come from a fact file built from the wire. Every name is invented.
 
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -16,6 +16,10 @@ import type { Diag, Engine } from "../src/held/engine.ts";
 import { placedPath } from "../src/held/paths.ts";
 import { createRuntime } from "../src/held/runtime.ts";
 import { buildFacts, factsPath } from "../src/facts/store.ts";
+import { lend, startParser } from "./held-parser-rig.ts";
+
+const parserRig = startParser();
+after(() => parserRig.close());
 
 const REPO = "shop";
 const SERVICE = "orders-gql";
@@ -179,7 +183,7 @@ async function rig(t: { after: (fn: () => void | Promise<void>) => void }, rows:
   fs.writeFileSync(entry, FAKE_ENGINE);
   const log = path.join(dir, "engine.log");
   fs.writeFileSync(log, "");
-  const compiler = new FakeCompiler();
+  const compiler = lend(new FakeCompiler(), parserRig);
   const init: ServiceInit = { repo: REPO, service: SERVICE, repo_path: root, sidecar_root: root, tsconfig: null, scan_root: root };
   const runtime = createRuntime({
     root, home, entry, env: { ...process.env, FAKE_ENGINE_LOG: log, ...extraEnv },

@@ -16,6 +16,7 @@
       {
         "name": "readStdin",
         "line": 999,
+        "end_line": 1001,
         "similar": [
           {
             "name": "readStdin",
@@ -46,6 +47,7 @@
       {
         "name": "run",
         "line": 999,
+        "end_line": 1001,
         "similar": [
           {
             "name": "run",
@@ -63,6 +65,7 @@
       {
         "name": "alphaOne",
         "line": 999,
+        "end_line": 1001,
         "similar": [
           {
             "name": "alphaOne",
@@ -80,6 +83,7 @@
       {
         "name": "betaTwo",
         "line": 999,
+        "end_line": 1001,
         "similar": [
           {
             "name": "betaTwo",
@@ -97,6 +101,7 @@
       {
         "name": "gammaThree",
         "line": 999,
+        "end_line": 1001,
         "similar": [
           {
             "name": "gammaThree",
@@ -114,6 +119,7 @@
       {
         "name": "deltaFour",
         "line": 999,
+        "end_line": 1001,
         "similar": [
           {
             "name": "deltaFour",
@@ -131,6 +137,7 @@
       {
         "name": "epsilonFive",
         "line": 999,
+        "end_line": 1001,
         "similar": [
           {
             "name": "epsilonFive",

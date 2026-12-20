@@ -3,7 +3,7 @@
 // compiler that answers from the overlay text, so no TypeScript 7 is needed. Every name is invented: service `orders`,
 // routes `GET /order`, `GET /item`, `GET /second`, `GET /old`.
 
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -14,6 +14,10 @@ import type { HeldLine, ServiceInit } from "../src/held/daemon.ts";
 import type { Diag, Engine } from "../src/held/engine.ts";
 import { placedPath } from "../src/held/paths.ts";
 import { anchorParses } from "../src/held/anchor.ts";
+import { lend, startParser } from "./held-parser-rig.ts";
+
+const parserRig = startParser();
+after(() => parserRig.close());
 import { createRuntime } from "../src/held/runtime.ts";
 import { buildFacts, factsPath } from "../src/facts/store.ts";
 
@@ -85,8 +89,14 @@ const POST = ", (o) => o)";
  */
 class FakeCompiler implements Engine {
   readonly texts = new Map<string, string>();
+  /** The files the service closed because they were deleted (carrick#5745), in order. */
+  readonly closed: string[] = [];
   set(file: string, text: string): void {
     this.texts.set(file, text);
+  }
+  closeDocument(file: string): void {
+    this.closed.push(file);
+    this.texts.delete(file);
   }
   async pull(files: string[]): Promise<Map<string, Diag[]>> {
     const out = new Map<string, Diag[]>();
@@ -158,6 +168,8 @@ type Rig = {
   ask: (rel: string, text: string) => Promise<Answer>;
   /** An edit answer with its after-answer work done: the lines. */
   edit: (rel: string, text: string) => Promise<HeldLine[]>;
+  /** The file deleted from the working tree, then one answer that names it. */
+  drop: (rel: string) => Promise<void>;
   placed: () => { armed: Wire[]; unarmed: Wire[] };
   /** The fact file written again with one more row, so its stamp changes. */
   refreshFacts: () => Promise<void>;
@@ -189,7 +201,7 @@ async function rig(t: { after: (fn: () => void | Promise<void>) => void }, optio
   await write([]);
   const entry = path.join(dir, "engine.mjs");
   fs.writeFileSync(entry, FAKE_ENGINE(Object.keys(files)));
-  const compiler = new FakeCompiler();
+  const compiler = lend(new FakeCompiler(), parserRig);
   const init: ServiceInit = { repo: REPO, service: SERVICE, repo_path: root, sidecar_root: root, tsconfig: null, scan_root: root };
   const runtime = createRuntime({ root, home, entry, env: { ...process.env }, makeEngine: () => compiler });
   const started = await runtime.start(init);
@@ -210,9 +222,15 @@ async function rig(t: { after: (fn: () => void | Promise<void>) => void }, optio
     await answer.after();
     return answer.lines;
   };
+  const drop = async (rel: string): Promise<void> => {
+    const file = path.join(root, rel);
+    fs.rmSync(file);
+    const answer = await service.answer([file], { session: `s${++n}`, files: [file], kind: "edit", edited_at: Date.now() });
+    await answer.after?.();
+  };
   const placed = (): { armed: Wire[]; unarmed: Wire[] } => JSON.parse(fs.readFileSync(placedPath(root, SERVICE, home), "utf8")) as { armed: Wire[]; unarmed: Wire[] };
   const refreshFacts = async (): Promise<void> => write([{ ...route({ ...ORDER, label: "GET /extra" }, false) }]);
-  return { root, compiler, ask, edit, placed, refreshFacts, shadow: (rel) => [...compiler.texts.keys()].find((file) => file.endsWith(rel))! };
+  return { root, compiler, ask, edit, drop, placed, refreshFacts, shadow: (rel) => [...compiler.texts.keys()].find((file) => file.endsWith(rel))! };
 }
 
 const labels = (lines: HeldLine[]): string[] => lines.map((l) => l.label);
@@ -369,4 +387,19 @@ test("m: lost, then the facts refresh, then an answer whose after-answer work ne
   const broke = A_TEXT.replace("{ id: order.id }", "{ id: BROKEN }");
   assert.deepEqual((await r.ask(A, broke)).lines, [], "this answer is the first after the refresh: nothing is placed yet");
   assert.deepEqual(labels(await r.edit(A, `${broke}// one\n`)), ["GET /order"]);
+});
+
+test("n: carrick#5745: a deleted file is closed in the engine; restoring the same text is an edit again, and the check is armed on it as before", async (t) => {
+  const r = await rig(t);
+  assert.deepEqual(await r.edit(A, REWRITE), []);
+  const before = wrapped(r, A);
+  assert.ok(before > 0, "the checks are wrapped into the engine's copy");
+  await r.drop(A);
+  assert.deepEqual(r.compiler.closed.map((file) => path.basename(file)), ["a.ts"], "closed once, by its shadow path");
+  assert.deepEqual([...r.compiler.texts.keys()].filter((file) => file.endsWith(A)), [], "the engine holds no text of it");
+  assert.deepEqual(await r.edit(A, REWRITE), [], "the same text, restored: no line");
+  assert.equal(wrapped(r, A), before, "the engine is given the file again, with its checks");
+  assert.deepEqual(armedLabels(r), ALL_ARMED);
+  const lines = await r.edit(A, REWRITE.replace("res.json({ ...built });", "res.json({ ...built, BROKEN: 1 });"));
+  assert.deepEqual(labels(lines), ["GET /order"], "and a break after the restore is still one line");
 });

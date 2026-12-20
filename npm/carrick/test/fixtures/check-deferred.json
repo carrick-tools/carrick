@@ -13,6 +13,6 @@
     "stale_since": "2026-09-06T21:14:03Z",
     "reason": "this edit needs a re-scan, which this call was asked not to start",
     "deferred": true,
-    "new_functions": [{ "name": "slugify", "line": 12 }]
+    "new_functions": [{ "name": "slugify", "line": 12, "end_line": 29 }]
   }
 }

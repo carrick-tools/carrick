@@ -3,7 +3,7 @@
 // the next ask, and a break that was on disk before the start stays silent.
 // A fake compiler engine and a fake held compiler, as held-runtime-message. Invented names.
 
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -16,6 +16,10 @@ import { earlyResult } from "../src/held/early.ts";
 import { placedPath } from "../src/held/paths.ts";
 import { createRuntime } from "../src/held/runtime.ts";
 import { buildFacts, factsPath } from "../src/facts/store.ts";
+import { lend, startParser } from "./held-parser-rig.ts";
+
+const parserRig = startParser();
+after(() => parserRig.close());
 
 const REPO = "shop";
 const SERVICE = "orders";
@@ -189,7 +193,7 @@ async function begin(
   fs.writeFileSync(entry, FAKE_ENGINE);
   const extra = opts.during === undefined ? {} : { FAKE_EDIT_FILE: path.join(root, ORDERS), FAKE_EDIT_TEXT: opts.during };
   const init: ServiceInit = { repo: REPO, service: SERVICE, repo_path: root, sidecar_root: root, tsconfig: null, scan_root: root };
-  const runtime = createRuntime({ root, home, entry, env: { ...process.env, ...extra }, makeEngine: () => new FakeCompiler() });
+  const runtime = createRuntime({ root, home, entry, env: { ...process.env, ...extra }, makeEngine: () => lend(new FakeCompiler(), parserRig) });
   const started = await runtime.start(init, opts.edited === true ? { edited: [path.join(root, ORDERS)] } : undefined);
   assert.ok("engine" in started, JSON.stringify(started));
   const service: ServiceEngine = started.engine;
@@ -252,7 +256,7 @@ async function beginWorktree(t: { after: (fn: () => void | Promise<void>) => voi
   const entry = path.join(dir, "engine.mjs");
   fs.writeFileSync(entry, FAKE_ENGINE);
   const main: ServiceInit = { repo: REPO, service: SERVICE, repo_path: root, sidecar_root: root, tsconfig: null, scan_root: root };
-  const runtime = createRuntime({ root, home, entry, env: { ...process.env }, makeEngine: () => new FakeCompiler() });
+  const runtime = createRuntime({ root, home, entry, env: { ...process.env }, makeEngine: () => lend(new FakeCompiler(), parserRig) });
   const mainStart = await runtime.start(main);
   assert.ok("engine" in mainStart, JSON.stringify(mainStart));
   t.after(() => mainStart.engine.close());
