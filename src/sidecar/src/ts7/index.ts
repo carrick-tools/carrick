@@ -10,6 +10,7 @@
  */
 
 import { lacking } from './checker.js';
+import './implementations.js';
 import './language-service.js';
 import './modules.js';
 import './printer.js';

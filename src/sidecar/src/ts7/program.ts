@@ -194,14 +194,22 @@ export class LayerProgram implements Values {
   }
   /** Every symbol the name at `node` can mean, with its declaration and the places that name it. */
   references(node: any): { symbol: any; definition: any; references: any[] }[] {
-    return this.#program
-      .getProject()
-      .languageService.getReferencedSymbolsForNode(this.toNative(node), node.getStart())
-      .map((found: any) => ({
-        symbol: this.wrap(found.symbol),
-        definition: this.toLayer(found.definition),
-        references: found.references.map((reference: any) => this.toLayer(reference)),
-      }));
+    return this.#referenced(node).map((found: any) => ({
+      symbol: this.wrap(found.symbol),
+      definition: this.toLayer(found.definition),
+      references: found.references.map((reference: any) => this.toLayer(reference)),
+    }));
+  }
+  #referenced(node: any): any[] {
+    return this.#program.getProject().languageService.getReferencedSymbolsForNode(this.toNative(node), node.getStart());
+  }
+  /** Every place of `references`, but for the word `default`: no tree of TypeScript 7 has a node for it, and it implements nothing. */
+  namedAt(node: any): any[] {
+    return this.#referenced(node)
+      .flatMap((found: any) => found.references)
+      .filter((reference: any) => reference.kind !== ts.SyntaxKind.DefaultKeyword)
+      .map((reference: any) => this.toLayer(reference))
+      .filter(Boolean);
   }
 
   // ---- values

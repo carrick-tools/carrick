@@ -3,12 +3,9 @@
     "library-surface",
     "library-surface-bounded-print"
   ],
-  "infer, retype and implementations: implementations of a member, symbols on built nodes, compiler options": [
-    "apply-changed-files",
+  "infer and retype: symbols on built nodes, compiler options": [
     "compiler-options",
     "expander-synthesised-member",
-    "implementations",
-    "implementations-entries",
     "infer-built-body-at-caller",
     "infer-call-result-at-maker",
     "infer-call-result-below-wrapper",

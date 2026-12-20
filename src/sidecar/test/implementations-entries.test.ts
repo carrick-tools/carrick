@@ -2,9 +2,9 @@
  * `implementationLocations` (implementations.ts) names what the language
  * service's `getImplementationAtPosition` names, as file and start, without
  * the display text TypeScript builds for each entry. Asked at every
- * identifier of a fixture that holds each branch of TypeScript's walk, the
- * two answers are equal, in order, and the action no longer calls the
- * language service's own method.
+ * identifier of a fixture that holds each branch of TypeScript's walk, both
+ * give the answers written out here, in order, and the action no longer calls
+ * the language service's own method.
  */
 import { describe, it, before, after } from 'node:test';
 import * as assert from 'node:assert';
@@ -59,6 +59,49 @@ const FILES: Record<string, string> = {
   ].join('\n'),
 };
 
+/** `getImplementationAtPosition` of TypeScript 6.0.2 at each place that names anything: its answers, as file, line and column. */
+const SERVICE_ANSWERS: Record<string, string> = {
+  'port.ts:1:18 Port': 'http.ts:2:14 memory.ts:4:30 memory.ts:5:34 memory.ts:6:25',
+  'port.ts:2:3 send': 'memory.ts:3:16 memory.ts:5:47 http.ts:4:9 memory.ts:6:56',
+  'port.ts:3:3 send': 'memory.ts:3:16 memory.ts:5:47 http.ts:4:9 memory.ts:6:56',
+  'port.ts:4:12 name': 'memory.ts:4:32 memory.ts:5:36 http.ts:3:3',
+  'port.ts:6:23 Base': 'port.ts:6:23 http.ts:6:30',
+  'port.ts:7:12 run': 'http.ts:7:3',
+  'http.ts:1:15 Port': 'http.ts:2:14 memory.ts:4:30 memory.ts:5:34 memory.ts:6:25',
+  'http.ts:1:21 Base': 'http.ts:6:30 port.ts:6:23',
+  "http.ts:1:33 './port.js'": 'http.ts:1:34 memory.ts:1:28',
+  'http.ts:2:14 HttpPort': 'http.ts:2:14 memory.ts:6:25',
+  'http.ts:2:34 Port': 'http.ts:2:14 memory.ts:4:30 memory.ts:5:34 memory.ts:6:25',
+  'http.ts:3:3 name': 'http.ts:3:3',
+  'http.ts:4:9 send': 'http.ts:4:9 memory.ts:6:56',
+  'http.ts:6:14 Runner': 'http.ts:6:14',
+  'http.ts:6:52 Base': 'http.ts:6:30 port.ts:6:23',
+  'http.ts:7:3 run': 'http.ts:7:3',
+  'memory.ts:1:15 Port': 'memory.ts:4:30 memory.ts:5:34 http.ts:2:14 memory.ts:6:25',
+  "memory.ts:1:27 './port.js'": 'http.ts:1:34 memory.ts:1:28',
+  'memory.ts:2:10 HttpPort': 'memory.ts:6:25 http.ts:2:14',
+  "memory.ts:2:26 './http.js'": 'memory.ts:2:27',
+  'memory.ts:3:16 send': 'memory.ts:3:16',
+  'memory.ts:4:14 literal': 'memory.ts:4:14',
+  'memory.ts:4:23 Port': 'memory.ts:4:30 memory.ts:5:34 http.ts:2:14 memory.ts:6:25',
+  'memory.ts:4:32 name': 'memory.ts:4:32 memory.ts:5:36 http.ts:3:3',
+  'memory.ts:4:43 send': 'memory.ts:3:16',
+  'memory.ts:5:14 viaProperty': 'memory.ts:5:14',
+  'memory.ts:5:27 Port': 'memory.ts:4:30 memory.ts:5:34 http.ts:2:14 memory.ts:6:25',
+  'memory.ts:5:36 name': 'memory.ts:4:32 memory.ts:5:36 http.ts:3:3',
+  'memory.ts:5:47 send': 'memory.ts:3:16 memory.ts:5:47 http.ts:4:9 memory.ts:6:56',
+  'memory.ts:6:14 sub': 'memory.ts:6:14',
+  'memory.ts:6:39 HttpPort': 'memory.ts:6:25 http.ts:2:14',
+  'memory.ts:6:56 send': 'memory.ts:6:56',
+  'memory.ts:6:87 super': 'http.ts:2:14',
+  'memory.ts:6:93 send': 'http.ts:4:9',
+  'memory.ts:7:17 call': 'memory.ts:7:17',
+  'memory.ts:7:28 Port': 'memory.ts:4:30 memory.ts:5:34 http.ts:2:14 memory.ts:6:25',
+  'memory.ts:8:8 send': 'memory.ts:3:16 memory.ts:5:47 http.ts:4:9 memory.ts:6:56',
+  'memory.ts:9:11 send': 'memory.ts:3:16 memory.ts:5:47 http.ts:4:9 memory.ts:6:56',
+  'memory.ts:11:13 "send"': 'memory.ts:3:16 memory.ts:5:47 http.ts:4:9 memory.ts:6:56',
+};
+
 describe('implementations: entries without the display mapping equal the language service (R2-3)', () => {
   let root: string;
   let service: ts.LanguageService;
@@ -92,30 +135,41 @@ describe('implementations: entries without the display mapping equal the languag
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it('is equal to getImplementationAtPosition at every identifier and literal of the fixture, and some are non-empty', () => {
+  /** What `answer` gives at every identifier, literal and `super` of the fixture, where it names anything, in its own order. */
+  const everywhere = (answer: (file: ts.SourceFile, position: number) => readonly ts.DocumentSpan[]): { asked: number; named: Record<string, string> } => {
+    const named: Record<string, string> = {};
     let asked = 0;
-    let named = 0;
+    const place = (file: ts.SourceFile, position: number): string => {
+      const { line, character } = file.getLineAndCharacterOfPosition(position);
+      return `${path.basename(file.fileName)}:${line + 1}:${character + 1}`;
+    };
     for (const name of Object.keys(FILES)) {
       const file = program.getSourceFile(path.join(root, name));
       assert.ok(file);
       const visit = (node: ts.Node): void => {
         if (ts.isIdentifier(node) || ts.isStringLiteralLike(node) || node.kind === ts.SyntaxKind.SuperKeyword) {
           const position = node.getStart(file);
-          const expected = (service.getImplementationAtPosition(file.fileName, position) ?? []).map((l) => [
-            l.fileName,
-            l.textSpan.start,
-          ]);
-          const actual = implementationLocations(program, file, position).map((l) => [l.fileName, l.textSpan.start]);
-          assert.deepStrictEqual(actual, expected, `${name}@${position} (${node.getText(file)})`);
+          const found = answer(file, position).map((l) => place(program.getSourceFile(l.fileName)!, l.textSpan.start));
           asked++;
-          if (expected.length > 0) named++;
+          if (found.length > 0) named[`${place(file, position)} ${node.getText(file)}`] = found.join(' ');
         }
         ts.forEachChild(node, visit);
       };
       visit(file);
     }
+    return { asked, named };
+  };
+
+  it("names what TypeScript 6's language service names at every identifier and literal of the fixture", () => {
+    const { asked, named } = everywhere((file, position) => implementationLocations(program, file, position) as ts.DocumentSpan[]);
     assert.ok(asked > 40, `asked ${asked}`);
-    assert.ok(named >= 6, `${named} positions named implementations (known positives)`);
+    assert.deepStrictEqual(named, SERVICE_ANSWERS);
+  });
+
+  it("and those are the language service's answers", (t) => {
+    // The compiler layer's service has no such question, and the engine asks none: only this yardstick does.
+    if (!('getImplementationAtPosition' in service)) return t.skip('the typescript here has no getImplementationAtPosition');
+    assert.deepStrictEqual(everywhere((file, position) => service.getImplementationAtPosition(file.fileName, position) ?? []).named, SERVICE_ANSWERS);
   });
 
   it('the action does not call the language service for implementations', () => {
