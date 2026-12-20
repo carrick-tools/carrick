@@ -155,3 +155,14 @@ export function boundedSys(bound: ReadBound | undefined): ts.System {
       ts.sys.readDirectory(root, ...rest).filter((file) => bound.allows(file)),
   };
 }
+
+/** The deepest directory holding every one of `dirs` (absolute), or undefined when they share none (two Windows drives). */
+export function commonDirectory(dirs: readonly string[], ignoreCase = false): string | undefined {
+  const key = (part: string): string => (ignoreCase ? part.toLowerCase() : part);
+  const [first, ...rest] = dirs.map((dir) => path.resolve(dir).split(path.sep));
+  if (!first) return undefined;
+  const differs = first.findIndex((part, i) => rest.some((parts) => parts[i] === undefined || key(parts[i]) !== key(part)));
+  const shared = differs < 0 ? first : first.slice(0, differs);
+  if (shared.length === 0) return undefined;
+  return shared.length === 1 ? shared[0] + path.sep : shared.join(path.sep);
+}

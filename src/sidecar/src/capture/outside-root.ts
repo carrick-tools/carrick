@@ -16,6 +16,7 @@
  */
 
 import * as path from 'node:path';
+import { commonDirectory } from './checkout.js';
 import { toPosix, withoutExtension } from './installed-package.js';
 import { rewriteSpecifiers } from './specifiers.js';
 
@@ -66,7 +67,7 @@ export function placeEmittedTree(args: {
   const outside = new Map<string, string>();
   if (outsideFiles.length === 0) return { relOf, textOf, outside, rewrites: 0 };
 
-  const shared = commonDirectory([args.entryDir, ...outsideFiles.map((f) => path.dirname(path.resolve(f)))]);
+  const shared = commonDirectory([args.entryDir, ...outsideFiles.map((f) => path.dirname(path.resolve(f)))]) ?? args.entryDir;
   for (const fileName of outsideFiles) {
     const rel = path.posix.join(OUTSIDE_DIR, toPosix(path.relative(shared, path.resolve(fileName))));
     relOf.set(fileName, rel);
@@ -151,16 +152,4 @@ export function surfaceModuleInTree(args: {
 
 function escapes(rel: string): boolean {
   return rel === '..' || rel.startsWith('../') || path.isAbsolute(rel);
-}
-
-/** The deepest directory containing every one of `dirs` (absolute). */
-function commonDirectory(dirs: string[]): string {
-  let shared = path.resolve(dirs[0]);
-  for (const dir of dirs.slice(1)) {
-    const resolved = path.resolve(dir);
-    while (shared !== path.dirname(shared) && path.relative(shared, resolved).startsWith('..')) {
-      shared = path.dirname(shared);
-    }
-  }
-  return shared;
 }
