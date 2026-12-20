@@ -1288,9 +1288,9 @@ class HeldService implements ServiceEngine {
     return this.engine.rss();
   }
 
-  async close(): Promise<void> {
-    await this.parser.close();
-    await this.engine.close();
+  close(): Promise<void> {
+    this.parser.close();
+    return this.engine.close();
   }
 }
 

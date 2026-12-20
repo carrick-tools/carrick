@@ -63,9 +63,10 @@ export class HeldParser implements Parser {
     }
   }
 
-  async close(): Promise<void> {
-    const api = await this.session?.catch(() => null);
+  /** Does not wait for the compiler: one that hangs would never answer, and the engine's own close, which comes next, ends it. */
+  close(): void {
+    const opened = this.session;
     this.session = null;
-    await api?.close().catch(() => undefined);
+    void opened?.then((api) => api?.close()).catch(() => undefined);
   }
 }

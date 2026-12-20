@@ -28,7 +28,7 @@ export function startParser(): ParserRig {
     engine,
     parser,
     close: async () => {
-      await parser.close();
+      parser.close();
       await engine.close();
       fs.rmSync(cwd, { recursive: true, force: true });
     },
