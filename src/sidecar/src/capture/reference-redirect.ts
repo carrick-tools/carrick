@@ -44,7 +44,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import ts from 'typescript';
-import { boundedSys, checkoutRootOf, isInsideCheckout, realOf, untrustedReadBound } from './checkout.js';
+import { boundedSys, checkoutRootOf, commonDirectory, isInsideCheckout, realOf, untrustedReadBound } from './checkout.js';
 import { sidecarCompilerOptions } from './compiler-options.js';
 import { exportTargets } from './installed-package.js';
 import { ProjectGraph, type ServiceProject } from './project-references.js';
@@ -93,23 +93,6 @@ function realPaths(): (p: string) => string {
   };
 }
 
-/** The directory every input sits under, as TypeScript computes it. */
-function commonDirectory(files: readonly string[], ignoreCase: boolean): string | undefined {
-  let common: string[] | undefined;
-  const key = (part: string): string => (ignoreCase ? part.toLowerCase() : part);
-  for (const file of files) {
-    const parts = path.dirname(path.resolve(file)).split(path.sep);
-    if (!common) {
-      common = parts;
-      continue;
-    }
-    let n = 0;
-    while (n < common.length && n < parts.length && key(common[n]) === key(parts[n])) n += 1;
-    common = common.slice(0, n);
-  }
-  return common && common.length > 0 ? common.join(path.sep) || path.sep : undefined;
-}
-
 /**
  * `parsed` with declarations on and, when it leaves `rootDir` unset,
  * TypeScript 5's root (see the header, step 2).
@@ -120,7 +103,7 @@ function declarationLayout(parsed: ts.ParsedCommandLine, ignoreCase: boolean): t
     const rootDir = options.composite
       ? path.dirname(path.resolve(String(options.configFilePath)))
       : commonDirectory(
-          parsed.fileNames.filter((file) => !DECLARATION.test(file) && !file.endsWith('.json')),
+          parsed.fileNames.filter((file) => !DECLARATION.test(file) && !file.endsWith('.json')).map((file) => path.dirname(path.resolve(file))),
           ignoreCase
         );
     if (rootDir) options.rootDir = rootDir;

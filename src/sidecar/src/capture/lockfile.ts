@@ -22,6 +22,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import ts from 'typescript';
 import { nearestNodeModules } from './installed-root.js';
 
 /** package-lock.json (v2/v3 `packages` map, v1 `dependencies` fallback). */
@@ -275,67 +276,6 @@ function yarnBerryLockfileVersions(lockPath: string): Map<string, string> {
 }
 
 /**
- * Strip JSONC affordances (line/block comments, trailing commas) so bun's
- * text lockfile can be JSON.parsed. String-aware: `//` inside a string
- * (registry URLs) is content, not a comment.
- */
-function stripJsonc(text: string): string {
-  let noComments = '';
-  let inString = false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (inString) {
-      noComments += c;
-      if (c === '\\') {
-        noComments += text[i + 1] ?? '';
-        i++;
-      } else if (c === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (c === '"') {
-      inString = true;
-      noComments += c;
-    } else if (c === '/' && text[i + 1] === '/') {
-      while (i < text.length && text[i] !== '\n') i++;
-      i--;
-    } else if (c === '/' && text[i + 1] === '*') {
-      i += 2;
-      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++;
-      i++;
-    } else {
-      noComments += c;
-    }
-  }
-
-  let out = '';
-  inString = false;
-  for (let i = 0; i < noComments.length; i++) {
-    const c = noComments[i];
-    if (inString) {
-      out += c;
-      if (c === '\\') {
-        out += noComments[i + 1] ?? '';
-        i++;
-      } else if (c === '"') {
-        inString = false;
-      }
-      continue;
-    }
-    if (c === '"') {
-      inString = true;
-    } else if (c === ',') {
-      let j = i + 1;
-      while (j < noComments.length && /\s/.test(noComments[j])) j++;
-      if (noComments[j] === '}' || noComments[j] === ']') continue; // trailing
-    }
-    out += c;
-  }
-  return out;
-}
-
-/**
  * bun's TEXT bun.lock (JSONC). The binary bun.lockb is out of scope. The
  * `packages` map is keyed by hoisted install path — `"ms"` is the top-level
  * install, `"debug/ms"` a copy nested under debug — with the resolution as
@@ -353,7 +293,9 @@ function stripJsonc(text: string): string {
 function bunLockfileVersions(lockPath: string): Map<string, string> {
   const versions = new Map<string, string>();
   try {
-    const lock = JSON.parse(stripJsonc(fs.readFileSync(lockPath, 'utf8')));
+    // Text with comments and trailing commas, as a tsconfig is.
+    const { config: lock, error } = ts.parseConfigFileTextToJson(lockPath, fs.readFileSync(lockPath, 'utf8'));
+    if (error) return versions;
     const packages = lock?.packages;
     if (!packages || typeof packages !== 'object') return versions;
 

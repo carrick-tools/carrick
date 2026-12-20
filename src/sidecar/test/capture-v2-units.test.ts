@@ -13,6 +13,7 @@ import * as path from 'node:path';
 import { publicNameOf, typesPackageOf } from '../src/capture/installed-package.js';
 import { importedNameOf, packageNameOf as libraryPackageNameOf } from '../src/library-claims.js';
 import { lockfileVersions } from '../src/capture/lockfile.js';
+import { commonDirectory } from '../src/capture/checkout.js';
 import {
   collectSpecifiers,
   declarationFilesUnder,
@@ -581,5 +582,21 @@ describe('package-name helpers: one copy each', () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe('commonDirectory', () => {
+  const at = (...parts: string[]) => path.join(path.sep, ...parts);
+  it('is the deepest directory holding every one of them', () => {
+    assert.strictEqual(commonDirectory([at('w', 'apps', 'api'), at('w', 'apps', 'web', 'src')]), at('w', 'apps'));
+    assert.strictEqual(commonDirectory([at('w', 'app'), at('w', 'app', 'src')]), at('w', 'app'));
+    assert.strictEqual(commonDirectory([at('w', 'app', 'src'), at('w', 'app')]), at('w', 'app'));
+    // A name that only starts the same is another directory.
+    assert.strictEqual(commonDirectory([at('w', 'app'), at('w', 'app-two')]), at('w'));
+  });
+  it('reads case only when the file system does, and stops at the root', () => {
+    assert.strictEqual(commonDirectory([at('W', 'a'), at('w', 'a')], true), at('W', 'a'));
+    assert.strictEqual(commonDirectory([at('W', 'a'), at('w', 'a')]), path.parse(at()).root);
+    assert.strictEqual(commonDirectory([]), undefined);
   });
 });
