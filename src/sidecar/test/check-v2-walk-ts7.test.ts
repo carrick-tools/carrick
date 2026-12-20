@@ -16,7 +16,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runCheck } from '../src/capture/index.js';
-import { judgeTscPath, resolveVendored } from '../src/capture/check.js';
+import { judgeCompiler, judgeTscPath, resolveVendored } from '../src/capture/check.js';
 import type { CheckPairSpec, CheckResult, CheckStubInput } from '../src/capture/api.js';
 
 const SURFACES: Record<string, string[]> = {
@@ -122,7 +122,7 @@ describe('the walks run on the compiler that judged', () => {
   it('reads every shape as the TypeScript 6 walk does', async () => {
     const seven = await runCheck({ stubs, pairs: PAIRS });
     const six = await runCheck({ stubs, pairs: PAIRS, tscPath: ts6 });
-    assert.match(seven.judge ?? '', /^TypeScript 7/);
+    assert.match(seven.judge ?? '', /^(TypeScript 7|tsrs 7)/);
     assert.match(six.judge ?? '', /^TypeScript 6/);
     for (const [key, gate] of Object.entries(GATES)) {
       assert.strictEqual(bodies(seven)[key].gate, gate, key);
@@ -223,7 +223,10 @@ describe('the walks run on the compiler that judged', () => {
     const native = judgeTscPath();
     const dir = path.join(root, 'node_modules', '@typescript', `typescript-${name}`);
     fs.mkdirSync(path.join(dir, 'lib'), { recursive: true });
-    fs.copyFileSync(path.join(path.dirname(native), '..', 'package.json'), path.join(dir, 'package.json'));
+    fs.writeFileSync(
+      path.join(dir, 'package.json'),
+      JSON.stringify({ name: `@typescript/typescript-${name}`, version: judgeCompiler().version })
+    );
     const tsc = path.join(dir, 'lib', 'tsc');
     fs.writeFileSync(
       tsc,

@@ -26,13 +26,18 @@ import os from "node:os";
 import path from "node:path";
 
 function usage(message) {
-  process.stderr.write(`${message}\n\nusage: verdict-probe.mjs --sidecar <dir>\n`);
+  process.stderr.write(`${message}\n\nusage: verdict-probe.mjs --sidecar <dir> [--judge <label start>]\n`);
   process.exit(2);
 }
 
 const args = process.argv.slice(2);
 const flag = args.indexOf("--sidecar");
 if (flag === -1 || !args[flag + 1]) usage("--sidecar is required");
+// `--judge <text>`: the compiler the check must report, as the start of its
+// `judge` label ("tsrs 7.1.0"). Without it the probe asks for no compiler.
+const judgeFlag = args.indexOf("--judge");
+const wantedJudge = judgeFlag === -1 ? null : args[judgeFlag + 1];
+if (judgeFlag !== -1 && !wantedJudge) usage("--judge needs a value");
 const sidecarDir = path.resolve(args[flag + 1]);
 const entry = path.join(sidecarDir, "dist", "src", "index.js");
 if (!fs.existsSync(entry)) usage(`no sidecar entry at ${entry}`);
@@ -158,9 +163,14 @@ try {
   // A verdict the judge could not resolve is not a fact, whatever its bucket.
   expect("agreeing pair resolved", verdicts.get("agree")?.resolved, true);
 
+  if (wantedJudge !== null && !String(result.judge ?? "").startsWith(wantedJudge)) {
+    failures.push(`judge: expected one starting "${wantedJudge}", got "${result.judge ?? ""}"`);
+  }
+
   process.stdout.write(
     `${JSON.stringify({
       sidecar: sidecarDir,
+      judge: result.judge ?? null,
       isolation: result.isolation ?? null,
       install_ok: result.install_ok ?? null,
       ts_version: result.ts_version ?? null,

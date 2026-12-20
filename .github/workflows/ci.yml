@@ -445,6 +445,8 @@ jobs:
   # job log where nobody read it, and instrumenting every file made the
   # suite three times slower (349 s against 114 s, measured on the same
   # machine). `npm run test:coverage` still produces it on demand.
+  # `tsrs-judge` runs the six files that judge end to end a second time with the
+  # compiler the cloud package installs (tsrs) in place of TypeScript 7's.
   sidecar:
     name: Sidecar tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -454,7 +456,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [heavy, rest-1, rest-2, rest-3]
+        shard: [heavy, rest-1, rest-2, rest-3, tsrs-judge]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 

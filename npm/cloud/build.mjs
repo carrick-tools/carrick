@@ -34,19 +34,37 @@ const readJson = (...parts) => JSON.parse(fs.readFileSync(path.join(repoRoot, ..
 
 export const CLOUD_PACKAGE = "@carrick-tools/cloud-linux-arm64";
 
+/** The platform package that holds tsrs's executable on the runner (linux-arm64, glibc). */
+export const TSRS_PLATFORM_PACKAGE = "@tsrs/linux-arm64-gnu";
+
 /**
  * The compiler engine's packages, at the versions the customer package
  * declares: what it imports, and `pnpm`, which it runs as a process.
+ *
+ * The one exception is the compiler the compat judge runs. The engine looks it
+ * up as `typescript-native`; here that name is tsrs (the Rust port of
+ * TypeScript 7), at the one version `devDependencies.tsrs` in the engine's
+ * manifest holds. The runner installs with `--omit=optional`, so tsrs's
+ * platform package, which tsrs would bring as an optional dependency, is named
+ * as a plain one. The customer package keeps TypeScript 7 under that name.
  */
 function engineDependencies(carrick) {
-  const names = [...Object.keys(readJson("src", "sidecar", "package.json").dependencies), "pnpm"];
-  return Object.fromEntries(
+  const engine = readJson("src", "sidecar", "package.json");
+  const tsrs = engine.devDependencies?.tsrs;
+  if (!/^\d+\.\d+\.\d+$/.test(tsrs ?? "")) {
+    throw new Error(`src/sidecar/package.json devDependencies.tsrs is ${JSON.stringify(tsrs)}, not an exact version`);
+  }
+  const names = [...Object.keys(engine.dependencies), "pnpm"];
+  const dependencies = Object.fromEntries(
     names.sort().map((name) => {
       const version = carrick.dependencies[name];
       if (!version) throw new Error(`npm/carrick/package.json declares no ${name}, which the compiler engine needs`);
       return [name, version];
     }),
   );
+  dependencies["typescript-native"] = `npm:tsrs@${tsrs}`;
+  dependencies[TSRS_PLATFORM_PACKAGE] = tsrs;
+  return Object.fromEntries(Object.entries(dependencies).sort(([a], [b]) => (a < b ? -1 : 1)));
 }
 
 export function manifest({ sha }) {

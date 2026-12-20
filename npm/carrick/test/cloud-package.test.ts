@@ -38,13 +38,35 @@ test("both packages of a release carry one version, cache pair and input rule", 
   assert.throws(() => manifest({ sha: "abc1234" }), /full commit id/);
 });
 
-test("its dependencies are the compiler engine's, at the customer package's versions", () => {
+test("its dependencies are the compiler engine's, at the customer package's versions, but for the judge's compiler", () => {
   const engine = readJson("src", "sidecar", "package.json");
   const cloud = manifest({ sha });
-  assert.deepEqual(Object.keys(cloud.dependencies).sort(), [...Object.keys(engine["dependencies"]), "pnpm"].sort());
+  const tsrs = engine["devDependencies"]["tsrs"];
+  assert.match(tsrs, /^\d+\.\d+\.\d+$/, "the one home of the tsrs version is an exact version");
+  assert.deepEqual(
+    Object.keys(cloud.dependencies).sort(),
+    [...Object.keys(engine["dependencies"]), "pnpm", "@tsrs/linux-arm64-gnu"].sort(),
+  );
   for (const [name, version] of Object.entries(cloud.dependencies)) {
+    if (name === "typescript-native" || name === "@tsrs/linux-arm64-gnu") continue;
     assert.equal(version, customer["dependencies"][name], name);
   }
+});
+
+test("the judge's compiler is tsrs: the alias, and its platform package as a plain dependency", () => {
+  const tsrs = readJson("src", "sidecar", "package.json")["devDependencies"]["tsrs"];
+  const cloud = manifest({ sha });
+  assert.equal(cloud.dependencies["typescript-native"], `npm:tsrs@${tsrs}`);
+  assert.equal(cloud.dependencies["@tsrs/linux-arm64-gnu"], tsrs, "the runner installs without optional dependencies");
+  assert.ok(!("optionalDependencies" in cloud));
+  assert.equal(cloud.dependencies["typescript"], "6.0.2", "TypeScript 6 stays for capture and inference");
+  assert.ok(!Object.keys(cloud.dependencies).some((n) => n.startsWith("@typescript/")), "no TypeScript 7 platform package");
+});
+
+test("the customer package keeps TypeScript 7 and names no tsrs", () => {
+  assert.match(customer["dependencies"]["typescript-native"], /^npm:typescript@7\./);
+  const everything = JSON.stringify([customer["dependencies"], customer["optionalDependencies"] ?? {}, customer["devDependencies"] ?? {}]);
+  assert.ok(!/tsrs/.test(everything), "no tsrs in the customer manifest");
 });
 
 test("it is for linux-arm64 alone, and no customer package names it", () => {

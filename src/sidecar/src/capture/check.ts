@@ -332,70 +332,148 @@ function binPath(name: string): string {
 }
 
 /**
- * The package that brings the judge's compiler: TypeScript 7 under an alias
- * beside the TypeScript 6 that capture and inference read through ts-morph.
- * Its platform package holds the native executable the judge runs. Both
- * packages declare a `tsc` bin, so `node_modules/.bin/tsc` may be either; the
- * judge never reads it.
+ * The package that brings the judge's compiler, under one name the engine
+ * looks up. The customer package installs TypeScript 7 as that alias; the
+ * cloud package installs tsrs 7.1.0, the Rust port of the same compiler, as
+ * it. Both packages declare a `tsc` bin or a `tsrs` bin, so `node_modules/
+ * .bin` may hold either, and the judge never reads it.
  */
 export const JUDGE_COMPILER_PACKAGE = 'typescript-native';
 
 /**
- * The judge's tsc: the host's native executable, from the platform package
- * the compiler installs as an optional dependency (`@typescript/
- * typescript-<platform>-<arch>`). It is looked up from that compiler's own
- * package, as node would, so the two are one version: the judge reads both its
- * executable and its API. Where either is not installed (an install that omits
- * optional dependencies, or a pnpm store the walk does not reach), TypeScript
- * 6's own tsc, which ships for ts-morph anyway, is the whole judge.
+ * The compiler that judges a check, whole: the one answer the executable, the
+ * API the walk reads, the name in the log and the version in the result all
+ * come from, so they cannot name different compilers.
  */
+export interface JudgeCompiler {
+  /** `typescript`: TypeScript 7. `tsrs`: its Rust port. `typescript-6`: the fallback. `stand-in`: a test's own executable. */
+  name: 'typescript' | 'tsrs' | 'typescript-6' | 'stand-in';
+  /** The executable the judge runs. */
+  executable: string;
+  /** The package folder whose API the walk reads, or null when the walk runs in this process (TypeScript 6). */
+  api: string | null;
+  /** The version of the package that holds the executable. */
+  version: string;
+}
+
+/** The `version` of the package.json in `dir`, or null. */
+function manifestIn(dir: string): { name?: string; version?: string } | null {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) as {
+      name?: string;
+      version?: string;
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The native compiler the alias installs, found from that package's own
+ * manifest name and looked up as node would, so the executable and the API are
+ * one version. `typescript` names TypeScript 7, whose platform package
+ * `@typescript/typescript-<platform>-<arch>` holds `lib/tsc`; `tsrs` names its
+ * Rust port, whose `@tsrs/<platform>-<arch>[-gnu]` holds `tsrs`. On linux only
+ * the glibc build is looked for, so a musl host finds none. Null where either
+ * the API package or the executable is not installed (an install that omits
+ * optional dependencies, a pnpm store the walk does not reach, a platform with
+ * no build).
+ */
+export function nativeCompiler(
+  from: string = sidecarRoot(),
+  platform: string = process.platform,
+  arch: string = process.arch
+): JudgeCompiler | null {
+  const api = resolveVendored(JUDGE_COMPILER_PACKAGE, from);
+  const name = manifestIn(api)?.name;
+  if (name !== 'typescript' && name !== 'tsrs') return null;
+  const exe = platform === 'win32' ? '.exe' : '';
+  const rel =
+    name === 'typescript'
+      ? path.join('@typescript', `typescript-${platform}-${arch}`, 'lib', `tsc${exe}`)
+      : path.join('@tsrs', `${platform}-${arch}${platform === 'linux' ? '-gnu' : ''}`, `tsrs${exe}`);
+  const executable = resolveVendored(rel, api);
+  if (!fs.existsSync(executable)) return null;
+  const version = executableVersion(executable);
+  return version === null ? null : { name, executable, api, version };
+}
+
+/** The version of the package a native executable sits in (TypeScript 7's `lib/tsc`, tsrs's root `tsrs`). */
+function executableVersion(executable: string): string | null {
+  const dir = path.dirname(executable);
+  return (manifestIn(dir)?.name?.startsWith('@tsrs/') ? manifestIn(dir) : manifestIn(path.join(dir, '..')))
+    ?.version ?? null;
+}
+
+/**
+ * The judge's compiler: the native one where it is installed, else
+ * TypeScript 6's own `tsc`, which ships for ts-morph anyway and is then the
+ * whole judge.
+ */
+export function judgeCompiler(
+  from: string = sidecarRoot(),
+  platform: string = process.platform,
+  arch: string = process.arch
+): JudgeCompiler {
+  const native = nativeCompiler(from, platform, arch);
+  if (native) return native;
+  return {
+    name: 'typescript-6',
+    executable: resolveVendored(path.join('typescript', 'bin', 'tsc'), from),
+    api: null,
+    version: ts.version,
+  };
+}
+
+/** The judge's tsc path. */
 export function judgeTscPath(
   from: string = sidecarRoot(),
   platform: string = process.platform,
   arch: string = process.arch
 ): string {
-  const exe = platform === 'win32' ? 'tsc.exe' : 'tsc';
-  const api = resolveVendored(JUDGE_COMPILER_PACKAGE, from);
-  const native = resolveVendored(
-    path.join('@typescript', `typescript-${platform}-${arch}`, 'lib', exe),
-    api
-  );
-  if (fs.existsSync(api) && fs.existsSync(native)) return native;
-  return resolveVendored(path.join('typescript', 'bin', 'tsc'), from);
+  return judgeCompiler(from, platform, arch).executable;
 }
 
-/** Whether a tsc path is the native executable of a platform package. */
-function isNativeTsc(tscPath: string): boolean {
-  return tscPath
-    .split(/[\\/]/)
-    .some((p) => p.startsWith('typescript-') && p !== JUDGE_COMPILER_PACKAGE);
-}
-
-/** Which compiler a tsc path is, in words, for the run log and the result. */
-export function judgeLabel(tscPath: string): string {
-  const version = compilerVersion(tscPath);
-  if (isNativeTsc(tscPath)) return `TypeScript ${version} (native)`;
+/**
+ * The compiler a tsc path belongs to: the judge's own when it is that
+ * executable, else read from where the path sits. A test passes a path of its
+ * own (a native executable in a folder it made, or a script), and the API is
+ * then the installed one.
+ */
+export function compilerAt(tscPath: string, from: string = sidecarRoot()): JudgeCompiler {
+  const own = judgeCompiler(from);
+  if (own.executable === tscPath) return own;
+  const dir = path.dirname(tscPath);
   const parts = tscPath.split(/[\\/]/);
-  if (parts.includes('typescript') && parts[parts.length - 2] === 'bin') {
-    return `TypeScript ${version} (native compiler not installed)`;
+  const tsrs = manifestIn(dir)?.name?.startsWith('@tsrs/') === true;
+  const native =
+    tsrs || parts.some((p) => p.startsWith('typescript-') && p !== JUDGE_COMPILER_PACKAGE);
+  if (native) {
+    return {
+      name: tsrs ? 'tsrs' : 'typescript',
+      executable: tscPath,
+      api: resolveVendored(JUDGE_COMPILER_PACKAGE, from),
+      version: executableVersion(tscPath) ?? ts.version,
+    };
   }
-  return `a stand-in compiler at ${tscPath}`;
+  if (parts.includes('typescript') && parts[parts.length - 2] === 'bin') {
+    return { name: 'typescript-6', executable: tscPath, api: null, version: ts.version };
+  }
+  return { name: 'stand-in', executable: tscPath, api: null, version: ts.version };
 }
 
-/** The version of the compiler a tsc path belongs to, read from the package
- * that holds it; the compiler-API version for a stand-in with no package. */
-function compilerVersion(tscPath: string): string {
-  try {
-    const manifest = JSON.parse(
-      fs.readFileSync(path.join(path.dirname(tscPath), '..', 'package.json'), 'utf8')
-    ) as { name?: string; version?: string };
-    const compiler =
-      manifest.name === 'typescript' || manifest.name?.startsWith('@typescript/typescript-');
-    if (compiler && manifest.version) return manifest.version;
-  } catch {
-    // A stand-in compiler (tests) sits in no package.
+/** Which compiler, in words, for the run log and the result. */
+export function judgeLabel(compiler: JudgeCompiler): string {
+  switch (compiler.name) {
+    case 'typescript':
+      return `TypeScript ${compiler.version} (native)`;
+    case 'tsrs':
+      return `tsrs ${compiler.version} (native)`;
+    case 'typescript-6':
+      return `TypeScript ${compiler.version} (native compiler not installed)`;
+    case 'stand-in':
+      return `a stand-in compiler at ${compiler.executable}`;
   }
-  return ts.version;
 }
 
 function unverifiableAll(
@@ -433,9 +511,10 @@ export async function runCheck(
   const progress: CheckProgress = onProgress ?? (() => {});
   const cleanup = opts.cleanup !== false;
   const pnpmPath = opts.pnpmPath ?? binPath('pnpm');
-  const tscPath = opts.tscPath ?? judgeTscPath();
-  const tsVersion = compilerVersion(tscPath);
-  const judge = judgeLabel(tscPath);
+  const compiler = opts.tscPath ? compilerAt(opts.tscPath) : judgeCompiler();
+  const tscPath = compiler.executable;
+  const tsVersion = compiler.version;
+  const judge = judgeLabel(compiler);
 
   // Isolation is non-negotiable: without the vendored pnpm we would fall back
   // to a flat npm install that manufactures nominal false-incompatibles. Fail
@@ -691,7 +770,7 @@ export async function runCheck(
   let findings: WalkFindings;
   try {
     findings = await walkProbes(
-      tscPath,
+      compiler,
       ws,
       probing,
       opts.walkAnswerLimitMs ?? DEFAULT_WALK_ANSWER_LIMIT_MS
@@ -802,7 +881,7 @@ interface WalkFindings {
  * Rejects with a `WalkFailure` when the native compiler does not finish.
  */
 async function walkProbes(
-  tscPath: string,
+  compiler: JudgeCompiler,
   ws: AssembledWorkspace,
   plans: ProbePlan[],
   answerLimitMs: number
@@ -814,9 +893,8 @@ async function walkProbes(
     foreign: pairForeignFindings(opened, plans, ws),
   });
   if (plans.length === 0) return walk(undefined);
-  if (!isNativeTsc(tscPath)) return walk(openProbeProgram(ws.probesDir, plans));
-  const api = resolveVendored(JUDGE_COMPILER_PACKAGE);
-  return readNativeProbes(ws.probesDir, tscPath, api, answerLimitMs, walk);
+  if (compiler.api === null) return walk(openProbeProgram(ws.probesDir, plans));
+  return readNativeProbes(ws.probesDir, compiler, answerLimitMs, walk);
 }
 
 /**
