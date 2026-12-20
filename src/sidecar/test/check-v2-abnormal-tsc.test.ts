@@ -29,8 +29,8 @@ import {
   carriesHeapLimitLine,
   childHeap,
   judgeTscPath,
-  resolveVendored,
 } from '../src/capture/check.js';
+import { resolveVendored } from '../src/native-compiler.js';
 import { buildProbe, decisiveAssignmentLine } from '../src/capture/check-probe.js';
 import type { CheckPairSpec, CheckStubInput } from '../src/capture/api.js';
 

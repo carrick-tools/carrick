@@ -14,8 +14,8 @@ import {
   judgeCompiler,
   judgeLabel,
   judgeTscPath,
-  nativeCompiler,
 } from '../src/capture/check.js';
+import { nativeCompiler } from '../src/native-compiler.js';
 
 /** A node_modules tree: the alias, its platform package, and TypeScript 6's tsc. */
 function layout(opts: {

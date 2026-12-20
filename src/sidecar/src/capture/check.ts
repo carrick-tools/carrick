@@ -19,7 +19,6 @@
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import type {
   CaptureAliasRecord,
@@ -41,6 +40,16 @@ import {
 } from './check-classify.js';
 import { scrubPaths, type ScrubContext } from './check-scrub.js';
 import { toolEnv } from './tool-env.js';
+import {
+  JUDGE_COMPILER_PACKAGE,
+  executableVersion,
+  manifestIn,
+  nativeCompiler,
+  resolveVendored,
+  resolveVendoredBin,
+  sidecarRoot,
+  type JudgeCompiler,
+} from '../native-compiler.js';
 import {
   assembleWorkspace,
   writeProbes,
@@ -286,123 +295,8 @@ export function childHeap(
   };
 }
 
-/** Resolve the sidecar root (where the vendored pnpm/tsc live) from this bundle. */
-function sidecarRoot(): string {
-  // dist/src/capture/check.js -> up three -> sidecar root.
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(here, '..', '..', '..');
-}
-
-/**
- * Locate a vendored executable the way node locates a package: walk up from
- * the bundle and take the first `node_modules/.bin/<name>` that exists.
- *
- * Where the bins sit depends on how the sidecar arrived. A checkout and the
- * release tarball both keep them in the sidecar's own `node_modules`, so the
- * first candidate hits and nothing changes. An npm install never can: npm
- * strips nested `node_modules` from a published tarball, so the sidecar ships
- * as a plain directory inside the package and its dependencies are installed
- * by the package that carries it — hoisted to the install root, or nested one
- * level up when a version conflict forces it. Assuming one shape is what made
- * an installed `carrick` degrade every pair to unverifiable (carrick#833).
- *
- * `from` is injectable so the layouts can be pinned by test; production always
- * starts at the bundle. Returns the sidecar-local path when nothing exists,
- * which is the caller's "not found" signal and the most useful thing to name.
- */
-export function resolveVendoredBin(name: string, from: string = sidecarRoot()): string {
-  return resolveVendored(path.join('.bin', name), from);
-}
-
-/**
- * The first `node_modules/<rel>` at or above `from`, the same walk as
- * {@link resolveVendoredBin}; the sidecar-local path when none exists.
- */
-export function resolveVendored(rel: string, from: string = sidecarRoot()): string {
-  const local = path.join(from, 'node_modules', rel);
-  for (let dir = from; ; dir = path.dirname(dir)) {
-    const candidate = path.join(dir, 'node_modules', rel);
-    if (fs.existsSync(candidate)) return candidate;
-    if (path.dirname(dir) === dir) return local;
-  }
-}
-
 function binPath(name: string): string {
   return resolveVendoredBin(name);
-}
-
-/**
- * The package that brings the judge's compiler, under one name the engine
- * looks up. The customer package installs TypeScript 7 as that alias; the
- * cloud package installs tsrs 7.1.0, the Rust port of the same compiler, as
- * it. Both packages declare a `tsc` bin or a `tsrs` bin, so `node_modules/
- * .bin` may hold either, and the judge never reads it.
- */
-export const JUDGE_COMPILER_PACKAGE = 'typescript-native';
-
-/**
- * The compiler that judges a check, whole: the one answer the executable, the
- * API the walk reads, the name in the log and the version in the result all
- * come from, so they cannot name different compilers.
- */
-export interface JudgeCompiler {
-  /** `typescript`: TypeScript 7. `tsrs`: its Rust port. `typescript-6`: the fallback. `stand-in`: a test's own executable. */
-  name: 'typescript' | 'tsrs' | 'typescript-6' | 'stand-in';
-  /** The executable the judge runs. */
-  executable: string;
-  /** The package folder whose API the walk reads, or null when the walk runs in this process (TypeScript 6). */
-  api: string | null;
-  /** The version of the package that holds the executable. */
-  version: string;
-}
-
-/** The `version` of the package.json in `dir`, or null. */
-function manifestIn(dir: string): { name?: string; version?: string } | null {
-  try {
-    return JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) as {
-      name?: string;
-      version?: string;
-    };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The native compiler the alias installs, found from that package's own
- * manifest name and looked up as node would, so the executable and the API are
- * one version. `typescript` names TypeScript 7, whose platform package
- * `@typescript/typescript-<platform>-<arch>` holds `lib/tsc`; `tsrs` names its
- * Rust port, whose `@tsrs/<platform>-<arch>[-gnu]` holds `tsrs`. On linux only
- * the glibc build is looked for, so a musl host finds none. Null where either
- * the API package or the executable is not installed (an install that omits
- * optional dependencies, a pnpm store the walk does not reach, a platform with
- * no build).
- */
-export function nativeCompiler(
-  from: string = sidecarRoot(),
-  platform: string = process.platform,
-  arch: string = process.arch
-): JudgeCompiler | null {
-  const api = resolveVendored(JUDGE_COMPILER_PACKAGE, from);
-  const name = manifestIn(api)?.name;
-  if (name !== 'typescript' && name !== 'tsrs') return null;
-  const exe = platform === 'win32' ? '.exe' : '';
-  const rel =
-    name === 'typescript'
-      ? path.join('@typescript', `typescript-${platform}-${arch}`, 'lib', `tsc${exe}`)
-      : path.join('@tsrs', `${platform}-${arch}${platform === 'linux' ? '-gnu' : ''}`, `tsrs${exe}`);
-  const executable = resolveVendored(rel, api);
-  if (!fs.existsSync(executable)) return null;
-  const version = executableVersion(executable);
-  return version === null ? null : { name, executable, api, version };
-}
-
-/** The version of the package a native executable sits in (TypeScript 7's `lib/tsc`, tsrs's root `tsrs`). */
-function executableVersion(executable: string): string | null {
-  const dir = path.dirname(executable);
-  return (manifestIn(dir)?.name?.startsWith('@tsrs/') ? manifestIn(dir) : manifestIn(path.join(dir, '..')))
-    ?.version ?? null;
 }
 
 /**
