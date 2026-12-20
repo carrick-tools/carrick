@@ -16,7 +16,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runCheck } from '../src/capture/index.js';
-import { judgeCompiler, judgeTscPath, resolveVendored } from '../src/capture/check.js';
+import { judgeCompiler, judgeTscPath } from '../src/capture/check.js';
+import { resolveVendored } from '../src/native-compiler.js';
 import type { CheckPairSpec, CheckResult, CheckStubInput } from '../src/capture/api.js';
 
 const SURFACES: Record<string, string[]> = {

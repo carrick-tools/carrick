@@ -14,7 +14,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { runCheck } from '../src/capture/index.js';
-import { judgeCompiler, judgeLabel, resolveVendored } from '../src/capture/check.js';
+import { judgeCompiler, judgeLabel } from '../src/capture/check.js';
+import { resolveVendored } from '../src/native-compiler.js';
 import type { CheckPairSpec, CheckStubInput, CheckVerdict } from '../src/capture/api.js';
 
 let root: string;

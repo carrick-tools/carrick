@@ -32,10 +32,10 @@ import * as fs from 'node:fs';
 import type { ChildProcess } from 'node:child_process';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { Worker } from 'node:worker_threads';
 import ts from 'typescript';
 import type { Node as NativeNode } from 'typescript-native/ast';
 import type * as native from 'typescript-native/sync';
+import { channelOf, watchAnswers } from '../answer-watch.js';
 import { sidecarCompilerOptions } from './compiler-options.js';
 
 /** A walk, or one question of a walk: what it hands out on the way is for the
@@ -372,7 +372,7 @@ export async function readNativeProbes<R>(
 ): Promise<R> {
   let session: native.API | undefined;
   let child: ChildProcess | undefined;
-  let watch: AnswerWatch | undefined;
+  let watch: ReturnType<typeof watchAnswers> | undefined;
   try {
     const { executable: tscPath, api: packageDir } = judge;
     if (packageDir === null) throw new Error('it has no API package');
@@ -386,7 +386,7 @@ export async function readNativeProbes<R>(
     const compiler = (await load('api/sync/api.js')) as NativeApi;
     const is = (await load('ast/is.js')) as NodeTests;
     session = new compiler.API({ cwd: probesDir, tsserverPath: tscPath });
-    const { channel } = (session as unknown as { client: { channel: NativeChannel } }).client;
+    const channel = channelOf(session);
     child = channel.child;
     watch = watchAnswers(channel, answerLimitMs);
     const snapshot = session.createSnapshot({
@@ -414,61 +414,6 @@ export async function readNativeProbes<R>(
       // it has closed the child's pipes.
     }
   }
-}
-
-/** The pipe to the native compiler. Not in the API's typings; a release that
- * moves it fails here at the first call, not at the first hang. */
-interface NativeChannel {
-  child: ChildProcess;
-  requestSync(method: string, payload: string): string;
-  requestBinarySync(method: string, payload: Uint8Array): Uint8Array;
-}
-
-interface AnswerWatch {
-  timedOut(): boolean;
-  stop(): void;
-}
-
-/** The slots of the memory the watch shares with its thread. */
-const ANSWERS = 0;
-const STOPPED = 1;
-const TIMED_OUT = 2;
-
-/**
- * Kill the compiler when no answer has come for `limitMs` (and less than twice
- * that). A request blocks this thread in a read of the pipe, where no timer of
- * its own can fire, so another thread watches the count of answers; the kill
- * closes the pipe and the blocked request throws.
- */
-function watchAnswers(channel: NativeChannel, limitMs: number): AnswerWatch {
-  const shared = new Int32Array(new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT));
-  for (const name of ['requestSync', 'requestBinarySync'] as const) {
-    const ask = channel[name].bind(channel) as (...args: unknown[]) => never;
-    channel[name] = (...args: unknown[]) => {
-      const answer = ask(...args);
-      Atomics.add(shared, ANSWERS, 1);
-      return answer;
-    };
-  }
-  const thread = new Worker(
-    `const { workerData: { shared, pid, limitMs } } = process.getBuiltinModule('node:worker_threads');
-    let seen;
-    do {
-      seen = Atomics.load(shared, ${ANSWERS});
-      if (Atomics.wait(shared, ${STOPPED}, 0, limitMs) !== 'timed-out') process.exit();
-    } while (Atomics.load(shared, ${ANSWERS}) !== seen);
-    Atomics.store(shared, ${TIMED_OUT}, 1);
-    process.kill(pid, 'SIGKILL');`,
-    { eval: true, workerData: { shared, pid: channel.child.pid, limitMs } }
-  );
-  thread.unref();
-  return {
-    timedOut: () => Atomics.load(shared, TIMED_OUT) === 1,
-    stop: () => {
-      Atomics.store(shared, STOPPED, 1);
-      Atomics.notify(shared, STOPPED);
-    },
-  };
 }
 
 /** How a child that failed ended, killing it when it still runs. */
