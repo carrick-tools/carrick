@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { loaderErrors, nativeErrors, nativeTsc, scratch, writeShadow, type Shadow } from './held-shadow-support.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const FIXTURE = path.resolve(here, '..', '..', 'test', 'fixtures', 'held-node');
+// Where the files really are: a test layout links `test/`, and the program names real paths.
+const FIXTURE = fs.realpathSync(path.resolve(here, '..', '..', 'test', 'fixtures', 'held-node'));
 
 describe('write_shadow (held compiler program)', () => {
   it('(a) vendors a node_modules file and never counts it as own', () => {

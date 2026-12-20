@@ -8,7 +8,7 @@
  */
 
 import { compiler } from './session.js';
-import { ts } from './syntax.js';
+import { rewritten, ts } from './syntax.js';
 
 const { SyntaxKind } = ts;
 const ON_ONE_LINE = new Set<number>([
@@ -51,7 +51,8 @@ export function print(node: any): string {
 ts.createPrinter = () => ({
   printNode: (_hint: number, node: any) => print(node),
   writeNode: (_hint: number, node: any, _file: any, writer: { write(text: string): void }) => writer.write(print(node)),
-  printFile: (file: any) => file.text,
+  // A file put together anew is printed by statement, and without the comments between them.
+  printFile: (file: any) => (rewritten.has(file) ? file.statements.map((statement: any) => `${print(statement)}\n`).join('') : file.text),
 });
 ts.createTextWriter = () => {
   let text = '';

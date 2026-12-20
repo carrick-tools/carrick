@@ -51,6 +51,10 @@ ts.versionMajorMinor = libraryVersion.split('.').slice(0, 2).join('.');
 ts.EmitHint = enumOf(['SourceFile', 'Expression', 'IdentifierName', 'MappedTypeParameter', 'Unspecified', 'EmbeddedStatement', 'JsxAttributeValue']);
 ts.IndentStyle = enumOf(['None', 'Block', 'Smart']);
 ts.ScriptElementKind = { alias: 'alias' };
+ts.Extension = {
+  Ts: '.ts', Tsx: '.tsx', Dts: '.d.ts', Js: '.js', Jsx: '.jsx', Json: '.json', TsBuildInfo: '.tsbuildinfo',
+  Mjs: '.mjs', Mts: '.mts', Dmts: '.d.mts', Cjs: '.cjs', Cts: '.cts', Dcts: '.d.cts',
+};
 extend('NodeFlags', { GlobalAugmentation: GLOBAL_AUGMENTATION, Namespace: NAMESPACE });
 extend('NewLineKind', { CarriageReturnLineFeed: 0, LineFeed: 1 });
 extend('ModuleResolutionKind', { Classic: 1, Node: 2, Node10: 2, NodeJs: 2 });
@@ -101,6 +105,8 @@ Object.assign(ts, {
     }),
   },
 });
+/** Files whose statements are no longer the ones their text has. */
+export const rewritten = new WeakSet<object>();
 // The same functions with their arguments in another order in TypeScript 7.
 const { createScanner } = ts;
 ts.createScanner = (_target: number, skipTrivia: boolean, variant?: number, text?: string, _onError?: unknown, start?: number, length?: number) =>
@@ -111,9 +117,11 @@ ts.factory = {
   createStringLiteral: (text: string, single?: boolean) => createStringLiteral(text, single ? ts.TokenFlags.SingleQuote : ts.TokenFlags.None),
   updateModuleDeclaration: (node: any, modifiers: any, name: any, body: any) =>
     updateModuleDeclaration(node, modifiers, name, node.attributes, body),
-  // TypeScript 7's keeps the whole text of the file it was given, which a print would then return.
-  updateSourceFile: () => {
-    throw new NotAnswered('the compiler layer does not answer ts.factory.updateSourceFile yet');
+  // TypeScript 7's keeps the text of the file it was given, which a print would then return.
+  updateSourceFile: (file: any, statements: readonly any[]) => {
+    const updated = Object.create(file, { statements: { value: statements } });
+    rewritten.add(updated);
+    return updated;
   },
   createImportTypeNode: (argument: any, attributes: any, qualifier: any, typeArguments: any, isTypeOf?: boolean) =>
     createImportTypeNode(!!isTypeOf, argument, attributes, qualifier, typeArguments),

@@ -1,62 +1,23 @@
 {
   "capture: declaration emit, its self-check, and the judge tests that start from a capture": [
-    "capture-v2-augmentation-roots",
     "capture-v2-backfill-fold",
     "capture-v2-closure-emit",
-    "capture-v2-declaration-keys-cache",
-    "capture-v2-forms",
-    "capture-v2-inline-literal",
-    "capture-v2-installed-package-specifier",
-    "capture-v2-leaves-repo-unchanged",
-    "capture-v2-literal-names-in-scope",
-    "capture-v2-outside-rootdir",
     "capture-v2-partial-emit",
     "capture-v2-partial-emit-specifiers",
     "capture-v2-printed-names",
-    "capture-v2-renamed-reexport",
-    "capture-v2-sibling-package-deps",
-    "capture-v2-surface-entry-specifier",
-    "capture-v2-type-node-anchor",
     "capture-v2-unresolved-in-tree",
     "capture-v2-warm-capture",
     "check-v2",
     "check-v2-abnormal-tsc",
-    "check-v2-fact-ness",
-    "check-v2-field-report",
-    "check-v2-foreign-declaration",
-    "check-v2-notes",
-    "check-v2-sent-wider",
     "check-v2-walk-ts7"
   ],
-  "library claims: client-semantics waits on module resolution (L2); the other two are TypeScript 7's own (esModuleInterop false is removed; the compiler takes no symbol-count tracker)": [
-    "client-semantics",
+  "library claims: the two are TypeScript 7's own (esModuleInterop false is removed; the compiler takes no symbol-count tracker)": [
     "library-surface",
     "library-surface-bounded-print"
-  ],
-  "modules and config: paths, project references, the Deno graph, reuse of a program": [
-    "definition-resolver-installed-package",
-    "deno-project",
-    "deno-project-cache-name",
-    "deno-project-package-index",
-    "deno-project-resolver-cache",
-    "deno-project-shadow",
-    "deno-project-writes",
-    "held-shadow",
-    "machinery-indicator-mirror",
-    "module-format-package-json-cache",
-    "program-roots",
-    "reference-redirect",
-    "tsconfig-ancestor",
-    "tsconfig-nearest",
-    "tsconfig-references",
-    "tsq-compiler-tools",
-    "untrusted-tree-bound",
-    "untrusted-tree-deno"
   ],
   "infer, retype and implementations: implementations of a member, symbols on built nodes, compiler options": [
     "apply-changed-files",
     "compiler-options",
-    "expander-library-origin",
     "expander-synthesised-member",
     "implementations",
     "implementations-entries",
@@ -67,15 +28,12 @@
     "infer-conditional-serialised-body-4285",
     "infer-printed-names",
     "print-type",
-    "reply-status",
     "result-label",
     "retype-producer-wider"
   ],
   "position rows: unbuilt workspaces, CommonJS names, the version in the header": [
     "position-rows",
     "position-rows-impl",
-    "position-rows-require",
-    "position-rows-unbuilt-bundled-workspace",
-    "position-rows-unbuilt-workspace"
+    "position-rows-require"
   ]
 }

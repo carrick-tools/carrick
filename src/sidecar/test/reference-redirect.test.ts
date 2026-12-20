@@ -388,7 +388,7 @@ describe('carrick#2418: referenced packages are typed from source, as an editor 
     // so it misses the legacy package's dist/index.d.ts and types every use
     // of it as the error type. The loader lays it out as TypeScript 5 does.
     const loader = errorSpans(rows);
-    const editor = editorErrorSpans(ws);
+    const editor = EDITOR_ERROR_SPANS;
     const legacyUse = (span: string): boolean => {
       const [start, end] = span.split(':')[1].split('-').map(Number);
       return SOURCE.slice(start, end).startsWith('ledger');
@@ -397,6 +397,18 @@ describe('carrick#2418: referenced packages are typed from source, as an editor 
     assert.deepStrictEqual(loader.filter((span) => !editor.includes(span)), [], 'error types the editor does not have');
     assert.deepStrictEqual(editorOnly.filter((span) => !legacyUse(span)), [], 'error types the loader misses');
     assert.ok(editorOnly.length > 0, 'the editor no longer differs on the legacy layout: drop the exception');
+  });
+
+  it("10b. the kept positions are what TypeScript 6's editor says", (t) => {
+    let editor: string[];
+    try {
+      editor = editorErrorSpans(ws);
+    } catch (error) {
+      // TypeScript 7 has no such program, and the engine builds none: only this yardstick does.
+      if (!/does not answer ts.createProgram with project references/.test(String(error))) throw error;
+      return t.skip((error as Error).message);
+    }
+    assert.deepStrictEqual(editor, EDITOR_ERROR_SPANS);
   });
 });
 
@@ -414,6 +426,13 @@ describe("carrick#2418: Rule A's one flip", () => {
 function errorSpans(rows: PositionRow[]): string[] {
   return rows.filter(hasError).map((r) => `${r[0]}:${r[1]}-${r[2]}`).sort();
 }
+
+/** `editorErrorSpans` of the workspace above, for a compiler that cannot build that program. */
+const EDITOR_ERROR_SPANS = [
+  'ident:680-686', 'ident:716-722', 'ident:842-848', 'ident:924-929', 'ident:945-950',
+  'member:680-694', 'member:680-697', 'member:680-702', 'member:716-729',
+  'member:842-857', 'member:842-866', 'member:924-934',
+];
 
 /**
  * The same spans from the compiler's editor mode: the owner's program built
