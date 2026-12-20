@@ -13,7 +13,7 @@ import { optionsFor } from './modules.js';
 import { boundBy } from './nodes.js';
 import { LIBRARY, ProgramFiles } from './program-files.js';
 import { defaultModeOf } from './resolution.js';
-import { compiler, libraryFolder, readingThrough } from './session.js';
+import { compiler, CompilerStopped, libraryFolder, readingThrough } from './session.js';
 import { NotAnswered, ts } from './syntax.js';
 import { isNode, LayerSignature, LayerSymbol, LayerType, nativeOf, type Values } from './values.js';
 
@@ -67,11 +67,15 @@ ts.createLanguageServiceSourceFile = (name: string, snapshot: any, target: unkno
 const held = new Set<object>();
 /** How many snapshots are held now: what a test counts. */
 export const snapshotsHeld = (): number => held.size;
-function letGo(snapshot: object): void {
-  if (!held.delete(snapshot)) return;
-  (snapshot as any).dispose();
-}
-const collected = new FinalizationRegistry<object>(letGo);
+const collected = new FinalizationRegistry<object>((snapshot) => {
+  held.delete(snapshot);
+  try {
+    (snapshot as any).dispose();
+  } catch (error) {
+    // It went with the compiler that held it. No request asked this, so an error here would end the process.
+    if (!(error instanceof CompilerStopped)) console.error(`[sidecar] compiler layer: a snapshot was not let go: ${error}`);
+  }
+});
 
 /** The program as the compiler holds it, built of what the host gives (`program-files.ts`). */
 function nativeProgram(files: ProgramFiles): { program: any; snapshot: any } {
@@ -123,7 +127,7 @@ export class LayerProgram implements Values {
     this.#program = program;
     this.#snapshot = snapshot;
     held.add(snapshot);
-    collected.register(this, snapshot, snapshot);
+    collected.register(this, snapshot);
     this.structureIsReused = this.#given.built();
     this.nativeChecker = this.#program.getProject().checker;
     this.checker = createChecker(this.nativeChecker, this, {
