@@ -733,29 +733,66 @@ fn own_reads_leave_a_gap(
 ) -> bool {
     let member_read = place.is_some_and(|place| place.place_member_read);
     own.iter().all(|inf| {
-        if super::usable_inferred_text(&inf.type_string).is_some()
-            || inf.absent_body_tolerated
-            || inf.raw_text_read
-        {
-            return false;
-        }
-        match root_reason(inf) {
-            None => true,
-            Some("unresolved_import") => true,
-            Some("projected_value_only")
-                if gap == PlaceGap::RetypeClass
-                    && member_read
-                    && inf.infer_kind == InferKind::CallResult =>
-            {
-                true
-            }
-            Some(reason) if super::reason_decided(reason, &inf.infer_kind) => false,
-            Some(reason) => {
-                super::type_queue::is_asked_root_reason(reason)
-                    || (gap == PlaceGap::RetypeClass && reason == "declared")
-            }
+        let read = OwnRead {
+            usable: super::usable_inferred_text(&inf.type_string).is_some(),
+            tolerated: inf.absent_body_tolerated || inf.raw_text_read,
+            root_reason: root_reason(inf),
+            kind: &inf.infer_kind,
+        };
+        match gap_left_by(&read, gap) {
+            GapLeft::Open => true,
+            GapLeft::IfMemberRead => member_read,
+            GapLeft::Closed => false,
         }
     })
+}
+
+/// One own read of a side, as far as the gap test needs it.
+pub(crate) struct OwnRead<'a> {
+    /// The read printed a type with no top type at any depth.
+    pub usable: bool,
+    /// The read is a body the handler works without, or a body read as text.
+    pub tolerated: bool,
+    /// The root reason the read states, if any.
+    pub root_reason: Option<&'a str>,
+    pub kind: &'a InferKind,
+}
+
+/// What one own read leaves of the gap a place fills.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GapLeft {
+    /// A place fills it.
+    Open,
+    /// A place fills it only when it reads a member of the call's result
+    /// (`projected_value_only`, carrick#5738). The place says so when it
+    /// comes back, so the queue, which has no place yet, still asks.
+    IfMemberRead,
+    /// The own read stands: no place is adopted over it.
+    Closed,
+}
+
+/// The part of the gap test that needs no place: the one answerer for
+/// [`adopt`] (which settles `IfMemberRead` from the place it holds) and for
+/// the type queue (which asks every side but a `Closed` one), so the queue
+/// never asks a question `adopt` discards (carrick#5739).
+pub(crate) fn gap_left_by(read: &OwnRead<'_>, gap: PlaceGap) -> GapLeft {
+    if read.usable || read.tolerated {
+        return GapLeft::Closed;
+    }
+    let open_if = |yes: bool| if yes { GapLeft::Open } else { GapLeft::Closed };
+    match read.root_reason {
+        None | Some("unresolved_import") => GapLeft::Open,
+        Some("projected_value_only")
+            if gap == PlaceGap::RetypeClass && *read.kind == InferKind::CallResult =>
+        {
+            GapLeft::IfMemberRead
+        }
+        Some(reason) if super::reason_decided(reason, read.kind) => GapLeft::Closed,
+        Some(reason) => open_if(
+            super::type_queue::is_asked_root_reason(reason)
+                || (gap == PlaceGap::RetypeClass && reason == "declared"),
+        ),
+    }
 }
 
 /// Adopt each place's read for its side where the side's own reads leave
