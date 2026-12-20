@@ -250,7 +250,31 @@ fn waiting_sides<'o, 'e>(
         return Vec::new();
     }
     if let Some(class) = retype_class(reason) {
+        // The consumer waits only when its own read leaves the gap a place
+        // fills: the test `adopt` applies, so nothing is asked that `adopt`
+        // would discard (carrick#5739). No entry: asked, as `build` counts it.
+        let gap_open =
+            entry_of(&outcome.consumer_service, &outcome.consumer_alias).is_none_or(|entry| {
+                let read = super::type_places::OwnRead {
+                    usable: entry
+                        .expanded_definition
+                        .as_deref()
+                        .is_some_and(|text| super::usable_inferred_text(text).is_some()),
+                    tolerated: false,
+                    root_reason: entry
+                        .any_provenance
+                        .iter()
+                        .find(|finding| finding.path.is_empty())
+                        .map(|finding| finding.reason.as_str()),
+                    kind: &crate::services::type_sidecar::InferKind::CallResult,
+                };
+                super::type_places::gap_left_by(
+                    &read,
+                    crate::services::type_sidecar::PlaceGap::RetypeClass,
+                ) != super::type_places::GapLeft::Closed
+            });
         return class
+            .filter(|_| gap_open)
             .map(|class| {
                 vec![(
                     outcome.consumer_service.as_str(),
@@ -959,6 +983,67 @@ export function postAudit(req: Request, res: Response) {\n\
                 .by_service
                 .is_empty()
         );
+    }
+
+    /// How many sides a retype abstention queues when the consumer entry
+    /// `C_audit` carries `text` as its published type and `provenance`.
+    fn retype_queue_len(text: Option<&str>, provenance: serde_json::Value) -> usize {
+        let (dir, audit, mut web, mut outcomes) = fixture();
+        std::fs::create_dir_all(dir.path().join("web/src")).unwrap();
+        std::fs::write(
+            dir.path().join("web/src/a.ts"),
+            "a\nb\nconst r = await send(x);\n",
+        )
+        .unwrap();
+        outcomes.truncate(1);
+        outcomes[0].unresolved_reason = Some(format!(
+            "the consumer type is 'unknown'; {RETYPE_UNDECIDED}: the response is returned from a \
+             function with no declared return type, so its readers are elsewhere"
+        ));
+        let entry = web
+            .type_manifest
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry.type_alias == "C_audit")
+            .unwrap();
+        entry.expanded_definition = text.map(str::to_string);
+        entry.any_provenance = serde_json::from_value(provenance).unwrap();
+        build(&outcomes, &[&audit, &web], dir.path())
+            .by_service
+            .values()
+            .map(|queue| queue.entries.len())
+            .sum()
+    }
+
+    /// carrick#5739: `adopt` keeps a side's own usable read, so asking a
+    /// place for it buys nothing.
+    #[test]
+    fn a_typed_retype_side_is_not_queued() {
+        assert_eq!(
+            retype_queue_len(Some("{ id: string; }"), serde_json::json!([])),
+            0
+        );
+        // A decided root reason is an answer too.
+        let decided =
+            serde_json::json!([{ "path": "", "kind": "unknown", "reason": "no_request_body" }]);
+        assert_eq!(retype_queue_len(Some("unknown"), decided), 0);
+    }
+
+    /// The counter-cases: an unknown side with a root the queue asks for, a
+    /// side with no stated reason, and the `projected_value_only` side the
+    /// place may fill by reading a member (carrick#5738) stay queued.
+    #[test]
+    fn an_unknown_retype_side_is_queued() {
+        let not_located =
+            serde_json::json!([{ "path": "", "kind": "unknown", "reason": "not_located" }]);
+        assert_eq!(retype_queue_len(Some("unknown"), not_located), 1);
+        assert_eq!(retype_queue_len(None, serde_json::json!([])), 1);
+        let projected = serde_json::json!([{ "path": "", "kind": "unknown", "reason": "projected_value_only" }]);
+        assert_eq!(retype_queue_len(Some("unknown"), projected), 1);
+        let unresolved =
+            serde_json::json!([{ "path": "", "kind": "unknown", "reason": "unresolved_import" }]);
+        assert_eq!(retype_queue_len(Some("unknown"), unresolved), 1);
     }
 
     /// The retype phrases are the sidecar's own sentences: a reword there
