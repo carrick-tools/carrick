@@ -172,6 +172,29 @@ export class ProgramFiles implements FileCallbacks {
   known(name: string) {
     return this.#read.get(name);
   }
+  /**
+   * Reads the project's files before the compiler asks for them, in TypeScript
+   * 6's order. A file read while the compiler waits for it is parsed by a
+   * question inside that one, and the compiler asks for the next meanwhile: a
+   * project of some hundred files ran this process out of stack. A file left
+   * out here is read when it is asked for, so only what the program is sure to
+   * have is named: a host keeps what it was asked for.
+   */
+  readAhead(): void {
+    const { options } = this;
+    const isRead = (file: string) => !isInstalled(this.toDisk(file)) && (/\.[cm]?ts$/.test(file) || (/\.tsx$/.test(file) && !!options.jsx));
+    const next = [...this.roots].reverse();
+    const seen = new Set<string>();
+    for (let name = next.pop(); name !== undefined; name = next.pop()) {
+      if (seen.has(name) || isInstalled(this.toDisk(name))) continue;
+      seen.add(name);
+      const known = this.read(name);
+      if (!known || options.noResolve) continue;
+      const referenced = (known.file.referencedFiles ?? []).map((each: any) => path.resolve(path.dirname(name!), each.fileName));
+      const imported = known.imports.slice(0, known.file.imports?.length ?? 0).map((each) => each.answer?.resolvedFileName);
+      next.push(...[...referenced, ...imported].filter((file) => file && isRead(file)).reverse());
+    }
+  }
   /** The program is built. Returns TypeScript 6's word for how much of the one before still holds: 2 all of its files and imports, 1 some, 0 none. */
   built(): number {
     const before = this.#before;
