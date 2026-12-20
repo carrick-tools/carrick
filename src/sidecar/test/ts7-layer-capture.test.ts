@@ -132,14 +132,11 @@ describe("the compiler's copy of a program", () => {
   };
   const build = (root: string, before?: any) => ts.createProgram([path.join(root, 'a.ts')], options(root), undefined, before);
 
-  it('is let go when the program that takes its place is built', () => {
+  it('is kept while the program that takes its place is built, for the engine still asks the old one', () => {
     const root = tree({ 'a.ts': 'export const a = 1;\n' });
-    const base = snapshotsHeld();
     const first = build(root);
-    let program = first;
-    for (let i = 0; i < 10; i++) program = build(root, program);
-    assert.strictEqual(snapshotsHeld() - base, 1, 'one program, one snapshot, after eleven builds');
-    assert.throws(() => first.getSemanticDiagnostics(), /snapshot \d+ not found/, 'the program that was let go is asked no more');
+    build(root, first);
+    assert.doesNotThrow(() => first.getSemanticDiagnostics());
   });
   it('is let go when nothing holds the program', async () => {
     const root = tree({ 'a.ts': 'export const a = 1;\n' });
@@ -157,7 +154,8 @@ describe("the compiler's copy of a program", () => {
     }
     const base = snapshotsHeld();
     (() => {
-      for (let i = 0; i < 10; i++) build(root);
+      let program = build(root);
+      for (let i = 0; i < 9; i++) program = build(root, program);
     })();
     assert.strictEqual(snapshotsHeld() - base, 10, 'ten programs, ten snapshots while they can be reached');
     await settle((held) => held <= base);
