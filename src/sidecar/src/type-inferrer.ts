@@ -13634,10 +13634,6 @@ export class TypeInferrer {
   }
 
   /**
-   * The answer to a model-found place the engine will not read: unknown, with
-   * the reason `question_failed_check` and why.
-   */
-  /**
    * The body a response type carries (carrick#5737), by structure: the one
    * type argument of the type that a zero-argument member of it yields as a
    * promise (`json(): Promise<T>`). No member or type name is consulted. A
@@ -13663,6 +13659,10 @@ export class TypeInferrer {
     return args.find((arg) => arg.compilerType === only);
   }
 
+  /**
+   * The answer to a model-found place the engine will not read: unknown, with
+   * the reason `question_failed_check` and why.
+   */
   private placeRefused(request: InferRequestItem, detail: string): InferredType {
     return this.decidedAbstain(
       request,
