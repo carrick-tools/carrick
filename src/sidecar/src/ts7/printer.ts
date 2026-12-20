@@ -1,0 +1,63 @@
+/**
+ * Printing nodes as TypeScript 6's printer is asked to.
+ *
+ * A node that was parsed prints as its own source text. A node the checker
+ * built (a type on its way to text) goes to the compiler, with the object
+ * types it is to keep on one line marked, as TypeScript 6 marks them when it
+ * builds them.
+ */
+
+import { compiler } from './session.js';
+import { ts } from './syntax.js';
+
+const { SyntaxKind } = ts;
+const ON_ONE_LINE = new Set<number>([
+  SyntaxKind.TypeLiteral,
+  SyntaxKind.MappedType,
+  SyntaxKind.TupleType,
+  SyntaxKind.ObjectBindingPattern,
+  SyntaxKind.ArrayBindingPattern,
+]);
+
+/** Printed text by node: a node built by the checker is printed the same way every time. */
+const texts = new WeakMap<object, string>();
+
+function marks(root: any): any {
+  const context = compiler().printer.createEmitContext();
+  const visit = (node: any) => {
+    if (ON_ONE_LINE.has(node.kind)) context.setEmitFlags(node, ts.EmitFlags.SingleLine);
+    node.forEachChild?.(visit);
+  };
+  visit(root);
+  return context;
+}
+
+/** Print many built nodes in one request, for `print` to find. */
+export function printAll(nodes: any[]): void {
+  const api = compiler();
+  const printed = api.batch(...nodes.map((node) => api.printer.printNode.gen(node, { emitContext: marks(node) }))) as string[];
+  printed.forEach((text, i) => texts.set(nodes[i], text));
+}
+
+export function print(node: any): string {
+  const file = node.getSourceFile?.();
+  // A built name is the top of its own tree, and has a `text` too.
+  if (file?.kind === SyntaxKind.SourceFile) return node.getText(file);
+  let text = texts.get(node);
+  if (text === undefined) texts.set(node, (text = compiler().printer.printNode(node, { emitContext: marks(node) })));
+  return text;
+}
+
+ts.createPrinter = () => ({
+  printNode: (_hint: number, node: any) => print(node),
+  writeNode: (_hint: number, node: any, _file: any, writer: { write(text: string): void }) => writer.write(print(node)),
+  printFile: (file: any) => file.text,
+});
+ts.createTextWriter = () => {
+  let text = '';
+  return {
+    write: (more: string) => void (text += more),
+    getText: () => text,
+    clear: () => void (text = ''),
+  };
+};
