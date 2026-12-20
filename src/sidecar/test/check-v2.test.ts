@@ -14,7 +14,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { runCheck } from '../src/capture/index.js';
-import { judgeTscPath, resolveVendored } from '../src/capture/check.js';
+import { judgeCompiler, judgeLabel, resolveVendored } from '../src/capture/check.js';
 import type { CheckPairSpec, CheckStubInput, CheckVerdict } from '../src/capture/api.js';
 
 let root: string;
@@ -539,13 +539,18 @@ describe('check_v2 core: four buckets + determinism (real pnpm + tsc)', () => {
   // at once (TS2740). That pair is decided by the bytes gate, so only its
   // `codes` move.
   it('the native judge reads every pair as TypeScript 6 does', async () => {
-    assert.match(judgeTscPath(), /@typescript\/typescript-[^/]+\/lib\/tsc$/);
+    // The native compiler the alias installs: TypeScript 7 here, tsrs in the
+    // cloud package (the tsrs-judge shard runs this file on it).
+    const native = judgeCompiler();
+    assert.ok(['typescript', 'tsrs'].includes(native.name), `not the fallback: ${native.name}`);
     const ts6 = resolveVendored(path.join('typescript', 'bin', 'tsc'));
     const six = await runCheck({ stubs, pairs: PAIRS, tscPath: ts6 });
     const seven = await runCheck({ stubs, pairs: PAIRS });
     assert.strictEqual(six.ts_version, '6.0.2');
-    assert.strictEqual(seven.ts_version, '7.1.2');
-    assert.strictEqual(seven.judge, 'TypeScript 7.1.2 (native)');
+    assert.strictEqual(seven.ts_version, native.version);
+    assert.strictEqual(seven.judge, judgeLabel(native));
+    if (native.name === 'typescript') assert.strictEqual(seven.judge, 'TypeScript 7.1.2 (native)');
+    else assert.strictEqual(seven.judge, 'tsrs 7.1.0 (native)');
     const sixBy = byKey(six.verdicts);
     const sevenBy = byKey(seven.verdicts);
     assert.deepStrictEqual([...sevenBy.keys()].sort(), [...sixBy.keys()].sort());

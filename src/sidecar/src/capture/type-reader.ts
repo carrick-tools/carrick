@@ -358,16 +358,15 @@ export class WalkFailure extends Error {
 }
 
 /**
- * Run `read` over the assembled probes opened on TypeScript 7: the API of the
- * package at `packageDir`, driving the native compiler at `tscPath` in a child
+ * Run `read` over the assembled probes opened on the native compiler: the API
+ * of the package at `judge.api`, driving the executable `judge.executable` in a child
  * process that ends before this returns. Rejects with a `WalkFailure` on any
  * error, which a missing package, two versions (the protocol between the two
  * halves carries none) and an answer that takes longer than `answerLimitMs` are.
  */
 export async function readNativeProbes<R>(
   probesDir: string,
-  tscPath: string,
-  packageDir: string,
+  judge: { executable: string; api: string | null; version: string },
   answerLimitMs: number,
   read: (opened: ProbeProgram) => R
 ): Promise<R> {
@@ -375,11 +374,13 @@ export async function readNativeProbes<R>(
   let child: ChildProcess | undefined;
   let watch: AnswerWatch | undefined;
   try {
-    const versionOf = (dir: string): string =>
-      JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).version;
-    const [api, executable] = [packageDir, path.join(path.dirname(tscPath), '..')].map(versionOf);
-    if (api !== executable) {
-      throw new Error(`its API is ${api} and its executable is ${executable}`);
+    const { executable: tscPath, api: packageDir } = judge;
+    if (packageDir === null) throw new Error('it has no API package');
+    const apiVersion: string = JSON.parse(
+      fs.readFileSync(path.join(packageDir, 'package.json'), 'utf8')
+    ).version;
+    if (apiVersion !== judge.version) {
+      throw new Error(`its API is ${apiVersion} and its executable is ${judge.version}`);
     }
     const load = (rel: string) => import(pathToFileURL(path.join(packageDir, 'dist', rel)).href);
     const compiler = (await load('api/sync/api.js')) as NativeApi;
