@@ -15,6 +15,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import six from 'typescript';
 import ours from '../src/ts7/index.js';
+import { programsBuilt } from '../src/ts7/program.js';
 
 type Compiler = typeof six;
 const layer = ours as unknown as Compiler;
@@ -183,9 +184,16 @@ export {};
   };
   const here = open(layer, home);
   const there = open(six, home);
-  for (const names of [['a', 'none'], ['a', 'b'], ['a', 'a'], ['a', 'both'], ['both', 'none'], ['maybe', 'none', 'b'], ['word', 'text'], ['made', 'b', 'absent'], ['none', 'absent'], ['own', 'of']]) {
+  for (const names of [['a', 'none'], ['a', 'b'], ['a', 'a'], ['a', 'both'], ['both', 'none'], ['maybe', 'none', 'b'], ['word', 'text'], ['made', 'b', 'absent'], ['none', 'absent'], ['maybe', 'none'], ['own', 'of']]) {
     it(names.join(', '), () => assert.deepStrictEqual(join(here, names).slice(0, 3), join(there, names).slice(0, 3)));
   }
+  it('makes a nullable type without building a program, also of one that holds an undefined of its own', () => {
+    const fresh = open(layer, home);
+    const before = { ...programsBuilt };
+    assert.deepStrictEqual(join(fresh, ['maybe', 'none']).slice(0, 3), join(there, ['maybe', 'none']).slice(0, 3));
+    join(fresh, ['a', 'none', 'absent']);
+    assert.deepStrictEqual(programsBuilt, before);
+  });
   it('gives back what a type is made of', () => {
     for (const names of [['a', 'none'], ['a', 'b'], ['a', 'both']]) assert.strictEqual(join(here, names)[3], true, names.join());
   });
