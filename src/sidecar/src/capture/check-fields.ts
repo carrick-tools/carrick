@@ -26,14 +26,12 @@
  * exist for it. It is stated as an observation beside the verdict, never as the
  * verdict.
  *
- * Seam: node builtins + `typescript` + this bundle only.
+ * Seam: this bundle only.
  */
 
-import ts from 'typescript';
 import type { ProbePlan, Side } from './check-probe.js';
-import type { ProbeProgram } from './check-deep.js';
 import { memberPath } from './member-name.js';
-import { constituentsOf } from './result-label.js';
+import type { Asks, ProbeProgram, ReadNode, ReadSymbol, ReadType, TypeAt, TypeReader } from './type-reader.js';
 
 /** What kind of difference one field path carries. */
 export type FieldDifferenceNature =
@@ -108,30 +106,9 @@ const GRAPHQL_SERVER_SUPPLIED: ReadonlySet<string> = new Set(['__typename']);
 const NONE_SERVER_SUPPLIED: ReadonlySet<string> = new Set();
 
 /**
- * The compiler's assignability relation — the same one the judge's assignment
- * statement is checked with, which is why this walk cannot disagree with it.
- * Not in the public `TypeChecker` surface (the same standing as the
- * `intrinsicName` and node-builder internals this bundle already depends on).
- * When a compiler build does not expose it the walk reports nothing at all,
- * because every statement it could make without the relation would be a guess.
- */
-type CheckerWithRelation = ts.TypeChecker & {
-  isTypeAssignableTo?: (source: ts.Type, target: ts.Type) => boolean;
-};
-
-function assignabilityOf(
-  checker: ts.TypeChecker
-): ((source: ts.Type, target: ts.Type) => boolean) | undefined {
-  const fn = (checker as CheckerWithRelation).isTypeAssignableTo;
-  return typeof fn === 'function' ? fn.bind(checker) : undefined;
-}
-
-/**
  * The two types the judge's decisive assignment compared for one plan, read in
- * the probe program, with the compiler's own assignability relation.
- * `undefined` when the probe or either alias cannot be read, or the compiler
- * build exposes no relation: every statement made without them would be a
- * guess.
+ * the probe program. `undefined` when the probe or either alias cannot be
+ * read: every statement made without them would be a guess.
  *
  * The sent side is whatever that assignment actually sent: the GraphQL
  * comparand where one exists, then the JSON wire form where serialising
@@ -140,38 +117,28 @@ function assignabilityOf(
  * judge did not compare, which is the one way a reader of this pair could
  * contradict it.
  */
-export function comparedTypes(
+export function* comparedTypes(
   opened: ProbeProgram,
   plan: ProbePlan
-):
+): Asks<
   | {
-      compared: ts.Type;
-      expected: { type: ts.Type; node: ts.Node };
+      compared: ReadType;
+      expected: TypeAt;
       wireApplied: boolean;
-      checker: ts.TypeChecker;
-      isAssignableTo: (source: ts.Type, target: ts.Type) => boolean;
     }
-  | undefined {
-  const { program, checker, probesDir } = opened;
-  const isAssignableTo = assignabilityOf(checker);
-  if (!isAssignableTo) return undefined;
-  const file = program.getSourceFile(
-    `${probesDir}/probes/${plan.fileName}`.split('\\').join('/')
-  );
-  const source =
-    file ??
-    program.getSourceFiles().find((sf) => sf.fileName.endsWith(`/probes/${plan.fileName}`));
-  if (!source) return undefined;
-  const declared =
-    declaredConstType(source, checker, 'sentComparand') ??
-    declaredConstType(source, checker, 'sent');
-  const expected = declaredConstType(source, checker, 'expected');
+  | undefined
+> {
+  const { types } = opened;
+  const declaredConst = (name: ProbeConst): Asks<TypeAt | undefined> =>
+    opened.declaredConst(plan.fileName, name);
+  const declared = (yield* declaredConst('sentComparand')) ?? (yield* declaredConst('sent'));
+  const expected = yield* declaredConst('expected');
   if (!declared || !expected) return undefined;
-  const wire = declaredConstType(source, checker, 'sentWire');
+  const wire = yield* declaredConst('sentWire');
   // Whether serialising changes anything observable about the sent type.
   const wireApplied =
     wire !== undefined &&
-    !(isAssignableTo(wire.type, declared.type) && isAssignableTo(declared.type, wire.type));
+    !(yield* sameType(wire.type, declared.type, types));
   // The DECLARED type unless serialising really changed it.
   //
   // The probe declares its wire comparand through a conditional alias that
@@ -187,16 +154,20 @@ export function comparedTypes(
   // (carrick#4726): the wire type with the fields the root record lacks or
   // converts in the type the served schema declares. That is what the judge
   // compared, so the report reads it, and never calls a filled field missing.
-  const filled = declaredConstType(source, checker, 'sentDeclared');
+  const filled = yield* declaredConst('sentDeclared');
   const compared =
-    filled !== undefined && !isAssignableTo(sentForm, expected.type) ? filled.type : sentForm;
-  return {
-    compared,
-    expected,
-    wireApplied,
-    checker,
-    isAssignableTo,
-  };
+    filled !== undefined && !(yield* types.isAssignableTo(sentForm, expected.type))
+      ? filled.type
+      : sentForm;
+  return { compared, expected, wireApplied };
+}
+
+/** The consts a probe declares that the report reads. */
+type ProbeConst = 'sent' | 'sentComparand' | 'sentWire' | 'sentDeclared' | 'expected';
+
+/** Whether each of two types assigns to the other. */
+function* sameType(a: ReadType, b: ReadType, types: TypeReader): Asks<boolean> {
+  return (yield* types.isAssignableTo(a, b)) && (yield* types.isAssignableTo(b, a));
 }
 
 /**
@@ -210,51 +181,33 @@ export function pairFieldReports(
 ): Map<string, PairFieldReport> {
   const results = new Map<string, PairFieldReport>();
   if (!opened) return results;
-  for (const plan of plans) {
-    const pair = comparedTypes(opened, plan);
-    if (!pair) continue;
-    const report = diffReport(
+  const reports = opened.walkEach(plans, function* (plan) {
+    const pair = yield* comparedTypes(opened, plan);
+    if (!pair) return undefined;
+    const report = yield* diffReport(
       pair.compared,
-      pair.expected.type,
-      pair.checker,
-      pair.isAssignableTo,
-      pair.expected.node,
+      pair.expected,
+      opened.types,
       plan.spec.protocol === 'graphql' ? GRAPHQL_SERVER_SUPPLIED : NONE_SERVER_SUPPLIED
     );
     report.wireApplied = pair.wireApplied;
-    results.set(plan.pairId, report);
-  }
+    return report;
+  });
+  plans.forEach((plan, i) => {
+    const report = reports[i];
+    if (report) results.set(plan.pairId, report);
+  });
   return results;
 }
 
-/** The type of one of the probe's declared consts, read where it is declared. */
-function declaredConstType(
-  file: ts.SourceFile,
-  checker: ts.TypeChecker,
-  name: 'sent' | 'sentComparand' | 'sentWire' | 'sentDeclared' | 'expected'
-): { type: ts.Type; node: ts.Node } | undefined {
-  for (const statement of file.statements) {
-    if (!ts.isVariableStatement(statement)) continue;
-    for (const declaration of statement.declarationList.declarations) {
-      if (!ts.isIdentifier(declaration.name) || declaration.name.text !== name) continue;
-      const type = checker.getTypeAtLocation(declaration.name);
-      if (!type) return undefined;
-      return { type, node: declaration.name };
-    }
-  }
-  return undefined;
-}
-
-function diffReport(
-  sent: ts.Type,
-  expected: ts.Type,
-  checker: ts.TypeChecker,
-  isAssignableTo: (a: ts.Type, b: ts.Type) => boolean,
-  at: ts.Node,
+function* diffReport(
+  sent: ReadType,
+  expected: TypeAt,
+  types: TypeReader,
   serverSupplied: ReadonlySet<string>
-): PairFieldReport {
+): Asks<PairFieldReport> {
   const found: FieldDifference[] = [];
-  walk(sent, expected, '', 0, { checker, isAssignableTo, at, found, serverSupplied });
+  yield* walk(sent, expected.type, '', 0, { types, at: expected.at, found, serverSupplied });
   found.sort((a, b) =>
     a.path === b.path ? compareText(a.nature, b.nature) : compareText(a.path, b.path)
   );
@@ -270,10 +223,9 @@ function compareText(a: string, b: string): number {
 }
 
 interface WalkContext {
-  checker: ts.TypeChecker;
-  isAssignableTo: (a: ts.Type, b: ts.Type) => boolean;
+  types: TypeReader;
   /** Location the member types are read at (the probe's own declaration). */
-  at: ts.Node;
+  at: ReadNode;
   found: FieldDifference[];
   /** Members the transport supplies, whatever the sender's type says. */
   serverSupplied: ReadonlySet<string>;
@@ -295,29 +247,28 @@ interface WalkContext {
  * same clause keeps `length` and `push` out of a field list; an element
  * difference is reported at the field that holds the array.
  */
-function isComparableObject(type: ts.Type, checker: ts.TypeChecker): boolean {
-  if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) {
-    return false;
-  }
-  if ((type.flags & ts.TypeFlags.Object) === 0) return false;
-  if (checker.getIndexInfosOfType(type).length > 0) return false;
+function* isComparableObject(type: ReadType, types: TypeReader): Asks<boolean> {
+  const { Any, Unknown, Never } = types.flags;
+  if (type.flags & (Any | Unknown | Never)) return false;
+  if ((type.flags & types.flags.Object) === 0) return false;
+  if ((yield* types.indexInfos(type)).length > 0) return false;
   return true;
 }
 
-function walk(
-  sent: ts.Type,
-  expected: ts.Type,
+function* walk(
+  sent: ReadType,
+  expected: ReadType,
   path: string,
   depth: number,
   ctx: WalkContext
-): void {
-  const { checker } = ctx;
-  if (!isComparableObject(sent, checker) || !isComparableObject(expected, checker)) {
+): Asks<void> {
+  const { types } = ctx;
+  if (!(yield* isComparableObject(sent, types)) || !(yield* isComparableObject(expected, types))) {
     return;
   }
 
-  const sentProps = new Map(sent.getProperties().map((p) => [p.getName(), p]));
-  const expectedProps = new Map(expected.getProperties().map((p) => [p.getName(), p]));
+  const sentProps = new Map((yield* types.properties(sent)).map((p) => [p.name, p]));
+  const expectedProps = new Map((yield* types.properties(expected)).map((p) => [p.name, p]));
   /** Members the receiver declares and the sender has no member for, optional
    * ones included. Only the REQUIRED ones are a difference; the rest still
    * count here, because a receiver waiting on a member it never gets is what
@@ -325,7 +276,7 @@ function walk(
   let absent = 0;
 
   for (const [name, expectedProp] of expectedProps) {
-    const at = memberPath(path, expectedProp, checker);
+    const at = yield* memberPath(path, expectedProp, types);
     const sentProp = sentProps.get(name);
     const supplied = ctx.serverSupplied.has(name);
     if (!sentProp) {
@@ -335,13 +286,13 @@ function walk(
       // An optional member the sender omits is what optional MEANS. Naming it
       // would state that the receiver requires it, which is false, and it is
       // not what the judge rejected the pair for.
-      if (!isOptional(expectedProp)) {
+      if (!types.isOptional(expectedProp)) {
         ctx.found.push({ path: at, nature: 'missing_in_sent' });
       }
       continue;
     }
-    const sentOptional = isOptional(sentProp);
-    const expectedOptional = isOptional(expectedProp);
+    const sentOptional = types.isOptional(sentProp);
+    const expectedOptional = types.isOptional(expectedProp);
     if (sentOptional && !expectedOptional) {
       ctx.found.push({ path: at, nature: 'optional_in_sent' });
     } else if (!sentOptional && expectedOptional && !supplied) {
@@ -350,25 +301,25 @@ function walk(
       // member is optional only in the probe's reading, so no gap is stated.
       ctx.found.push({ path: at, nature: 'optional_in_expected' });
     }
-    const sentType = memberType(sentProp, ctx);
-    const expectedType = memberType(expectedProp, ctx);
-    if (ctx.isAssignableTo(sentType, expectedType)) continue;
-    const sentInner = checker.getNonNullableType(sentType);
-    const expectedInner = checker.getNonNullableType(expectedType);
+    const sentType = yield* memberType(sentProp, ctx);
+    const expectedType = yield* memberType(expectedProp, ctx);
+    if (yield* types.isAssignableTo(sentType, expectedType)) continue;
+    const sentInner = yield* types.nonNullable(sentType);
+    const expectedInner = yield* types.nonNullable(expectedType);
     if (
       depth + 1 < MAX_FIELD_DEPTH &&
-      isComparableObject(sentInner, checker) &&
-      isComparableObject(expectedInner, checker)
+      (yield* isComparableObject(sentInner, types)) &&
+      (yield* isComparableObject(expectedInner, types))
     ) {
-      walk(sentInner, expectedInner, at, depth + 1, ctx);
+      yield* walk(sentInner, expectedInner, at, depth + 1, ctx);
       continue;
     }
     ctx.found.push({
       path: at,
       nature: 'type_differs',
-      sentText: printType(sentType, ctx),
-      expectedText: printType(expectedType, ctx),
-      ...openLeafOf(sentType, expectedType, ctx),
+      sentText: yield* printType(sentType, ctx),
+      expectedText: yield* printType(expectedType, ctx),
+      ...(yield* openLeafOf(sentType, expectedType, ctx)),
     });
   }
 
@@ -381,17 +332,17 @@ function walk(
   if (absent === 0) return;
   for (const [name, sentProp] of sentProps) {
     if (expectedProps.has(name)) continue;
-    ctx.found.push({ path: memberPath(path, sentProp, checker), nature: 'extra_in_sent' });
+    ctx.found.push({ path: yield* memberPath(path, sentProp, types), nature: 'extra_in_sent' });
   }
 }
 
 /** The `openLeaf` field of a difference, when the leaf is proven open. */
-function openLeafOf(
-  sent: ts.Type,
-  expected: ts.Type,
+function* openLeafOf(
+  sent: ReadType,
+  expected: ReadType,
   ctx: WalkContext
-): { openLeaf: OpenLeafKind } | Record<string, never> {
-  const kind = openLeafKind(sent, expected, ctx);
+): Asks<{ openLeaf: OpenLeafKind } | Record<string, never>> {
+  const kind = yield* openLeafKind(sent, expected, ctx);
   return kind === undefined ? {} : { openLeaf: kind };
 }
 
@@ -405,24 +356,28 @@ function openLeafOf(
  * - The generic recursive JSON value where the expected side names an object
  *   (not an array) shape, recognised by structure, never by name.
  */
-function openLeafKind(sent: ts.Type, expected: ts.Type, ctx: WalkContext): OpenLeafKind | undefined {
-  const { checker } = ctx;
-  const expectedMembers = constituentsOf(checker.getNonNullableType(expected));
+function* openLeafKind(
+  sent: ReadType,
+  expected: ReadType,
+  { types }: WalkContext
+): Asks<OpenLeafKind | undefined> {
+  const { flags } = types;
+  const expectedMembers = yield* constituentsOf(yield* types.nonNullable(expected), types);
   if (expectedMembers.length === 0) return undefined;
-  const primitive: [ts.TypeFlags, ts.TypeFlags, OpenLeafKind][] = [
-    [ts.TypeFlags.String, ts.TypeFlags.StringLiteral, 'string'],
-    [ts.TypeFlags.Number, ts.TypeFlags.NumberLiteral, 'number'],
-    [ts.TypeFlags.Boolean, ts.TypeFlags.BooleanLiteral, 'boolean'],
+  const primitive: [number, number, OpenLeafKind][] = [
+    [flags.String, flags.StringLiteral, 'string'],
+    [flags.Number, flags.NumberLiteral, 'number'],
+    [flags.Boolean, flags.BooleanLiteral, 'boolean'],
   ];
   for (const [flag, literalFlag, kind] of primitive) {
     if (sent.flags & flag) {
       return expectedMembers.every((member) => (member.flags & literalFlag) !== 0) ? kind : undefined;
     }
   }
-  if (!isJsonValue(sent, ctx)) return undefined;
+  if (!(yield* isJsonValue(sent, types))) return undefined;
   return expectedMembers.length === 1 &&
-    (expectedMembers[0].flags & ts.TypeFlags.Object) !== 0 &&
-    !checker.isArrayLikeType(expectedMembers[0])
+    (expectedMembers[0].flags & flags.Object) !== 0 &&
+    !(yield* types.isArrayLike(expectedMembers[0]))
     ? 'json'
     : undefined;
 }
@@ -434,57 +389,54 @@ function openLeafKind(sent: ts.Type, expected: ts.Type, ctx: WalkContext): OpenL
  * spelling of it (an alias, an interface extending `Array`, a mapped object
  * whose values may be absent) is the same type here.
  */
-function isJsonValue(type: ts.Type, ctx: WalkContext): boolean {
-  if (!type.isUnion()) return false;
-  const { checker, isAssignableTo } = ctx;
-  const itself = (other: ts.Type): boolean =>
-    other === type || (isAssignableTo(other, type) && isAssignableTo(type, other));
+function* isJsonValue(type: ReadType, types: TypeReader): Asks<boolean> {
+  const { flags } = types;
+  if (!(type.flags & flags.Union)) return false;
+  function* itself(other: ReadType): Asks<boolean> {
+    return other === type || (yield* sameType(other, type, types));
+  }
   const seen = new Set<string>();
-  for (const member of type.types) {
-    const flags = member.flags;
-    if (flags & ts.TypeFlags.String) seen.add('string');
-    else if (flags & ts.TypeFlags.Number) seen.add('number');
-    else if (flags & ts.TypeFlags.BooleanLiteral) seen.add(member === checker.getTrueType() ? 'true' : 'false');
-    else if (flags & ts.TypeFlags.Null) seen.add('null');
-    else if ((flags & ts.TypeFlags.Object) === 0) return false;
-    else if (checker.isArrayLikeType(member)) {
-      const element = checker.getIndexTypeOfType(member, ts.IndexKind.Number);
-      if (checker.isTupleType(member) || !element || !itself(element)) return false;
+  for (const member of yield* types.partsOf(type)) {
+    if (member.flags & flags.String) seen.add('string');
+    else if (member.flags & flags.Number) seen.add('number');
+    else if (member.flags & flags.BooleanLiteral) seen.add((yield* types.isTrueLiteral(member)) ? 'true' : 'false');
+    else if (member.flags & flags.Null) seen.add('null');
+    else if ((member.flags & flags.Object) === 0) return false;
+    else if (yield* types.isArrayLike(member)) {
+      const element = yield* types.numberIndexType(member);
+      if (types.isTuple(member) || !element || !(yield* itself(element))) return false;
       seen.add('array');
     } else {
-      const infos = checker.getIndexInfosOfType(member);
-      if (member.getProperties().length > 0 || infos.length !== 1) return false;
+      const infos = yield* types.indexInfos(member);
+      if ((yield* types.properties(member)).length > 0 || infos.length !== 1) return false;
       const [info] = infos;
-      if ((info.keyType.flags & ts.TypeFlags.String) === 0) return false;
-      const values = constituentsOf(info.type).filter(
-        (value) => (value.flags & ts.TypeFlags.Undefined) === 0
+      if ((info.key.flags & flags.String) === 0) return false;
+      const values = (yield* constituentsOf(info.value, types)).filter(
+        (value) => (value.flags & flags.Undefined) === 0
       );
       // The values, with an absent one set aside, are the union itself.
-      if (values.length === 0 || !values.every((value) => isAssignableTo(value, type))) {
-        return false;
+      if (values.length === 0) return false;
+      for (const value of values) {
+        if (!(yield* types.isAssignableTo(value, type))) return false;
       }
-      if (!isAssignableTo(type, info.type)) return false;
+      if (!(yield* types.isAssignableTo(type, info.value))) return false;
       seen.add('object');
     }
   }
   return seen.size === 7;
 }
 
-function isOptional(symbol: ts.Symbol): boolean {
-  return (symbol.flags & ts.SymbolFlags.Optional) !== 0;
+/** The members of a union, or the type alone. */
+function* constituentsOf(type: ReadType, types: TypeReader): Asks<readonly ReadType[]> {
+  return type.flags & types.flags.Union ? yield* types.partsOf(type) : [type];
 }
 
-function memberType(symbol: ts.Symbol, ctx: WalkContext): ts.Type {
-  return ctx.checker.getTypeOfSymbolAtLocation(symbol, ctx.at);
+function memberType(symbol: ReadSymbol, ctx: WalkContext): Asks<ReadType> {
+  return ctx.types.typeOf(symbol, ctx.at);
 }
 
-function printType(type: ts.Type, ctx: WalkContext): string {
-  const text = ctx.checker.typeToString(
-    type,
-    undefined,
-    ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.InTypeAlias
-  );
-  const flat = text.replace(/\s+/g, ' ').trim();
+function* printType(type: ReadType, ctx: WalkContext): Asks<string> {
+  const flat = (yield* ctx.types.print(type)).replace(/\s+/g, ' ').trim();
   return flat.length > MAX_TYPE_TEXT ? `${flat.slice(0, MAX_TYPE_TEXT - 1)}…` : flat;
 }
 

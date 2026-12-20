@@ -20,7 +20,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import ts from 'typescript';
 import { buildProbe, decisiveAssignmentLine, type ProbePlan } from '../src/capture/check-probe.js';
-import { openProbeProgram } from '../src/capture/check-deep.js';
+import { openProbeProgram } from '../src/capture/type-reader.js';
 import { pairFieldReports } from '../src/capture/check-fields.js';
 import { classifyPair, type RawDiagnostic } from '../src/capture/check-classify.js';
 import type { CheckPairSpec } from '../src/capture/api.js';
@@ -161,11 +161,15 @@ describe('a producer wider than the consumer reads stays incompatible and says w
     const plan = plans.get(key)!;
     const opened = openProbeProgram(dir, [plan]);
     assert.ok(opened, 'the probe program must open');
-    const source = opened.program
-      .getSourceFiles()
-      .find((sf) => sf.fileName.endsWith(`/probes/${plan.fileName}`));
+    const config = ts.readConfigFile(path.join(dir, 'tsconfig.json'), ts.sys.readFile).config;
+    const probe = path.join(dir, 'probes', plan.fileName);
+    const program = ts.createProgram(
+      [probe],
+      ts.parseJsonConfigFileContent(config, ts.sys, dir).options
+    );
+    const source = program.getSourceFile(probe);
     assert.ok(source, 'the probe must be in the program');
-    const probeDiags: RawDiagnostic[] = opened.program
+    const probeDiags: RawDiagnostic[] = program
       .getSemanticDiagnostics(source)
       .map((d) => ({
         file: `probes/${plan.fileName}`,

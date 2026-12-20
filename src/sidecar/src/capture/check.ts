@@ -11,8 +11,9 @@
  *
  * Seam: this file imports only node builtins, `typescript` (for the version
  * string), and the rest of this bundle. The sidecar reaches it only through
- * ./index.js. The judge is the `tsc` CLI (no compiler API), which keeps the
- * check phase TS7-ready by construction.
+ * ./index.js. The type errors come from the `tsc` CLI's text; what the walks
+ * over the same probes add is read through that compiler's API
+ * (./type-reader.ts).
  */
 
 import { spawn } from 'node:child_process';
@@ -46,10 +47,17 @@ import {
   type AssembledWorkspace,
 } from './check-workspace.js';
 import { buildPoisonIndexes, type StubPoisonIndex } from './check-poison.js';
-import { openProbeProgram, pairForeignFindings, probeDeepFindings } from './check-deep.js';
+import { pairForeignFindings, probeDeepFindings } from './check-deep.js';
 import { onlyDeclaredOpenMembers } from './deep-walk.js';
 import { pairFieldReports } from './check-fields.js';
 import { pairDispatchUnions } from './check-union.js';
+import {
+  DEFAULT_WALK_ANSWER_LIMIT_MS,
+  openProbeProgram,
+  readNativeProbes,
+  WalkFailure,
+  type ProbeProgram,
+} from './type-reader.js';
 
 export type CheckProgress = (phase: CheckProgressPhase, message: string) => void;
 
@@ -335,12 +343,11 @@ export const JUDGE_COMPILER_PACKAGE = 'typescript-native';
 /**
  * The judge's tsc: the host's native executable, from the platform package
  * the compiler installs as an optional dependency (`@typescript/
- * typescript-<platform>-<arch>`), found by the same walk as the bins. Where it
- * is not installed (an install that omits optional dependencies, such as the
- * cloud runner's, or a pnpm store the walk does not reach), TypeScript 6's own
- * tsc, which ships for ts-morph anyway. The two read every probe the same
- * (measured on 1,018 real probes; the one wording difference moves only a
- * verdict's `codes`), so the fallback changes no verdict, only the time.
+ * typescript-<platform>-<arch>`). It is looked up from that compiler's own
+ * package, as node would, so the two are one version: the judge reads both its
+ * executable and its API. Where either is not installed (an install that omits
+ * optional dependencies, or a pnpm store the walk does not reach), TypeScript
+ * 6's own tsc, which ships for ts-morph anyway, is the whole judge.
  */
 export function judgeTscPath(
   from: string = sidecarRoot(),
@@ -348,19 +355,27 @@ export function judgeTscPath(
   arch: string = process.arch
 ): string {
   const exe = platform === 'win32' ? 'tsc.exe' : 'tsc';
-  const native = path.join('@typescript', `typescript-${platform}-${arch}`, 'lib', exe);
-  const found = resolveVendored(native, from);
-  if (fs.existsSync(found)) return found;
+  const api = resolveVendored(JUDGE_COMPILER_PACKAGE, from);
+  const native = resolveVendored(
+    path.join('@typescript', `typescript-${platform}-${arch}`, 'lib', exe),
+    api
+  );
+  if (fs.existsSync(api) && fs.existsSync(native)) return native;
   return resolveVendored(path.join('typescript', 'bin', 'tsc'), from);
+}
+
+/** Whether a tsc path is the native executable of a platform package. */
+function isNativeTsc(tscPath: string): boolean {
+  return tscPath
+    .split(/[\\/]/)
+    .some((p) => p.startsWith('typescript-') && p !== JUDGE_COMPILER_PACKAGE);
 }
 
 /** Which compiler a tsc path is, in words, for the run log and the result. */
 export function judgeLabel(tscPath: string): string {
   const version = compilerVersion(tscPath);
+  if (isNativeTsc(tscPath)) return `TypeScript ${version} (native)`;
   const parts = tscPath.split(/[\\/]/);
-  if (parts.some((p) => p.startsWith('typescript-') && p !== JUDGE_COMPILER_PACKAGE)) {
-    return `TypeScript ${version} (native)`;
-  }
   if (parts.includes('typescript') && parts[parts.length - 2] === 'bin') {
     return `TypeScript ${version} (native compiler not installed)`;
   }
@@ -672,24 +687,50 @@ export async function runCheck(
     return scope.all || scope.aliases.has(alias) ? scope.reason : undefined;
   };
 
-  // Fact-ness walk (carrick#707, R1d): the probe gates are whole-type only,
-  // so a compared pair is only a fact about two known types when neither side
-  // carries a member-level any/unknown HERE — after install, where the capture
-  // could not look (carrick#450). It sets `resolved` and nothing else; no
-  // bucket depends on it.
   const tAttributed = Date.now();
-  const probeProgram = openProbeProgram(ws.probesDir, probing);
-  const deepByPair = probeDeepFindings(probeProgram, probing);
-  // The same program answers which FIELDS differ on a pair the judge called
-  // incompatible (carrick-tools/carrick-cloud#1118). It names what the verdict
-  // is about; it never decides one.
-  const fieldsByPair = pairFieldReports(probeProgram, probing);
-  // And which pairs compared a union the expected side takes only in part,
-  // the rest failing by nothing but the weak-type check (carrick#1995).
-  const unionsByPair = pairDispatchUnions(probeProgram, probing);
-  // And which sides read a declaration only another service declares
-  // (carrick#1047 J1-1).
-  const foreignByPair = pairForeignFindings(probeProgram, probing, ws);
+  let findings: WalkFindings;
+  try {
+    findings = await walkProbes(
+      tscPath,
+      ws,
+      probing,
+      opts.walkAnswerLimitMs ?? DEFAULT_WALK_ANSWER_LIMIT_MS
+    );
+  } catch (e) {
+    // Two of the walks set verdicts, so without them no probed pair has one:
+    // neither the ones `tsc` passed nor the ones it rejected.
+    if (!(e instanceof WalkFailure)) throw e;
+    const reason = scrubPaths(e.message, scrubCtx);
+    if (cleanup) safeRm(ws);
+    return {
+      success: false,
+      workspace_dir: cleanup ? '' : ws.workspaceDir,
+      isolation: 'pnpm',
+      install_ok: true,
+      ts_version: tsVersion,
+      judge,
+      verdicts: sortVerdicts([
+        ...unverifiableAll(
+          probing,
+          `walk:${e.kind}`,
+          `${reason}; compatibility cannot be verified.`
+        ),
+        ...preGated,
+        ...unresolved,
+      ]),
+      degraded_services: dedupeDegraded([
+        ...degraded,
+        ...opts.stubs.map((s) => ({ service_name: s.service_name, reason })),
+      ]),
+      errors: [...errors, reason],
+      compiler_end: {
+        exit_code: e.end.exitCode,
+        signal: e.end.signal,
+        heap_limit: false,
+        heap_cap_mb: null,
+      },
+    };
+  }
   const tProbeProgram = Date.now();
 
   const verdicts = sortVerdicts([
@@ -699,11 +740,11 @@ export async function runCheck(
         probeDiags: probeDiagsByPair.get(plan.pairId) ?? [],
         poisonReason,
         scrubCtx,
-        deepFindings: deepByPair.get(plan.pairId),
-        fieldReport: fieldsByPair.get(plan.pairId),
-        dispatchUnion: unionsByPair.get(plan.pairId),
+        deepFindings: findings.deep.get(plan.pairId),
+        fieldReport: findings.fields.get(plan.pairId),
+        dispatchUnion: findings.unions.get(plan.pairId),
         rawTextSide: rawTextSideOf(plan, aliasRecords),
-        foreign: foreignByPair.get(plan.pairId),
+        foreign: findings.foreign.get(plan.pairId),
       })
     ),
     ...preGated,
@@ -733,6 +774,49 @@ export async function runCheck(
       classify: tClassified - tProbeProgram,
     },
   };
+}
+
+/** What the walks over the assembled probes found, each by pair id. */
+interface WalkFindings {
+  /**
+   * Fact-ness (carrick#707, R1d): the probe gates are whole-type only, so a
+   * compared pair is only a fact about two known types when neither side
+   * carries a member-level any/unknown HERE, after install, where the capture
+   * could not look (carrick#450). It sets `resolved` and nothing else.
+   */
+  deep: ReturnType<typeof probeDeepFindings>;
+  /** Which FIELDS differ (carrick-tools/carrick-cloud#1118). It names what the
+   * verdict is about; it never decides one. */
+  fields: ReturnType<typeof pairFieldReports>;
+  /** Which pairs compared a union the expected side takes only in part, the
+   * rest failing by nothing but the weak-type check (carrick#1995). */
+  unions: ReturnType<typeof pairDispatchUnions>;
+  /** Which sides read a declaration only another service declares
+   * (carrick#1047 J1-1). */
+  foreign: ReturnType<typeof pairForeignFindings>;
+}
+
+/**
+ * Every walk over the probes, read through the compiler that just judged them
+ * (`tscPath`): the two halves of one answer then share one default library.
+ * Rejects with a `WalkFailure` when the native compiler does not finish.
+ */
+async function walkProbes(
+  tscPath: string,
+  ws: AssembledWorkspace,
+  plans: ProbePlan[],
+  answerLimitMs: number
+): Promise<WalkFindings> {
+  const walk = (opened: ProbeProgram | undefined): WalkFindings => ({
+    deep: probeDeepFindings(opened, plans),
+    fields: pairFieldReports(opened, plans),
+    unions: pairDispatchUnions(opened, plans),
+    foreign: pairForeignFindings(opened, plans, ws),
+  });
+  if (plans.length === 0) return walk(undefined);
+  if (!isNativeTsc(tscPath)) return walk(openProbeProgram(ws.probesDir, plans));
+  const api = resolveVendored(JUDGE_COMPILER_PACKAGE);
+  return readNativeProbes(ws.probesDir, tscPath, api, answerLimitMs, walk);
 }
 
 /**

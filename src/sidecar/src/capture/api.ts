@@ -888,6 +888,10 @@ export interface CheckOptions {
   /** Silence limit for the workspace install, in ms (default 120000): an
    * install that prints nothing for this long is killed the same way. */
   installIdleTimeoutMs?: number;
+  /** How long the compiler may take over one answer to the walks, in ms
+   * (default 60000). Past it the compiler is killed and every probed pair
+   * reads unverifiable with gate `walk:timeout`. */
+  walkAnswerLimitMs?: number;
   /** Delete the scratch workspace before returning (default true). Tests that
    * inspect the assembled tree pass false. */
   cleanup?: boolean;

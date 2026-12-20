@@ -70,6 +70,16 @@ describe('capture bundle seam (pinned decision 11a)', () => {
     for (const file of tsFiles(CAPTURE)) {
       for (const spec of importsOf(file)) {
         if (spec.startsWith('node:') || spec === 'typescript') continue;
+        // The judge's walks load TypeScript 7 at run time from the package
+        // beside its executable; they import its types only.
+        if (
+          path.basename(file) === 'type-reader.ts' &&
+          ['typescript-native/ast', 'typescript-native/sync'].includes(spec)
+        ) {
+          const statement = fs.readFileSync(file, 'utf8').split('\n').find((l) => l.includes(`'${spec}'`));
+          assert.match(statement ?? '', /^import type /, `${spec} is imported for more than its types`);
+          continue;
+        }
         // A relative specifier must RESOLVE inside capture/: a `./`-prefixed
         // escape like `./../legacy.js` or `./sub/../../x.js` is a boundary
         // violation the bare prefix check waved through (adversarial-review
