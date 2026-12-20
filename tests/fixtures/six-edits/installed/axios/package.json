@@ -1,0 +1,12 @@
+{
+  "name": "axios",
+  "version": "1.18.1",
+  "main": "dist/node/axios.cjs",
+  "types": "index.d.ts",
+  "exports": {
+    ".": {
+      "types": { "require": "./index.d.cts", "default": "./index.d.ts" },
+      "default": "./index.js"
+    }
+  }
+}

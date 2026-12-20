@@ -1272,6 +1272,10 @@ TypeScript 6. No engine source imports it: a build puts it in place of
 waits for. A file not on the list that fails, or one on it that passes, fails CI,
 so the list only shrinks.
 
+`node lister/ts7-bundle.mjs` builds the one-file engine on the layer, with its
+compiler beside it, into `dist/ts7-bundle`. `tests/check_changed_layer_test.rs`
+compares its `check --changed` answers with today's engine.
+
 ## Files
 
 | File | Description |

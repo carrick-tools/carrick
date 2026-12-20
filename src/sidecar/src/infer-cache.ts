@@ -116,6 +116,8 @@ export function sidecarIdentity(): string {
   }
   const require = createRequire(import.meta.url);
   for (const pkg of ['typescript', 'ts-morph']) {
+    // A bundled engine has both in the file hashed above, and neither beside it.
+    if (!fs.existsSync(path.join(here, 'infer-cache.js'))) break;
     const manifest = JSON.parse(fs.readFileSync(require.resolve(`${pkg}/package.json`), 'utf8')) as {
       version?: string;
     };

@@ -1,0 +1,92 @@
+#!/usr/bin/env node
+/**
+ * Build the engine for a customer's machine as one file with no TypeScript 6
+ * in it: the built sidecar, with the compiler layer (src/ts7) in place of
+ * `typescript` and of the copy inside `@ts-morph/common`.
+ *
+ *   npm ci --prefix lister   # once: esbuild, kept out of the sidecar's own install
+ *   node lister/ts7-bundle.mjs [--out <dir>]
+ *
+ * Writes a folder shaped like the sidecar's own (default `dist/ts7-bundle`),
+ * which `CARRICK_SIDECAR_DIR` can name: `dist/src/index.js`, a `package.json`
+ * and the compiler it runs (`scripts/lay-compiler.mjs`) in `node_modules`.
+ *
+ * Nothing ships this yet: the `carrick` package still copies the unbundled
+ * engine (npm/carrick/scripts/copy-sidecar.mjs).
+ */
+import { build } from 'esbuild';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { BANNER } from './build.mjs';
+import { layCompiler } from '../scripts/lay-compiler.mjs';
+
+const sidecarRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const built = join(sidecarRoot, 'dist', 'src');
+const LAYER = join(built, 'ts7', 'index.js');
+
+/** The layer for `import ts from 'typescript'`, and for CommonJS code that requires it. */
+const layerAsTypescript = {
+  name: 'layer-as-typescript',
+  setup(on) {
+    const layer = (kind) => (kind === 'require-call' ? { path: 'typescript', namespace: 'layer' } : { path: LAYER });
+    on.onResolve({ filter: /^typescript$/ }, ({ kind }) => layer(kind));
+    on.onResolve({ filter: /^\.\/typescript(\.js)?$/ }, ({ kind, importer }) =>
+      importer.includes(join('@ts-morph', 'common')) ? layer(kind) : undefined
+    );
+    on.onLoad({ filter: /.*/, namespace: 'layer' }, () => ({
+      contents: `module.exports = require(${JSON.stringify(LAYER)}).default;`,
+      resolveDir: sidecarRoot,
+    }));
+  },
+};
+
+/** Each module finds files from its own place (`import.meta.url`), which in one file is the bundle's. Give each its own back. */
+export const ownPlace = {
+  name: 'own-place',
+  setup(on) {
+    on.onLoad({ filter: /\.js$/ }, ({ path }) => {
+      if (!path.startsWith(built + sep)) return undefined;
+      const place = JSON.stringify(`./${relative(built, path).split(sep).join('/')}`);
+      return { loader: 'js', contents: readFileSync(path, 'utf8').replaceAll('import.meta.url', `new URL(${place}, import.meta.url).href`) };
+    });
+  },
+};
+
+/** Build the bundle into `outDir`; returns the files it was made from. */
+export async function buildTs7Bundle({ outDir, plugins = [layerAsTypescript, ownPlace] }) {
+  if (!existsSync(LAYER)) throw new Error(`lister/ts7-bundle.mjs: ${LAYER} is missing; run npm run build first`);
+  const outfile = join(outDir, 'dist', 'src', 'index.js');
+  mkdirSync(dirname(outfile), { recursive: true });
+  const { metafile } = await build({
+    entryPoints: [join(built, 'index.js')],
+    absWorkingDir: sidecarRoot,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node24',
+    outfile,
+    external: ['*.node'],
+    banner: { js: BANNER },
+    charset: 'utf8',
+    legalComments: 'eof',
+    logLevel: 'warning',
+    metafile: true,
+    plugins,
+  });
+  writeFileSync(join(outDir, 'package.json'), `${JSON.stringify({ name: '@carrick/type-sidecar', private: true, type: 'module' }, null, 2)}\n`);
+  const stamp = join(built, 'engine-stamp.json');
+  if (existsSync(stamp)) copyFileSync(stamp, join(outDir, 'dist', 'src', 'engine-stamp.json'));
+  copyFileSync(join(sidecarRoot, 'node_modules', 'ts-morph', 'LICENSE'), join(outDir, 'LICENSE-ts-morph'));
+  return Object.keys(metafile.inputs);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const { values } = parseArgs({ options: { out: { type: 'string', default: join(sidecarRoot, 'dist', 'ts7-bundle') } } });
+  const outDir = resolve(values.out);
+  for (const made of ['dist', 'node_modules']) rmSync(join(outDir, made), { recursive: true, force: true });
+  const inputs = await buildTs7Bundle({ outDir });
+  await layCompiler(join(sidecarRoot, 'node_modules'), join(outDir, 'node_modules'));
+  console.log(`lister/ts7-bundle.mjs: ${outDir} (${inputs.length} files)`);
+}
