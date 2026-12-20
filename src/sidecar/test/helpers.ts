@@ -458,9 +458,9 @@ export class SidecarClient {
               // A progress frame is not an answer (carrick#1914).
               if (response?.status === 'progress') continue;
               const promise = this.responsePromises.shift();
-              if (promise) {
-                promise.resolve(response);
-              }
+              // What the engine logged before it answered is in the other pipe,
+              // which this turn of the event loop may not have read yet.
+              if (promise) setImmediate(() => promise.resolve(response));
             } catch (err) {
               console.error('Failed to parse response:', line);
             }
