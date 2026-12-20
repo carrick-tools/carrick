@@ -18,7 +18,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import ts from "typescript";
+import { computeLineStarts } from "typescript-native/ast/scanner";
 import { commitHeld, textAtCommit } from "../facts/diff.ts";
 import { contractKey } from "../facts/lines.ts";
 import { commitsOf, indexedCommit, localCheckouts } from "../facts/peers.ts";
@@ -30,6 +30,7 @@ import type { HeldLine, HeldRequest, ServiceEngine, ServiceInit, ServiceRuntime,
 import { CAUSE_BUDGET_MS, causesOf, probePlan, type Cause, type Plan, type Spot } from "./cause.ts";
 import { StalePull, Ts7Lsp, type Diag as LspDiag, type Engine, type Place } from "./engine.ts";
 import { anchorsBetween, valueIsExpression } from "./anchor.ts";
+import { HeldParser, type SourceFile } from "./parser.ts";
 import { heldRootOf, placedPath, shadowDir } from "./paths.ts";
 import {
   arm,
@@ -153,22 +154,35 @@ const groupKey = (row: ContractRow, group: number): string =>
 const checkKey = (row: ContractRow, group: number, at: number): string => `${groupKey(row, group)}\0${at}`;
 const posId = (row: ContractRow, at: number): string => `${identity(row)}\0${at}`;
 
-/** Lines and offsets of one text, TypeScript's own (the compiler states positions as line and character). */
-function lineMap(text: string): { offset: (line: number, character: number) => number; line: (offset: number) => number; position: (offset: number) => { line: number; character: number } } {
-  const sf = ts.createSourceFile("held.ts", text, ts.ScriptTarget.Latest, false);
+/**
+ * Lines and offsets of one text, TypeScript's own line starts (the compiler states positions as line and character). Needs no parse.
+ * An offset outside the text, or a position that does not exist in it, gives the text's nearest end.
+ */
+export function lineMap(text: string): { offset: (line: number, character: number) => number; line: (offset: number) => number; position: (offset: number) => { line: number; character: number } } {
+  const starts = computeLineStarts(text);
+  const lineOf = (offset: number): number => {
+    let low = 0;
+    let high = starts.length - 1;
+    while (low < high) {
+      const mid = (low + high + 1) >> 1;
+      if (starts[mid]! <= offset) low = mid;
+      else high = mid - 1;
+    }
+    return low;
+  };
+  const clamp = (offset: number): number => Math.min(Math.max(offset, 0), text.length);
   return {
     position: (offset) => {
-      const p = sf.getLineAndCharacterOfPosition(Math.min(Math.max(offset, 0), text.length));
-      return { line: p.line, character: p.character };
+      const at = clamp(offset);
+      const line = lineOf(at);
+      return { line, character: at - starts[line]! };
     },
     offset: (line, character) => {
-      try {
-        return sf.getPositionOfLineAndCharacter(line, character);
-      } catch {
-        return text.length;
-      }
+      if (line < 0 || line >= starts.length) return text.length;
+      const at = starts[line]! + character;
+      return (line < starts.length - 1 ? at >= starts[line + 1]! : at > text.length) ? text.length : at;
     },
-    line: (offset) => sf.getLineAndCharacterOfPosition(Math.min(Math.max(offset, 0), text.length)).line + 1,
+    line: (offset) => lineOf(clamp(offset)) + 1,
   };
 }
 
@@ -219,6 +233,8 @@ class HeldService implements ServiceEngine {
   private readonly sigs = new Map<string, string>();
   /** Plain text of every file the engine holds open. */
   private readonly known = new Map<string, string>();
+  /** carrick#5745: the text a deleted file last had in the engine, until the file is back: the edit that restores it is moved from this text. */
+  private readonly gone = new Map<string, string>();
   /** The service's rows, and their positions by value file. */
   private rows: ContractRow[] = [];
   private readonly byFile = new Map<string, Pos[]>();
@@ -247,7 +263,7 @@ class HeldService implements ServiceEngine {
    * fact stamp it was read under. A check that lost its place (an edit no rule could follow) is placed again from it when
    * the text comes back. Cleared when the fact file changes: its spans are then new and this text pairs with the old ones.
    */
-  private readonly indexText = new Map<string, { commit: string; stamp: string; text: string; /** Its parse, kept by the first re-anchor that needs it. */ parsed: { old?: ts.SourceFile } }>();
+  private readonly indexText = new Map<string, { commit: string; stamp: string; text: string; /** Its parse, kept by the first re-anchor that needs it. */ parsed: { old?: SourceFile } }>();
   /** Set when a check lost or regained its place: the placed record is written after the answer. */
   private placedStale = false;
   private readonly unarmed = new Map<string, Unarmed>();
@@ -302,6 +318,8 @@ class HeldService implements ServiceEngine {
   private readonly init: ServiceInit;
   private readonly deps: Required<Pick<RuntimeDeps, "rows" | "stamp" | "commits" | "repoPaths" | "graphqlTypes">> & { root: string; home?: string; env: NodeJS.ProcessEnv };
   private readonly engine: Engine;
+  /** Parses a text through this engine's own compiler process (carrick#5745): a new engine is a new parser. */
+  private readonly parser: HeldParser;
   private readonly w: string;
   private readonly wire: string[];
   private readonly gql: GraphqlChecks;
@@ -328,6 +346,7 @@ class HeldService implements ServiceEngine {
     this.init = init;
     this.deps = deps;
     this.engine = engine;
+    this.parser = new HeldParser(engine);
     this.w = w;
     this.wire = wire;
     this.gql = gql;
@@ -456,8 +475,8 @@ class HeldService implements ServiceEngine {
     const base = this.baseline(rel, text);
     if (typeof base === "string") return noneFor(base);
     const entries: Entry[] = [];
-    const anchor = anchorsBetween(rel, base.old, text);
-    const isExpression = valueIsExpression(rel, text);
+    const anchor = anchorsBetween(this.parser, rel, base.old, text);
+    const isExpression = valueIsExpression(this.parser, rel, text);
     const oldLines = positions.some((p) => p.row.side === "consumer") ? lineMap(base.old) : null;
     for (const p of positions) {
       if (oldLines !== null && p.row.side === "consumer") {
@@ -482,7 +501,7 @@ class HeldService implements ServiceEngine {
       const stored = { file: rel, start: span[0], end: span[1] };
       let placed = mapValue(stored, base.regions);
       if (placed === "crossed") {
-        const again = anchor(stored, base.regions);
+        const again = await anchor(stored, base.regions);
         if (typeof again === "string") {
           log(`value_edited ${this.init.service} ${rel} ${again}`);
           p.row.groups.forEach((_, g) => no(p, g, "value_edited"));
@@ -492,9 +511,18 @@ class HeldService implements ServiceEngine {
       }
       // A request row's stored position must be an expression (M5): the name of a declaration wrapped in a check turns it into a call.
       // Decided before the overlay, on the text the value was placed on.
-      if (isRequest(p.row) && !isExpression(placed)) {
-        p.row.groups.forEach((_, g) => no(p, g, VALUE_NOT_AN_EXPRESSION));
-        continue;
+      if (isRequest(p.row)) {
+        const expression = await isExpression(placed);
+        if (expression === null) {
+          // The compiler that parses is gone: not read as an expression and not read as a name; the next text decides again.
+          log(`value_edited ${this.init.service} ${rel} compiler_gone`);
+          p.row.groups.forEach((_, g) => no(p, g, "value_edited"));
+          continue;
+        }
+        if (!expression) {
+          p.row.groups.forEach((_, g) => no(p, g, VALUE_NOT_AN_EXPRESSION));
+          continue;
+        }
       }
       this.values.set(p.id, placed);
       // A request group whose callers' literal values the scan did not read stays unarmed (M4).
@@ -583,12 +611,14 @@ class HeldService implements ServiceEngine {
     open: Array<{ u: { k: string; n: number; group: number }; key: string }>,
   ): Promise<void> {
     const shadow = this.shadow(rel);
-    const rows = open
-      .map(({ u, key }) => {
-        const input = inputs[u.n]!;
-        const type = input.groups[u.group]!.type;
-        return { u, key, input, type, keys: topKeys(type), value: entries[u.n]!.value };
-      })
+    const parsed: Array<{ u: (typeof open)[number]["u"]; key: string; input: CheckInput; type: string; keys: string[] | null; value: Value }> = [];
+    // One at a time, in order: the same questions to the one compiler process, as the synchronous parse asked them.
+    for (const { u, key } of open) {
+      const input = inputs[u.n]!;
+      const type = input.groups[u.group]!.type;
+      parsed.push({ u, key, input, type, keys: await topKeys(this.parser, type), value: entries[u.n]!.value });
+    }
+    const rows = parsed
       // A GraphQL row (either form) keeps today's reason: the narrowed type accepts any property name, so the engine's unwrapping of a one-key envelope never happens (a gap, not measured further).
       // A request row is never split either (M8): reversed narrowing is unmeasured.
       .filter((r) => r.keys !== null && r.input.form?.kind !== "graphql" && r.input.form?.kind !== "request" && this.splitOn.get(r.key) !== text);
@@ -755,9 +785,9 @@ class HeldService implements ServiceEngine {
    * dropped, never placed by a guess (its check would speak on whatever node it
    * landed on), and the file is gated again.
    */
-  private remap(rel: string, old: string, text: string): void {
+  private async remap(rel: string, old: string, text: string): Promise<void> {
     const regions = regionsBetween(old, text);
-    const anchor = anchorsBetween(rel, old, text);
+    const anchor = anchorsBetween(this.parser, rel, old, text);
     for (const pos of this.byFile.get(rel) ?? []) {
       const value = this.values.get(pos.id);
       if (value === undefined) continue;
@@ -768,7 +798,7 @@ class HeldService implements ServiceEngine {
       }
       // carrick#5242 K1/R1: the holder places a crossed value again. A check armed on the gate text is never judged again (K2): when the
       // holder refuses, it is lost until a text places it again (`replace`); a position with no armed check keeps its regate (K4).
-      const again = anchor(value, regions);
+      const again = await anchor(value, regions);
       if (typeof again !== "string") {
         this.values.set(pos.id, again);
         continue;
@@ -803,7 +833,7 @@ class HeldService implements ServiceEngine {
    * (no git call here): the stored span moves by the regions between that text and `text`, or by its holder when one crossed it.
    * Nothing is placed when the cache is gone (the fact file changed, so the spans are new); the next gate places it.
    */
-  private replace(rel: string, text: string): void {
+  private async replace(rel: string, text: string): Promise<void> {
     const cached = this.indexText.get(rel);
     if (cached === undefined || cached.stamp !== this.stampSeen || cached.commit !== indexedCommit(this.commits, this.init.repo)) return;
     let regions: Region[] | null = null;
@@ -813,7 +843,7 @@ class HeldService implements ServiceEngine {
       const stored = { file: rel, start: span[0], end: span[1] };
       regions ??= regionsBetween(cached.text, text);
       const mapped = mapValue(stored, regions);
-      const placed = mapped === "crossed" ? (anchor ??= anchorsBetween(rel, cached.text, text, cached.parsed))(stored, regions) : mapped;
+      const placed = mapped === "crossed" ? await (anchor ??= anchorsBetween(this.parser, rel, cached.text, text, cached.parsed))(stored, regions) : mapped;
       if (typeof placed === "string") continue;
       this.values.set(pos.id, placed);
       this.placedStale = true;
@@ -841,13 +871,22 @@ class HeldService implements ServiceEngine {
       this.ownFiles.delete(rel);
       this.sigs.delete(rel);
       fs.rmSync(this.shadow(rel), { force: true });
+      // carrick#5745: the engine closes the document and is told of the deletion, and the file is no longer known: restoring the same text is an edit again, not "nothing moved".
+      const last = this.known.get(rel);
+      if (last !== undefined) this.gone.set(rel, last);
+      this.known.delete(rel);
+      // Its view is dropped too: the twin and widen passes put every view's text back into the engine, which would open the closed document again.
+      this.views.delete(rel);
+      this.engine.closeDocument?.(this.shadow(rel));
       this.textMoved = true;
       return;
     }
     this.ownFiles.add(rel);
     this.sigs.set(rel, this.sigOf(rel));
-    const old = this.known.get(rel);
-    if (old === text) return;
+    const known = this.known.get(rel);
+    if (known === text) return;
+    const old = known ?? this.gone.get(rel);
+    this.gone.delete(rel);
     // A file the engine has not been told about yet, still as the shadow copied it, moves no text.
     const unmoved = old === undefined && readTextOrNull(this.shadow(rel)) === text;
     fs.mkdirSync(path.dirname(this.shadow(rel)), { recursive: true });
@@ -858,7 +897,7 @@ class HeldService implements ServiceEngine {
     if (this.byFile.has(rel)) {
       if (old !== undefined) {
         await this.timer.run("remap", () => this.remap(rel, old, text));
-        this.replace(rel, text);
+        await this.replace(rel, text);
         this.refill(rel);
       }
       this.queue(rel, this.transientIds(rel));
@@ -1249,8 +1288,9 @@ class HeldService implements ServiceEngine {
     return this.engine.rss();
   }
 
-  close(): Promise<void> {
-    return this.engine.close();
+  async close(): Promise<void> {
+    await this.parser.close();
+    await this.engine.close();
   }
 }
 
@@ -1483,7 +1523,7 @@ export function createRuntime(options: RuntimeDeps): ServiceRuntime {
         await service.gate(false);
         snapshot.clear();
       } catch (error) {
-        await engine.close();
+        await service.close();
         return { state: "error", reason: String(error) };
       }
       return { engine: service };

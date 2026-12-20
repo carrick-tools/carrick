@@ -5,7 +5,7 @@
 // for any property it states whose value is `BAD` (the stated type is read as the runtime writes it).
 // Every name is invented: service `orders`, routes `GET /a` and `GET /b`.
 
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -18,6 +18,10 @@ import { StalePull, type Diag, type Engine, type Place } from "../src/held/engin
 import { placedPath } from "../src/held/paths.ts";
 import { createRuntime } from "../src/held/runtime.ts";
 import { buildFacts, factsPath } from "../src/facts/store.ts";
+import { lend, startParser } from "./held-parser-rig.ts";
+
+const parserRig = startParser();
+after(() => parserRig.close());
 
 const ON = { CARRICK_COMPILER_LINES: "1", CARRICK_CONTRACT_LINES: "1" };
 const REPO = "shop";
@@ -169,7 +173,7 @@ async function rig(t: { after: (fn: () => void | Promise<void>) => void }, files
   await writeFacts(Object.keys(files).map((rel, i) => rowFor(rel, i === 0 ? "GET /a" : "GET /b")));
   const entry = path.join(dir, "engine.mjs");
   fs.writeFileSync(entry, FAKE_ENGINE);
-  const compiler = new FakeCompiler();
+  const compiler = lend(new FakeCompiler(), parserRig);
   const init: ServiceInit = { repo: REPO, service: SERVICE, repo_path: root, sidecar_root: root, tsconfig: null, scan_root: root };
   const env = { ...process.env, ...ON };
   const real = createRuntime({ root, home, entry, env, makeEngine: () => compiler });

@@ -33,6 +33,13 @@ export interface Engine {
    * states no cause line.
    */
   locate?(file: string, position: { line: number; character: number }, kind: "definition" | "typeDefinition"): Promise<Place[]>;
+  /**
+   * The pipe of an API session on this compiler's own process (`custom/initializeAPISession`), or null when it
+   * cannot give one. Optional: an engine without it answers no parse, and the re-anchor refuses with a reason (carrick#5745 L7).
+   */
+  apiPipe?(): Promise<string | null>;
+  /** The file is gone from the disk: close its document, report the deletion and forget its text and version (carrick#5745). */
+  closeDocument?(file: string): void;
   /** The file's whole text, as it is now. The first call opens it, later ones replace it. */
   set(file: string, text: string): void;
   /** Diagnostics for each file, asked together. Rejects when the compiler cannot answer in full. */
@@ -181,6 +188,33 @@ export class Ts7Lsp implements Engine {
   set(file: string, text: string): void {
     this.texts.set(file, text);
     void this.ready.then(() => this.send(file, text)).catch(() => undefined);
+  }
+
+  async apiPipe(): Promise<string | null> {
+    try {
+      await this.ready;
+      const answer = await this.request("custom/initializeAPISession", {});
+      const pipe = (answer.result as { pipe?: unknown } | null)?.pipe;
+      return answer.error || typeof pipe !== "string" ? null : pipe;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * An open document wins over the disk, so a deleted file is closed here and the deletion reported: the next answer
+   * reads the file as gone. The text and version are forgotten, so a file restored later opens as version 1 again.
+   */
+  closeDocument(file: string): void {
+    this.texts.delete(file);
+    const opened = this.versions.delete(file);
+    const uri = pathToFileURL(file).toString();
+    void this.ready
+      .then(() => {
+        if (opened) this.write({ method: "textDocument/didClose", params: { textDocument: { uri } } });
+        this.write({ method: "workspace/didChangeWatchedFiles", params: { changes: [{ uri, type: 3 }] } });
+      })
+      .catch(() => undefined);
   }
 
   /** Send `text` as `file`'s next version, marked when the file can hold the marker; the version sent. */

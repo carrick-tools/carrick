@@ -51,7 +51,7 @@ function answerFor(root: string, count: number, file = "a.ts"): CheckResult {
     recheck: {
       ran: "extraction",
       elapsed_ms: 5,
-      new_functions: Array.from({ length: count }, (_, i) => ({ name: `made${i}`, line: i + 1, similar: [1, 2, 3, 4, 5, 6].map(similarRow) })),
+      new_functions: Array.from({ length: count }, (_, i) => ({ name: `made${i}`, line: i + 1, end_line: i + 3, similar: [1, 2, 3, 4, 5, 6].map(similarRow) })),
     },
   } as unknown as CheckResult;
 }

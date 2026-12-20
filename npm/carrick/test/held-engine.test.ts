@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -191,6 +191,36 @@ test("locate asks the real compiler for a definition and a type definition, and 
     assert.equal(ty.length, 1);
     assert.equal(ty[0]!.file, lib);
     assert.equal(ty[0]!.range.start.line, 0, "the interface");
+  } finally {
+    await engine.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+// carrick#5745: an open document wins over the disk, so a file deleted behind the engine was still answered from its old text.
+test("a deleted file is closed: the importer's answer changes on the next pull, three times in three, and restoring the same text brings the first answer back", async () => {
+  const cwd = realpathSync(mkdtempSync(path.join(os.tmpdir(), "held-engine-")));
+  const engine = new Ts7Lsp(nativeTsc(), cwd);
+  try {
+    cpSync(shadowFixture, cwd, { recursive: true });
+    const lib = path.join(cwd, "lib.ts");
+    const use = path.join(cwd, "use.ts");
+    const original = readFileSync(lib, "utf8");
+    engine.set(lib, original);
+    engine.set(use, readFileSync(use, "utf8"));
+    assert.deepEqual((await engine.pull([use])).get(use), [], "the first answer");
+    for (let round = 0; round < 3; round += 1) {
+      // The same order the runtime follows: the edit, then the deletion on disk and in the engine, then a pull.
+      engine.set(lib, `export const answer: number = ${round + 2};\n`);
+      assert.deepEqual((await engine.pull([use])).get(use), [], `round ${round}: edited`);
+      rmSync(lib);
+      engine.closeDocument(lib);
+      const gone = (await engine.pull([use])).get(use) ?? [];
+      assert.equal(gone.some((d) => d.code === 2307), true, `round ${round}: the importer reads the module as missing, ${JSON.stringify(gone.map((d) => d.message))}`);
+      writeFileSync(lib, original);
+      engine.set(lib, original);
+      assert.deepEqual((await engine.pull([use])).get(use), [], `round ${round}: restored, the first answer`);
+    }
   } finally {
     await engine.close();
     rmSync(cwd, { recursive: true, force: true });

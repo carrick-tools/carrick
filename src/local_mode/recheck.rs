@@ -2990,6 +2990,7 @@ fn new_functions(
         .map(|function| super::contract::NewFunction {
             name: function.name,
             line: function.line,
+            end_line: function.end_line,
             similar: Vec::new(),
         })
         .collect();
@@ -3324,6 +3325,28 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// carrick#5745: a new function carries the last line of its definition, read from the
+    /// parse that names it, so an editor needs no parse of its own to tell where it ends.
+    #[test]
+    fn a_new_function_states_where_it_ends() {
+        let text = "export function a(): number {\n  return 1;\n}\n\nexport const b = () => {\n  return 2;\n};\n";
+        let stated = crate::pr_functions::stated_in(
+            std::path::Path::new("x.ts"),
+            "x.ts".to_string(),
+            text.to_string(),
+        )
+        .expect("the text parses");
+        let found = super::new_functions(
+            &std::collections::BTreeSet::new(),
+            stated.into_values().filter(|function| !function.anonymous),
+        );
+        let spans: Vec<(&str, u32, u32)> = found
+            .iter()
+            .map(|function| (function.name.as_str(), function.line, function.end_line))
+            .collect();
+        assert_eq!(spans, [("a", 1, 3), ("b", 5, 7)], "{found:?}");
+    }
+
     /// carrick#3948: the re-check says whether the compiler engine was ready
     /// from the re-scan's own record: not found (`spawn`) and past its ready
     /// budget (`init`) are not ready; an engine that died while reading

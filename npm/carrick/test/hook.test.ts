@@ -551,7 +551,7 @@ test("a repo whose re-check is known not to fit prints nothing on every edit", a
     stale_since: "2026-09-06T21:14:03Z",
     reason: "an earlier re-check of this repo ran past its budget against this index",
     known_miss: true,
-    new_functions: [{ name: "slugify", line: 12 }],
+    new_functions: [{ name: "slugify", line: 12, end_line: 29 }],
   };
   fs.writeFileSync(knownMiss, JSON.stringify(body));
   const env = fakeEnv({ HOME: home, CARRICK_FAKE_FIXTURE: knownMiss });

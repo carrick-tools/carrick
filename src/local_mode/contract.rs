@@ -824,6 +824,10 @@ pub struct NewFunction {
     pub name: String,
     /// Where it starts, so a reader can open it without searching.
     pub line: u32,
+    /// The last line of its definition, from the same parse (1-based). An
+    /// editor reads it to tell a position inside the function from one in
+    /// older code below it (carrick#5745).
+    pub end_line: u32,
     /// Indexed functions this one may already exist as, best first, at most
     /// [`carrick_match::SIMILAR_ROWS`], read from its name, body tokens and
     /// signature (`similar.rs`, carrick-cloud#3490). Empty when no indexed

@@ -16,6 +16,7 @@
       {
         "name": "readStdin",
         "line": 999,
+        "end_line": 1001,
         "similar": [
           {
             "name": "readAll",

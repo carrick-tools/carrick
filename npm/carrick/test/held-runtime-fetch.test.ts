@@ -2,7 +2,7 @@
 // `index_text_unavailable`), each edit answer looks again, locally, once, and the routes are gated when the commit is there.
 // The real runtime over a fake compiler engine, as held-runtime-reanchor.test.ts. Every name is invented.
 
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -14,6 +14,10 @@ import type { Diag, Engine } from "../src/held/engine.ts";
 import { placedPath } from "../src/held/paths.ts";
 import { createRuntime } from "../src/held/runtime.ts";
 import { buildFacts, factsPath } from "../src/facts/store.ts";
+import { lend, startParser } from "./held-parser-rig.ts";
+
+const parserRig = startParser();
+after(() => parserRig.close());
 
 const REPO = "shop";
 const SERVICE = "orders";
@@ -164,7 +168,7 @@ async function rig(t: { after: (fn: () => void | Promise<void>) => void }, optio
   fs.writeFileSync(path.join(shim, "git"), `#!/bin/sh\necho "$*" >> '${log}'\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
   const entry = path.join(dir, "engine.mjs");
   fs.writeFileSync(entry, FAKE_ENGINE([A]));
-  const compiler = new FakeCompiler();
+  const compiler = lend(new FakeCompiler(), parserRig);
   const init: ServiceInit = { repo: REPO, service: SERVICE, repo_path: root, sidecar_root: root, tsconfig: null, scan_root: root };
   const runtime = createRuntime({ root, home, entry, env: { ...process.env, PATH: `${shim}:${process.env["PATH"] ?? ""}` }, makeEngine: () => compiler });
   const started = await runtime.start(init);
