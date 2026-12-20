@@ -25,9 +25,12 @@ export declare class Holder<A> { held: A; make<B>(input: B): Box<A, B> }
 export interface Flat { id: number }
 export type Infers<C> = C extends { ctx: infer X } ? X : { strict: string };
 export type Plain<C> = C extends string ? 1 : 2;
+export declare const kept: string | number;
 export declare const box: Box<number>;
 export declare const holder: Holder<string>;
 export declare const flat: Flat;
+export declare const tuple: [first: string, second: number];
+export declare const list: Array<string>;
 export declare function infers<C>(options: { id: C } & Infers<C>): void;
 export declare function plain<C>(options: { id: C } & Plain<C>): void;
 `;
@@ -79,9 +82,11 @@ function read(ts: Compiler) {
     };
   };
   return {
+    tuple: () => declared('tuple'),
     box: declared('box'),
     holder: declared('holder'),
     flat: declared('flat'),
+    list: declared('list'),
     infers: conditional('infers'),
     plain: conditional('plain'),
   };
@@ -93,10 +98,15 @@ describe('the compiler layer reads the declarations of a type as TypeScript 6 do
     assert.deepStrictEqual(want.box.typeParameters, ['T', 'U']);
     assert.deepStrictEqual(want.holder.typeParameters, ['A']);
     assert.strictEqual(want.flat.typeParameters, undefined);
-    assert.deepStrictEqual(
-      [read(layer as Compiler).box, read(layer as Compiler).holder, read(layer as Compiler).flat],
-      [want.box, want.holder, want.flat]
-    );
+    // A library class declares its own.
+    assert.deepStrictEqual(want.list.typeParameters, ['T']);
+    const got = read(layer as Compiler);
+    assert.deepStrictEqual([got.box, got.holder, got.flat, got.list], [want.box, want.holder, want.flat, want.list]);
+  });
+
+  it('and does not answer a tuple, whose target declares one for each element in TypeScript 6 and none in TypeScript 7', { skip: (six as unknown) === layer && 'the layer is the typescript here' }, () => {
+    assert.strictEqual(read(six).tuple().typeParameters?.length, 2);
+    assert.throws(() => read(layer as Compiler).tuple(), /does not answer a tuple's type parameters/);
   });
 
   it('the root of a conditional type: what it infers, what it checks, and where it is declared', () => {

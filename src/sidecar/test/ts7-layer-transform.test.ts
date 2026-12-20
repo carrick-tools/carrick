@@ -25,9 +25,10 @@ type Compiler = typeof six;
 const SOURCE = `export declare const Shape: { kind: 'square' | 'circle' | 'blob'; tags: ('b' | 'a')[]; make: (input: 'y' | 'x') => 'q' | 'p'; maybe?: string | undefined };
 export declare const Plain: { id: number; name: string };
 export declare const Pair: [first: 'b' | 'a', second: number];
+export declare const Cond: <T>(input: T) => T extends string ? 'b' | 'a' : 'd' | 'c';
 export declare const Ref: Array<'two' | 'one'> | { id: number; name: string };
 `;
-const NAMES = ['Shape', 'Plain', 'Pair', 'Ref'];
+const NAMES = ['Shape', 'Plain', 'Pair', 'Ref', 'Cond'];
 
 let root: string;
 before(() => {
@@ -90,6 +91,8 @@ describe('ts.transform on the compiler layer says what TypeScript 6 says', () =>
   it('for the union orderer the engine runs: every union sorted, at every depth', () => {
     const want = run(six, (ts) => [orderUnions(ts)]);
     assert.deepStrictEqual(want.Shape, ['{ kind: "blob" | "circle" | "square"; tags: ("a" | "b")[]; make: (input: "x" | "y") => "p" | "q"; maybe?: string | undefined; }']);
+    // A union inside a conditional type is ordered too.
+    assert.ok(want.Cond[0].includes('"a" | "b"') && want.Cond[0].includes('"c" | "d"'), want.Cond[0]);
     assert.deepStrictEqual(run(layer as Compiler, (ts) => [orderUnions(ts)]), want);
   });
 
