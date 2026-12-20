@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.233](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.232...carrick-v0.3.233) (2026-12-20)
+
+
+### Features
+
+* **compiler engine:** a layer that answers TypeScript's API from TypeScript 7 ([#5748](https://github.com/carrick-tools/carrick/issues/5748)) ([5a3de5e](https://github.com/carrick-tools/carrick/commit/5a3de5e898953b90d78a689c7a7bee2aff40466e))
+
+
+### Bug Fixes
+
+* **compiler engine:** a signature-tail annotation place counts only the outermost type node ([#5740](https://github.com/carrick-tools/carrick/issues/5740)) ([68f3851](https://github.com/carrick-tools/carrick/commit/68f3851a769bc679b1a34660de4d768a7cc84761))
+* **compiler engine:** lift two model type-place refusals (projected member, unresolved import) ([#5742](https://github.com/carrick-tools/carrick/issues/5742)) ([f481b76](https://github.com/carrick-tools/carrick/commit/f481b76cc59c30f23c29636247eaec3b8dca0b17))
+* **held:** the package parses through TypeScript 7 and a deleted file is closed ([#5751](https://github.com/carrick-tools/carrick/issues/5751)) ([d0cd3c5](https://github.com/carrick-tools/carrick/commit/d0cd3c5d2df425487aeb8b6ff48cebc49a823716))
+
+
+### Refactoring
+
+* **compiler engine:** one common-folder function, and TypeScript reads bun's lockfile ([#5754](https://github.com/carrick-tools/carrick/issues/5754)) ([99be3d0](https://github.com/carrick-tools/carrick/commit/99be3d01fbb7f76742d623daf293b892246545d7))
+
 ## [0.3.232](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.231...carrick-v0.3.232) (2026-12-20)
 
 
