@@ -29,7 +29,7 @@ env:
   CARRICK_INTERNAL_SCAN: "1"
 
 jobs:
-  # The Rust tests run as 21 shards on 21 runners. Each shard compiles only the
+  # The Rust tests run as 22 shards on 22 runners. Each shard compiles only the
   # library and the test binaries it runs (about 40 s), so the slowest shard,
   # not the sum, is what a PR waits on. Before the split four shards of
   # 260-400 s each compiled every target they ran in one `cargo test` call.
@@ -53,6 +53,9 @@ jobs:
   # operation timeout, fresh process) and the signal and panic-hook tests need
   # a machine with no other test binary on it, and carrick-match flips features
   # the other targets are built with (carrick#2150).
+  #
+  # `ts7-layer` also builds the engine bundle that runs on the compiler layer
+  # (src/sidecar/src/ts7), which its tests compare with today's engine.
   #
   # To rebalance: sum each binary's per-test durations from a recent main
   # run (the log parser in the first comment of #2149), read
@@ -162,6 +165,10 @@ jobs:
             runner: cargo
             targets: >-
               --test integration_test --test inline_handler_response_test --test xrepo_harness_test --test sibling_declared_host_test --test env_var_whole_url_test --test exclude_patterns_test --test stated_generic_body_anchor_test --test site_payloads_test --test caller_built_body_test --test llm_cassette_hard_gate_test --test response_init_bag_test --test one_row_per_request_test --test deno_npm_specifier_test --test route_request_object_test --test type_homes_test --test summary_method_from_label_test --test url_local_branches_test --test request_summary_test
+          - shard: ts7-layer
+            runner: cargo
+            targets: >-
+              --test check_changed_layer_test
           - shard: steps
             runner: steps
             targets: >-
@@ -231,6 +238,14 @@ jobs:
             bins="$bins $version=$dir/carrick"
           done
           echo "CARRICK_PREVIOUS_RELEASE_BINS=$bins" >> "$GITHUB_ENV"
+
+      - name: Build and test the engine bundle on the compiler layer
+        if: matrix.shard == 'ts7-layer'
+        working-directory: src/sidecar
+        run: |
+          npm ci --prefix lister
+          node lister/ts7-bundle.mjs
+          node --test dist/test/lister/ts7-bundle.test.js
 
       # One build of every target this shard runs, before any of it runs, so
       # the test steps find their binaries Fresh.

@@ -1,0 +1,13 @@
+{
+  "rules": [
+    {
+      "wrapperSymbols": ["AxiosResponse"],
+      "machineryIndicators": ["status", "config"],
+      "originModuleGlobs": ["axios", "axios/index"],
+      "payloadGenericIndex": 0,
+      "payloadPropertyPath": ["data"],
+      "unwrapRecursively": true,
+      "maxDepth": 3
+    }
+  ]
+}

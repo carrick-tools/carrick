@@ -1,0 +1,7 @@
+{
+  "services": [
+    { "name": "people", "directory": "apps/people", "internalEnvVars": ["ORDER_SERVICE_URL"] },
+    { "name": "orders", "directory": "apps/orders" },
+    { "name": "notices", "directory": "apps/notices", "internalEnvVars": ["PEOPLE_SERVICE_URL", "ORDER_SERVICE_URL"] }
+  ]
+}

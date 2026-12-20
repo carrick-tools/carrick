@@ -1,0 +1,27 @@
+{
+  "frameworks": [],
+  "data_fetchers": ["axios"],
+  "messaging_clients": [],
+  "socket_clients": [],
+  "notes": "",
+  "client_semantics": [
+    {
+      "package": "axios",
+      "major": 1,
+      "status": "answered",
+      "clients": [
+        {
+          "export": "default",
+          "factories": [{ "member": "create", "base_url_key": "baseURL" }],
+          "verbs": [
+            { "member": "get", "method": "GET", "args": "path_options" },
+            { "member": "post", "method": "POST", "args": "path_body" }
+          ],
+          "requests": [
+            { "member": null, "args": "config", "url_key": "url", "method_key": "method", "body_key": "data" }
+          ]
+        }
+      ]
+    }
+  ]
+}
