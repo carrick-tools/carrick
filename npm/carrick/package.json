@@ -1,6 +1,6 @@
 {
   "name": "carrick",
-  "version": "0.3.229",
+  "version": "0.3.230",
   "carrickCache": {
     "cache_version": 22,
     "intent_cache_version": 2
@@ -109,13 +109,6 @@
     "typescript": "6.0.2",
     "typescript-native": "npm:typescript@7.1.2",
     "zod": "^3.23.0"
-  },
-  "optionalDependencies": {
-    "@carrick-tools/cli-darwin-arm64": "0.3.229",
-    "@carrick-tools/cli-darwin-x64": "0.3.229",
-    "@carrick-tools/cli-linux-arm64": "0.3.229",
-    "@carrick-tools/cli-linux-x64": "0.3.229",
-    "@carrick-tools/cli-win32-x64": "0.3.229"
   },
   "devDependencies": {
     "@types/node": "^24.13.3"

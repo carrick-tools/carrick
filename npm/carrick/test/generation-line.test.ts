@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fakeEnv, fixturePath, runHook } from "./helpers.ts";
+import { fakeEnv, fixturePath, runHook, settleRunner, waitForSessionAnswers } from "./helpers.ts";
 import { context, lineOf, patchEdit, workspace, type Ws } from "./facts-helpers.ts";
 import { generationGap } from "../src/hosted-snapshot.ts";
 import type { StatusResult } from "../src/contract.ts";
@@ -44,6 +44,11 @@ test("a fact file newer than the local index is said once at session start and o
   const env = { HOME: ws.home, CARRICK_FAKE_FIXTURE: fixtures.status };
   const start = await runHook("session-start.ts", { cwd: ws.root, env: fakeEnv(env) });
   assert.match(start.stdout.split("\n")[0] ?? "", SENTENCE, start.stdout);
+  // The session start queued a `refresh` for a runner, and that runner keeps the env it started with (the
+  // status fixture). A runner still alive when the edit queues its check takes it and answers with that env,
+  // so the check gets no payload and the carrier prints nothing. Wait for it to end: the edit then starts
+  // its own runner, with the check fixture. A real session has one binary and one env, so no customer sees this.
+  await settleRunner(ws.root);
 
   const file = ws.at("api/src/orders.ts");
   const at = lineOf(file, "const key");
@@ -52,7 +57,6 @@ test("a fact file newer than the local index is said once at session start and o
   // A fact file answers the edit; its check is queued and arrives with the next carrier.
   await edit(fixtures.check);
   const carrier = async () => {
-    const { waitForSessionAnswers } = await import("./helpers.ts");
     await waitForSessionAnswers(ws.home, "gen");
     const run = await runHook("post-bash.ts", {
       payload: { hook_event_name: "PostToolUse", tool_name: "Bash", session_id: "gen", cwd: ws.root, tool_input: { command: "ls" }, tool_response: { stdout: "" } },

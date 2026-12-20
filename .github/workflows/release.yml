@@ -397,9 +397,10 @@ jobs:
             runner: macos-latest
             target: x86_64-apple-darwin
           # Nothing in this repo has ever been built or run on Windows. It is
-          # allowed to fail rather than hold up a release: a platform package
-          # that does not publish leaves an optional dependency that resolves
-          # to nothing, which npm skips with a warning.
+          # allowed to fail its build, but the `publish` job then refuses to
+          # publish `carrick` (it names all five platform packages, and one
+          # that is not on npm would resolve to nothing), so a failed win32
+          # build holds the release until it is rerun.
           - platform: win32
             arch: x64
             runner: windows-latest
@@ -689,7 +690,7 @@ jobs:
           path: dist/tarballs
           merge-multiple: true
 
-      # Every step from here to `Publish carrick` is safe to re-run: a version
+      # Every step from here to the end of this job is safe to re-run: a version
       # the registry already holds is skipped rather than published again, so
       # re-running a failed job resumes where it stopped (carrick#1140). Before
       # that, npm's 403 on the first already-live tarball killed every re-run.
@@ -711,7 +712,7 @@ jobs:
           for tarball in "${tarballs[@]}"; do
             # Name and version from the tarball itself rather than from its
             # filename, so the check and the wait below ask about exactly what
-            # is published — and only about that, since win32 is allowed to fail.
+            # is published.
             manifest=$(tar -xzOf "$tarball" package/package.json)
             name=$(node -p "JSON.parse(process.argv[1]).name" "$manifest")
             version=$(node -p "JSON.parse(process.argv[1]).version" "$manifest")
@@ -776,58 +777,37 @@ jobs:
 
       # prepack builds the emit and bundles the sidecar, and fails when the
       # sidecar imports something the package does not declare.
-      - name: Publish carrick
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          cd npm/carrick
-          VERSION="${{ needs.target.outputs.version }}"
-          if [ "$(curl -sS -o /dev/null -w '%{http_code}' \
-            "https://registry.npmjs.org/carrick/$VERSION")" = "200" ]; then
-            echo "carrick@$VERSION is already on the registry, skipping"
-            exit 0
-          fi
-          # `npm install`, not `npm ci`: nothing here needs a lockfile that
-          # agrees with the manifest, and at a release no lockfile can. The
-          # pins name the exact version being released, so a committed
-          # lockfile's entries are always a release behind, and a regenerate is
-          # only as good as what the registry served that second — 0.3.54 and
-          # 0.3.55 both died here, one on stale entries and one on an entry
-          # that vanished while the registry caught up. `npm install` resolves
-          # fresh, tolerates an optional dependency it cannot reach, and gives
-          # prepack the toolchain it needs. `npm publish` reads the manifest,
-          # never the lock, and the lock is not published.
-          npm install --ignore-scripts --no-audit --no-fund
-          if ! out=$(npm publish --access public 2>&1); then
-            echo "$out"
-            grep -qE "previously (published|staged)" <<<"$out" || exit 1
-            echo "::warning::carrick@$VERSION was already accepted and is still being processed"
-          else
-            echo "$out"
-          fi
-
-      # npm queues the main package for processing too (0.3.72), so a publish
-      # that returned is not yet an install that works. Waiting here makes a
-      # green job mean `npx carrick@<version>` resolves, and a stall a red job
-      # that a re-run resumes.
-      - name: Wait until carrick is readable
-        timeout-minutes: 50
+      - name: Pack carrick as it is published
         run: |
           set -euo pipefail
-          VERSION="${{ needs.target.outputs.version }}"
-          DEADLINE=$(( $(date +%s) + 2700 ))
-          delay=5
-          until [ "$(curl -sS -o /dev/null -w '%{http_code}' \
-            "https://registry.npmjs.org/carrick/$VERSION")" = "200" ]; do
-            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-              echo "::error::carrick@$VERSION was published but is still not readable after 45 minutes. Nothing here publishes twice, so re-run this job once the registry serves it."
-              exit 1
-            fi
-            echo "waiting for carrick@$VERSION (${delay}s)"
-            sleep "$delay"
-            if [ "$delay" -lt 60 ]; then delay=$(( delay * 2 )); else delay=60; fi
-          done
-          echo "carrick@$VERSION is readable"
+          # The checked-in manifest and lockfile name no platform package
+          # (carrick#5116): the pins would name a version that is not on npm
+          # until this job has run, which is what kept the lockfile red on
+          # every release commit. So the lockfile always agrees with the
+          # manifest and `npm ci` installs the toolchain prepack needs.
+          (cd npm/carrick && npm ci --ignore-scripts --no-audit --no-fund)
+          # The five packages go in here, at the version being published, from
+          # the one list the binary lookup uses. It refuses to publish when one
+          # of them is not on the registry: win32 is allowed to fail its build,
+          # but a `carrick` that names a package nobody can install is worse
+          # than a release that waits for it.
+          node npm/platform/stamp-optional-dependencies.mjs npm/carrick/package.json \
+            --expect-version "${{ needs.target.outputs.version }}" --registry https://registry.npmjs.org
+          mkdir -p pack
+          (cd npm/carrick && npm pack --pack-destination "$GITHUB_WORKSPACE/pack")
+
+      # Before the publish, not after: customers' machines upgrade themselves
+      # to the newest version on npm.
+      - name: Install the package as a customer would and run it
+        run: bash scripts/prove-cli-tarball.sh pack/carrick-*.tgz
+
+      # A green job means `npx carrick@<version>` resolves, and a stall is a red
+      # job that a re-run resumes.
+      - name: Publish carrick and wait until it is readable
+        timeout-minutes: 50
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: bash scripts/publish-tarball.sh pack/carrick-*.tgz
 
   # The second package of the release (carrick#5701): what Carrick's cloud
   # runner installs, from the same commit and the same linux-arm64 binary as the
@@ -907,59 +887,6 @@ jobs:
           GH_TOKEN: ${{ secrets.CARRICK_CLOUD_DISPATCH_TOKEN }}
           SOURCE_SHA: ${{ needs.target.outputs.sha }}
         run: bash scripts/release-artifacts.sh announce-cli "${{ needs.target.outputs.tag_name }}"
-
-  # release-please bumps the npm lockfile's versions, but the five
-  # @carrick-tools/cli-* entries carry a `resolved` URL and `integrity` hash
-  # that exist only once the version is published, so `npm ci` fails on main
-  # until they are refreshed (carrick#3789). Once publish has succeeded, this
-  # opens a mechanical PR doing exactly that (scripts/npm-lock-refresh.py,
-  # tests: scripts/npm-lock-refresh.test.py). It merges on green like the other
-  # pin PRs. Its own job so a failure here never touches a publish.
-  #
-  # The PR is opened with release-please's token when set: a PR opened with the
-  # default GITHUB_TOKEN starts no workflows, so its required check would never
-  # run (the same reason release-please takes that token above).
-  lock-refresh:
-    needs: [target, publish]
-    if: ${{ needs.target.outputs.publish == 'true' && needs.target.outputs.is_latest == 'true' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: main
-          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
-
-      - name: Refresh the platform entries and open the PR
-        env:
-          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.target.outputs.version }}
-        run: |
-          set -euo pipefail
-          LOCK=npm/carrick/package-lock.json
-          HAVE=$(node -p "require('./$LOCK').version")
-          if [ "$HAVE" != "$VERSION" ]; then
-            echo "::notice::main's lockfile is at $HAVE, not $VERSION; a newer release owns the refresh."
-            exit 0
-          fi
-          python3 scripts/npm-lock-refresh.py "$VERSION" "$LOCK"
-          if git diff --quiet -- "$LOCK"; then
-            echo "The lockfile already carries the $VERSION entries; nothing to open."
-            exit 0
-          fi
-          BRANCH="lock-refresh-$VERSION"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$BRANCH"
-          git add "$LOCK"
-          git commit -m "chore(npm): refresh lockfile platform entries to $VERSION" \
-            -m "Mechanical: the five @carrick-tools/cli-* entries take the published version's resolved URL and integrity (carrick#3789)."
-          git push --force origin "$BRANCH"
-          gh pr create --base main --head "$BRANCH" \
-            --title "chore(npm): refresh lockfile platform entries to $VERSION" \
-            --body "Mechanical, opened by release.yml after $VERSION was published. Only the five \`node_modules/@carrick-tools/cli-*\` entries change (version, resolved, integrity), from \`npm view\`. Merges on green. Refs #3789."
 
   # The VS Code extension, packaged at the release version and published to the
   # galleries. Its own job on purpose: the extension is a manifest that starts
