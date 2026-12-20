@@ -59,9 +59,10 @@ interface State {
 
 // ---- options a lookup reads, with TypeScript 6's defaults
 
-const moduleOf = (options: any): number => {
+export const targetOf = (options: any): number => options.target || 12;
+export const moduleOf = (options: any): number => {
   if (typeof options.module === 'number') return options.module;
-  const target = options.target || 12;
+  const target = targetOf(options);
   return target === 99 ? 99 : target >= 9 ? 7 : target >= 7 ? 6 : target >= 2 ? 5 : 1;
 };
 export const moduleResolutionOf = (options: any): number => {
@@ -78,6 +79,9 @@ export const readsJson = (options: any): boolean => {
   return module === ts.ModuleKind.Node20 || module === ts.ModuleKind.NodeNext || moduleResolutionOf(options) === ts.ModuleResolutionKind.Bundler;
 };
 export const readsJs = (options: any): boolean => (options.allowJs === undefined ? !!options.checkJs : options.allowJs);
+
+/** Whether a package's `exports` is read. The older kinds do not know it, whatever the option says. */
+export const readsExports = (options: any): boolean => moduleResolutionOf(options) >= 3 && options.resolvePackageJsonExports !== false;
 
 function featuresOf(options: any): number {
   const kind = moduleResolutionOf(options);

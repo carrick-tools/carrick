@@ -10,6 +10,8 @@
 
 import { compiler, CompilerStopped } from './session.js';
 import { printAll } from './printer.js';
+import { namesIn, trackedIn, writtenName } from './printed-symbols.js';
+import { printedFrom } from './nodes.js';
 import { ts } from './syntax.js';
 import { LayerType, type Values } from './values.js';
 
@@ -133,6 +135,12 @@ function textInDoubleQuotes(text: string): string {
   return written;
 }
 
+/** TypeScript 6's `SymbolTracker`, as far as the engine fills one in. */
+interface Tracker {
+  moduleResolverHost?: unknown;
+  trackSymbol?(symbol: any, at: any, meaning: number): boolean;
+}
+
 const leftmost = (name: any): string | undefined => (name?.left ? leftmost(name.left) : name?.text);
 
 export function createChecker(native: any, within: Values, program: { fileId(file: any): string; roots: readonly string[]; declaringFile(specifier: string, from: any, name: string | undefined): string | undefined }): any {
@@ -142,12 +150,18 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
   let prints = 0;
   const printed = new Map<string, any>();
   const printKey = (type: LayerType, flags: unknown, at: unknown) => `${type.id} ${flags} ${at ? idOf(at) : ''}`;
+  /** What a tree says of its names is worked out when one is first asked for. */
+  const keepPrint = (type: LayerType, at: any, node: any): any => {
+    let names: ReturnType<typeof namesIn> | undefined;
+    if (node) printedFrom.set(node, () => (names ??= namesIn(node, type, at, within)));
+    return node;
+  };
   const toNodes = (types: LayerType[], flags: number | undefined) => {
     for (let from = 0; from < types.length; from += IN_ONE) {
       const part = types.slice(from, from + IN_ONE);
       try {
         const nodes = compiler().batch(...part.map((type) => native.typeToTypeNode.gen(unwrap(type), undefined, flags))) as any[];
-        nodes.forEach((node, i) => printed.set(printKey(part[i], flags, undefined), node));
+        nodes.forEach((node, i) => printed.set(printKey(part[i], flags, undefined), keepPrint(part[i], undefined, node)));
         printAll(nodes.filter(Boolean));
       } catch (error) {
         if (error instanceof CompilerStopped) throw error;
@@ -185,7 +199,14 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
     getTypeAtLocation: aboutNodes(native, within, 'getTypeAtLocation', (node) => wrap(native.getTypeAtLocation(unwrap(node))), (types) => {
       unprinted = [...new Set([...unprinted, ...types.filter((type) => type instanceof LayerType)])];
     }),
-    typeToTypeNode: (type: LayerType, at?: any, flags?: number, _internal?: number, tracker?: { moduleResolverHost?: unknown }) => {
+    typeToTypeNode: (type: LayerType, at?: any, flags?: number, internal?: number, tracker?: Tracker) => {
+      if (tracker?.trackSymbol) {
+        const { moduleResolverHost } = tracker;
+        const node = answered.typeToTypeNode(type, at, flags, internal, { moduleResolverHost });
+        const names = printedFrom.get(answered.typeToTypeNode(type, at, flags))?.() ?? new Map();
+        for (const { symbol, meaning } of trackedIn(names)) tracker.trackSymbol(symbol, at, meaning);
+        return node;
+      }
       // The engine's way to ask for modules by their declaring file (`print-type.ts`).
       if (at && tracker?.moduleResolverHost === false) {
         const asked = `${printKey(type, flags, at)} declared`;
@@ -200,7 +221,7 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
         toNodes([...new Set([type, ...wanted])], flags);
         if (printed.has(key)) return printed.get(key);
       }
-      const node = inDoubleQuotes(native.typeToTypeNode(unwrap(type), unwrap(at), flags));
+      const node = keepPrint(type, at, inDoubleQuotes(native.typeToTypeNode(unwrap(type), unwrap(at), flags)));
       printed.set(key, node);
       return node;
     },
@@ -218,10 +239,29 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
       const awaited = wrap(native.getAwaitedType(unwrap(type)));
       return awaited === type ? undefined : awaited;
     },
+    /** Whether some name or `import()` type at `at` reaches the symbol: 0 for yes, as TypeScript 6 says it. */
+    isSymbolAccessible: (symbol: any, at: any, meaning: number) => ({ accessibility: !at || isReached(symbol, at, meaning) ? 0 : 1 }),
     resolveName: (name: string, at: any, meaning: number, excludeGlobals: boolean) => {
       const from = at?.kind === SyntaxKind.SourceFile ? { document: program.fileId(at), position: at.end } : unwrap(at);
       return wrap(native.resolveName(name, meaning, from, excludeGlobals));
     },
+  };
+  const aliased = (symbol: any): any => (symbol.flags & ts.SymbolFlags.Alias ? answered.getAliasedSymbol(symbol) : symbol);
+  answered.getAliasedSymbol = (symbol: any) => wrap(native.getAliasedSymbol(unwrap(symbol)));
+  const exportsOf = (module: any): any[] => wrap(native.getExportsOfModule(unwrap(module)));
+  const isModule = (symbol: any): boolean => !!symbol.declarations?.some((d: any) => d.kind === SyntaxKind.SourceFile || (d.kind === SyntaxKind.ModuleDeclaration && d.name.kind === SyntaxKind.StringLiteral));
+  const isReached = (symbol: any, at: any, meaning: number): boolean => {
+    const named = answered.resolveName(writtenName(symbol), at, meaning | ts.SymbolFlags.Alias, false);
+    if (named && aliased(named) === aliased(symbol)) return true;
+    if (isModule(symbol)) return true;
+    if (symbol.flags & ts.SymbolFlags.TypeParameter) return false;
+    const { parent } = symbol;
+    if (parent) return exportsOf(parent).some((each) => each === symbol) && isReached(parent, at, ts.SymbolFlags.Namespace);
+    // Declared without `export`, and exported by a line of its own.
+    return !!symbol.declarations?.some((d: any) => {
+      const module = d.parent?.kind === SyntaxKind.SourceFile && answered.getSymbolAtLocation(d.parent);
+      return module && exportsOf(module).some((each) => aliased(each) === symbol);
+    });
   };
   /** Answered above with an order or a batch of their own, so not kept a second time. */
   const keepsItsOwn = new Set(['getSymbolAtLocation', 'getTypeAtLocation', 'typeToTypeNode', 'getPropertyOfType', 'getAugmentedPropertiesOfType']);

@@ -86,14 +86,6 @@ describe('options TypeScript 6 only deprecates', () => {
     const p = program({ noEmitOnError: true, esModuleInterop: false, allowSyntheticDefaultImports: false, alwaysStrict: false, ignoreDeprecations: '6.0' });
     assert.deepStrictEqual(all(p).map((d: any) => d.messageText), []);
   });
-  it('are an error where the program does not say it knows them', () => {
-    const p = program({ esModuleInterop: false });
-    assert.ok(all(p).some((d: any) => d.code === 5108), JSON.stringify(all(p).map((d: any) => d.messageText)));
-  });
-  it('keep every other option error, with ignoreDeprecations or not', () => {
-    const p = program({ ignoreDeprecations: '6.0', moduleResolution: ts.ModuleResolutionKind.Classic });
-    assert.ok(all(p).some((d: any) => d.code === 5108), JSON.stringify(all(p).map((d: any) => d.messageText)));
-  });
 });
 
 describe('a name made by the engine for the compiler to print', () => {

@@ -26,10 +26,13 @@ const NO_MODULE = 2307;
 /** "Could not find a declaration file for module '{0}'. '{1}' implicitly has an 'any' type." */
 const UNTYPED_MODULE = 7016;
 
-/** "Option '{0}' has been removed. Please remove it from your configuration." */
-const REMOVED_OPTION = 5108;
-/** The values the engine's TypeScript 5 defaults set, which TypeScript 6 deprecates and TypeScript 7 removed. */
-const DEPRECATED_IN_6 = /Option '(esModuleInterop=false|allowSyntheticDefaultImports=false|alwaysStrict=false|moduleResolution=node10)'/;
+/** "Option '{0}={1}' has been removed." Only `target=ES5` still reaches the compiler (`modules.ts`). */
+const REMOVED_VALUE = 5108;
+
+/** What a diagnostic says, with what follows from it: TypeScript 6's chain. */
+const partOf = (d: any): any => ({ messageText: d.text, category: d.category, code: d.code, next: d.messageChain?.length > 0 ? d.messageChain.map(partOf) : undefined });
+/** One that stands alone is plain text in TypeScript 6. */
+const messageOf = (d: any): any => (d.messageChain?.length > 0 ? partOf(d) : d.text);
 
 /** A file named by no path (a probe text) still needs one to be parsed. */
 const NOWHERE = '/__carrick';
@@ -275,13 +278,13 @@ export class LayerProgram implements Values {
     this.getResolvedModule(file, literal.text, ts.getModeForUsageLocation(file, literal, this.#options));
   #diagnostics(list: readonly any[]): any[] {
     return list.flatMap((d) => {
-      if (this.#silencedByDeprecations(d)) return [];
       const file = d.fileName && this.#given.fromDisk(d.fileName);
       const name = /'([^']*)'/.exec(d.text)?.[1] ?? '';
       // A `types` name the host found and the disk does not have.
       if (d.code === NO_TYPES && this.#given.hasTypes(name, file)) return [];
       const script = file && d.code === NO_MODULE ? this.#given.untyped(file, name) : undefined;
       // An import the host found, and found to be JavaScript: an error only where an implicit `any` is one.
+      if (d.code === REMOVED_VALUE) return [];
       if (script !== undefined && !(this.#options.noImplicitAny ?? this.#options.strict ?? true)) return [];
       return [
         {
@@ -290,7 +293,7 @@ export class LayerProgram implements Values {
           length: d.end - d.pos,
           code: script === undefined ? d.code : UNTYPED_MODULE,
           category: d.category,
-          messageText: script === undefined ? d.text : `Could not find a declaration file for module '${name}'. '${script}' implicitly has an 'any' type.`,
+          messageText: script === undefined ? messageOf(d) : `Could not find a declaration file for module '${name}'. '${script}' implicitly has an 'any' type.`,
         },
       ];
     });
@@ -303,16 +306,6 @@ export class LayerProgram implements Values {
   getDeclarationDiagnostics = (file?: any) => this.#reported('getDeclarationDiagnostics', file);
   getGlobalDiagnostics = () => this.#reported('getGlobalDiagnostics');
   getOptionsDiagnostics = () => this.#reported('getProgramDiagnostics');
-  /**
-   * "Option '{0}' has been removed" for a value TypeScript 6 only deprecates, in
-   * a program that sets `ignoreDeprecations: "6.0"` (as every program the
-   * engine builds does): TypeScript 6 is silent there, and `noEmitOnError` would
-   * otherwise block a capture on it. The types these values give differ
-   * (carrick#5735); the error is not how that is told.
-   */
-  #silencedByDeprecations(d: any): boolean {
-    return this.#options.ignoreDeprecations === '6.0' && d.code === REMOVED_OPTION && DEPRECATED_IN_6.test(String(d.text));
-  }
   getConfigFileParsingDiagnostics = () => [];
   /**
    * Declarations only: nothing in the engine emits JavaScript.

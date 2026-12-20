@@ -58,6 +58,8 @@ ts.Extension = {
 };
 extend('NodeFlags', { GlobalAugmentation: GLOBAL_AUGMENTATION, Namespace: NAMESPACE });
 extend('NewLineKind', { CarriageReturnLineFeed: 0, LineFeed: 1 });
+// TypeScript 7 reads no file for ES3 and says ES5 is gone, but still takes its number. The engine names both as defaults.
+extend('ScriptTarget', { ES3: 0, ES5: 1, LatestStandard: 12 });
 extend('ModuleResolutionKind', { Classic: 1, Node: 2, Node10: 2, NodeJs: 2 });
 
 // Kinds TypeScript 7's parser never makes. ts-morph keys tables by them, so
@@ -70,6 +72,13 @@ const SyntaxKind = extend('SyntaxKind', {
 
 // The name of the kind, for whoever prints one.
 SyntaxKind[SyntaxKind.EndOfFile] = 'EndOfFileToken';
+
+/** A diagnostic's message with the ones that follow from it, each on a line of its own and one step further in. */
+function flatten(message: any, newLine: string, depth = 0): string {
+  if (message === undefined || typeof message === 'string') return message ?? '';
+  const before = depth > 0 ? newLine + '  '.repeat(depth) : '';
+  return before + message.messageText + (message.next ?? []).map((next: any) => flatten(next, newLine, depth + 1)).join('');
+}
 
 const kindTest = (...kinds: number[]) => (node: any): boolean => !!node && kinds.includes(node.kind);
 Object.assign(ts, {
@@ -90,7 +99,7 @@ Object.assign(ts, {
   },
   getLineAndCharacterOfPosition: (file: any, pos: number) => file.getLineAndCharacterOfPosition(pos),
   getPositionOfLineAndCharacter: (file: any, line: number, char: number) => file.getPositionOfLineAndCharacter(line, char),
-  flattenDiagnosticMessageText: (message: any) => (typeof message === 'string' ? message : message?.messageText ?? ''),
+  flattenDiagnosticMessageText: flatten,
   escapeString: (text: string, quote: number) => {
     const escaped = JSON.stringify(text).slice(1, -1);
     return quote === ts.CharacterCodes.singleQuote ? escaped.replace(/\\"/g, '"').replace(/'/g, "\\'") : escaped;

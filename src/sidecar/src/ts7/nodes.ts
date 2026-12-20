@@ -17,6 +17,14 @@ const { SyntaxKind } = ts;
 /** Who answers `node.symbol`: the program that last read the node's file. Set by `program.ts`. */
 export const boundBy = new WeakMap<object, { symbolOf(node: any): any }>();
 
+/** The symbols of the names in a tree the checker built, by its top node. Set by `checker.ts`. */
+export const printedFrom = new WeakMap<object, () => Map<any, any>>();
+const topOf = (node: any): any => {
+  let top = node;
+  while (top.parent) top = top.parent;
+  return top;
+};
+
 /** How TypeScript 7 itself reads `name`, before anything here replaces it. */
 const nativeGetter = (prototype: any, name: string): ((this: any) => any) => {
   for (let at = prototype; at; at = Object.getPrototypeOf(at)) {
@@ -95,8 +103,8 @@ onNode('flags', function () {
   return this.keyword === SyntaxKind.NamespaceKeyword ? flags | ts.NodeFlags.Namespace : flags;
 });
 onNode('symbol', function () {
-  const file = this.getSourceFile();
-  return file && boundBy.get(file)?.symbolOf(this);
+  const top = topOf(this);
+  return printedFrom.has(top) ? printedFrom.get(top)!().get(this) : boundBy.get(this.getSourceFile())?.symbolOf(this);
 });
 onNode('modifierFlagsCache', function () {
   return this.modifierFlags ?? 0;
