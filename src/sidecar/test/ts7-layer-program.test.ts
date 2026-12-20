@@ -192,11 +192,15 @@ describe('the compiler layer and a service that is edited', () => {
     assert.deepStrictEqual(names.map((name) => typesIn(layer, p.program(), p.at(name))[0]), names.map((_, i) => `v${i}: string`));
   });
 
-  it('reads a file whose text starts with a byte order mark', () => {
+  it('reads a file whose text starts with a byte order mark, with its places where TypeScript 6 has them', () => {
+    const text = '\ufeffexport const c = [1 as number];\nexport const d = c;\n';
     const [expected, actual] = [six, layer].map((ts) => {
       const p = project(ts, FILES);
-      p.edit(['c.ts', () => '\ufeffexport const c = [1 as number];\n']);
-      return [...typesIn(ts, p.program(), p.at('a.ts')), ...typesIn(ts, p.program(), p.at('c.ts'))];
+      p.edit(['c.ts', () => text]);
+      const file = p.program().getSourceFile(p.at('c.ts'))!;
+      const places = file.statements.map((each) => [each.pos, each.getStart(), each.end, file.getLineAndCharacterOfPosition(each.getStart())]);
+      const parsed = ts.createSourceFile('c.ts', text, 99, true);
+      return [typesIn(ts, p.program(), p.at('a.ts')), typesIn(ts, p.program(), p.at('c.ts')), places, parsed.statements.map((each) => [each.pos, each.getStart(), each.end]), parsed.text === text];
     });
     assert.deepStrictEqual(actual, expected);
   });

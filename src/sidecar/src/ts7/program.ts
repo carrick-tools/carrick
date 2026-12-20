@@ -12,7 +12,7 @@ import { AddedText, homeOf } from './added-text.js';
 import { asModule, createChecker } from './checker.js';
 import { optionsFor } from './modules.js';
 import { boundBy } from './nodes.js';
-import { isAside, LIBRARY, ProgramFiles, sameHost } from './program-files.js';
+import { asGiven, isAside, LIBRARY, ProgramFiles, sameHost } from './program-files.js';
 import { defaultModeOf } from './resolution.js';
 import { compiler, CompilerStopped, libraryFolder, readingThrough } from './session.js';
 import { named } from './printed-symbols.js';
@@ -43,8 +43,9 @@ const messageOf = (d: any): any => (d.messageChain?.length > 0 ? partOf(d) : d.t
 const NOWHERE = '/__carrick';
 
 ts.createSourceFile = (name: string, text: string, target?: { impliedNodeFormat?: number } | number, _parents?: boolean, scriptKind?: number) => {
-  const parsed = compiler().createSourceFile(path.isAbsolute(name) ? name : path.join(NOWHERE, name), text.replace(/^\ufeff/, ''), scriptKind ? { scriptKind } : {});
+  const parsed = compiler().createSourceFile(path.isAbsolute(name) ? name : path.join(NOWHERE, name), asGiven(text), scriptKind ? { scriptKind } : {});
   const file = parsed.sourceFile as any;
+  if (file.text !== text) Object.defineProperty(file, 'text', { value: text, writable: true, configurable: true });
   // The tree is read from this process's copy, so the compiler need not hold its own.
   parsed.dispose();
   for (const member of ['fileName', 'resolvedPath']) {
@@ -347,7 +348,7 @@ export class LayerProgram implements Values {
     if (!file) {
       const inProgram = this.#program.getSourceFile(diskName);
       file = inProgram && this.#given.tree(name);
-      if (inProgram && file?.text !== inProgram.text) file = ts.createSourceFile(name, inProgram.text);
+      if (inProgram && asGiven(file?.text ?? '') !== inProgram.text) file = ts.createSourceFile(name, inProgram.text);
     }
     this.#files.set(name, file);
     if (file) boundBy.set(file, this);
@@ -360,7 +361,7 @@ export class LayerProgram implements Values {
     if (typeof file?.text !== 'string') return node;
     const inProgram = this.native(file);
     // A tree of another text is not this program's to speak for.
-    const isOwn = this.#files.get(file.fileName) === file || inProgram.text === file.text;
+    const isOwn = this.#files.get(file.fileName) === file || inProgram.text === asGiven(file.text);
     if (isOwn && !this.#of && boundBy.get(file) !== this) boundBy.set(file, this);
     if (node === file) return inProgram;
     // The places were held together when the text was added.

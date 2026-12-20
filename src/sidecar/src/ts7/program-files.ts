@@ -38,6 +38,13 @@ const OWN_FOLDER = '.carrick-own';
 const ASIDE = `/${OWN_FOLDER}/aside`;
 export const isAside = (file: string): boolean => file.startsWith(ASIDE);
 
+/**
+ * The text the compiler is given for `text`. It drops a byte order mark from a
+ * file's text and still counts it in places. TypeScript 6 keeps the mark and
+ * counts it, which a space in its place does in both.
+ */
+export const asGiven = (text: string): string => (text.charCodeAt(0) === 0xfeff ? ` ${text.slice(1)}` : text);
+
 const isLibrary = (file: string): boolean => file.startsWith(`${libraryFolder}/`);
 const isInstalled = (file: string): boolean => file.includes('/node_modules/') || isLibrary(file);
 
@@ -147,7 +154,10 @@ export class ProgramFiles implements FileCallbacks {
       if (isLibrary(name)) return serverFS.useOS;
       if (path.basename(name) === 'package.json') return packageIn(path.dirname(name), this.host, this.#packages)?.text;
       this.#lastIn.set(path.dirname(name), file);
-      if (!isInstalled(name)) return this.read(file)?.file.text;
+      if (!isInstalled(name)) {
+        const text = this.read(file)?.file.text;
+        return text === undefined ? undefined : asGiven(text);
+      }
       if (this.host.fileExists && !this.host.fileExists(file)) return undefined;
       return ts.sys.fileExists(name) ? serverFS.useOS : this.host.readFile?.(file);
     }, undefined);
