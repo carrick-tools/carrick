@@ -55,40 +55,21 @@ ts.transform = (source: any, transformers: ((context: any) => (node: any) => any
   const live = (what: string) => {
     if (state !== State.Initialized) throw new Error(`Cannot ${what} after the transformation has completed.`);
   };
-  const emit = (what: string) => () => refuse(`${what} of a transformation context`);
-  const context: any = {
+  const known: any = {
     factory: ts.factory,
     getCompilerOptions: () => compilerOptions ?? {},
     addDiagnostic: (diagnostic: any) => {
       live('add a diagnostic');
       diagnostics.push(diagnostic);
     },
-    getEmitResolver: emit('the emit resolver'),
-    getEmitHost: emit('the emit host'),
-    getEmitHelperFactory: emit('the emit helper factory'),
-    startLexicalEnvironment: emit('the lexical environment'),
-    suspendLexicalEnvironment: emit('the lexical environment'),
-    resumeLexicalEnvironment: emit('the lexical environment'),
-    endLexicalEnvironment: emit('the lexical environment'),
-    setLexicalEnvironmentFlags: emit('the lexical environment'),
-    getLexicalEnvironmentFlags: emit('the lexical environment'),
-    hoistVariableDeclaration: emit('hoisting'),
-    hoistFunctionDeclaration: emit('hoisting'),
-    addInitializationStatement: emit('hoisting'),
-    startBlockScope: emit('block scopes'),
-    endBlockScope: emit('block scopes'),
-    addBlockScopedVariable: emit('block scopes'),
-    requestEmitHelper: emit('emit helpers'),
-    readEmitHelpers: emit('emit helpers'),
-    enableSubstitution: emit('substitution'),
-    isSubstitutionEnabled: emit('substitution'),
-    enableEmitNotification: emit('emit notification'),
-    isEmitNotificationEnabled: emit('emit notification'),
   };
-  // The layer's printer does not call these back, so a transformer that sets one is not honoured.
-  for (const hook of ['onSubstituteNode', 'onEmitNode']) {
-    Object.defineProperty(context, hook, { get: emit(hook), set: emit(hook) });
-  }
+  // Every other member serves an emit (lexical environment, hoisting, helpers,
+  // substitution, resolver, host): the layer's printer does not call back, so
+  // reading or setting one refuses.
+  const context: any = new Proxy(known, {
+    get: (target, name) => (typeof name === 'symbol' || name in target ? target[name] : refuse(`ts.transform's context.${name}`)),
+    set: (_target, name) => refuse(`ts.transform's context.${String(name)}`),
+  });
   const transformations = transformers.map((transformer) => transformer(context));
   const transformed = nodes.map((node) => transformations.reduce((current, transformation) => transformation(current), node));
   state = State.Completed;

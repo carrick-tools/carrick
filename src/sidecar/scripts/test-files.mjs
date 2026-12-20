@@ -44,6 +44,8 @@ export const TSRS_JUDGE_FILES = [
   "check-v2-sent-wider",
   "check-v2-walk-ts7",
   "ts7-layer",
+  "ts7-layer-transform",
+  "ts7-layer-type-reads",
 ].map((n) => `dist/test/${n}.test.js`);
 
 /**

@@ -28,7 +28,7 @@
     "check-v2-sent-wider",
     "check-v2-walk-ts7"
   ],
-  "library claims: the operations checked against a declaration (a layer difference: TypeScript 7's own, or modules)": [
+  "library claims: client-semantics waits on module resolution (L2); the other two are TypeScript 7's own (esModuleInterop false is removed; the compiler takes no symbol-count tracker)": [
     "client-semantics",
     "library-surface",
     "library-surface-bounded-print"

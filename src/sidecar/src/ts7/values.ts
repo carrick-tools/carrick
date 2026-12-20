@@ -10,7 +10,7 @@
 
 import type * as native from 'typescript-native/sync';
 import { apiModule } from './session.js';
-import { ts } from './syntax.js';
+import { NotAnswered, ts } from './syntax.js';
 
 const { TypeFlags, ObjectFlags } = ts;
 const { RemoteNode } = apiModule('api/node/node.generated.js');
@@ -104,18 +104,26 @@ export class LayerType extends Asked {
   get type() {
     return this.#has(TypeFlags.Index | TypeFlags.StringMapping) ? this.#get('getTarget') : undefined;
   }
-  /** What a class or interface declares: its outer and its own type parameters, and its `this` type. */
+  /**
+   * What a class or interface declares: its outer and its own type parameters,
+   * and its `this` type. TypeScript 7 gives none for a tuple, whose target
+   * declares one for each element in TypeScript 6, so that is not answered.
+   */
   get typeParameters() {
-    return this.isClassOrInterface() ? orNone(this.#get('getTypeParameters')) : undefined;
+    return this.#declares() ? orNone(this.#get('getTypeParameters')) : undefined;
   }
   get outerTypeParameters() {
-    return this.isClassOrInterface() ? orNone(this.#get('getOuterTypeParameters')) : undefined;
+    return this.#declares() ? orNone(this.#get('getOuterTypeParameters')) : undefined;
   }
   get localTypeParameters() {
-    return this.isClassOrInterface() ? orNone(this.#get('getLocalTypeParameters')) : undefined;
+    return this.#declares() ? orNone(this.#get('getLocalTypeParameters')) : undefined;
   }
   get thisType() {
-    return this.isClassOrInterface() ? this.#get('getThisType') : undefined;
+    return this.#declares() ? this.#get('getThisType') : undefined;
+  }
+  #declares(): boolean {
+    if (this.#is(ObjectFlags.Tuple)) throw new NotAnswered("the compiler layer does not answer a tuple's type parameters");
+    return this.#is(ObjectFlags.ClassOrInterface);
   }
   get typeArguments() {
     return this.#in.checker.getTypeArguments(this);
