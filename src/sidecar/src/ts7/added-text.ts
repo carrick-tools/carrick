@@ -164,22 +164,31 @@ export function typeMaker(within: Values, withText: (added: AddedText) => Values
 
   /** A print of each type to write down, with what its names must mean. */
   const written = (type: any, at: any) => {
-    const node = within.checker.typeToTypeNode(type, at, ts.NodeBuilderFlags.NoTruncation);
-    const printed = node && printedFrom.get(node)?.();
+    const { NoTruncation, UseAliasDefinedOutsideCurrentScope } = ts.NodeBuilderFlags;
+    const as = (flags: number) => {
+      const node = within.checker.typeToTypeNode(type, at, flags);
+      return { node, printed: node && printedFrom.get(node)?.() };
+    };
+    // By its alias where that can be named there, so that the type made of it has it too.
+    const named = as(NoTruncation | UseAliasDefinedOutsideCurrentScope);
+    const { node, printed } = named.printed?.loose ? as(NoTruncation) : named;
     if (!printed || printed.cut) throw no('a part of it has no name to print');
-    const uses = referencesIn(node).map((id) => ({ text: id.text, symbol: printed.names.get(id) }));
+    const uses = referencesIn(node).map((id) => ({ text: id.text, symbol: printed.known.get(id) }));
     const unknown = uses.find((use) => !use.symbol);
     if (unknown) throw no(`the print of it names '${unknown.text}', and not which`);
     return { node, text: print(node), uses, members: printed.members };
   };
   /** Holds the text to what its print was of, and gives its members the declarations of the ones they were printed from. */
-  const checked = (prints: ReturnType<typeof written>[], nodes: any[], { added, program }: { added: AddedText; program: Values }) => {
+  const checked = (prints: ReturnType<typeof written>[], nodes: any[], at: any, { added, program }: { added: AddedText; program: Values }) => {
     prints.forEach(({ node, uses, members }, i) => {
       const ids = referencesIn(nodes[i]);
       const wrong = uses.findIndex((use, n) => {
         const found = meant(program.checker, program.wrap((program.nativeChecker as any).getSymbolAtLocation(inProgram(program, added, ids[n]))));
         const own = meant(within.checker, use.symbol);
-        return ids[n]?.text !== use.text || !found || (found !== own && declaredAt(found) !== declaredAt(own));
+        if (ids[n]?.text !== use.text || !found) return true;
+        // The type's own parameters (`infer I`, `<U>`) are declared again in the text, and nothing else is.
+        if (!found.declarations) return !(own.flags & SymbolFlags.TypeParameter) || surrounds(own, at);
+        return found !== own && declaredAt(found) !== declaredAt(own);
       });
       if (wrong >= 0 || ids.length !== uses.length) throw no(`'${uses[wrong]?.text}' means something else where it is written`);
       const pair = (one: any, other: any): void => {
@@ -242,7 +251,7 @@ export function typeMaker(within: Values, withText: (added: AddedText) => Values
     const list = listOf(declaration);
     const head = `${list.open}${freeName(file)} = `;
     const made = programWith(file, list.at, head + print.text + list.close);
-    checked([print], [nodeAt(made.added.tree, list.at + head.length, print.text)], made);
+    checked([print], [nodeAt(made.added.tree, list.at + head.length, print.text)], declaration, made);
     const { program } = made;
     const resolved = (program.nativeChecker as any).getResolvedSignature(program.unwrap(call));
     const given = resolved?.getTypeArguments() ?? [];
@@ -288,11 +297,17 @@ export function typeMaker(within: Values, withText: (added: AddedText) => Values
       const made = programWith(file, at, `${head}${texts.join(' | ')};`);
       const starts = texts.map((_, i) => at + head.length + texts.slice(0, i).join(' | ').length + (i > 0 ? 3 : 0) + 1);
       const { tree } = made.added;
-      checked(prints, prints.map((each, i) => nodeAt(tree, starts[i], each.text)), made);
+      checked(prints, prints.map((each, i) => nodeAt(tree, starts[i], each.text)), statement, made);
       const whole = nodeAt(tree, at + head.length, texts.join(' | '));
       return made.program.wrap((made.program.nativeChecker as any).getTypeFromTypeNode(inProgram(made.program, made.added, whole)));
     },
   };
+}
+/** Whether a type parameter is one of a declaration `node` is, or is in. */
+function surrounds(parameter: any, node: any): boolean {
+  const holders = new Set((parameter.declarations ?? []).map((d: any) => d.parent));
+  for (let at = node; at; at = at.parent) if (holders.has(at)) return true;
+  return false;
 }
 function childrenOf(node: any): any[] {
   const children: any[] = [];

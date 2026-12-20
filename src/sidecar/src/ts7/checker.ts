@@ -204,8 +204,8 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
       if (tracker?.trackSymbol) {
         const { moduleResolverHost } = tracker;
         const node = answered.typeToTypeNode(type, at, flags, internal, { moduleResolverHost });
-        const names = printedFrom.get(answered.typeToTypeNode(type, at, flags))?.().names ?? new Map();
-        for (const { symbol, meaning } of trackedIn(names)) tracker.trackSymbol(symbol, at, meaning);
+        const own = answered.typeToTypeNode(type, at, flags);
+        for (const { symbol, meaning } of own ? trackedIn(own, printedFrom.get(own)!()) : []) tracker.trackSymbol(symbol, at, meaning);
         return node;
       }
       // The engine's way to ask for modules by their declaring file (`print-type.ts`).

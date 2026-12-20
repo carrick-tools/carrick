@@ -13,9 +13,10 @@
  * are written in another order than the type lists them, so a part is read
  * beside each one it can be the print of, and a name those disagree about is
  * left without a symbol. So is everything under a form that is not read here.
+ * A tracker is not told of half the names: there, one left out is not answered.
  */
 
-import { ts } from './syntax.js';
+import { NotAnswered, ts } from './syntax.js';
 import { nativeOf, type Values } from './values.js';
 
 const { SyntaxKind, TypeFlags, ObjectFlags, SymbolFlags } = ts;
@@ -23,19 +24,27 @@ const { SyntaxKind, TypeFlags, ObjectFlags, SymbolFlags } = ts;
 /** The symbol of each name, by the printed identifier. */
 export type Names = Map<any, any>;
 export interface Printed {
+  /** As TypeScript 6 has them on its nodes. The first name of a chain is the import that brings it, where one does. */
   names: Names;
+  /** What every name that refers to something stands for: undefined where the program has no such thing. */
+  known: Names;
   /** The property each written member is, by its name. No part of `names`: TypeScript 6 gives these no symbol. */
   members: Names;
+  /** Some name means another thing where it is written. */
+  loose: boolean;
   /** Some part is written as `any` and is not one. */
   cut: boolean;
 }
 /** `fits`: the tree can be a print of the type. The names hold where it is known to be one. */
 interface Fit {
   fits: boolean;
+  /** Some name in it is written as the type's, but means something else where it is written: the type is out of reach there. */
+  loose: boolean;
   names: Names;
 }
-const fit = (fits: boolean, names: Names = new Map()): Fit => ({ fits, names });
-const all = (parts: Fit[], fits = true): Fit => fit(fits && parts.every((part) => part.fits), new Map(parts.flatMap((part) => [...part.names])));
+const fit = (fits: boolean, names: Names = new Map(), loose = false): Fit => ({ fits, names, loose });
+const all = (parts: Fit[], fits = true): Fit =>
+  fit(fits && parts.every((part) => part.fits), new Map(parts.flatMap((part) => [...part.names])), parts.some((part) => part.loose));
 
 const KEYWORDS: Record<number, number> = {
   [SyntaxKind.StringKeyword]: TypeFlags.String,
@@ -55,17 +64,23 @@ const chainOf = (name: any): any[] => (name.kind === SyntaxKind.QualifiedName ? 
 /** A symbol's name as it is written: a default export's is its declaration's. */
 export const writtenName = (symbol: any): string => (symbol.name === 'default' ? symbol.declarations?.find((d: any) => d.name)?.name.text ?? symbol.name : symbol.name);
 
+/** A module brought in as a namespace has a symbol of its own beside the module's. */
+const isSame = (one: any, other: any): boolean => one === other || (one.name === other.name && !!one.valueDeclaration && one.valueDeclaration === other.valueDeclaration);
+const isWritten = (symbol: any, name: string): boolean => symbol.name === name || writtenName(symbol) === name;
+
 export function namesIn(node: any, type: any, at: any, within: Values): Printed {
   const members: Names = new Map();
   let cut = false;
   const { checker, wrap } = within;
   const typeOf = (symbol: any): any => checker.getTypeOfSymbol(symbol);
+  const first: Names = new Map();
   const native = (of: any, question: string): any => wrap(nativeOf(of)[question]?.());
 
   /** What the first name of a chain means where the type was printed for. */
-  const inScope = (name: string): any => {
-    const found = at && checker.resolveName(name, at, SymbolFlags.Type | SymbolFlags.Namespace | SymbolFlags.Alias | SymbolFlags.Value, false);
-    return found && found.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(found) : found;
+  const inScope = (name: string): { named: any; symbol: any }[] | undefined => {
+    if (!at) return undefined;
+    const meanings = [SymbolFlags.Type, SymbolFlags.Namespace, SymbolFlags.Value].map((meaning) => checker.resolveName(name, at, meaning | SymbolFlags.Alias, false));
+    return [...new Set(meanings)].filter(Boolean).map((named) => ({ named, symbol: named.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(named) : named }));
   };
 
   const reference = (chain: any[], args: readonly any[] = [], type: any): Fit => {
@@ -79,23 +94,25 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
       if (type.flags & TypeFlags.EnumLiteral && own.parent) candidates.push({ symbol: own.parent, types: [] });
     }
     const name = chain.at(-1).text;
-    const takes = ({ types }: { types: readonly any[] }) => args.length <= types.length;
-    let meant = candidates.filter((each) => writtenName(each.symbol) === name && takes(each));
-    if (meant.length === 0 && chain.length === 1) {
-      const scoped = inScope(name);
-      meant = candidates.filter((each) => each.symbol === scoped && takes(each));
-    }
+    const scoped = inScope(chain[0].text);
+    const reached = (symbol: any) => scoped?.find((each) => isSame(each.symbol, symbol));
+    const able = candidates.filter((each) => args.length <= each.types.length);
+    const alone = chain.length === 1 ? able.filter((each) => reached(each.symbol)) : [];
+    const meant = alone.length > 0 ? alone : able.filter((each) => isWritten(each.symbol, name));
     if (meant.length === 0) return fit(false);
     if (meant.some((each) => each.symbol !== meant[0].symbol)) return fit(true);
     const [{ symbol, types }] = meant;
     // A name nothing was found for is the alias of an error type, and is written with no symbol.
-    if (type.flags & TypeFlags.Any) return all(args.map((arg, i) => read(arg, types[i])));
+    if (type.flags & TypeFlags.Any) return all([fit(true, new Map(chain.map((id) => [id, undefined]))), ...args.map((arg, i) => read(arg, types[i]))]);
     const names: Names = new Map([[chain.at(-1), symbol]]);
     for (let i = chain.length - 2, outer = symbol.parent; i >= 0 && outer; i -= 1, outer = outer.parent) {
-      if (writtenName(outer) !== chain[i].text && !(i === 0 && inScope(chain[0].text) === outer)) break;
+      if (!isWritten(outer, chain[i].text) && !(i === 0 && reached(outer))) break;
       names.set(chain[i], outer);
     }
-    return all([fit(true, names), ...args.map((arg, i) => read(arg, types[i]))]);
+    const start = names.get(chain[0]);
+    const brings = start && reached(start);
+    if (brings) first.set(chain[0], brings.named);
+    return all([fit(true, names, chain.length === 1 && !!at && !brings), ...args.map((arg, i) => read(arg, types[i]))]);
   };
 
   const parameters = (written: readonly any[] = [], declared: readonly any[] = []): Fit[] =>
@@ -234,44 +251,75 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
   /** The types a union or an intersection is written as: its own, and the named groups it was put together from. */
   const partsOf = (type: any): any[] => [...(type.types ?? []), ...(type.origin ? [type.origin, ...partsOf(type.origin)] : [])];
   /** A tree that is the print of one of `types`: what every one it fits says of its names. */
-  const among = (node: any, types: any[]): Fit => {
-    const found = types.map((type) => one(node, type)).filter((each) => each.fits);
+  const among = (node: any, types: any[], twice = false): Fit => {
+    const fitting = types.map((type) => one(node, type)).filter((each) => each.fits);
+    // Two parts written alike cannot be told apart by what their names mean here.
+    const exact = twice ? [] : fitting.filter((each) => !each.loose);
+    const found = exact.length > 0 ? exact : fitting;
     if (found.length === 0) return fit(false);
-    return fit(true, new Map([...found[0].names].filter(([id, symbol]) => found.every((each) => each.names.get(id) === symbol))));
+    const agreed = [...found[0].names].filter(([id, symbol]) => found.every((each) => each.names.get(id) === symbol));
+    return fit(true, new Map(agreed), found[0].loose);
   };
   const read = (node: any, type: any): Fit => {
     if (!type) return fit(false);
     if (node.kind === SyntaxKind.ParenthesizedType) return read(node.type, type);
+    // What a conditional type's branch is known to be besides: written as the type alone.
+    if (type.flags & TypeFlags.Substitution) return read(node, native(type, 'getBaseType'));
     if (node.kind === SyntaxKind.UnionType || node.kind === SyntaxKind.IntersectionType) {
       const parts = partsOf(type);
-      return all(node.types.map((part: any) => (part.kind === SyntaxKind.ParenthesizedType ? among(part.type, parts) : among(part, parts))));
+      const written = node.types.map((part: any) => (part.kind === SyntaxKind.ParenthesizedType ? part.type : part));
+      const said = written.map(spelled);
+      return all(written.map((part: any, i: number) => among(part, parts, said.indexOf(said[i]) !== said.lastIndexOf(said[i]))));
     }
     const direct = one(node, type);
     // `x?: T` is written without the `undefined` its type has.
     return direct.fits || !type.isUnion() ? direct : among(node, partsOf(type));
   };
-  const { names } = read(node, type);
-  return { names, members, cut };
+  const { names: known, loose } = read(node, type);
+  const names = new Map([...known].flatMap(([id, symbol]) => (symbol && !isEnumMember(id, symbol) ? [[id, first.get(id) ?? symbol]] : [])));
+  return { names, known, members, loose, cut };
 }
-
-/** The names in a tree that refer to something, in the order they are written. */
-export function referencesIn(node: any): any[] {
-  const found: any[] = [];
+/** `Level.Low` is written as the enum, with the member's name after it and no symbol on that. */
+const isEnumMember = (id: any, symbol: any): boolean => !!(symbol.flags & SymbolFlags.EnumMember) && id.parent?.kind === SyntaxKind.QualifiedName;
+/** What a tree says, whitespace apart. */
+const spelled = (node: any): string => {
+  const said: string[] = [];
   const visit = (at: any) => {
-    if (at.kind === SyntaxKind.TypeReference) found.push(...chainOf(at.typeName));
-    else if (at.kind === SyntaxKind.ImportType && at.qualifier) found.push(...chainOf(at.qualifier));
-    else if (at.kind === SyntaxKind.TypeQuery && at.exprName.kind !== SyntaxKind.ImportType) found.push(...chainOf(at.exprName));
+    said.push(`${at.kind} ${at.text ?? ''} ${at.operator ?? ''}`);
+    at.forEachChild(visit);
+  };
+  visit(node);
+  return said.join('\n');
+};
+
+/** Each chain of names in a tree that refers to something, in the order they are written. */
+function chainsIn(node: any): any[][] {
+  const found: any[][] = [];
+  const visit = (at: any) => {
+    const name = at.kind === SyntaxKind.TypeReference ? at.typeName : at.kind === SyntaxKind.ImportType ? at.qualifier : at.kind === SyntaxKind.TypeQuery ? at.exprName : undefined;
+    if (name && name.kind !== SyntaxKind.ImportType) found.push(chainOf(name));
     at.forEachChild(visit);
   };
   visit(node);
   return found;
 }
+export const referencesIn = (node: any): any[] => chainsIn(node).flat();
 
-/** The names a tracker hears of: the last of each chain, and not the namespaces it is reached through. */
-export function trackedIn(names: Names): { symbol: any; meaning: number }[] {
-  return [...names].flatMap(([id, symbol]) => {
-    let at = id;
-    for (; at.parent?.kind === SyntaxKind.QualifiedName; at = at.parent) if (at.parent.right !== at) return [];
-    return [{ symbol, meaning: at.parent?.kind === SyntaxKind.TypeQuery ? SymbolFlags.Value : SymbolFlags.Type }];
-  });
+/**
+ * What a tracker hears of: what each chain of names ends in, not the namespaces
+ * it is reached through, and a name `infer` declares, which no scope holds.
+ */
+export function trackedIn(node: any, { names, known }: Printed): { symbol: any; meaning: number }[] {
+  const chains = chainsIn(node);
+  const missed = chains.flat().find((id) => !known.has(id));
+  if (missed) throw new NotAnswered(`the compiler layer does not answer which '${missed.text}' a printed type names`);
+  const ends = chains.flatMap((chain) => chain.filter((id) => names.has(id)).slice(-1));
+  const inferred: any[] = [];
+  const visit = (at: any) => {
+    if (at.kind === SyntaxKind.InferType && known.has(at.typeParameter.name)) inferred.push(at.typeParameter.name);
+    at.forEachChild(visit);
+  };
+  visit(node);
+  const isValue = (id: any): boolean => (id.parent?.kind === SyntaxKind.QualifiedName ? isValue(id.parent) : id.parent?.kind === SyntaxKind.TypeQuery);
+  return [...ends, ...inferred].map((id) => ({ symbol: known.get(id), meaning: isValue(id) ? SymbolFlags.Value : SymbolFlags.Type }));
 }

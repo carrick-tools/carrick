@@ -1,0 +1,342 @@
+/**
+ * What the engine's infer and print steps ask of the compiler layer
+ * (`src/ts7`), beside TypeScript 6 on the same files: a type with a call's
+ * type arguments put in, a union of types, the symbols behind a printed
+ * type's names, the chain of a diagnostic, and options TypeScript 7 removed.
+ *
+ * In the layer's own runs `typescript` is the layer, so the comparisons say
+ * something only in the runs where it is TypeScript 6.
+ */
+
+import { after, describe, it } from 'node:test';
+import * as assert from 'node:assert';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import six from 'typescript';
+import ours from '../src/ts7/index.js';
+
+type Compiler = typeof six;
+const layer = ours as unknown as Compiler;
+
+const homes: string[] = [];
+after(() => {
+  for (const home of homes) fs.rmSync(home, { recursive: true, force: true });
+});
+function folder(files: Record<string, string>): string {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ts7-infer-')));
+  homes.push(home);
+  for (const [name, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(home, name)), { recursive: true });
+    fs.writeFileSync(path.join(home, name), text);
+  }
+  return home;
+}
+// TypeScript 7 keeps members in its own stable order, which TypeScript 6 takes by this option.
+const OPTIONS = { strict: true, target: 99, module: 99, moduleResolution: 100, types: [], skipLibCheck: true, stableTypeOrdering: true, jsx: 1 };
+function open(ts: Compiler, home: string, file = 'main.ts', options: object = {}) {
+  const program = ts.createProgram([path.join(home, file)], { ...OPTIONS, ...options } as six.CompilerOptions);
+  const source = program.getSourceFile(path.join(home, file))!;
+  const all: six.Node[] = [];
+  const visit = (node: six.Node): void => {
+    all.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  const checker = program.getTypeChecker() as any;
+  return { ts, program, source, checker, find: (text: string) => all.filter((node) => node.getText(source) === text).at(-1)!, all };
+}
+type Opened = ReturnType<typeof open>;
+const show = ({ ts, checker }: Opened, type: six.Type): string => checker.typeToString(type, undefined, ts.TypeFormatFlags.NoTruncation);
+
+// ---- a type at a call
+
+/** `type` with the type arguments of `call`, asked as the engine asks it (`instantiatedAtCall`). */
+function atCall({ ts, checker }: Opened, type: six.Type, call: six.Node): any {
+  const { mapper } = checker.getResolvedSignature(call);
+  if (!mapper) return undefined;
+  const carrier = checker.createSymbol(ts.SymbolFlags.Property, '__read');
+  carrier.links.type = type;
+  const symbol = checker.createSymbol(ts.SymbolFlags.Property, '__instantiated', 1);
+  symbol.links.target = carrier;
+  symbol.links.mapper = mapper;
+  return checker.getTypeOfSymbol(symbol);
+}
+const DECLARED = `declare function sink(value: unknown): void;
+interface User { id: string; born: Date }
+declare const user: User;
+`;
+/** The value is what \`sink\` is given; the call is what \`result\` is. */
+const CALLS: Record<string, string> = {
+  'the parameter itself': 'function send<T>(body: T) { const held = body; sink(held) } const result = send(user);',
+  'inside an object': 'function send<T>(body: T) { const held = { data: body, at: 1 }; sink(held) } const result = send(user);',
+  'several parameters': 'function send<A, B extends object>(a: A, b: B) { const held = { a, list: [b], both: [a, b] as [A, B] }; sink(held) } const result = send(1 as number, user);',
+  'a stated type argument': 'function send<T>(body: T) { const held = [body]; sink(held) } const result = send<User | null>(user);',
+  'an arrow function': 'const send = <T,>(body: T) => { const held = { body }; sink(held) }; const result = send(user);',
+  'a function expression': 'const send = function named<T>(body: T) { const held = { body }; sink(held) }; const result = send(user);',
+  'a method': 'const api = { send<T>(body: T) { const held = { body }; sink(held) } }; const result = api.send(user);',
+  'a method of a generic class': 'class Api<T> { constructor(readonly seed: T) {} send(id: string) { const held = { id, seed: this.seed }; sink(held) } } const result = new Api(user).send("a");',
+  'a constructor': 'class Api<T> { constructor(body: T) { const held = { body }; sink(held) } } const result = new Api(user);',
+  'a mapped and a conditional type': 'function send<T>(body: T) { const held = null! as { some: Partial<T>; what: T extends { id: infer I } ? I : never; key: keyof T; one: T[keyof T] }; sink(held) } const result = send(user);',
+  'functions in it': 'function send<T>(body: T) { const held = { get: () => body, set(next: T) {}, map: <U>(to: (value: T) => U) => to(body) }; sink(held) } const result = send(user);',
+  'a call that leaves it open': 'function send<T>(body: T) { const held = { body }; sink(held) } const result = send(null! as unknown);',
+};
+
+describe('the compiler layer instantiates a type at a call', () => {
+  const read = (opened: Opened) => {
+    const held = opened.find('held');
+    const declaration = opened.all.find((node) => opened.ts.isVariableDeclaration(node) && node.name.getText(opened.source) === 'result') as six.VariableDeclaration;
+    const type = atCall(opened, opened.checker.getTypeAtLocation(held), declaration.initializer!);
+    const own = type.symbol?.name === 'Array' ? [] : type.getProperties();
+    const members = own.map((property: six.Symbol) => {
+      const of = opened.checker.getTypeOfSymbolAtLocation(property, declaration);
+      return [property.name, show(opened, of), opened.checker.typeToString(opened.checker.getAwaitedType(of) ?? of), property.declarations?.map((d) => d.getSourceFile().fileName)];
+    });
+    return { type: show(opened, type), members, arguments: opened.checker.getTypeArguments(type).map((each: six.Type) => show(opened, each)) };
+  };
+  for (const [name, source] of Object.entries(CALLS)) {
+    it(name, () => {
+      const home = folder({ 'main.ts': `${DECLARED}${source}\nexport {};\n` });
+      assert.deepStrictEqual(read(open(layer, home)), read(open(six, home)));
+    });
+  }
+  it('in a .tsx file, and across files', () => {
+    const home = folder({
+      'send.tsx': `${DECLARED}import type { Kept } from './kept';\nexport const send = <T,>(body: T, kept: Kept) => { const held = { body, kept }; sink(held); return held };\n`,
+      'kept.ts': 'export interface Kept { on: Date }\n',
+      'main.ts': `import { send } from './send';\nimport type { Kept } from './kept';\ndeclare const kept: Kept;\nexport const result = send({ here: kept }, kept);\n`,
+    });
+    const across = (opened: Opened) => {
+      const at = opened.program.getSourceFile(path.join(home, 'send.tsx'))!;
+      let held: six.Node | undefined;
+      const visit = (node: six.Node): void => {
+        if (opened.ts.isIdentifier(node) && node.text === 'held') held ??= node;
+        opened.ts.forEachChild(node, visit);
+      };
+      visit(at);
+      const type = atCall(opened, opened.checker.getTypeAtLocation(held!), opened.find("send({ here: kept }, kept)"));
+      const kept = opened.checker.getTypeOfSymbol(type.getProperty('kept'));
+      return [show(opened, type), kept === opened.checker.getTypeAtLocation(opened.find('kept'))];
+    };
+    const opened = across(open(layer, home));
+    assert.deepStrictEqual(opened, across(open(six, home)));
+    // The type a file declares is the program's own, as the engine compares them.
+    assert.strictEqual(opened[1], true);
+  });
+
+  const refused = (source: string, file = 'main.ts', options: object = {}) => {
+    const home = folder({ [file]: `${source}\nexport {};\n` });
+    const opened = open(layer, home, file, options);
+    const declaration = opened.all.find((node) => opened.ts.isVariableDeclaration(node) && node.name.getText(opened.source) === 'result') as six.VariableDeclaration;
+    const type = atCall(opened, opened.checker.getTypeAtLocation(opened.find('held')), declaration.initializer!);
+    // The question itself does not throw: the engine reads that as a parameter left open.
+    assert.throws(() => type.flags, /the compiler layer cannot make this type/);
+  };
+  it('refuses a type only the body of the function can name', () => refused(`${DECLARED}function send<T>(body: T) { interface Own { a: T } const held = { body, own: null! as Own }; sink(held) } const result = send(user);`));
+  it('refuses a name the function has for something else', () => refused(`${DECLARED}function send<User>(body: User) { const held = { body, own: user }; sink(held) } const result = send(1 as number);`));
+  it('refuses a type whose print leaves a part out', () => refused(`${DECLARED}function send<T>(body: T) { const held = { body, self: () => held }; sink(held) } const result = send(user);`, 'main.ts', { noImplicitAny: false }));
+  it('refuses a JavaScript file', () =>
+    refused('/** @template T\n @param {T} body */\nfunction send(body) { const held = { body }; globalThis.sink(held) }\nconst result = send(new Date());', 'main.js', { allowJs: true, checkJs: true }));
+  it('has no arguments to put in for a call that binds none', () => {
+    const opened = open(layer, folder({ 'main.ts': 'function send(body: string) {}\nsend("a");\nexport {};\n' }));
+    assert.strictEqual(opened.checker.getResolvedSignature(opened.find('send("a")')).mapper, undefined);
+  });
+});
+
+// ---- a union
+
+describe('the compiler layer joins types', () => {
+  const home = folder({
+    'main.ts': `interface A { a: Date } interface B { b: string }
+declare const a: A, b: B, none: null, maybe: A | undefined, both: A | B, word: 'x', text: string, made: { a: A; list: B[] }, absent: undefined;
+export function inside<T>(of: T) {
+  type Own = { own: T };
+  const own: Own = { own: of };
+  return [own, of]
+}
+export {};
+`,
+  });
+  const join = (opened: Opened, names: string[]) => {
+    const types = names.map((name) => opened.checker.getTypeAtLocation(opened.find(name)));
+    const union = opened.checker.getUnionType(types, 1);
+    return [show(opened, union).split(' | ').sort(), union.isUnion(), union.aliasSymbol?.name, (union.types ?? []).includes(types[0]) || union === types[0]];
+  };
+  const here = open(layer, home);
+  const there = open(six, home);
+  for (const names of [['a', 'none'], ['a', 'b'], ['a', 'a'], ['a', 'both'], ['both', 'none'], ['maybe', 'none', 'b'], ['word', 'text'], ['made', 'b', 'absent'], ['none', 'absent'], ['own', 'of']]) {
+    it(names.join(', '), () => assert.deepStrictEqual(join(here, names).slice(0, 3), join(there, names).slice(0, 3)));
+  }
+  it('gives back what a type is made of', () => {
+    for (const names of [['a', 'none'], ['a', 'b'], ['a', 'both']]) assert.strictEqual(join(here, names)[3], true, names.join());
+  });
+  it('refuses to relate a type it made to one of the program', () => {
+    const union = here.checker.getUnionType([here.checker.getTypeAtLocation(here.find('made')), here.checker.getTypeAtLocation(here.find('b'))]);
+    assert.throws(() => here.checker.isTypeAssignableTo(union, here.checker.getTypeAtLocation(here.find('both'))), /does not answer checker.isTypeAssignableTo/);
+  });
+});
+
+// ---- the names in a printed type
+
+describe('the compiler layer says which symbol a printed name is', () => {
+  const home = folder({
+    'one.ts': 'export interface Item { one: number }\nexport enum Level { Low, High }\nexport namespace Outer { export interface Inner { deep: Date } }\nexport default class Kind { k = 1 }\nexport class Open { o = 1 }\n',
+    'two.ts': 'export interface Item { two: string }\n',
+    'main.ts': `import type { Item } from './one';
+import type { Item as Second } from './two';
+import type { Gone } from './gone';
+type Pair<X> = { left: X; right: X };
+export interface Held {
+  plain: Item;
+  renamed: Second;
+  alias: Pair<Item>;
+  listed: Array<Second>;
+  mixed: Item | Second | null;
+  nested: { in: Second; out?: Item };
+  call: (item: Item, ...rest: Second[]) => Promise<Item>;
+  method<G extends Item>(of: G): G;
+  tuple: [first: Item, second?: Second];
+  mapped: { [K in keyof Item]: Second };
+  when: <T>() => T extends Item ? Second : T;
+  gone: Gone;
+  index: { [key: string]: Item };
+}
+export declare const held: Held;
+`,
+    'space.ts': `import * as one from './one';
+export interface Held {
+  inner: one.Outer.Inner;
+  level: one.Level;
+  low: one.Level.Low;
+  kind: one.default;
+  asked: typeof one.Open;
+}
+export declare const held: Held;
+`,
+  });
+  type Say = [string, string];
+  const said = (opened: Opened, name: string, flags: number) => {
+    const { ts, checker, source } = opened;
+    const type = checker.getTypeOfSymbolAtLocation(checker.getPropertyOfType(checker.getTypeAtLocation(opened.find('held')), name), source);
+    const where = (symbol: six.Symbol | undefined) => (symbol ? `${symbol.name} in ${(symbol.declarations ?? []).map((d) => path.basename(d.getSourceFile().fileName)).join()}` : 'none');
+    // TypeScript 6 keeps a print made with no tracker, and tells the next one nothing of it.
+    const heard: string[] = [];
+    checker.typeToTypeNode(type, source, flags, undefined, {
+      trackSymbol(symbol: six.Symbol) {
+        // A part it reads from an annotation, TypeScript 6 tells of by the import.
+        heard.push(where(symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol));
+        return false;
+      },
+    });
+    const names: Say[] = [];
+    const node = checker.typeToTypeNode(type, source, flags);
+    const visit = (at: any): void => {
+      if (ts.isIdentifier(at)) names.push([at.text, where((at as any).symbol)]);
+      ts.forEachChild(at, visit);
+    };
+    visit(node);
+    return { names, heard: [...new Set(heard)].sort() };
+  };
+  const opened = new Map(['main.ts', 'space.ts'].map((file) => [file, [open(layer, home, file), open(six, home, file)] as const]));
+  for (const name of ['plain', 'renamed', 'alias', 'listed', 'mixed', 'nested', 'call', 'method', 'inner', 'level', 'low', 'kind', 'asked', 'tuple', 'mapped', 'when', 'gone', 'index']) {
+    it(name, () => {
+      const flags = six.NodeBuilderFlags.NoTruncation | six.NodeBuilderFlags.UseStructuralFallback;
+      const [here, there] = opened.get(['inner', 'level', 'low', 'kind', 'asked'].includes(name) ? 'space.ts' : 'main.ts')!;
+      const ours = said(here, name, flags);
+      const theirs = said(there, name, flags);
+      assert.deepStrictEqual(ours.heard, theirs.heard);
+      assert.deepStrictEqual(ours.names, theirs.names);
+    });
+  }
+  it('leaves out a name that two parts of a union disagree about', () => {
+    const ambiguous = folder({
+      'a.ts': 'export interface Same { a: 1 }\n',
+      'b.ts': 'export interface Same { b: 1 }\n',
+      'main.ts': "export declare const held: import('./a').Same | import('./b').Same;\n",
+    });
+    const opened = open(layer, ambiguous);
+    const node = opened.checker.typeToTypeNode(opened.checker.getTypeAtLocation(opened.find('held')), opened.source, opened.ts.NodeBuilderFlags.NoTruncation);
+    const named = node.types.map((part: any) => [part.argument.literal.text, part.qualifier.symbol?.declarations[0].getSourceFile().fileName]);
+    for (const [specifier, file] of named) assert.ok(file === undefined || path.basename(file, '.ts') === path.basename(specifier), JSON.stringify(named));
+  });
+});
+
+// ---- errors and options
+
+describe('the compiler layer reports as TypeScript 6 does', () => {
+  it('gives the chain of a message, and the text of it', () => {
+    const home = folder({ 'main.ts': "interface Want { a: { b: string } }\nexport const x: Want = { a: { b: 1 } } as { a: { b: number } };\nexport const y: string = 1;\n" });
+    const read = (opened: Opened) =>
+      opened.program.getSemanticDiagnostics(opened.source).map((each) => [JSON.parse(JSON.stringify(each.messageText, (key, value) => (key === 'canonicalHead' ? undefined : value))), opened.ts.flattenDiagnosticMessageText(each.messageText, '\n')]);
+    const said = read(open(layer, home));
+    assert.deepStrictEqual(said, read(open(six, home)));
+    assert.strictEqual(typeof said[1][0], 'string');
+    assert.ok(said[0][0].next.length > 0);
+  });
+
+  const { ScriptTarget: Target, ModuleKind: Module, ModuleResolutionKind: Resolution } = six;
+  const GRID: Record<string, six.CompilerOptions> = {
+    'ES5 and its library': { target: Target.ES5 },
+    AMD: { module: Module.AMD },
+    System: { module: Module.System },
+    UMD: { module: Module.UMD },
+    'Node10 resolution': { module: Module.CommonJS, moduleResolution: Resolution.Node10 },
+    'Classic resolution': { module: Module.AMD, moduleResolution: Resolution.Classic },
+    downlevelIteration: { target: Target.ES5, downlevelIteration: true },
+    'alwaysStrict off': { alwaysStrict: false },
+    outFile: { module: Module.AMD, outFile: 'all.js' },
+    'interop off': { esModuleInterop: false, allowSyntheticDefaultImports: false },
+  };
+  for (const [name, set] of Object.entries(GRID)) {
+    it(`has no error for a removed option: ${name}`, () => {
+      const home = folder({ 'main.ts': "import { a } from './a';\nexport const kept = a;\nexport const list = [1, 2].map((each) => each);\nexport const late = [1].at(0);\n", 'a.ts': 'export const a = { one: 1 };\n' });
+      const read = (opened: Opened) => ({
+        types: ['kept', 'list', 'late'].map((each) => show(opened, opened.checker.getTypeAtLocation(opened.find(each)))),
+        errors: opened.program.getSemanticDiagnostics(opened.source).map((each) => each.code),
+      });
+      const options = { module: undefined, moduleResolution: undefined, target: undefined, ignoreDeprecations: '6.0', ...set };
+      const opened = open(layer, home, 'main.ts', options);
+      assert.deepStrictEqual(opened.program.getOptionsDiagnostics().map((each) => each.messageText), []);
+      assert.deepStrictEqual(read(opened), read(open(six, home, 'main.ts', options)));
+    });
+  }
+  it('derives each unset option as TypeScript 6 does', () => {
+    const computed = (ts: Compiler) => (ts as any).computedOptions;
+    const names = Object.keys(computed(layer));
+    assert.ok(names.includes('target') && names.includes('strictNullChecks'));
+    const sets: six.CompilerOptions[] = [{}, { strict: false }, { strict: true, noImplicitAny: false }, { alwaysStrict: false }, { esModuleInterop: false }, { resolveJsonModule: true }];
+    for (const target of [undefined, Target.ES5, Target.ES2015, Target.ES2021, Target.ES2022, Target.ESNext]) sets.push({ target });
+    for (const module of [Module.CommonJS, Module.ES2015, Module.ESNext, Module.Node16, Module.NodeNext, Module.Preserve, Module.AMD]) {
+      sets.push({ module });
+      for (const moduleResolution of [Resolution.Node10, Resolution.Node16, Resolution.NodeNext, Resolution.Bundler]) sets.push({ module, moduleResolution });
+    }
+    for (const options of sets) {
+      const values = (ts: Compiler) => names.map((each) => [each, computed(ts)[each].computeValue(options)]);
+      assert.deepStrictEqual(values(layer), values(six), JSON.stringify(options));
+    }
+  });
+  it('numbers the options as TypeScript 6 does', () => {
+    for (const name of ['ScriptTarget', 'ModuleKind', 'ModuleResolutionKind', 'JsxEmit', 'NewLineKind'] as const) {
+      for (const [key, value] of Object.entries(six[name])) if (Number.isNaN(Number(key))) assert.strictEqual((layer[name] as any)[key], value, `${name}.${key}`);
+    }
+  });
+  it('resolves a conditional over an open parameter to unknown where nothing can be named', () => {
+    const home = folder({ 'main.ts': 'declare function parse<J = any>(): Promise<J>;\nexport const held = parse;\n' });
+    const read = (opened: Opened) => {
+      const { checker, ts, source } = opened;
+      const awaited = checker.getAwaitedType(checker.getTypeAtLocation(opened.find('held')).getCallSignatures()[0].getReturnType());
+      const heard: string[] = [];
+      checker.typeToTypeNode(awaited, source, ts.NodeBuilderFlags.NoTruncation | ts.NodeBuilderFlags.InTypeAlias, undefined, {
+        trackSymbol(symbol: six.Symbol, at: six.Node, meaning: number) {
+          if (checker.isSymbolAccessible(symbol, at, meaning, false).accessibility !== 0) heard.push(symbol.name);
+          return false;
+        },
+      });
+      return [...new Set(heard)].sort();
+    };
+    // The engine writes `unknown` for a type that names what its reader cannot.
+    const unreachable = read(open(layer, home));
+    assert.deepStrictEqual(unreachable, read(open(six, home)));
+    assert.ok(unreachable.includes('J'));
+  });
+});
