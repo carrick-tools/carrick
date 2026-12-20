@@ -217,7 +217,7 @@ describe('the compiler layer prints what a row holds', () => {
 });
 
 /** The program of a language service over `main.ts`. */
-function serviceProgram(ts: Compiler, home: string, options: object) {
+function serviceProgram(ts: Compiler, home: string, options: object, readFile: (name: string) => string | undefined = ts.sys.readFile) {
   const main = path.join(home, 'main.ts');
   const host = {
     getScriptFileNames: () => [main],
@@ -227,7 +227,7 @@ function serviceProgram(ts: Compiler, home: string, options: object) {
     getCurrentDirectory: () => home,
     getDefaultLibFileName: () => (ts === layer ? '/node_modules/typescript/lib/lib.d.ts' : ts.getDefaultLibFilePath({})),
     fileExists: ts.sys.fileExists,
-    readFile: ts.sys.readFile,
+    readFile,
     directoryExists: ts.sys.directoryExists,
   };
   return ts.createLanguageService(host as unknown as six.LanguageServiceHost).getProgram()!;
@@ -254,6 +254,25 @@ describe('the compiler layer reads the files a row names', () => {
     });
     const program = serviceProgram(layer, home, OPTIONS);
     assert.deepStrictEqual(program.getRootFileNames().map((name) => path.relative(home, name)).sort(), ['main.ts', 'node_modules/script/index.d.ts', 'node_modules/widens/index.d.ts']);
+  });
+
+  it('the installed files that declare a global are read once per program, however often the roots are asked for', () => {
+    const home = folder({
+      'main.ts': '/// <reference types="script" />\nexport const size = held;\n',
+      'node_modules/script/index.d.ts': 'declare const held: 1;\n',
+      'node_modules/other/index.d.ts': 'declare const other: 1;\n',
+    });
+    const reads = new Map<string, number>();
+    const program = serviceProgram(layer, home, OPTIONS, (name) => {
+      reads.set(name, (reads.get(name) ?? 0) + 1);
+      return layer.sys.readFile(name);
+    });
+    reads.clear();
+    const first = program.getRootFileNames();
+    assert.deepStrictEqual(program.getRootFileNames(), first);
+    const again = [...reads].filter(([name, count]) => name.includes('node_modules') && count > 1);
+    assert.deepStrictEqual(again, []);
+    assert.ok(first.some((name) => name.endsWith('script/index.d.ts')));
   });
 
   it("the library's files by the one name the engine has for them, where the compiler is linked to as well", () => {

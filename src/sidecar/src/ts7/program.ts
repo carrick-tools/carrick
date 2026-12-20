@@ -244,6 +244,7 @@ export class LayerProgram implements Values {
   readonly #signatures = new Map<number, LayerSignature>();
   #all: any[] | undefined;
   #redirected: Map<string, any> | undefined;
+  #globals: string[] | undefined;
 
   /** The program this one is, but for a line of text (`added-text.ts`). Its trees are that one's. */
   readonly #of: LayerProgram | undefined;
@@ -467,6 +468,9 @@ export class LayerProgram implements Values {
    * that leaves a doubt, named: one too many declares nothing new.
    */
   globalDeclarations(): string[] {
+    return (this.#globals ??= this.#findGlobalDeclarations());
+  }
+  #findGlobalDeclarations(): string[] {
     const declares = (text = '') => /\bdeclare\s+(global|module)\b/.test(text) || !/^\s*(import|export)\b/m.test(text.replace(/\/\*[^]*?\*\//g, ''));
     const roots = new Set(this.#roots);
     return this.#program
