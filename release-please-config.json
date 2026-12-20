@@ -11,7 +11,7 @@
         { "type": "refactor", "section": "Refactoring" },
         { "type": "perf", "section": "Performance" },
         { "type": "docs", "section": "Documentation" },
-        { "type": "ci", "section": "CI/CD" },
+        { "type": "ci", "section": "CI/CD", "hidden": true },
         { "type": "chore", "section": "Miscellaneous", "hidden": true }
       ],
       "extra-files": [

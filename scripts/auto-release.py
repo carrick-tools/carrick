@@ -15,7 +15,10 @@ The release PR is enqueued only when all of these hold:
   - scripts/release-diff-check.py $(git merge-base <base tip> <PR head>) <PR head>
     exits 0 (version-only; PRs merged after the release PR was written are
     not its diff);
-  - no PR merged since the last release tag carries the label `release-hold`.
+  - no PR merged since the last release tag carries the label `release-hold`;
+  - a commit since that tag belongs in the release notes. A release PR can be
+    open without one: release-please may write the next PR before the tag of
+    the last one exists.
 
 --dry-run evaluates everything and enqueues nothing. The decision logic is
 `decide`; scripts/auto-release.test.py covers it. Design: release-please opens
@@ -73,6 +76,11 @@ def decide(facts):
         reasons.append(f"hold: merged since the last tag with {HOLD_LABEL}: " + ", ".join(f"#{n}" for n in held))
     else:
         reasons.append(f"ok: no PR merged since the last tag carries {HOLD_LABEL}")
+    shown = facts.get("to_release") or []
+    if shown:
+        reasons.append(f"ok: {len(shown)} commit(s) to release since the last tag, newest: {shown[0]}")
+    else:
+        reasons.append("hold: nothing to release since the last tag")
     if any(r.startswith("hold:") for r in reasons):
         return "hold", reasons
     if facts.get("enabled") != "true":
@@ -107,6 +115,21 @@ def release_diff(base_tip, head, cwd=None):
     return diff.returncode, note
 
 
+def to_release(tag, tip, cwd=None):
+    """The subjects of the commits after `tag` that release-please puts in the notes, newest first."""
+    git = lambda *args: subprocess.run(["git", *args], capture_output=True, text=True, cwd=cwd, check=True).stdout
+    config = json.loads(git("show", f"{tip}:release-please-config.json"))
+    sections = config["packages"]["."]["changelog-sections"]
+    shown = {s["type"] for s in sections if not s.get("hidden")}
+    subjects = []
+    for message in git("log", "--format=%B%x00", f"{tag}..{tip}").split("\0"):
+        subject = message.strip().split("\n", 1)[0]
+        typed = re.match(r"(\w+)(?:\([^)]*\))?(!?):", subject)
+        if typed and (typed[1] in shown or typed[2] or re.search(r"^BREAKING[ -]CHANGE:", message, re.M)):
+            subjects.append(subject)
+    return subjects
+
+
 def collect(repo):
     """Read the facts. Raises RuntimeError when GitHub or git cannot answer."""
     prs = gh_json("pr", "list", "-R", repo, "--head", RELEASE_BRANCH, "--state", "open",
@@ -125,7 +148,8 @@ def collect(repo):
     merged = gh_json("pr", "list", "-R", repo, "--state", "merged", "--label", HOLD_LABEL,
                      "--base", pr["baseRefName"], "--limit", "200", "--json", "number,mergeCommit")
     held = sorted(m["number"] for m in merged if (m.get("mergeCommit") or {}).get("oid") in since)
-    return {"pr": pr, "status": status, "diff_exit": diff_exit, "diff_note": note, "held_prs": held}
+    return {"pr": pr, "status": status, "diff_exit": diff_exit, "diff_note": note, "held_prs": held,
+            "to_release": to_release(tag, base)}
 
 
 ENQUEUE = """mutation($id: ID!) {
