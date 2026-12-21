@@ -16,6 +16,7 @@
 
 import * as path from 'node:path';
 import { packageIn, readsJs, statedMode } from './resolution.js';
+import { normalized } from './paths.js';
 import { apiModule, libraryFolder, type FileCallbacks } from './session.js';
 import { NotAnswered, ts } from './syntax.js';
 
@@ -133,8 +134,11 @@ export class ProgramFiles implements FileCallbacks {
   // ---- names
 
   /** The compiler's name for a file of the engine's. */
-  toDisk = (file: string): string => this.#own.get(file) ?? (file.startsWith(`${LIBRARY}/`) ? path.join(libraryFolder, file.slice(LIBRARY.length)) : file);
-  fromDisk = (file: string): string => this.#byOwn.get(file) ?? (isLibrary(file) ? LIBRARY + file.slice(libraryFolder.length) : file);
+  toDisk = (file: string): string => this.#own.get(file) ?? (file.startsWith(`${LIBRARY}/`) ? libraryFolder + file.slice(LIBRARY.length) : file);
+  fromDisk = (given: string): string => {
+    const file = normalized(given);
+    return this.#byOwn.get(file) ?? (isLibrary(file) ? LIBRARY + file.slice(libraryFolder.length) : file);
+  };
 
   // ---- what the compiler reads
 
@@ -147,8 +151,9 @@ export class ProgramFiles implements FileCallbacks {
       return otherwise;
     }
   }
-  readFile = (name: string): any =>
+  readFile = (given: string): any =>
     this.#ask(() => {
+      const name = normalized(given);
       if (isAside(name)) return `export {};\n// ${this.#turns}\n`;
       const file = this.fromDisk(name);
       if (isLibrary(name)) return serverFS.useOS;
@@ -161,8 +166,9 @@ export class ProgramFiles implements FileCallbacks {
       if (this.host.fileExists && !this.host.fileExists(file)) return undefined;
       return ts.sys.fileExists(name) ? serverFS.useOS : this.host.readFile?.(file);
     }, undefined);
-  fileExists = (name: string): any =>
+  fileExists = (given: string): any =>
     this.#ask(() => {
+      const name = normalized(given);
       if (isAside(name)) return name === this.aside;
       if (isLibrary(name) || !this.host.fileExists) return serverFS.useOS;
       if (path.basename(name) === 'package.json') return packageIn(path.dirname(name), this.host, this.#packages) !== undefined;
@@ -170,8 +176,17 @@ export class ProgramFiles implements FileCallbacks {
       const file = this.fromDisk(name);
       return this.host.fileExists(file) || (this.#named.has(file) && this.read(file) !== undefined);
     }, false);
-  directoryExists = (name: string): any => this.#ask(() => (this.host.directoryExists && !libraryFolder.startsWith(name) ? this.host.directoryExists(name) : serverFS.useOS), false);
-  realpath = (name: string): any => this.#ask(() => (isAside(name) || this.#byOwn.has(name) || !this.host.realpath || isLibrary(name) ? (isAside(name) || this.#byOwn.has(name) ? name : serverFS.useOS) : this.host.realpath(name)), name);
+  directoryExists = (given: string): any =>
+    this.#ask(() => {
+      const name = normalized(given);
+      return this.host.directoryExists && !libraryFolder.startsWith(name) ? this.host.directoryExists(name) : serverFS.useOS;
+    }, false);
+  realpath = (given: string): any =>
+    this.#ask(() => {
+      const name = normalized(given);
+      if (isAside(name) || this.#byOwn.has(name)) return name;
+      return isLibrary(name) || !this.host.realpath ? serverFS.useOS : normalized(this.host.realpath(name));
+    }, given);
 
   /** The layer's own file gets a text it did not have. */
   turnAside(): void {
@@ -241,7 +256,7 @@ export class ProgramFiles implements FileCallbacks {
       seen.add(name);
       const known = this.read(name);
       if (!known || options.noResolve) continue;
-      const referenced = (known.file.referencedFiles ?? []).map((each: any) => path.resolve(path.dirname(name!), each.fileName));
+      const referenced = (known.file.referencedFiles ?? []).map((each: any) => normalized(path.resolve(path.dirname(name!), each.fileName)));
       const imported = known.imports.slice(0, known.file.imports?.length ?? 0).map((each) => each.answer?.resolvedFileName);
       next.push(...[...referenced, ...imported].filter((file) => file && isRead(file)).reverse());
     }
@@ -401,7 +416,7 @@ export class ProgramFiles implements FileCallbacks {
         if (this.#read.get(file)!.file.referencedFiles?.length > 0) {
           throw new NotAnswered(`the compiler layer cannot give ${file} a folder of its own: it references files by path`);
         }
-        const own = path.join(path.dirname(file), OWN_FOLDER, String(this.#own.size), path.basename(file));
+        const own = normalized(path.join(path.dirname(file), OWN_FOLDER, String(this.#own.size), path.basename(file)));
         this.#own.set(file, own);
         this.#byOwn.set(own, file);
       }
@@ -415,7 +430,7 @@ export class ProgramFiles implements FileCallbacks {
   #automaticNames = (): string[] => (this.options.types ?? []).filter((each: string) => each !== '*');
   #automaticTypes(): (Answer | undefined)[] {
     const folder = this.options.configFilePath ? path.dirname(this.options.configFilePath) : this.host.getCurrentDirectory?.() ?? process.cwd();
-    return (this.#automatic ??= this.#types(this.#automaticNames(), path.join(folder, '__inferred type names__.ts'), undefined));
+    return (this.#automatic ??= this.#types(this.#automaticNames(), normalized(path.join(folder, '__inferred type names__.ts')), undefined));
   }
   /** The files that are second installs of one `isIn` the program, with that one: the compiler reads one copy. */
   duplicates(isIn: (file: string) => boolean): Map<string, string> {
@@ -447,7 +462,7 @@ export class ProgramFiles implements FileCallbacks {
         for (const answer of [...known.imports.map((each) => each.answer), ...known.types]) {
           if (answer?.resolvedFileName && !answer.isExternalLibraryImport) next.push(answer.resolvedFileName);
         }
-        for (const reference of known.file.referencedFiles ?? []) next.push(path.resolve(path.dirname(name), reference.fileName));
+        for (const reference of known.file.referencedFiles ?? []) next.push(normalized(path.resolve(path.dirname(name), reference.fileName)));
       }
       for (const answer of this.#automatic ?? []) if (answer && !answer.isExternalLibraryImport) reached.add(answer.resolvedFileName);
       this.#internal = reached;

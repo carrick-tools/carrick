@@ -11,16 +11,14 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { configNamed, readsJs, readsJson } from './resolution.js';
+import { normalized } from './paths.js';
 import { compiler } from './session.js';
 import { NotAnswered, ts } from './syntax.js';
 
 const { posix } = path;
 const isString = (value: unknown): value is string => typeof value === 'string';
-const absolute = (folder: string, name: string): string => {
-  const full = posix.normalize(path.isAbsolute(name) ? name : `${folder}/${name}`);
-  return full.length > 1 ? full.replace(/\/$/, '') : full;
-};
-const join = (folder: string, name: string): string => (path.isAbsolute(name) ? name : folder === '' ? name : `${folder.replace(/\/$/, '')}/${name}`);
+const absolute = (folder: string, name: string): string => normalized(path.isAbsolute(name) ? name : `${folder}/${name}`);
+const join = (folder: string, name: string): string => (path.isAbsolute(name) ? normalized(name) : folder === '' ? name : `${normalized(folder)}/${name}`);
 
 // ---- the files a pattern takes
 
@@ -115,7 +113,7 @@ ts.matchFiles = (
   const taken: string[][] = files ? files.map(() => []) : [[]];
   const seen = new Set<string>();
   const visit = (named: string, full: string, left: number | undefined): void => {
-    const real = realpath(full);
+    const real = normalized(realpath(full));
     const key = caseSensitive ? real : real.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
@@ -376,12 +374,12 @@ ts.readConfigFile = (file: string, read: (file: string) => string | undefined) =
 };
 ts.parseJsonConfigFileContent = (json: any, host: any, folder: string, existing?: any, file?: string, within?: readonly string[], extra?: readonly unknown[], known?: Extended) => {
   if (within?.length || extra?.length) throw new NotAnswered('the compiler layer does not answer ts.parseJsonConfigFileContent with a resolution stack or extra extensions');
-  return contentOf(json ?? {}, host, folder, existing, file, known, []);
+  return contentOf(json ?? {}, host, normalized(folder), existing, file && normalized(file), known, []);
 };
 ts.getParsedCommandLineOfConfigFile = (file: string, existing: any, host: any, known?: Extended) => {
   const text = host.readFile(file);
   if (!isString(text)) return void host.onUnRecoverableConfigFileDiagnostic(failure(5083, `Cannot read file '${file}'.`));
-  const folder = host.getCurrentDirectory?.() ?? process.cwd();
+  const folder = normalized(host.getCurrentDirectory?.() ?? process.cwd());
   const full = absolute(folder, file);
   const { config, error } = ts.parseConfigFileTextToJson(file, text);
   const parsed = contentOf(config ?? {}, host, posix.dirname(full), existing, full, known, []);
@@ -397,15 +395,15 @@ ts.resolveProjectReferencePath = (reference: { path: string }) =>
 const changed = (file: string, ext: string): string => stemOf(file) + ext;
 ts.getOutputFileNames = (config: any, input: string, ignoreCase: boolean): string[] => {
   const { options } = config;
-  const file = posix.normalize(input);
+  const file = normalized(input);
   if (options.outFile) throw new NotAnswered('the compiler layer does not answer ts.getOutputFileNames for a project that writes one file');
   const key = (name: string) => (ignoreCase ? name.toLowerCase() : name);
-  if (!config.fileNames.some((name: string) => key(posix.normalize(name)) === key(file))) throw new Error(`Expected fileName to be present in command line: ${file}`);
+  if (!config.fileNames.some((name: string) => key(normalized(name)) === key(file))) throw new Error(`Expected fileName to be present in command line: ${file}`);
   if (/\.d\.([^/]+\.)?[cm]?ts$/.test(file)) return [];
   const home = posix.dirname(options.configFilePath);
   const sources = options.rootDir ? absolute(home, options.rootDir) : home;
   const inside = isUnder(sources, file, !ignoreCase) ? file.slice(sources.length + 1) : posix.relative(sources, file);
-  const placed = (folder: string | undefined) => (folder ? posix.resolve(folder, inside) : file);
+  const placed = (folder: string | undefined) => (folder ? normalized(`${folder}/${inside}`) : file);
   const isJson = file.endsWith('.json');
   const js = changed(
     placed(options.outDir),

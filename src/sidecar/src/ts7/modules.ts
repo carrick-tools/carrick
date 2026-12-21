@@ -6,6 +6,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { normalized } from './paths.js';
 import { moduleOf, moduleResolutionOf, pathsBase, readsExports, readsJson, targetOf } from './resolution.js';
 import { NotAnswered, ts } from './syntax.js';
 import './tsconfig.js';
@@ -17,7 +18,7 @@ const NOT_OPTIONS = new Set(['configFilePath', 'configFile', 'pathsBasePath', 's
 function typeRootsFrom(folder: string): string[] {
   const found: string[] = [];
   for (let at = folder; ; at = path.dirname(at)) {
-    const types = path.join(at, 'node_modules', '@types');
+    const types = normalized(path.join(at, 'node_modules', '@types'));
     if (fs.existsSync(types)) found.push(types);
     if (at === path.dirname(at)) return found;
   }
@@ -78,7 +79,7 @@ export function optionsFor(options: any, roots: readonly string[]): any {
   // TypeScript 7 dropped `baseUrl`. The resolver answers it (`resolution.ts`), and `paths` is then read only to print a name.
   if (given.paths) {
     const base = pathsBase(options);
-    given.paths = Object.fromEntries(Object.entries<string[]>(given.paths).map(([name, places]) => [name, places.map((place) => path.resolve(base, place))]));
+    given.paths = Object.fromEntries(Object.entries<string[]>(given.paths).map(([name, places]) => [name, places.map((place) => normalized(path.resolve(base, place)))]));
   }
   delete given.baseUrl;
   // Said where there is none too: the compiler would look above the folder this process runs in.
