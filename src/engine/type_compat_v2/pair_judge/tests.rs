@@ -975,6 +975,7 @@ fn handler_span() -> ReadSpan {
         name: HANDLER_NAME.to_string(),
         lines: HANDLER_LINES,
         sha256: crate::engine::type_compat_v2::type_queue::sha256_hex(&shown.join("\n")),
+        repo: None,
     }
 }
 
@@ -987,10 +988,20 @@ fn read_record(o: &PairCheckOutcome, k: &PacketKeys, answer: PairAnswer) -> Stor
 /// Apply one record against the tree, the packet unchanged. Returns the
 /// outcome and the records the run wrote.
 fn apply_read(
+    o: PairCheckOutcome,
+    given: StoredPairJudgement,
+    k: &PacketKeys,
+    root: &Path,
+) -> (PairCheckOutcome, Vec<StoredPairJudgement>) {
+    apply_read_with(o, given, k, root, &SiblingCheckouts::default())
+}
+
+fn apply_read_with(
     mut o: PairCheckOutcome,
     given: StoredPairJudgement,
     k: &PacketKeys,
     root: &Path,
+    siblings: &SiblingCheckouts,
 ) -> (PairCheckOutcome, Vec<StoredPairJudgement>) {
     let by_line = BTreeMap::from([(o.consumer_line, k.clone())]);
     let read = |o: &PairCheckOutcome| {
@@ -1006,7 +1017,7 @@ fn apply_read(
         &[],
         SourceAccess::Keys(&read, Some(root)),
         &checkout(),
-        &SiblingCheckouts::default(),
+        siblings,
     );
     o = list.remove(0);
     (o, applied.records[WEB].records.clone())
@@ -1211,4 +1222,102 @@ fn read_survives_the_answers_file_the_blob_and_a_restamp() {
     let kept = again.pair_judgements.unwrap();
     assert!(kept.iter().any(|r| r.read == Some(Vec::new())));
     assert!(kept.iter().any(|r| r.read == with.read));
+}
+
+// ---- A read span in the other repository (carrick#5792) ----
+
+const SIBLING: &str = "acme-api";
+
+fn sibling_at(path: &Path) -> SiblingCheckouts {
+    SiblingCheckouts::new(vec![pair_packet::SiblingCheckout {
+        repo_name: SIBLING.to_string(),
+        commit: "abc".to_string(),
+        path: path.to_path_buf(),
+    }])
+}
+
+fn sibling_record(o: &PairCheckOutcome, k: &PacketKeys) -> StoredPairJudgement {
+    let mut r = read_record(o, k, PairAnswer::Compatible);
+    r.read = Some(vec![ReadSpan {
+        repo: Some(SIBLING.to_string()),
+        ..handler_span()
+    }]);
+    r
+}
+
+/// B1: the function is in the sibling, not in this run's tree, and is
+/// unchanged there: the answer holds.
+#[test]
+fn a_read_span_in_a_sibling_holds_while_unchanged() {
+    let own = tempfile::tempdir().unwrap();
+    let sibling = orders_tree(HANDLER_SOURCE);
+    let k = keys("a", "h");
+    let (o, kept) = apply_read_with(
+        incompatible(14),
+        sibling_record(&incompatible(14), &k),
+        &k,
+        own.path(),
+        &sibling_at(sibling.path()),
+    );
+    assert_eq!(effect(&o), Some(Effect::HeldBack));
+    assert!(kept[0].fresh);
+    assert_eq!(
+        kept[0].read.as_ref().unwrap()[0].repo.as_deref(),
+        Some(SIBLING)
+    );
+}
+
+/// B2: the sibling's function lines change: not fresh.
+#[test]
+fn an_edited_read_span_in_a_sibling_is_not_fresh() {
+    let own = tempfile::tempdir().unwrap();
+    let edited = HANDLER_SOURCE.replace("buildOrderReply(req.body)", "buildOrderReply({})");
+    let sibling = orders_tree(&edited);
+    let k = keys("a", "h");
+    let (o, kept) = apply_read_with(
+        incompatible(14),
+        sibling_record(&incompatible(14), &k),
+        &k,
+        own.path(),
+        &sibling_at(sibling.path()),
+    );
+    assert_eq!(effect(&o), None);
+    assert!(!kept[0].fresh);
+}
+
+/// B3: no checkout of that sibling in this run: not fresh, even when this
+/// run's own tree holds an identical function.
+#[test]
+fn a_read_span_in_a_sibling_not_checked_out_does_not_hold() {
+    let own = orders_tree(HANDLER_SOURCE);
+    let k = keys("a", "h");
+    let (o, kept) = apply_read(
+        incompatible(14),
+        sibling_record(&incompatible(14), &k),
+        &k,
+        own.path(),
+    );
+    assert_eq!(effect(&o), None);
+    assert!(!kept[0].fresh);
+}
+
+/// B4: a span with no `repo` serialises as it did before the field, and one
+/// with it round trips through the stored record.
+#[test]
+fn a_read_span_without_repo_serialises_as_before() {
+    let json = serde_json::to_string(&handler_span()).unwrap();
+    assert_eq!(
+        json,
+        format!(
+            "{{\"file\":\"{HANDLER}\",\"name\":\"{HANDLER_NAME}\",\"lines\":3,\"sha256\":\"{}\"}}",
+            handler_span().sha256
+        )
+    );
+    let old: ReadSpan = serde_json::from_str(&json).unwrap();
+    assert_eq!(old, handler_span());
+    let k = keys("a", "h");
+    let r = sibling_record(&incompatible(14), &k);
+    let back: StoredPairJudgement =
+        serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+    assert_eq!(back.read, r.read);
 }
