@@ -47,6 +47,9 @@ pub struct Implementations {
     /// saved `unanswered` beside it ([`crate::unread_sites::with_unanswered_implementations`]).
     /// Empty when the sidecar answered, including answers that found nothing.
     pub unanswered: Vec<(PathBuf, u32, u32)>,
+    /// Why `unanswered` got no answer: `unanswered`, or `compiler_stopped`
+    /// when the compiler stopped twice on the ask. `None` when it answered.
+    pub unanswered_because: Option<Stop>,
     /// How many calls took an answer the index saved instead of being asked
     /// ([`super::saved_implementations::Reuse`]).
     pub reused: usize,
@@ -102,7 +105,7 @@ impl Implementations {
 /// per question; an `Err` or a short answer leaves the calls as stops. No
 /// rows, or no such call, asks nothing.
 #[cfg(test)]
-pub fn implementations_of<E: std::fmt::Display>(
+pub fn implementations_of<E: super::NoAnswer>(
     inputs: &RequestSummaryInputs,
     ask: impl FnOnce(&[ImplementationsQuery]) -> Result<Vec<ImplementationsAnswer>, E>,
 ) -> Implementations {
@@ -113,7 +116,7 @@ pub fn implementations_of<E: std::fmt::Display>(
 /// holds for it ([`super::saved_implementations::Reuse::answer`]) and asking
 /// only the rest. Asking none starts no ask. A failed ask leaves the asked
 /// calls as stops and keeps the saved answers.
-pub fn implementations_reusing<E: std::fmt::Display>(
+pub fn implementations_reusing<E: super::NoAnswer>(
     inputs: &RequestSummaryInputs,
     saved: impl Fn(&ImplementationsQuery) -> Option<ImplementationsAnswer>,
     ask: impl FnOnce(&[ImplementationsQuery]) -> Result<Vec<ImplementationsAnswer>, E>,
@@ -131,26 +134,26 @@ pub fn implementations_reusing<E: std::fmt::Display>(
         .map(|(query, _)| query.clone())
         .collect();
     let fresh = if to_ask.is_empty() {
-        Some(Vec::new())
+        Ok(Vec::new())
     } else {
         match ask(&to_ask) {
-            Ok(answers) if answers.len() == to_ask.len() => Some(answers),
+            Ok(answers) if answers.len() == to_ask.len() => Ok(answers),
             Ok(answers) => {
                 tracing::warn!(
                     asked = to_ask.len(),
                     answered = answers.len(),
                     "implementations: the answer does not match the question; none read"
                 );
-                None
+                Err(Stop::Unanswered)
             }
             Err(error) => {
                 tracing::warn!(%error, "implementations: the ask failed; calls through an interface member stay stops");
-                None
+                Err(error.stop())
             }
         }
     };
     match fresh {
-        Some(fresh) => {
+        Ok(fresh) => {
             let mut fresh = fresh.into_iter();
             let answers: Vec<ImplementationsAnswer> = kept
                 .into_iter()
@@ -168,7 +171,7 @@ pub fn implementations_reusing<E: std::fmt::Display>(
                 ..Implementations::of(calls, answers)
             }
         }
-        None => {
+        Err(because) => {
             let (mut saved_calls, mut saved_answers, mut asked_calls) =
                 (Vec::new(), Vec::new(), Vec::new());
             for (call, kept) in calls.into_iter().zip(kept) {
@@ -184,6 +187,7 @@ pub fn implementations_reusing<E: std::fmt::Display>(
                 asked: to_ask.len(),
                 reused,
                 unanswered: inputs.unread_spans_of(&asked_calls),
+                unanswered_because: Some(because),
                 ..Implementations::of(saved_calls, saved_answers)
             }
         }

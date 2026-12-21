@@ -850,8 +850,10 @@ fn each_operation_through_a_client_wrapper_keeps_one_fact_row() {
 /// service named in `delays` (milliseconds), which it holds that long
 /// first: that service's walk ends late, whatever the machine. A service
 /// named in `fails` (a JS array) never has its `position_rows` walk
-/// forwarded: it is answered with an error, as a failed walk is. A service
-/// named in `unreadable` (a JS array) has its walk answered as a success
+/// forwarded: it is answered with an error, as a failed walk is. `fails` may
+/// instead be a JS object from service to the `code` its error frame carries
+/// (`compiler_stopped`, as the engine marks a walk the compiler stopped
+/// twice on). A service named in `unreadable` (a JS array) has its walk answered as a success
 /// whose rows file is a version-3 one the scan cannot read: the real walk
 /// runs, into a file under `dir`, so the answer's counts are real
 /// (carrick#4344).
@@ -877,8 +879,10 @@ readline.createInterface({{ input: process.stdin, terminal: false }}).on('line',
   let delay = 0;
   try {{
     const request = JSON.parse(line);
-    if (request.action === 'position_rows' && fails.includes(request.service)) {{
-      require('fs').writeSync(1, JSON.stringify({{ request_id: request.request_id, status: 'error', errors: ['the walk failed'] }}) + '\n');
+    const failing = Array.isArray(fails) ? fails : Object.keys(fails);
+    if (request.action === 'position_rows' && failing.includes(request.service)) {{
+      const code = Array.isArray(fails) ? {{}} : {{ code: fails[request.service] }};
+      require('fs').writeSync(1, JSON.stringify({{ request_id: request.request_id, status: 'error', errors: ['the walk failed'], ...code }}) + '\n');
       return;
     }}
     if (request.action === 'position_rows' && unreadable.includes(request.service)) {{
@@ -1088,9 +1092,14 @@ fn unread_in(blob: &serde_json::Value, prefix: &str) -> Vec<String> {
 /// `rows_missing` before carrick#4256), at the client's file, and the
 /// boundary's lines end with the word's phrase.
 fn assert_the_app_names_the_lost_walk(app: &serde_json::Value) {
+    assert_the_app_names_the_walk_as(app, "walk_lost");
+}
+
+/// [`assert_the_app_names_the_lost_walk`], for the word `word`.
+fn assert_the_app_names_the_walk_as(app: &serde_json::Value, word: &str) {
     assert_eq!(
         app["unread_sites_by_reason"],
-        serde_json::json!({"outside_service": 1, "walk_lost": 4}),
+        serde_json::json!({"outside_service": 1, word: 4}),
         "{}",
         app["unread_sites"]
     );
@@ -1098,7 +1107,7 @@ fn assert_the_app_names_the_lost_walk(app: &serde_json::Value) {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|site| site["reason"] == "walk_lost")
+        .filter(|site| site["reason"] == word)
         .collect();
     let mut lines: Vec<u64> = lost.iter().map(|s| s["line"].as_u64().unwrap()).collect();
     lines.sort();
@@ -1111,7 +1120,7 @@ fn assert_the_app_names_the_lost_walk(app: &serde_json::Value) {
             "{site}"
         );
     }
-    let phrase = phrase_of("walk_lost");
+    let phrase = phrase_of(word);
     let said: Vec<&str> = app["boundary"]["unread_sites"]["reasons"]
         .as_array()
         .unwrap()
@@ -1193,6 +1202,47 @@ fn an_analysed_sibling_whose_walk_fails_is_named_at_every_site_that_needed_it() 
     assert_eq!(
         client["boundary"]["walk_rows_lost"],
         serde_json::json!({"total": 1, "reasons": ["the compiler walk failed"]})
+    );
+}
+
+/// The client's walk is answered as one the compiler stopped twice on (an
+/// error frame marked `code: "compiler_stopped"`). The app's sites into the
+/// client, and the client's own, say `compiler_stopped` with its phrase, and
+/// the boundary names the stop.
+#[test]
+fn an_analysed_sibling_whose_walk_the_compiler_stopped_on_is_named_at_every_site() {
+    if !sidecar_built() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = committed_copy(tmp.path());
+    let store = tempfile::tempdir().unwrap();
+    let sidecar = late_walks(
+        &tmp.path().join("sidecar"),
+        "{}",
+        r#"{"client": "compiler_stopped"}"#,
+        "[]",
+    );
+    let sidecar = sidecar.to_string_lossy();
+    let (blobs, printed) = scan_with(
+        &repo,
+        store.path(),
+        &[],
+        true,
+        &[("CARRICK_SIDECAR_DIR", &sidecar)],
+    );
+    assert_the_app_names_the_walk_as(blob_of(&blobs, "app"), "compiler_stopped");
+    let client = blob_of(&blobs, "client");
+    assert_eq!(
+        client["unread_sites_by_reason"],
+        serde_json::json!({"compiler_stopped": 5}),
+        "{}",
+        client["unread_sites"]
+    );
+    assert_eq!(unread_in(client, "packages/client/").len(), 5, "{printed}");
+    assert_eq!(
+        client["boundary"]["walk_rows_lost"],
+        serde_json::json!({"total": 1, "reasons": ["the compiler stopped twice during the walk"]})
     );
 }
 

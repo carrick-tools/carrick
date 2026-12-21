@@ -114,6 +114,9 @@ pub enum Stop {
     /// The compiler walk of the service holding this position wrote no rows,
     /// or none the scan could read (carrick#4344).
     WalkLost,
+    /// The compiler stopped twice on the request that would have read this
+    /// site (the engine's `code: "compiler_stopped"` error frame).
+    CompilerStopped,
     /// The file's bytes differ from the ones its rows were read from.
     RowsStale,
     /// The walk read no rows for the file.
@@ -214,7 +217,7 @@ impl UnknownWord {
 
 impl Stop {
     /// Every word, in the order of the enum.
-    pub const ALL: [Stop; 68] = [
+    pub const ALL: [Stop; 69] = [
         Stop::ValueCallee,
         Stop::OutsideService,
         Stop::PackageUnmatched,
@@ -258,6 +261,7 @@ impl Stop {
         Stop::Recursion,
         Stop::RowsMissing,
         Stop::WalkLost,
+        Stop::CompilerStopped,
         Stop::RowsStale,
         Stop::NotInProgram,
         Stop::CheckerThrew,
@@ -347,6 +351,7 @@ impl Stop {
             Stop::Recursion => "recursion",
             Stop::RowsMissing => "rows_missing",
             Stop::WalkLost => "walk_lost",
+            Stop::CompilerStopped => "compiler_stopped",
             Stop::RowsStale => "rows_stale",
             Stop::NotInProgram => "not_in_program",
             Stop::CheckerThrew => "checker_threw",
@@ -399,6 +404,31 @@ impl Stop {
 /// The phrase table every surface reads (R7).
 const PHRASES: &str = include_str!("../../npm/carrick/src/unread-reasons.json");
 
+/// A compiler engine ask that came back with no answer, read for the reason
+/// the sites it would have read are saved with.
+pub trait NoAnswer: std::fmt::Display {
+    /// [`Stop::Unanswered`], or [`Stop::CompilerStopped`] when the compiler
+    /// stopped twice on the ask.
+    fn stop(&self) -> Stop {
+        Stop::Unanswered
+    }
+}
+
+impl NoAnswer for String {}
+
+impl NoAnswer for &str {}
+
+impl NoAnswer for crate::services::type_sidecar::SidecarError {
+    fn stop(&self) -> Stop {
+        match self {
+            crate::services::type_sidecar::SidecarError::CompilerStopped(_) => {
+                Stop::CompilerStopped
+            }
+            _ => Stop::Unanswered,
+        }
+    }
+}
+
 impl From<HoleReason> for Stop {
     fn from(reason: HoleReason) -> Stop {
         match reason {
@@ -419,6 +449,7 @@ impl From<HoleReason> for Stop {
             HoleReason::Recursion => Stop::Recursion,
             HoleReason::RowsMissing => Stop::RowsMissing,
             HoleReason::WalkLost => Stop::WalkLost,
+            HoleReason::CompilerStopped => Stop::CompilerStopped,
             HoleReason::RowsStale => Stop::RowsStale,
             HoleReason::NotInProgram => Stop::NotInProgram,
             HoleReason::CheckerThrew => Stop::CheckerThrew,
@@ -525,6 +556,7 @@ mod tests {
             (H::Recursion, "recursion"),
             (H::RowsMissing, "rows_missing"),
             (H::WalkLost, "walk_lost"),
+            (H::CompilerStopped, "compiler_stopped"),
             (H::RowsStale, "rows_stale"),
             (H::NotInProgram, "not_in_program"),
             (H::CheckerThrew, "checker_threw"),

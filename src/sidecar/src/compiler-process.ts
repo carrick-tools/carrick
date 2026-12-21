@@ -57,6 +57,18 @@ function* turns({ rebuild, log }: Pick<Answering<unknown>, 'rebuild' | 'log'>): 
 
 const gaveUp = () => `the compiler stopped twice on this request: ${compilerStopped()}`;
 
+/**
+ * The `code` an error frame carries when the compiler stopped twice on its
+ * request: the scanner reads this, never the words beside it, and saves the
+ * request's sites unread with the reason of the same name.
+ */
+export const COMPILER_STOPPED = 'compiler_stopped';
+
+/** What {@link Answering.failed} throws where a request's answer is written elsewhere (check_v2). */
+export class CompilerStoppedError extends Error {
+  readonly code = COMPILER_STOPPED;
+}
+
 /** The answer to one request, put to a new compiler once when the compiler stopped on it. */
 export function answerThroughStops<T>(request: Answering<T>): T {
   let answer!: T;

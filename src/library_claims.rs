@@ -943,8 +943,11 @@ pub struct LibraryRows {
     pub leads: Vec<LibraryLead>,
     /// The sites `read` would have read when verification returned no
     /// verdict at all: saved by the engine as unread sites, reason
-    /// `unanswered`. Empty whenever a verdict came back.
+    /// `unanswered_because`. Empty whenever a verdict came back.
     pub unanswered: Vec<LibrarySite>,
+    /// Why `unanswered` got no verdict ([`crate::request_summary::NoAnswer`]):
+    /// `unanswered`, or `compiler_stopped`. `None` when a verdict came back.
+    pub unanswered_because: Option<Stop>,
 }
 
 /// Every site a verified reading of `export` would read: a site of the
@@ -1055,11 +1058,11 @@ pub struct LibraryLead {
 /// export, or no site through one, asks nothing. A name slot is read
 /// through `names` (carrick#3504 B10-3); with none, as each site's own
 /// arguments state it.
-pub fn read(
+pub fn read<E: crate::request_summary::NoAnswer>(
     sites: &LibrarySites,
     exports: &[ExportClaims],
     names: Option<&SiteNames<'_>>,
-    verify: impl FnOnce(&[LibraryCheck]) -> Result<Vec<SemanticsResult>, String>,
+    verify: impl FnOnce(&[LibraryCheck]) -> Result<Vec<SemanticsResult>, E>,
 ) -> LibraryRows {
     let checks = checks(sites, exports);
     let unclaimed = unclaimed_decorate_leads(sites, exports);
@@ -1087,6 +1090,7 @@ pub fn read(
             );
             return LibraryRows {
                 unanswered,
+                unanswered_because: Some(error.stop()),
                 leads: unclaimed,
                 ..LibraryRows::default()
             };
@@ -1275,6 +1279,7 @@ pub fn read(
         names: outcomes,
         leads,
         unanswered: Vec::new(),
+        unanswered_because: None,
     }
 }
 
@@ -3392,6 +3397,43 @@ mod tests {
         assert!(!rows[0].definition);
     }
 
+    /// A verifier the compiler stopped twice on saves every site it would
+    /// have read with `compiler_stopped`; any other failure, `unanswered`.
+    #[test]
+    fn a_verifier_the_compiler_stopped_on_saves_its_sites_as_stopped() {
+        use crate::services::type_sidecar::SidecarError;
+        let sites = sites_of(&[("src/orders.ts", BUS_SERVICE)]);
+        let stopped = read(&sites, &[bus()], None, |_| {
+            Err(SidecarError::CompilerStopped(
+                "the compiler stopped twice on this request: it exited".into(),
+            ))
+        });
+        assert!(stopped.rows.is_empty());
+        assert!(!stopped.unanswered.is_empty(), "{stopped:#?}");
+        assert_eq!(stopped.unanswered_because, Some(Stop::CompilerStopped));
+        let failed = read(&sites, &[bus()], None, |_| {
+            Err(SidecarError::CheckFailed(
+                "the compiler stopped twice".into(),
+            ))
+        });
+        assert_eq!(failed.unanswered, stopped.unanswered);
+        assert_eq!(failed.unanswered_because, Some(Stop::Unanswered));
+        let saved = crate::unread_sites::with_unanswered(
+            Vec::new(),
+            &[],
+            &stopped.unanswered,
+            Stop::CompilerStopped,
+            std::path::Path::new("/"),
+        );
+        assert!(!saved.is_empty());
+        assert!(
+            saved
+                .iter()
+                .all(|site| site.reason == Stop::CompilerStopped),
+            "{saved:#?}"
+        );
+    }
+
     /// Only checks that verified state rows: an unverified op, a verifier
     /// that fails, and one that answers another number of checks state
     /// nothing. Every check goes to a receiver a site uses, in one request.
@@ -3421,23 +3463,25 @@ mod tests {
 
         let failed = read(&sites, &[bus()], None, |_| Err("sidecar gone".to_string()));
         assert!(failed.rows.is_empty());
-        let short = read(&sites, &[bus()], None, |_| Ok(Vec::new()));
+        let short = read(&sites, &[bus()], None, |_| Ok::<_, String>(Vec::new()));
         assert!(short.rows.is_empty());
         // Every verdict one place along: each names another check.
         let swapped = read(&sites, &[bus()], None, |checks| {
-            Ok(checks
-                .iter()
-                .cycle()
-                .skip(1)
-                .take(checks.len())
-                .map(|check| SemanticsResult {
-                    claim_id: check.claim_id.clone(),
-                    receiver: check.receiver.clone(),
-                    verdict: SemanticsVerdict::Verified,
-                    reason: None,
-                    declarations: Vec::new(),
-                })
-                .collect())
+            Ok::<_, String>(
+                checks
+                    .iter()
+                    .cycle()
+                    .skip(1)
+                    .take(checks.len())
+                    .map(|check| SemanticsResult {
+                        claim_id: check.claim_id.clone(),
+                        receiver: check.receiver.clone(),
+                        verdict: SemanticsVerdict::Verified,
+                        reason: None,
+                        declarations: Vec::new(),
+                    })
+                    .collect(),
+            )
         });
         assert!(
             swapped.rows.is_empty(),
@@ -3477,7 +3521,7 @@ mod tests {
 
         let mut took = false;
         let pr = read(&main_sites, &exports, None, |checks| {
-            let (answer, how) = verify_reusing(checks, Some(&reuse), |_| {
+            let (answer, how) = verify_reusing::<String>(checks, Some(&reuse), |_| {
                 panic!("main's request is not asked again")
             });
             took = how.took;
@@ -3558,19 +3602,21 @@ mod tests {
         let asked = std::cell::RefCell::new(0usize);
         let rows = read(&sites, &[bus()], None, |checks| {
             *asked.borrow_mut() = checks.len();
-            Ok(checks
-                .iter()
-                .map(|check| {
-                    let (verdict, reason) = verdict(check);
-                    SemanticsResult {
-                        claim_id: check.claim_id.clone(),
-                        receiver: check.receiver.clone(),
-                        verdict,
-                        reason: reason.map(str::to_string),
-                        declarations: Vec::new(),
-                    }
-                })
-                .collect())
+            Ok::<_, String>(
+                checks
+                    .iter()
+                    .map(|check| {
+                        let (verdict, reason) = verdict(check);
+                        SemanticsResult {
+                            claim_id: check.claim_id.clone(),
+                            receiver: check.receiver.clone(),
+                            verdict,
+                            reason: reason.map(str::to_string),
+                            declarations: Vec::new(),
+                        }
+                    })
+                    .collect(),
+            )
         });
         assert!(rows.rows.is_empty(), "{rows:#?}");
         assert_eq!(*asked.borrow(), 3, "fewer checks than sites");
@@ -3596,16 +3642,18 @@ mod tests {
         // Any other `unchecked` is saved as `label_unchecked`; a verdict that
         // names another check saves nothing here.
         let other = read(&sites, &[bus()], None, |checks| {
-            Ok(checks
-                .iter()
-                .map(|check| SemanticsResult {
-                    claim_id: check.claim_id.clone(),
-                    receiver: check.receiver.clone(),
-                    verdict: SemanticsVerdict::Unchecked,
-                    reason: Some("member_untyped".to_string()),
-                    declarations: Vec::new(),
-                })
-                .collect())
+            Ok::<_, String>(
+                checks
+                    .iter()
+                    .map(|check| SemanticsResult {
+                        claim_id: check.claim_id.clone(),
+                        receiver: check.receiver.clone(),
+                        verdict: SemanticsVerdict::Unchecked,
+                        reason: Some("member_untyped".to_string()),
+                        declarations: Vec::new(),
+                    })
+                    .collect(),
+            )
         });
         assert_eq!(
             saved(&other),
@@ -3620,19 +3668,21 @@ mod tests {
             other.leads
         );
         let swapped = read(&sites, &[bus()], None, |checks| {
-            Ok(checks
-                .iter()
-                .cycle()
-                .skip(1)
-                .take(checks.len())
-                .map(|check| SemanticsResult {
-                    claim_id: check.claim_id.clone(),
-                    receiver: check.receiver.clone(),
-                    verdict: SemanticsVerdict::Failed,
-                    reason: None,
-                    declarations: Vec::new(),
-                })
-                .collect())
+            Ok::<_, String>(
+                checks
+                    .iter()
+                    .cycle()
+                    .skip(1)
+                    .take(checks.len())
+                    .map(|check| SemanticsResult {
+                        claim_id: check.claim_id.clone(),
+                        receiver: check.receiver.clone(),
+                        verdict: SemanticsVerdict::Failed,
+                        reason: None,
+                        declarations: Vec::new(),
+                    })
+                    .collect(),
+            )
         });
         assert!(swapped.leads.is_empty(), "{:?}", swapped.leads);
     }
@@ -3664,23 +3714,25 @@ mod tests {
                     receive: (SemanticsVerdict, Option<&str>)| {
             let rows = read(&sites, std::slice::from_ref(&dual), None, |checks| {
                 assert_eq!(checks.len(), 2, "one call asks two checks: {checks:#?}");
-                Ok(checks
-                    .iter()
-                    .map(|check| {
-                        let (verdict, reason) = if check.claim_id.contains(":send:") {
-                            send
-                        } else {
-                            receive
-                        };
-                        SemanticsResult {
-                            claim_id: check.claim_id.clone(),
-                            receiver: check.receiver.clone(),
-                            verdict,
-                            reason: reason.map(str::to_string),
-                            declarations: Vec::new(),
-                        }
-                    })
-                    .collect())
+                Ok::<_, String>(
+                    checks
+                        .iter()
+                        .map(|check| {
+                            let (verdict, reason) = if check.claim_id.contains(":send:") {
+                                send
+                            } else {
+                                receive
+                            };
+                            SemanticsResult {
+                                claim_id: check.claim_id.clone(),
+                                receiver: check.receiver.clone(),
+                                verdict,
+                                reason: reason.map(str::to_string),
+                                declarations: Vec::new(),
+                            }
+                        })
+                        .collect(),
+                )
             });
             assert!(rows.rows.is_empty(), "{rows:#?}");
             let saved = saved(&rows);

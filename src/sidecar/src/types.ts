@@ -277,6 +277,8 @@ export interface CheckV2Request extends BaseRequest {
 export interface CheckV2Response extends BaseResponse {
   result?: import('./capture/api.js').CheckResult;
   errors?: string[];
+  /** `compiler_stopped` when the compiler stopped twice on the check (`compiler-process.ts`). */
+  code?: 'compiler_stopped';
 }
 
 /**
@@ -1554,6 +1556,8 @@ export interface ApplyChangedFilesResponse extends BaseResponse {
 export interface ErrorResponse extends BaseResponse {
   status: 'error';
   errors: string[];
+  /** `compiler_stopped` when the compiler stopped twice on the request (`compiler-process.ts`). */
+  code?: 'compiler_stopped';
 }
 
 /** A diagnostic the retype ADDED to the consumer file, at its original line. */

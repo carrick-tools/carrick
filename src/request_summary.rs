@@ -210,7 +210,7 @@ pub mod decided_sites;
 pub mod fact_files;
 // The one list of reasons a site was not read (carrick#3688).
 pub mod stop;
-pub use stop::Stop;
+pub use stop::{NoAnswer, Stop};
 #[cfg(test)]
 mod site_census;
 pub mod site_record;

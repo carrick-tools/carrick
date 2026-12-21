@@ -2800,6 +2800,29 @@ pub struct SidecarResponse {
     /// Error messages
     #[serde(skip_serializing_if = "Option::is_none")]
     pub errors: Option<Vec<String>>,
+    /// What an error frame says happened, read in place of its words:
+    /// [`COMPILER_STOPPED`] when the compiler stopped twice on the request.
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
+/// The `code` of an error frame whose request the compiler stopped twice on
+/// (`src/sidecar/src/compiler-process.ts`).
+pub const COMPILER_STOPPED: &str = "compiler_stopped";
+
+/// Whether an error frame says the compiler stopped twice on its request.
+fn compiler_stopped(frame: &serde_json::Value) -> bool {
+    frame.get("code").and_then(|code| code.as_str()) == Some(COMPILER_STOPPED)
+}
+
+/// The error an error frame answers with: [`SidecarError::CompilerStopped`]
+/// when its `code` says so, else `failed` of its words.
+fn frame_failure(frame: &serde_json::Value, failed: fn(String) -> SidecarError) -> SidecarError {
+    if compiler_stopped(frame) {
+        SidecarError::CompilerStopped(frame_errors(frame))
+    } else {
+        failed(frame_errors(frame))
+    }
 }
 
 /// The `infer_timing` of an answer, or `None` when it is absent or is not
@@ -4758,6 +4781,7 @@ impl TypeSidecar {
                 augmented: None,
                 exports_moved: None,
                 errors: None,
+                code: None,
             });
         }
 
@@ -4831,6 +4855,7 @@ impl TypeSidecar {
                 augmented: None,
                 exports_moved: None,
                 errors: None,
+                code: None,
             });
         }
 
@@ -5387,7 +5412,7 @@ impl TypeSidecar {
         // operation deadline is a silence, not a total.
         let value = self.operation_result(&request_id)?;
         if value.get("status").and_then(|s| s.as_str()) != Some("success") {
-            return Err(SidecarError::PositionRowsFailed(frame_errors(&value)));
+            return Err(frame_failure(&value, SidecarError::PositionRowsFailed));
         }
         serde_json::from_value(value.get("result").cloned().ok_or_else(|| {
             SidecarError::PositionRowsFailed("no result in the answer".to_string())
@@ -5416,7 +5441,7 @@ impl TypeSidecar {
         // A progress frame follows each answer, so the deadline is a silence.
         let value = self.operation_result(&request_id)?;
         if value.get("status").and_then(|s| s.as_str()) != Some("success") {
-            return Err(SidecarError::ImplementationsFailed(frame_errors(&value)));
+            return Err(frame_failure(&value, SidecarError::ImplementationsFailed));
         }
         let result: ImplementationsResult =
             serde_json::from_value(value.get("result").cloned().ok_or_else(|| {
@@ -6498,6 +6523,11 @@ pub enum SidecarError {
     PositionRowsFailed(String),
     /// The sidecar answered an implementations request with an error (carrick#2432)
     ImplementationsFailed(String),
+    /// The compiler stopped twice on the request (an error frame with
+    /// `code: "compiler_stopped"`): its sites are saved unread with
+    /// [`crate::request_summary::Stop::CompilerStopped`]. The engine is still
+    /// up and answers the next request.
+    CompilerStopped(String),
     /// This process was signalled while the wait was on (carrick#1387).
     Interrupted(crate::shutdown::Interrupted),
 }
@@ -6564,7 +6594,8 @@ impl SidecarError {
             | SidecarError::ProgramFilesFailed(_)
             | SidecarError::ReachFailed(_)
             | SidecarError::PositionRowsFailed(_)
-            | SidecarError::ImplementationsFailed(_) => false,
+            | SidecarError::ImplementationsFailed(_)
+            | SidecarError::CompilerStopped(_) => false,
             SidecarError::SpawnFailed(_)
             | SidecarError::InitFailed(_)
             | SidecarError::NotReady(_)
@@ -6595,6 +6626,7 @@ impl std::fmt::Display for SidecarError {
             SidecarError::ImplementationsFailed(e) => {
                 write!(f, "Implementations request failed: {}", e)
             }
+            SidecarError::CompilerStopped(e) => write!(f, "Compiler stopped: {}", e),
             SidecarError::Interrupted(e) => write!(f, "{e}"),
         }
     }
@@ -6637,8 +6669,12 @@ fn read_library_claims(
 ) -> Result<LibraryClaimsAnswer, SidecarError> {
     const ACTION: &str = "verify_library_claims";
     if response.status != "success" {
-        let errors = response.errors.unwrap_or_default();
-        return Err(SidecarError::CheckFailed(errors.join("; ")));
+        let errors = response.errors.unwrap_or_default().join("; ");
+        return Err(if response.code.as_deref() == Some(COMPILER_STOPPED) {
+            SidecarError::CompilerStopped(errors)
+        } else {
+            SidecarError::CheckFailed(errors)
+        });
     }
     let modules = response.modules.unwrap_or_default();
     log_modules(ACTION, &modules);

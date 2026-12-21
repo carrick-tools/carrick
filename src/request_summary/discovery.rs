@@ -4835,9 +4835,9 @@ mod tests {
 
     /// The unread sites of `on`'s walk with no implementations followed, after
     /// `ask` answered the implementations question as given.
-    fn unread_after_ask(
+    fn unread_after_ask<E: crate::request_summary::NoAnswer>(
         on: &super::super::fixture_walk::Walked,
-        ask: Result<Vec<crate::services::type_sidecar::ImplementationsAnswer>, &'static str>,
+        ask: Result<Vec<crate::services::type_sidecar::ImplementationsAnswer>, E>,
     ) -> Vec<crate::unread_sites::UnreadSite> {
         let exports = claims();
         let asked = super::super::implementations::implementations_of(&on.inputs, |_| ask);
@@ -4849,7 +4849,12 @@ mod tests {
             &[],
             &on.repo,
         );
-        crate::unread_sites::with_unanswered_implementations(unread, &asked.unanswered, &on.repo)
+        crate::unread_sites::with_unanswered_implementations(
+            unread,
+            &asked.unanswered,
+            asked.unanswered_because.unwrap_or(Stop::Unanswered),
+            &on.repo,
+        )
     }
 
     const ASKED_CALLS: [(&str, &str); 3] = [
@@ -4876,6 +4881,31 @@ mod tests {
         }
     }
 
+    /// An ask the compiler stopped twice on saves each call through an
+    /// interface member `compiler_stopped` beside `interface_member`.
+    #[test]
+    fn an_implementations_ask_the_compiler_stopped_on_saves_its_sites_as_stopped() {
+        let on = walked("implementations", "services/web", "web", &[], true)
+            .expect("the implementations fixture walks: a skipped test proves nothing");
+        let unread = unread_after_ask(
+            &on,
+            Err(
+                crate::services::type_sidecar::SidecarError::CompilerStopped(
+                    "the compiler stopped twice on this request: it exited".into(),
+                ),
+            ),
+        );
+        for (file, callee) in ASKED_CALLS {
+            let rows: Vec<_> = unread
+                .iter()
+                .filter(|row| row.file.ends_with(file) && row.callee.as_deref() == Some(callee))
+                .collect();
+            assert_eq!(rows.len(), 1, "{file} {callee} is one unread site");
+            assert_eq!(rows[0].reason, Stop::InterfaceMember);
+            assert_eq!(rows[0].also, [Stop::CompilerStopped], "{file} {callee}");
+        }
+    }
+
     /// An ask that answered and found nothing is a real `interface_member`
     /// stop: it adds nothing.
     #[test]
@@ -4890,7 +4920,7 @@ mod tests {
             too_many: false,
             reason: None,
         };
-        let unread = unread_after_ask(&on, Ok((0..count).map(|_| none()).collect()));
+        let unread = unread_after_ask::<String>(&on, Ok((0..count).map(|_| none()).collect()));
         for (file, callee) in ASKED_CALLS {
             let rows: Vec<_> = unread
                 .iter()
@@ -4931,6 +4961,7 @@ mod tests {
         let kept = crate::unread_sites::with_unanswered_implementations(
             unread,
             &asked.unanswered,
+            Stop::Unanswered,
             &on.repo,
         );
         assert_eq!(kept.len(), 1);

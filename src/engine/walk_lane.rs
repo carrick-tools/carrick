@@ -246,8 +246,21 @@ pub(super) struct Walked {
 enum WalkLoss {
     /// Its compiler process died of memory at this heap cap, in MB.
     Memory { heap_cap_mb: Option<u64> },
+    /// The compiler stopped twice on the walk: its sites read
+    /// `compiler_stopped`.
+    CompilerStopped,
     /// Any other failure.
     Failed,
+}
+
+impl WalkLoss {
+    /// The index a walk lost this way reads: every lookup is its hole.
+    fn index(self, scan_root: &Path) -> PositionIndex {
+        match self {
+            WalkLoss::CompilerStopped => PositionIndex::compiler_stopped(scan_root),
+            WalkLoss::Memory { .. } | WalkLoss::Failed => PositionIndex::walk_lost(scan_root),
+        }
+    }
 }
 
 impl Walked {
@@ -265,6 +278,9 @@ impl Walked {
                 cap_text(heap_cap_mb)
             )],
             Some(WalkLoss::Failed) => vec!["the compiler walk failed".to_string()],
+            Some(WalkLoss::CompilerStopped) => {
+                vec!["the compiler stopped twice during the walk".to_string()]
+            }
         };
         Some(Counted::new(reasons.len(), reasons))
     }
@@ -315,8 +331,10 @@ impl Walked {
                     warn!("{}", unreadable_rows(&self.label, &error));
                     PositionIndex::walk_lost(&self.scan_root)
                 }),
-            None if self.lost.is_some() => PositionIndex::walk_lost(&self.scan_root),
-            None => PositionIndex::missing(&self.scan_root),
+            None => match self.lost {
+                Some(lost) => lost.index(&self.scan_root),
+                None => PositionIndex::missing(&self.scan_root),
+            },
         }
     }
 }
@@ -810,11 +828,16 @@ fn walk(
             // The message keeps its path for the run log only: the blob
             // carries a fixed sentence (carrick#4247).
             warn!("Position rows for service {label} were not written: {error}");
+            let lost = if error.compiler_stopped {
+                WalkLoss::CompilerStopped
+            } else {
+                WalkLoss::Failed
+            };
             return no_rows(
                 scan_root,
                 label,
                 out.lands_at().map(Path::to_path_buf),
-                Some(WalkLoss::Failed),
+                Some(lost),
             );
         }
     };
@@ -1014,6 +1037,20 @@ mod tests {
         assert_eq!(
             walked(false, None).index().file_hole(file),
             Some(crate::request_summary::HoleReason::RowsMissing)
+        );
+        // A walk the compiler stopped twice on says so at every file, and
+        // the boundary names the stop.
+        let stopped = walked(true, Some(WalkLoss::CompilerStopped));
+        assert_eq!(
+            stopped.index().file_hole(file),
+            Some(crate::request_summary::HoleReason::CompilerStopped)
+        );
+        assert_eq!(
+            stopped.rows_lost(),
+            Some(Counted::new(
+                1,
+                vec!["the compiler stopped twice during the walk".to_string()]
+            ))
         );
     }
 
