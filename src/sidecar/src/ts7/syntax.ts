@@ -162,7 +162,8 @@ ts.sys = {
   writeFile: (p: string) => {
     throw new Error(`the compiler layer writes no file: ${p}`);
   },
-  realpath: (p: string) => orElse(() => fs.realpathSync(p), p),
+  // As TypeScript 6's: the file system's own name for the file, which on Windows spells `RUNNER~1` as the folder it is.
+  realpath: (p: string) => orElse(() => fs.realpathSync.native(p), p),
   getDirectories: (p: string) =>
     orElse(() => fs.readdirSync(p, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name), []),
   getCurrentDirectory: () => process.cwd(),

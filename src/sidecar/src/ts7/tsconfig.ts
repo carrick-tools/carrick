@@ -113,7 +113,7 @@ ts.matchFiles = (
   const taken: string[][] = files ? files.map(() => []) : [[]];
   const seen = new Set<string>();
   const visit = (named: string, full: string, left: number | undefined): void => {
-    const real = realpath(full);
+    const real = normalized(realpath(full));
     const key = caseSensitive ? real : real.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);

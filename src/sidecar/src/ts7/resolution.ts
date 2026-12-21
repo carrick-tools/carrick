@@ -215,7 +215,7 @@ function packageIdOf(info: PackageInfo, file: string, state: State): any {
   const { name, version, peerDependencies } = info.json;
   if (!isString(name) || !isString(version)) return undefined;
   const peers = peerDependencies && typeof peerDependencies === 'object' ? Object.keys(peerDependencies) : [];
-  const beside = peers.length > 0 ? (state.host.realpath?.(info.dir) ?? info.dir).replace(/(node_modules)(?!.*node_modules).*$/, '$1') : '';
+  const beside = peers.length > 0 ? normalized(state.host.realpath?.(info.dir) ?? info.dir).replace(/(node_modules)(?!.*node_modules).*$/, '$1') : '';
   const found = peers.flatMap((peer) => {
     const other = packageIn(`${beside}/${peer}`, state.host, state.packages);
     return other ? [`+${peer}@${other.json.version}`] : [];
@@ -510,7 +510,7 @@ function lookUp(name: string, folder: string, kinds: number, state: State): { fo
 /** A package's file under its real path. */
 function real(found: Found, isPackage: boolean, state: State): Found {
   if (!isPackage || state.options.preserveSymlinks || found.original || !state.host.realpath) return found;
-  const path = state.host.realpath(found.path);
+  const path = normalized(state.host.realpath(found.path));
   const same = ts.sys.useCaseSensitiveFileNames ? path === found.path : path.toLowerCase() === found.path.toLowerCase();
   return same ? found : { ...found, path, original: found.path };
 }
