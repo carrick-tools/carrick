@@ -109,6 +109,14 @@ jobs:
           cp -r src/sidecar/dist release/sidecar/dist
           cp src/sidecar/package.json release/sidecar/
           cp src/sidecar/package-lock.json release/sidecar/
+          # The compiler the rows walk with, named for the scanner (carrick#3245):
+          # the Action installs the TypeScript 6 this manifest pins.
+          node --input-type=module -e "
+            import fs from 'node:fs';
+            import { typescriptSix, writeWalkCompiler } from './src/sidecar/scripts/lay-compiler.mjs';
+            const { dependencies } = JSON.parse(fs.readFileSync('src/sidecar/package.json', 'utf8'));
+            writeWalkCompiler('release/sidecar', typescriptSix(dependencies.typescript));
+          "
           cd release
           tar -czf carrick-action-linux.tar.gz carrick sidecar
 
@@ -121,7 +129,7 @@ jobs:
           tar -tzf release/carrick-action-linux.tar.gz > members.txt
           cat members.txt
           for member in carrick sidecar/package.json sidecar/package-lock.json \
-            sidecar/dist/src/index.js; do
+            sidecar/walk-compiler.json sidecar/dist/src/index.js; do
             grep -qx "$member" members.txt || {
               echo "::error::the release archive is missing $member"
               exit 1

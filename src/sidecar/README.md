@@ -1086,9 +1086,11 @@ Response (counts only; the rows are in the file):
 {
   "request_id": "14",
   "status": "success",
-  "result": { "files": 2, "rows": 380, "resolved": 361, "any": 4, "error_type": 2, "bytes": 2411, "load_ms": 980, "walk_ms": 120 }
+  "result": { "files": 2, "rows": 380, "resolved": 361, "any": 4, "error_type": 2, "bytes": 2411, "load_ms": 980, "walk_ms": 120, "program_files_skipped": 0, "walked_with": { "engine": "typescript-6", "lang": "6.0", "lib": "6.0.2" } }
 }
 ```
+
+`walked_with` names the compiler that walked, in the words of the scanner's walk stamp (carrick#3245): `engine` is `typescript-6` or `layer` (`src/ts7`), `lang` the answering compiler's major.minor (`7.1` for TypeScript 7.1.x and tsrs 7.1.x alike), `lib` the version of the library files it read. Every package build writes the same three values to `walk-compiler.json` at the sidecar root (`scripts/lay-compiler.mjs`, `writeWalkCompiler`), which the scanner reads before any walk, because a service it reuses is never walked. Where a walk's reply differs from the file, the scanner keeps no record of that walk. The walk's own version is `walk` in `walk-version.json`: bump it with any change to what a walk writes, and re-bless the digests (`test/walk-version.test.ts` says how).
 
 The file is gzip JSON lines, written to `<out_path>.partial` and renamed into place, through the write guard: a directory inside the scanned trees is refused unless it is beneath `.carrick`. Line 1 is `{"v":7,"typescript":"<version>","service":"<name>","files":N}`. Then one line per file, in request order: `{"f":"<repo-relative path>","h":"<sha256 of the bytes on disk>","r":[row, ...]}`, or with `"skip":"unreadable"` or `"skip":"not_in_program"` and no rows.
 

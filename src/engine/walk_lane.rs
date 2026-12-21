@@ -820,8 +820,14 @@ fn walk(
         out: out.path(),
         service: &label,
     };
+    // A walk that ran on another compiler than the package names leaves no
+    // record: the rows serve this run and no other (carrick#3245).
+    let mut stamp_disagrees = false;
     let peak_mb = match spliced.map(Ok).unwrap_or_else(|| {
-        crate::position_rows::record_service_rows(recipe, &walk).map(|(_, peak)| peak)
+        crate::position_rows::record_service_rows(recipe, &walk).map(|(counts, peak)| {
+            stamp_disagrees = counts.stamp_disagrees;
+            peak
+        })
     }) {
         Ok(peak_mb) => peak_mb,
         Err(error) => {
@@ -841,7 +847,7 @@ fn walk(
             );
         }
     };
-    crate::position_rows::record_walked_at(out.path(), at);
+    crate::position_rows::record_walked_at_unless(out.path(), at, stamp_disagrees);
     Walked {
         lands_at: out.lands_at().map(Path::to_path_buf),
         rows: Some(out),
@@ -931,6 +937,11 @@ fn subset_walk(
             service: label,
         };
         match crate::position_rows::record_service_rows(recipe, &walk) {
+            Ok((counts, _)) if counts.stamp_disagrees => {
+                // The whole walk follows and states the same, and records nothing.
+                let _ = std::fs::remove_file(&fresh);
+                return Err(WholeKind::PartialWalkFailed);
+            }
             Ok((_, peak)) => peak_mb = peak,
             Err(error) => {
                 warn!(

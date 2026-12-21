@@ -32,6 +32,75 @@ pub enum EngineOrigin {
     SourceCheckout,
 }
 
+/// Discover the sidecar path by checking known locations
+pub fn discover_sidecar_path() -> Option<(PathBuf, EngineOrigin)> {
+    // The sidecar entry point after building (TypeScript compiles to dist/src/)
+    let sidecar_entry = "dist/src/index.js";
+
+    // List of locations to check, in order of priority
+    let mut candidates: Vec<(PathBuf, EngineOrigin)> = vec![];
+
+    // 0. Told where it is. The npm package (carrick#710) is the case that
+    //    needs this: the binary ships in a per-platform package and the
+    //    sidecar ships in the main one, beside the `node_modules/` its
+    //    dependencies resolve through, so nothing relative to the executable
+    //    can reach it.
+    if let Ok(configured) = std::env::var("CARRICK_SIDECAR_DIR")
+        && !configured.trim().is_empty()
+    {
+        candidates.push((PathBuf::from(configured), EngineOrigin::EnvVar));
+    }
+
+    candidates.extend(
+        [
+            // 1. Relative to executable (for packaged distribution)
+            get_executable_relative_path("sidecar"),
+            get_executable_relative_path("../sidecar"),
+            get_executable_relative_path("../lib/sidecar"),
+        ]
+        .map(|path| (path, EngineOrigin::NextToBinary)),
+    );
+
+    // 2. For development builds, use CARGO_MANIFEST_DIR (set at compile time)
+    //    This ensures we find the sidecar regardless of the current working directory
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        candidates.push((
+            PathBuf::from(manifest_dir).join("src/sidecar"),
+            EngineOrigin::SourceCheckout,
+        ));
+    }
+
+    // 3. Fallback to relative paths (in case running from project root)
+    candidates.extend(
+        [
+            PathBuf::from("src/sidecar"),
+            PathBuf::from("./src/sidecar"),
+            PathBuf::from("sidecar"),
+        ]
+        .map(|path| (path, EngineOrigin::SourceCheckout)),
+    );
+
+    for (candidate, origin) in candidates {
+        let full_path = candidate.join(sidecar_entry);
+        if full_path.exists() {
+            tracing::debug!("Checking sidecar candidate: {:?}", full_path);
+            return Some((full_path, origin));
+        }
+    }
+
+    None
+}
+
+/// Get a path relative to the executable location
+fn get_executable_relative_path(relative: &str) -> PathBuf {
+    if let Ok(exe_path) = std::env::current_exe()
+        && let Some(exe_dir) = exe_path.parent()
+    {
+        return exe_dir.join(relative);
+    }
+    PathBuf::from(relative)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StampVerdict {
     /// Log the stamp; nothing to say.

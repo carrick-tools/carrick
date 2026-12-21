@@ -1555,3 +1555,255 @@ fn a_service_reads_a_send_a_sibling_makes_on_a_call_s_value() {
         );
     }
 }
+
+/// carrick#3245: where a machine keeps the cloud's rows once `refresh` has
+/// downloaded them: `.carrick/positions/` of the workspace, named by the
+/// blob's repo and service as the re-scan reads them
+/// ([`carrick::position_rows::kept_path_from`]).
+///
+/// The full scan's rows move out of its store into `kept`, each with its
+/// `.at` record (`walked_by\n<the blob's commit>`), so the next scan finds
+/// them there and nowhere else.
+fn keep_rows_as_a_machine_does(
+    full: &[(String, serde_json::Value)],
+    store: &Path,
+    kept: &Path,
+) -> Vec<PathBuf> {
+    fs::create_dir_all(kept).unwrap();
+    let mut placed = Vec::new();
+    for (service, blob) in full {
+        let to = carrick::position_rows::kept_path_from(
+            Some(kept),
+            None,
+            blob["repo_name"].as_str().expect("a repo name"),
+            Some(service),
+        )
+        .expect("a kept path");
+        let from = store
+            .join("positions")
+            .join(to.file_name().expect("a file name"));
+        if !from.is_file() {
+            continue;
+        }
+        let at = |rows: &Path| carrick::position_rows::walked_at_path(rows);
+        fs::copy(&from, &to).unwrap();
+        fs::copy(at(&from), at(&to)).unwrap();
+        let record = fs::read_to_string(at(&to)).unwrap();
+        assert_eq!(
+            record.lines().nth(1),
+            blob["commit_hash"].as_str(),
+            "the record names the blob's commit"
+        );
+        fs::remove_file(&from).unwrap();
+        fs::remove_file(at(&from)).unwrap();
+        placed.push(to);
+    }
+    assert!(
+        placed.len() >= 3,
+        "the app, client and worker rows were placed: {placed:?}"
+    );
+    placed
+}
+
+/// An edit to the app alone, committed: #3245's measured case.
+fn edit_the_app_only(repo: &Path) {
+    let main = repo.join("services/app/src/main.ts");
+    let mut text = fs::read_to_string(&main).unwrap();
+    text.push_str("\nexport function more(): number {\n  return 1;\n}\n");
+    fs::write(&main, text).unwrap();
+    run_git(repo, &["add", "-A"]);
+    run_git(repo, &["commit", "-q", "-m", "app"]);
+}
+
+/// `--changed-only` scan of the app's edit with the machine's kept rows. The
+/// returned text is what the scan printed and what its run log holds, where
+/// the debug lines are.
+fn rescan_with_kept_rows(
+    repo: &Path,
+    store: &Path,
+    kept: &Path,
+    home: &Path,
+) -> (Vec<(String, serde_json::Value)>, String) {
+    let (scoped, mut printed) = scan_with(
+        repo,
+        store,
+        &["--changed-only"],
+        false,
+        &[
+            ("HOME", &home.to_string_lossy()),
+            ("CARRICK_KEPT_POSITIONS_DIR", &kept.to_string_lossy()),
+            ("CARRICK_SERVICE_CONCURRENCY", "2"),
+            ("RUST_LOG", "debug"),
+        ],
+    );
+    if let Ok(runs) = fs::read_dir(home.join(".carrick/logs/runs")) {
+        for run in runs.flatten() {
+            printed.push_str(&fs::read_to_string(run.path()).unwrap_or_default());
+        }
+    }
+    (scoped, printed)
+}
+
+/// carrick#3245, S1's guard of the answer key: an edit to the app alone reads
+/// the carried client's and worker's rows as the machine keeps them, and
+/// states what the full scan stated, with neither walked. (A debug build is
+/// unstamped, so its rows carry the build stamp and the same build reads them:
+/// this holds on the base too. It guards the key; the stamp's own failing-first
+/// proofs are the `position_rows` unit tests.)
+#[test]
+fn a_hosted_check_reads_the_carried_client_s_rows_and_states_the_answer_key() {
+    if !sidecar_built() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = unresolved_copy(tmp.path());
+    let store = tempfile::tempdir().unwrap();
+    let kept = tmp.path().join("workspace/.carrick/positions");
+    let (full, _) = scan_with(&repo, store.path(), &[], false, &[]);
+    assert_eq!(call_rows(blob_of(&full, "app")), UNRESOLVED_APP_ROWS);
+    keep_rows_as_a_machine_does(&full, store.path(), &kept);
+    edit_the_app_only(&repo);
+
+    let (scoped, printed) =
+        rescan_with_kept_rows(&repo, store.path(), &kept, &tmp.path().join("home"));
+    assert_ne!(
+        blob_of(&scoped, "app")["commit_hash"],
+        blob_of(&full, "app")["commit_hash"],
+        "the app was scanned again"
+    );
+    assert_eq!(
+        blob_of(&scoped, "client")["commit_hash"],
+        blob_of(&full, "client")["commit_hash"],
+        "the client is carried"
+    );
+    assert_eq!(
+        call_rows(blob_of(&scoped, "app")),
+        UNRESOLVED_APP_ROWS,
+        "{printed}"
+    );
+    for service in ["client", "worker"] {
+        assert!(
+            line_of(&printed, &format!("Walk {service} started")).is_none(),
+            "{service} was walked:\n{printed}"
+        );
+        assert!(
+            line_of(
+                &printed,
+                &format!("Position rows for service {service} reused from")
+            )
+            .is_some(),
+            "{service}'s rows were not read:\n{printed}"
+        );
+    }
+}
+
+/// carrick#3245: rows another walk wrote (a stamp in the grammar before the
+/// walk stamp) are walked again, and the answer key does not move.
+#[test]
+fn a_foreign_stamp_walks_and_keeps_the_answer_key() {
+    if !sidecar_built() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = unresolved_copy(tmp.path());
+    let store = tempfile::tempdir().unwrap();
+    let kept = tmp.path().join("workspace/.carrick/positions");
+    let (full, _) = scan_with(&repo, store.path(), &[], false, &[]);
+    for rows in keep_rows_as_a_machine_does(&full, store.path(), &kept) {
+        let record = carrick::position_rows::walked_at_path(&rows);
+        let text = fs::read_to_string(&record).unwrap();
+        let commit = text.lines().nth(1).unwrap();
+        fs::write(
+            &record,
+            format!("0.3.230 c4c3de87c1f2a2ee28ad78e60e6b684aeae0bd3b\n{commit}\n"),
+        )
+        .unwrap();
+    }
+    edit_the_app_only(&repo);
+
+    let (scoped, printed) =
+        rescan_with_kept_rows(&repo, store.path(), &kept, &tmp.path().join("home"));
+    assert!(
+        line_of(&printed, "Walk client started").is_some(),
+        "the client was walked:\n{printed}"
+    );
+    assert_eq!(
+        call_rows(blob_of(&scoped, "app")),
+        UNRESOLVED_APP_ROWS,
+        "{printed}"
+    );
+}
+
+/// The `.at` records in `store`'s positions folder.
+fn records_in(store: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(store.join("positions")) else {
+        return Vec::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "at"))
+        .collect()
+}
+
+/// A scan on an engine whose root holds `walk-compiler.json` saying `file`
+/// (the real engine behind it walks on TypeScript 6): the log and the
+/// records the walks left.
+fn scan_on_an_engine_that_says(file: &str) -> (String, Vec<PathBuf>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = unresolved_copy(tmp.path());
+    let store = tempfile::tempdir().unwrap();
+    let root = late_walks(&tmp.path().join("sidecar"), "{}", "[]", "[]");
+    fs::write(root.join("walk-compiler.json"), file).unwrap();
+    let root = root.to_string_lossy();
+    let (_, printed) = scan_with(
+        &repo,
+        store.path(),
+        &[],
+        false,
+        &[("CARRICK_SIDECAR_DIR", &root), ("RUST_LOG", "debug")],
+    );
+    (printed, records_in(store.path()))
+}
+
+/// carrick#3245: the walk states the compiler it ran on, and the scanner
+/// compares it with the identity file its package wrote. Where they agree the
+/// walk leaves its record, as before.
+#[test]
+fn a_walk_the_identity_file_describes_leaves_its_record() {
+    if !sidecar_built() {
+        return;
+    }
+    let six = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/sidecar/node_modules/typescript/package.json"),
+    )
+    .unwrap();
+    let six: serde_json::Value = serde_json::from_str(&six).unwrap();
+    let lib = six["version"].as_str().unwrap();
+    let lang = lib.split('.').take(2).collect::<Vec<_>>().join(".");
+    let (printed, records) = scan_on_an_engine_that_says(
+        &serde_json::json!({"engine": "typescript-6", "lang": lang, "lib": lib}).to_string(),
+    );
+    assert!(
+        line_of(&printed, "no record of this walk is kept").is_none(),
+        "{printed}"
+    );
+    assert!(records.len() >= 3, "{records:?}\n{printed}");
+}
+
+/// carrick#3245: a package whose file names another compiler than the one the
+/// walk ran on loses reuse and gives no wrong row: the walk leaves no record,
+/// and the log says so.
+#[test]
+fn a_walk_the_identity_file_does_not_describe_leaves_no_record() {
+    if !sidecar_built() {
+        return;
+    }
+    let (printed, records) =
+        scan_on_an_engine_that_says(r#"{"engine":"layer","lang":"7.1","lib":"6.0.2"}"#);
+    assert!(
+        line_of(&printed, "no record of this walk is kept").is_some(),
+        "{printed}"
+    );
+    assert_eq!(records, Vec::<PathBuf>::new(), "{printed}");
+}

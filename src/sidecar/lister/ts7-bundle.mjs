@@ -9,7 +9,8 @@
  *
  * Writes a folder shaped like the sidecar's own (default `dist/ts7-bundle`),
  * which `CARRICK_SIDECAR_DIR` can name: `dist/src/index.js`, a `package.json`
- * and the compiler it runs (`scripts/lay-compiler.mjs`) in `node_modules`.
+ * and the compiler it runs (`scripts/lay-compiler.mjs`) in `node_modules`, and
+ * `walk-compiler.json`, the compiler the rows walk with (carrick#3245).
  *
  * Nothing ships this yet: the `carrick` package still copies the unbundled
  * engine (npm/carrick/scripts/copy-sidecar.mjs).
@@ -20,7 +21,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { BANNER } from './build.mjs';
-import { layCompiler } from '../scripts/lay-compiler.mjs';
+import { layCompiler, writeWalkCompiler } from '../scripts/lay-compiler.mjs';
 
 const sidecarRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const built = join(sidecarRoot, 'dist', 'src');
@@ -87,6 +88,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const outDir = resolve(values.out);
   for (const made of ['dist', 'node_modules']) rmSync(join(outDir, made), { recursive: true, force: true });
   const inputs = await buildTs7Bundle({ outDir });
-  await layCompiler(join(sidecarRoot, 'node_modules'), join(outDir, 'node_modules'));
+  writeWalkCompiler(outDir, await layCompiler(join(sidecarRoot, 'node_modules'), join(outDir, 'node_modules')));
   console.log(`lister/ts7-bundle.mjs: ${outDir} (${inputs.length} files)`);
 }

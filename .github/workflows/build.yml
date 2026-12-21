@@ -165,7 +165,13 @@ jobs:
           node lister/ts7-bundle.mjs --out "$RUNNER_TEMP/engine-layer"
           tar -chzf "$RUNNER_TEMP/carrick-engine-layer.tar.gz" -C "$RUNNER_TEMP/engine-layer" .
           ls -l "$RUNNER_TEMP/carrick-engine-layer.tar.gz"
-          tar -tzf "$RUNNER_TEMP/carrick-engine-layer.tar.gz" | grep -E 'dist/src/index.js$|lib/package.json$'
+          # List once: `grep -q` stops reading early, and under pipefail the
+          # writer's SIGPIPE would fail the step.
+          members=$(tar -tzf "$RUNNER_TEMP/carrick-engine-layer.tar.gz")
+          for member in dist/src/index.js lib/package.json walk-compiler.json; do
+            grep -q "$member\$" <<< "$members" \
+              || { echo "::error::the engine bundle is missing $member"; exit 1; }
+          done
 
       # Run the binary just built (carrick#2197), so a break only a release
       # build has is found here and not at the RC scan.
