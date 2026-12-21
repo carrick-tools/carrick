@@ -165,8 +165,11 @@ jobs:
           node lister/ts7-bundle.mjs --out "$RUNNER_TEMP/engine-layer"
           tar -chzf "$RUNNER_TEMP/carrick-engine-layer.tar.gz" -C "$RUNNER_TEMP/engine-layer" .
           ls -l "$RUNNER_TEMP/carrick-engine-layer.tar.gz"
+          # List once: `grep -q` stops reading early, and under pipefail the
+          # writer's SIGPIPE would fail the step.
+          members=$(tar -tzf "$RUNNER_TEMP/carrick-engine-layer.tar.gz")
           for member in dist/src/index.js lib/package.json walk-compiler.json; do
-            tar -tzf "$RUNNER_TEMP/carrick-engine-layer.tar.gz" | grep -q "$member\$" \
+            grep -q "$member\$" <<< "$members" \
               || { echo "::error::the engine bundle is missing $member"; exit 1; }
           done
 
