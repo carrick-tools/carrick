@@ -118,33 +118,28 @@ struct MainGeneration {
 /// them (carrick#5783, [`crate::passing_loss`]).
 #[derive(Default)]
 struct Ends {
-    /// The aliases of its rows that hold a passing reason.
+    /// The aliases of its rows that hold a passing reason. An end lost at
+    /// its site keeps its row, which ends with that reason (carrick#5781,
+    /// #5782), so the row alone says it.
     passing: HashSet<String>,
-    /// The aliases of every row it holds.
-    rows: HashSet<String>,
-    /// It holds an unread site lost for a passing reason, which can be why
-    /// an end has no row.
-    passing_sites: bool,
 }
 
 impl Ends {
     fn of(blob: &CloudRepoData) -> Self {
-        let entries = blob.type_manifest.iter().flatten();
         Self {
-            passing: entries
-                .clone()
+            passing: blob
+                .type_manifest
+                .iter()
+                .flatten()
                 .filter(|entry| crate::passing_loss::row_is_passing(entry))
                 .map(|entry| entry.type_alias.clone())
                 .collect(),
-            rows: entries.map(|entry| entry.type_alias.clone()).collect(),
-            passing_sites: crate::passing_loss::held(blob).sites > 0,
         }
     }
 
-    /// Whether `alias`'s end was lost for a passing reason: its row says so,
-    /// or it has no row and a passing site is held that could be why.
+    /// Whether `alias`'s end was lost for a passing reason: its row says so.
     fn lost(&self, alias: &str) -> bool {
-        self.passing.contains(alias) || (self.passing_sites && !self.rows.contains(alias))
+        self.passing.contains(alias)
     }
 }
 
