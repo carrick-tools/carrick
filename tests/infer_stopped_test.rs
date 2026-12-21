@@ -157,3 +157,48 @@ fn an_unmarked_infer_error_frame_is_read_as_before() {
     let dts = result.dts_content.expect("the bundle's declarations");
     assert!(dts.contains("export interface Explicit_Response"), "{dts}");
 }
+
+/// carrick#5782: the body asks of caller rows go through the same engine. A
+/// stopped ask keeps every row (kept and noted as stopped); an unmarked frame
+/// keeps none, as before.
+fn read_body_asks(infer_frame: &str) -> carrick::services::type_sidecar::BodyAskReads {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let script = dir.path().join("stand-in-engine.cjs");
+    std::fs::write(&script, stand_in(infer_frame)).expect("write the stand-in");
+    let sidecar = TypeSidecar::spawn(&script)
+        .expect("spawn the stand-in")
+        .with_operation_timeout(Duration::from_secs(20));
+    sidecar.set_scan_root(dir.path());
+    sidecar.start_init(dir.path(), None);
+    sidecar
+        .wait_ready(Duration::from_secs(20))
+        .expect("the stand-in answers init");
+    let asks = [infer_item("Caller_Response"), infer_item("Other_Response")];
+    carrick::services::type_sidecar::read_body_asks(&sidecar, &asks, None)
+}
+
+#[test]
+fn a_stopped_body_ask_keeps_its_rows_noted_as_stopped() {
+    if !node_available() {
+        return;
+    }
+    let reads = read_body_asks("code: 'compiler_stopped'");
+    let both: std::collections::BTreeSet<String> = ["Caller_Response", "Other_Response"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(reads.kept, both);
+    assert_eq!(reads.stopped, both);
+}
+
+#[test]
+fn an_unmarked_body_ask_error_frame_keeps_no_row() {
+    if !node_available() {
+        return;
+    }
+    let reads = read_body_asks("note: 'no mark'");
+    assert!(
+        reads.kept.is_empty() && reads.stopped.is_empty(),
+        "{reads:?}"
+    );
+}

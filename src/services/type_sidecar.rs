@@ -3010,6 +3010,53 @@ pub fn hand_back_bodies(
         .collect()
 }
 
+/// What the body asks of the caller rows came back with.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct BodyAskReads {
+    /// The aliases whose answer named the body member ([`hand_back_bodies`]),
+    /// and the aliases of asks the compiler stopped twice on: a stopped ask
+    /// keeps its row, which ends `compiler_stopped` if nothing types it
+    /// (carrick#5782).
+    pub kept: std::collections::BTreeSet<String>,
+    /// The aliases of the asks the compiler stopped twice on.
+    pub stopped: std::collections::BTreeSet<String>,
+}
+
+/// Ask the caller rows' own calls ([`hand_back_bodies`]). A compiler that
+/// stopped twice (the typed [`SidecarError::CompilerStopped`], never its
+/// words) keeps every ask's row; any other error keeps none, as before.
+pub fn read_body_asks(
+    sidecar: &TypeSidecar,
+    asks: &[InferRequestItem],
+    extraction_config: Option<&ExtractionConfig>,
+) -> BodyAskReads {
+    if asks.is_empty() {
+        return BodyAskReads::default();
+    }
+    match sidecar.infer_types(asks, extraction_config) {
+        Ok(response) => BodyAskReads {
+            kept: hand_back_bodies(asks, response.inferred_types.as_deref().unwrap_or_default()),
+            stopped: Default::default(),
+        },
+        Err(error) => {
+            warn!(
+                "[FileOrchestrator] The {} caller row(s) asked at their own call got no answer; they keep no response type: {}",
+                asks.len(),
+                error
+            );
+            if matches!(error, SidecarError::CompilerStopped(_)) {
+                let stopped: std::collections::BTreeSet<String> =
+                    asks.iter().filter_map(|ask| ask.alias.clone()).collect();
+                return BodyAskReads {
+                    kept: stopped.clone(),
+                    stopped,
+                };
+            }
+            BodyAskReads::default()
+        }
+    }
+}
+
 impl TypeResolutionResult {
     /// The files each alias was asked about in, over every request the type
     /// stage sent: explicit symbols and inference sites alike (carrick#3101).

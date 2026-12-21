@@ -12288,24 +12288,9 @@ impl FileOrchestrator {
         // only where the answer names the body member it read (carrick#4196).
         let body_asks_started = std::time::Instant::now();
         let body_asks_count = body_asks.len();
-        let hand_back_bodies = if body_asks.is_empty() {
-            Default::default()
-        } else {
-            match sidecar.infer_types(&body_asks, extraction_config) {
-                Ok(response) => crate::services::type_sidecar::hand_back_bodies(
-                    &body_asks,
-                    response.inferred_types.as_deref().unwrap_or_default(),
-                ),
-                Err(e) => {
-                    warn!(
-                        "[FileOrchestrator] The {} caller row(s) asked at their own call got no answer; they keep no response type: {}",
-                        body_asks.len(),
-                        e
-                    );
-                    Default::default()
-                }
-            }
-        };
+        let body_reads =
+            crate::services::type_sidecar::read_body_asks(sidecar, &body_asks, extraction_config);
+        let hand_back_bodies = &body_reads.kept;
         let body_asks_ms = body_asks_started.elapsed().as_millis() as u64;
         debug!(
             "[FileOrchestrator] {} of {} caller row(s) asked at their own call read a body member; {} not asked: their function hands back no transport response",
@@ -12388,6 +12373,16 @@ impl FileOrchestrator {
         // entry carries is that answer's, never the first one's.
         result.hand_back_bodies =
             crate::services::type_sidecar::hand_back_bodies(&kept_asks, &result.inferred_types);
+        // A body ask the compiler stopped twice on keeps its row where the
+        // asked-again read stopped too: the row ends `compiler_stopped`
+        // (carrick#5782). A read that answered decides the row itself.
+        result.hand_back_bodies.extend(
+            body_reads
+                .stopped
+                .iter()
+                .filter(|alias| result.infer_stopped.contains(*alias))
+                .cloned(),
+        );
         info!(
             "{}",
             crate::services::type_sidecar::types_stage_line(

@@ -15940,6 +15940,53 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         assert_eq!(format!("{pr:?}"), format!("{main:?}"));
     }
 
+    /// carrick#5783: main's outcome is not taken when an end of the pair was
+    /// lost for a passing reason; an end lost for a lasting one settles.
+    #[test]
+    fn a_pair_whose_end_main_lost_for_a_passing_reason_is_judged_again() {
+        let pairs = build_check_pairs(&settle_repos());
+        let c8 = pairs
+            .iter()
+            .find(|pair| pair.consumer_alias == "C8")
+            .unwrap();
+        let outcome = outcome_for(
+            c8,
+            VerdictBucket::Compatible,
+            None,
+            None,
+            true,
+            None,
+            Vec::new(),
+        );
+        let settles = |blobs: &[CloudRepoData]| {
+            settle_from(blobs, &["api", "web"], HashMap::new())
+                .settled(c8)
+                .is_some()
+        };
+        let lose = |blob: usize, alias: &str, reason: &str| {
+            let mut blobs = main_blobs(std::slice::from_ref(&outcome));
+            let rows = blobs[blob].type_manifest.as_mut().unwrap();
+            rows.retain(|row| row.type_alias != alias);
+            rows.push(crate::passing_loss::fixtures::row(
+                alias,
+                "src/x.ts",
+                1,
+                Some(reason),
+            ));
+            blobs
+        };
+        assert!(settles(&main_blobs(std::slice::from_ref(&outcome))));
+        for reason in crate::passing_loss::PASSING {
+            assert!(!settles(&lose(0, "P", reason)), "producer end, {reason}");
+            assert!(!settles(&lose(1, "C8", reason)), "consumer end, {reason}");
+        }
+        assert!(settles(&lose(0, "P", "not_located")), "a lasting reason");
+        assert!(
+            settles(&lose(1, "C9", "compiler_stopped")),
+            "another call's row is not this pair's end"
+        );
+    }
+
     /// carrick#3127: main's side settles the pairs of main's own copy from
     /// main's stored outcomes and judges a pair whose other side is a peer, or
     /// whose stored outcome was not judged.
