@@ -33,6 +33,13 @@ test("the compiler layer's shards run every file, against a list that only shrin
   assert.deepEqual(lib.againstList(files, ["b"], ["b"]), []);
   assert.deepEqual(lib.againstList(files, ["a", "b"], ["b"]), ["a fails on the compiler layer and is not on the list"]);
   assert.deepEqual(lib.againstList(files, [], ["b", "in another shard"]), ["b passes on the compiler layer: take it off the list"]);
+  // An unsteady file (carrick#5789) fails the run neither when it fails nor when it passes.
+  assert.deepEqual(lib.againstList(files, ["c"], [], ["c"]), []);
+  assert.deepEqual(lib.againstList(files, [], [], ["c"]), []);
+  const unsteady: string[] = lib.listedUnsteady("win32");
+  assert.ok(unsteady.includes("dist/test/sidecar-client-log.test.js"), "the client-log test is unsteady on Windows");
+  assert.ok(!lib.listedFailing("win32").includes("dist/test/sidecar-client-log.test.js"), "an unsteady file is not a failing one");
+  assert.deepEqual(unsteady.filter((f) => !all.includes(f)), [], "an unsteady file is gone");
 });
 
 test("npm test and the CI sidecar job both read scripts/test-files.mjs", () => {

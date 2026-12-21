@@ -95,5 +95,8 @@
     "type-users-graph",
     "untrusted-tree-bound",
     "untrusted-tree-deno"
+  ],
+  "unsteady: the order of the engine's log lines and its answer varies on Windows (carrick#5789)": [
+    "sidecar-client-log"
   ]
 }
