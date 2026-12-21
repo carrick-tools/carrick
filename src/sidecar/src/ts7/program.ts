@@ -20,7 +20,7 @@ import { named } from './printed-symbols.js';
 import { NotAnswered, ts } from './syntax.js';
 import { isNode, LayerSignature, LayerSymbol, LayerType, nativeOf, type Values } from './values.js';
 
-const onDisk = (file: string): string => (file.startsWith(`${LIBRARY}/`) ? path.join(libraryFolder, file.slice(LIBRARY.length)) : file);
+const onDisk = (file: string): string => (file.startsWith(`${LIBRARY}/`) ? libraryFolder + file.slice(LIBRARY.length) : file);
 
 /** "Cannot find type definition file for '{0}'." */
 const NO_TYPES = 2688;
@@ -323,7 +323,7 @@ export class LayerProgram implements Values {
    */
   #declaringFile(specifier: string, from: any, name: string | undefined): string | undefined {
     const behindLinks = () => {
-      const file = this.#given.behindLinks(path.resolve(path.dirname(this.#given.toDisk(from.fileName)), specifier));
+      const file = this.#given.behindLinks(normalized(path.resolve(path.dirname(this.#given.toDisk(from.fileName)), specifier)));
       return ts.resolveModuleName(file, from.fileName, this.#options, ts.sys).resolvedModule?.resolvedFileName;
     };
     const resolved = this.#given.answer(from.fileName, specifier, undefined)?.resolvedFileName ?? (/^\.\.?\//.test(specifier) ? behindLinks() : undefined);
@@ -592,7 +592,7 @@ ts.createProgram = (first: any, options: any, host: any, before?: LayerProgram) 
 };
 ts.getPreEmitDiagnostics = (program: any, file?: any) => program.getSemanticDiagnostics(file);
 
-ts.getDefaultLibFilePath = () => path.join(libraryFolder, 'lib.d.ts');
+ts.getDefaultLibFilePath = () => `${libraryFolder}/lib.d.ts`;
 ts.getDefaultLibFileName = () => 'lib.d.ts';
 ts.createCompilerHost = () => {
   const host = {
