@@ -7,15 +7,19 @@
  * file an import is from, a config's folder), and the layer's own reading of
  * names (`posix`, prefix tests, map keys) takes that form for granted.
  *
- * It changes no case and does not expand an 8.3 short name: both stand as
- * given, as they do in TypeScript 6.
+ * One thing it does that TypeScript 6 does not: the drive letter is a capital
+ * (`c:/x` is `C:/x`). The native compiler spells a drive in lower case in the
+ * names it asks the host for after an edit, and the host named the same file
+ * with a capital; a name that is the key of a cache must not have two spellings.
+ * No other letter changes case, and an 8.3 short name stands as given.
  */
 import * as path from 'node:path';
 
 const { posix } = path;
 
 export function normalized(name: string): string {
-  const slashed = name.replace(/\\/g, '/');
+  if (name === '') return name;
+  const slashed = name.replace(/\\/g, '/').replace(/^[a-z](?=:)/, (drive) => drive.toUpperCase());
   // A network share's `//host/share` keeps its two slashes; `posix.normalize` would fold them to one.
   const root = slashed.startsWith('//') && !slashed.startsWith('///') ? '/' : '';
   const full = root + posix.normalize(slashed);

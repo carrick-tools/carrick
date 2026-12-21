@@ -21,8 +21,14 @@ describe('the compiler layer names a file in one form', () => {
     assert.strictEqual(normalized('C:\\Users\\x/src/a.ts'), 'C:/Users/x/src/a.ts');
     assert.strictEqual(normalized(`${path.win32.join('C:\\work', 'repo')}/src/../src/a.ts`), 'C:/work/repo/src/a.ts');
   });
-  it('changes no case, and keeps a short name as given', () => {
-    assert.strictEqual(normalized('c:\\USERS\\Mixed\\File.TS'), 'c:/USERS/Mixed/File.TS');
+  it('puts the drive letter in capitals, as the native compiler spells it small, and changes no other case', () => {
+    assert.strictEqual(normalized('c:\\USERS\\Mixed\\File.TS'), 'C:/USERS/Mixed/File.TS');
+    assert.strictEqual(normalized('c:/users/x'), normalized('C:\\users\\x'));
+    assert.strictEqual(normalized('C:\\Users\\RUNNER~1\\x'), 'C:/Users/RUNNER~1/x');
+    assert.strictEqual(normalized('/c/users'), '/c/users');
+  });
+  it('leaves an empty name empty', () => {
+    assert.strictEqual(normalized(''), '');
   });
   it('drops a trailing slash but keeps a root', () => {
     assert.strictEqual(normalized('C:\\proj\\'), 'C:/proj');
