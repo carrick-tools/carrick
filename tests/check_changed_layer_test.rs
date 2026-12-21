@@ -447,7 +447,7 @@ fn a_compiler_that_always_dies_leaves_the_sites_unread() {
         .collect()
     };
     assert_eq!(checked.answer["problems"], serde_json::json!([]));
-    let lost = "walk_lost".to_string();
+    let lost = "compiler_stopped".to_string();
     assert_eq!(sites("unread"), [(29, lost.clone()), (38, lost)]);
     let untyped = sites("not_type_checked");
     assert_eq!(
