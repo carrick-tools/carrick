@@ -19,7 +19,7 @@
 
 import { apiModule } from './session.js';
 import { printedFrom } from './nodes.js';
-import { referencesIn } from './printed-symbols.js';
+import { childrenOf, referencesIn } from './printed-symbols.js';
 import { print } from './printer.js';
 import { NotAnswered, ts } from './syntax.js';
 import { LayerSignature, LayerSymbol, LayerType, nativeOf, type Values } from './values.js';
@@ -318,9 +318,4 @@ function surrounds(parameter: any, node: any): boolean {
   const holders = new Set((parameter.declarations ?? []).map((d: any) => d.parent));
   for (let at = node; at; at = at.parent) if (holders.has(at)) return true;
   return false;
-}
-function childrenOf(node: any): any[] {
-  const children: any[] = [];
-  node.forEachChild((child: any) => void children.push(child));
-  return children;
 }
