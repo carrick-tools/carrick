@@ -421,8 +421,8 @@ fn a_compiler_that_dies_once_changes_no_answer() {
 }
 
 /// A compiler that always dies: the check finishes, states no break, and lists
-/// the sites it could not read. The reasons are the ones the check has today:
-/// that the compiler stopped is only in the log, until it has words of its own.
+/// the sites it could not read. The walk's sites say `compiler_stopped`: the
+/// engine marks the answer, and the reason has words of its own.
 #[test]
 #[serial]
 #[cfg(unix)]
