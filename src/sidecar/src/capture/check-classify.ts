@@ -145,6 +145,14 @@ export interface ClassifyInput {
    */
   dispatchUnion?: DispatchUnion;
   /**
+   * The first required member of the receiving type's root that is a method
+   * the sent type lacks and the default library does not declare
+   * (carrick#5801): no JSON body carries a function, so that type is an
+   * object built from the body. Read only where the decisive assignment
+   * failed, on HTTP and GraphQL pairs.
+   */
+  builtMember?: string;
+  /**
    * The side whose capture record says it reads the body as raw text
    * (carrick#1842), the sent side when both do. Read from the record, not the
    * type: a text read publishes `string`, which no type gate can tell from a
@@ -500,6 +508,22 @@ export function classifyPair(input: ClassifyInput): CheckVerdict {
     }
     return { ...base, bucket: 'producer_wider', ...factness(input) };
   }
+  // 5c. Or the receiving type is no body at all (carrick#5801): its root
+  //     requires a method the sent type lacks, and parsing JSON never makes a
+  //     function. It is an object built from the body (an SDK's page class
+  //     around the items a route answers), so what the body must be is not in
+  //     the types. Not a fact either way.
+  if (assignDiag && input.builtMember !== undefined) {
+    const side = plan.direction.expected;
+    const reason = builtReceiverReason(side, input.builtMember);
+    return {
+      ...base,
+      bucket: 'unverifiable',
+      gate: `${side}:built`,
+      diagnostic: `${reason}.`,
+      ...notAFact(reason, side),
+    };
+  }
   if (assignDiag) {
     const text = scrubDiagnostic(
       assignDiag.message,
@@ -744,6 +768,11 @@ function factness(input: ClassifyInput, strict = false): {
     };
   }
   return { resolved: true };
+}
+
+/** carrick#5801: the receiving type requires a method, so it is built from the body. */
+export function builtReceiverReason(side: Side, member: string): string {
+  return `the ${side} type requires a method ('${member}') that no JSON body carries, so it is an object built from the body and does not state what the body is`;
 }
 
 /** carrick#1047 J1-1: a side's type reads a declaration `other` declares. */

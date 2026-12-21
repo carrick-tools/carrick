@@ -39,6 +39,7 @@ export function allTestFiles(dir = join(root, "dist", "test")) {
 export const TSRS_JUDGE_FILES = [
   "check-v2",
   "check-v2-abnormal-tsc",
+  "check-v2-built-receiver",
   "check-v2-fact-ness",
   "check-v2-foreign-declaration",
   "check-v2-sent-wider",
