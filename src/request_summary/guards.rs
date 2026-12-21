@@ -143,6 +143,9 @@ pub enum HoleReason {
     /// rows, or none the scan could read (carrick#4247, #4344), so every
     /// position in it is this hole (carrick#4256).
     WalkLost,
+    /// The service's walk wrote no rows because the compiler stopped twice
+    /// on it: every position in it is this hole.
+    CompilerStopped,
     /// The file's bytes hash otherwise than the ones its rows were read
     /// from.
     RowsStale,
@@ -176,6 +179,7 @@ impl HoleReason {
             self,
             HoleReason::RowsMissing
                 | HoleReason::WalkLost
+                | HoleReason::CompilerStopped
                 | HoleReason::RowsStale
                 | HoleReason::NotInProgram
                 | HoleReason::CheckerThrew

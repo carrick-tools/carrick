@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use carrick::position_rows::{
     FLAG_ANY, FLAG_ERROR_TYPE, FLAG_MODULE_DEFAULT, FLAG_PUBLISHED, Kind, RowsFile, ServiceWalk,
-    content_hash, read_rows, read_rows_file, record_service_rows,
+    WalkFailed, content_hash, read_rows, read_rows_file, record_service_rows,
 };
 use carrick::services::type_sidecar::{SidecarRecipe, TypeSidecar};
 use carrick::utils::sidecar_position;
@@ -392,7 +392,10 @@ fn assert_nothing_recorded() {
     assert!(carrick::scan_health::service_losses(None).is_empty());
 }
 
-fn record_only_walk(behaviour: &str, timeout: Duration) -> (tempfile::TempDir, Result<(), String>) {
+fn record_only_walk(
+    behaviour: &str,
+    timeout: Duration,
+) -> (tempfile::TempDir, Result<(), WalkFailed>) {
     let dir = tempfile::tempdir().expect("temp dir");
     let script = stand_in(dir.path(), behaviour);
     let recipe = stand_in_recipe(&script, timeout);
@@ -454,6 +457,31 @@ fn a_walk_that_misses_its_deadline_records_nothing_and_is_not_restarted() {
     );
     assert_nothing_recorded();
     assert_eq!(pids(dir.path()), 2, "a record-only walk was restarted");
+}
+
+/// The engine answers a walk the compiler stopped twice on with an error
+/// frame marked `code: "compiler_stopped"`: the walk fails as stopped, and
+/// its sites then read `compiler_stopped`. The same frame with no mark is a
+/// walk that failed, read by its mark and never by its words.
+#[test]
+fn a_walk_the_compiler_stopped_on_fails_as_stopped_and_only_by_its_mark() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let answer = |code: &str| {
+        format!(
+            "write({{ request_id: request.request_id, status: 'error', errors: ['the compiler stopped twice on this request: it exited'] {code} }});"
+        )
+    };
+    let (_dir, stopped) = record_only_walk(
+        &answer(", code: 'compiler_stopped'"),
+        Duration::from_secs(30),
+    );
+    let stopped = stopped.expect_err("the walk failed");
+    assert!(stopped.compiler_stopped, "{stopped}");
+    let (_dir, failed) = record_only_walk(&answer(""), Duration::from_secs(30));
+    let failed = failed.expect_err("the walk failed");
+    assert!(!failed.compiler_stopped, "{failed}");
 }
 
 /// The shim a scan is pointed at with `CARRICK_SIDECAR_DIR`: it runs the real

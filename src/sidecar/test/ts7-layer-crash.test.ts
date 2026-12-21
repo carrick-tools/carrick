@@ -79,7 +79,7 @@ describe('a compiler that stops while the engine asks it', { timeout: 120_000 },
         const requests = [item('src/a.ts', 2, 'One'), item('src/b.ts', 2, 'Two'), item('extra/c.ts', 2, 'Three')];
         const answer = await send({ action: 'infer', request_id: 'infer', requests });
         const types = (answer.inferred_types ?? []).map((row: any) => [row.alias, row.type_string.replaceAll(root, '')]);
-        return { status: answer.status as string, errors: answer.errors as string[] | undefined, types };
+        return { status: answer.status as string, errors: answer.errors as string[] | undefined, code: answer.code as string | undefined, types };
       };
       const first = await infer();
       const next = await infer();
@@ -107,6 +107,9 @@ describe('a compiler that stops while the engine asks it', { timeout: 120_000 },
     const twice = await answers(2);
     assert.strictEqual(twice.status, 'error', JSON.stringify(twice));
     assert.match(twice.errors!.join('\n'), /the compiler stopped twice on this request: /);
+    // The scanner reads the mark, never the words: it saves the sites unread as `compiler_stopped`.
+    assert.strictEqual(twice.code, 'compiler_stopped');
+    assert.strictEqual(twice.next.code, undefined);
     assert.deepStrictEqual(twice.types, []);
     assert.deepStrictEqual([twice.next.status, twice.next.types, twice.starts], ['success', WHOLE, 3]);
     // The next request has two tries of its own.

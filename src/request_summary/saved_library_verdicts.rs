@@ -138,11 +138,11 @@ impl<'a> LibraryReuse<'a> {
 /// it, else `ask`. The second value is the request and the answer as asked,
 /// for the blob; a taken answer is returned there too, so the record the run
 /// writes stays whole.
-pub fn verify_reusing(
+pub fn verify_reusing<E>(
     checks: &[LibraryCheck],
     reuse: Option<&LibraryReuse<'_>>,
-    ask: impl FnOnce(&[LibraryCheck]) -> Result<Vec<SemanticsResult>, String>,
-) -> (Result<Vec<SemanticsResult>, String>, Verified) {
+    ask: impl FnOnce(&[LibraryCheck]) -> Result<Vec<SemanticsResult>, E>,
+) -> (Result<Vec<SemanticsResult>, E>, Verified) {
     if let Some(verdicts) = reuse.and_then(|reuse| reuse.verdicts(checks)) {
         return (
             Ok(verdicts.clone()),
@@ -237,7 +237,7 @@ mod tests {
         let saved = saved_of(&checks);
         let internal = BTreeSet::new();
         let reuse = LibraryReuse::new(&saved, &internal, Some(BUILD), COMMIT).expect("made here");
-        let (answer, verified) = verify_reusing(&checks, Some(&reuse), |_| {
+        let (answer, verified) = verify_reusing::<String>(&checks, Some(&reuse), |_| {
             panic!("a saved request is not asked")
         });
         assert_eq!(answer.unwrap(), saved.verdicts);
@@ -256,7 +256,7 @@ mod tests {
         let mut grown = checks.clone();
         grown.push(check("@fixture/queue", "instance:send"));
         let mut asked = Vec::new();
-        let (_, verified) = verify_reusing(&grown, Some(&reuse), |sent| {
+        let (_, verified) = verify_reusing::<String>(&grown, Some(&reuse), |sent| {
             asked = sent.to_vec();
             Ok(sent
                 .iter()

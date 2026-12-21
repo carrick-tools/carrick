@@ -437,21 +437,26 @@ pub fn from_scan(
     // row there that reached a labelled end is listed for another slot,
     // which the answer does not decide.
     for (file, lo, hi) in &discovery.declarations_unanswered {
-        mark_unanswered(&mut out, (file.as_str(), *lo, *hi), |row| {
-            row.labelled_end.is_none()
-        });
+        mark_unanswered(
+            &mut out,
+            (file.as_str(), *lo, *hi),
+            Stop::Unanswered,
+            |row| row.labelled_end.is_none(),
+        );
     }
     out
 }
 
 /// The library sites a scan could not verify (no verdict came back) added to
-/// `stops`, one `unanswered` site each at the site's name slot. A site
-/// already saved at the same span keeps its row and gets `unanswered` in
-/// `also`; a site that is a possible call (`listed`) is already saved.
+/// `stops`, one site each at the site's name slot with `because` as its
+/// reason (`unanswered`, or `compiler_stopped`). A site already saved at the
+/// same span keeps its row and gets `because` in `also`; a site that is a
+/// possible call (`listed`) is already saved.
 pub fn with_unanswered(
     mut stops: Vec<UnreadSite>,
     listed: &[PossibleCall],
     unanswered: &[crate::request_summary::LibrarySite],
+    because: Stop,
     root: &Path,
 ) -> Vec<UnreadSite> {
     for site in unanswered {
@@ -464,7 +469,7 @@ pub fn with_unanswered(
             continue;
         }
         if let Some(held) = stops.iter_mut().find(|row| row.at() == at) {
-            held.also(Stop::Unanswered);
+            held.also(because);
             continue;
         }
         let path: Vec<&str> = std::iter::once(site.export.as_str())
@@ -476,7 +481,7 @@ pub fn with_unanswered(
             line: site.line,
             span_start: site.span_start,
             span_end: site.span_end,
-            reason: Stop::Unanswered,
+            reason: because,
             also: Vec::new(),
             slot: "name".to_string(),
             callee: callee(&path.join(".")),
@@ -551,35 +556,38 @@ pub(crate) fn of_decorator_path(
 /// asked for and got no answer to (a failed or short ask,
 /// [`crate::request_summary::implementations::Implementations::unanswered`]).
 /// A site saved at one of those spans with `interface_member` as its reason
-/// gains `unanswered` in `also`; its reason stays. A site there with any
-/// other reason is left alone, and no site is added.
+/// gains `because` (`unanswered`, or `compiler_stopped`) in `also`; its
+/// reason stays. A site there with any other reason is left alone, and no
+/// site is added.
 pub fn with_unanswered_implementations(
     mut stops: Vec<UnreadSite>,
     asked: &[(std::path::PathBuf, u32, u32)],
+    because: Stop,
     root: &Path,
 ) -> Vec<UnreadSite> {
     for (file, lo, hi) in asked {
         let file = crate::site_rows::relative(root, &file.to_string_lossy());
-        mark_unanswered(&mut stops, (file.as_str(), *lo, *hi), |row| {
+        mark_unanswered(&mut stops, (file.as_str(), *lo, *hi), because, |row| {
             row.reason == Stop::InterfaceMember
         });
     }
     stops
 }
 
-/// `unanswered` beside the reason of every saved site at `at` that an ask
-/// with no answer would have decided (`applies`): the merge each failed
-/// ask's sites share (carrick#3991).
+/// `because` (`unanswered`, or `compiler_stopped`) beside the reason of every
+/// saved site at `at` that an ask with no answer would have decided
+/// (`applies`): the merge each failed ask's sites share (carrick#3991).
 fn mark_unanswered(
     stops: &mut [UnreadSite],
     at: (&str, u32, u32),
+    because: Stop,
     applies: impl Fn(&UnreadSite) -> bool,
 ) {
     for row in stops
         .iter_mut()
         .filter(|row| row.at() == at && applies(row))
     {
-        row.also(Stop::Unanswered);
+        row.also(because);
     }
 }
 
@@ -817,7 +825,12 @@ pub fn attach(
     // A site the decided pass could have scoped had the trace's ask
     // answered (carrick#4155): each row there, possible call or not.
     for (file, lo, hi) in scopes_unanswered {
-        mark_unanswered(&mut rows, (file.as_str(), *lo, *hi), |_| true);
+        mark_unanswered(
+            &mut rows,
+            (file.as_str(), *lo, *hi),
+            Stop::Unanswered,
+            |_| true,
+        );
     }
     crate::possible_calls::attach(
         data,

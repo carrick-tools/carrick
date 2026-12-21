@@ -27,7 +27,13 @@ import { tsrsAddonPresence } from './tsrs-addon.js';
 import { TypeBundler } from './bundler.js';
 import { TypeInferrer } from './type-inferrer.js';
 import { DefinitionResolver } from './definition-resolver.js';
-import { answerThroughStops, answerThroughStopsAsync, compilerStopped } from './compiler-process.js';
+import {
+  answerThroughStops,
+  answerThroughStopsAsync,
+  COMPILER_STOPPED,
+  CompilerStoppedError,
+  compilerStopped,
+} from './compiler-process.js';
 import {
   captureStub,
   warmCapture,
@@ -479,7 +485,7 @@ async function handleCheckV2Async(
         ),
       rebuild: rebuildPrograms,
       failed: (reason) => {
-        throw new Error(reason);
+        throw new CompilerStoppedError(reason);
       },
       log: logError,
     });
@@ -499,6 +505,7 @@ async function handleCheckV2Async(
       request_id: request.request_id,
       status: 'error',
       errors: [error],
+      ...(err instanceof CompilerStoppedError ? { code: COMPILER_STOPPED } : {}),
     });
   }
 }
@@ -1570,7 +1577,7 @@ function processLine(line: string): void {
     answerThroughStops<SidecarResponse>({
       answer: () => handleRequest(request),
       rebuild: rebuildPrograms,
-      failed: (reason) => ({ request_id: request.request_id, status: 'error', errors: [reason] }),
+      failed: (reason) => ({ request_id: request.request_id, status: 'error', errors: [reason], code: COMPILER_STOPPED }),
       log: logError,
     })
   );
