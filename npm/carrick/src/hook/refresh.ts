@@ -127,6 +127,10 @@ export function startDetached(command: string, args: string[], env: NodeJS.Proce
 // repo whose first hosted index has just landed (carrick#5321).
 // The re-check runner runs it in the background under its lock, and silent:
 // nothing is waiting on it, and the next check simply starts from the newer base.
+// The cloud's position rows (what lets `check --changed` skip walking a carried
+// service, carrick#3245) are a second, hidden `carrick refresh --rows-only` the
+// runner starts after it has released its lock, so a check waiting on the lock
+// never waits on rows (`rechecks.ts`).
 
 /**
  * Default gap between two background refreshes of one workspace: main moves

@@ -30,6 +30,9 @@
 //   CARRICK_FAKE_REFRESH_DELAY_MS
 //                         milliseconds to wait before answering, on `refresh`
 //                         calls only
+//   CARRICK_FAKE_ROWS_DELAY_MS
+//                         milliseconds to wait before answering, on the
+//                         `refresh --rows-only` call only
 //   CARRICK_FAKE_DONE_LOG file to append a line to when a call reaches its
 //                         answer (after any delay), so a test can read that a
 //                         call was still pending when its caller returned
@@ -140,7 +143,10 @@ const delay =
   (process.env.CARRICK_FAKE_DELAY_MS ? Number(process.env.CARRICK_FAKE_DELAY_MS) : 0) +
   (!probe && process.env.CARRICK_FAKE_FULL_DELAY_MS ? Number(process.env.CARRICK_FAKE_FULL_DELAY_MS) : 0) +
   (probe && process.env.CARRICK_FAKE_PROBE_DELAY_MS ? Number(process.env.CARRICK_FAKE_PROBE_DELAY_MS) : 0) +
-  (argv[0] === "refresh" && process.env.CARRICK_FAKE_REFRESH_DELAY_MS ? Number(process.env.CARRICK_FAKE_REFRESH_DELAY_MS) : 0);
+  (argv[0] === "refresh" && !argv.includes("--rows-only") && process.env.CARRICK_FAKE_REFRESH_DELAY_MS
+    ? Number(process.env.CARRICK_FAKE_REFRESH_DELAY_MS)
+    : 0) +
+  (argv.includes("--rows-only") && process.env.CARRICK_FAKE_ROWS_DELAY_MS ? Number(process.env.CARRICK_FAKE_ROWS_DELAY_MS) : 0);
 const print = () => {
   if (process.env.CARRICK_FAKE_DONE_LOG) {
     fs.appendFileSync(process.env.CARRICK_FAKE_DONE_LOG, `${probe ? "probe" : "full"}\n`);

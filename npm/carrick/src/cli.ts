@@ -177,11 +177,19 @@ export async function checkChanged(options: RunOptions): Promise<RunOutcome<Chan
  * machine, scanning nothing. It moves this machine's copy forward, or reads the
  * hosted index in whole when there is no copy or a repo is missing from it
  * (carrick#5321). It prints on stderr, so the result is whether it exited 0.
- * Only the background runner calls it, under its lock.
+ * Only the background runner calls it.
+ *
+ * `rows` is the two halves of the cloud's position rows download (carrick#3245),
+ * both hidden flags: `later` leaves the rows to a second call, which the runner
+ * makes after it has released its lock so a waiting check never waits on rows;
+ * `only` is that second call, which does the rows and nothing else.
  */
-export async function refresh(options: RunOptions & { workspace: string }): Promise<RunOutcome<true>> {
+export async function refresh(
+  options: RunOptions & { workspace: string; rows?: "later" | "only" },
+): Promise<RunOutcome<true>> {
+  const rows = options.rows === "later" ? ["--rows-later"] : options.rows === "only" ? ["--rows-only"] : [];
   return await run(
-    ["refresh", "--workspace", options.workspace],
+    ["refresh", "--workspace", options.workspace, ...rows],
     options,
     (_stdout, exit) => (exit === 0 ? true : null),
   );

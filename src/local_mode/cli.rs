@@ -79,7 +79,10 @@ pub enum LocalCommand {
     /// Moves this machine's copy to the cloud's newer one when HEAD holds its
     /// commit; reads the hosted index in whole when there is no copy to move,
     /// or the copy is missing a repo ([`needs_hosted_read`]).
-    Refresh { workspace: Option<PathBuf> },
+    Refresh {
+        workspace: Option<PathBuf>,
+        rows: RowsStep,
+    },
     /// What the workspace holds, with no file in the question.
     Status {
         workspace: Option<PathBuf>,
@@ -97,6 +100,23 @@ impl LocalCommand {
     pub fn writes(&self) -> bool {
         matches!(self, LocalCommand::Refresh { .. })
     }
+}
+
+/// When a `refresh` fetches the cloud's position rows (carrick#3245).
+///
+/// The two flags are hidden, like `held-programs`: only the hook runner passes
+/// them. Its refresh runs under the re-check lock, which a waiting check must
+/// never wait on rows for, so that refresh skips the step ([`Self::Later`]) and
+/// the runner starts the rows alone ([`Self::Only`]) once the lock is released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RowsStep {
+    /// After the refresh, in this process (a typed `carrick refresh`).
+    #[default]
+    Inline,
+    /// Not in this process: a later `Only` run does it.
+    Later,
+    /// Only the rows step; no index work.
+    Only,
 }
 
 /// Every subcommand the binary answers. `carrick --help` names each one with a
@@ -169,6 +189,7 @@ fn parse_command(name: &str, rest: &[String]) -> Result<LocalCommand, String> {
     let mut all = false;
     let mut each = false;
     let mut candidates = false;
+    let mut rows = RowsStep::Inline;
     let mut positional: Vec<String> = Vec::new();
 
     let mut index = 0;
@@ -188,6 +209,10 @@ fn parse_command(name: &str, rest: &[String]) -> Result<LocalCommand, String> {
             // Left out of `--help` (carrick#5321; a ruled exception to "no
             // backwards compatibility", owner, 2026-12-02).
             "--hosted-only" if name == "refresh" => {}
+            // Hidden: the hook runner's two halves of one refresh
+            // ([`RowsStep`]); left out of `--help` like the line above.
+            "--rows-later" if name == "refresh" => rows = RowsStep::Later,
+            "--rows-only" if name == "refresh" => rows = RowsStep::Only,
             "--recheck" => recheck = true,
             "--no-rescan" => no_rescan = true,
             "--changed" => changed = true,
@@ -306,7 +331,7 @@ fn parse_command(name: &str, rest: &[String]) -> Result<LocalCommand, String> {
                 candidates,
             })
         }
-        "refresh" => Ok(LocalCommand::Refresh { workspace }),
+        "refresh" => Ok(LocalCommand::Refresh { workspace, rows }),
         "status" => {
             if workspace.is_none()
                 && let Some(first) = positional.first()
@@ -366,7 +391,7 @@ pub fn run(command: LocalCommand) -> i32 {
             crate::errln!("carrick {name}: {}", crate::internal_scan::REFUSAL);
             2
         }
-        LocalCommand::Refresh { workspace } => refresh(workspace.as_deref()),
+        LocalCommand::Refresh { workspace, rows } => refresh(workspace.as_deref(), rows),
         LocalCommand::Touch {
             file,
             workspace,
@@ -576,7 +601,7 @@ fn status(root: Option<&Path>, json: bool) -> i32 {
 /// nothing moved. Exit 0 unless there is no
 /// workspace: a move that did not happen leaves the index as it was, which is
 /// not a failure.
-fn refresh(root: Option<&Path>) -> i32 {
+fn refresh(root: Option<&Path>, rows: RowsStep) -> i32 {
     let workspace = match resolve_root(root).and_then(|root| Workspace::load(&root)) {
         Ok(workspace) => workspace,
         Err(message) => {
@@ -584,16 +609,27 @@ fn refresh(root: Option<&Path>) -> i32 {
             return 1;
         }
     };
-    if !needs_hosted_read(&workspace) {
-        return forward(&workspace);
+    if rows == RowsStep::Only {
+        super::hosted::fetch_position_rows(&workspace);
+        return 0;
     }
-    match build(Some(&workspace.root)) {
-        Ok(()) => 0,
-        Err(message) => {
-            crate::errln!("carrick refresh: {message}");
-            1
+    let code = if !needs_hosted_read(&workspace) {
+        forward(&workspace)
+    } else {
+        match build(Some(&workspace.root)) {
+            Ok(()) => 0,
+            Err(message) => {
+                crate::errln!("carrick refresh: {message}");
+                1
+            }
         }
+    };
+    // Best effort, whatever the read did: the rows of the snapshot this
+    // machine holds, never a failure of the refresh.
+    if rows == RowsStep::Inline {
+        super::hosted::fetch_position_rows(&workspace);
     }
+    code
 }
 
 /// Whether `refresh` reads the hosted index in whole rather than moving this
@@ -1399,7 +1435,8 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             LocalCommand::Refresh {
-                workspace: Some(PathBuf::from("/w"))
+                workspace: Some(PathBuf::from("/w")),
+                rows: RowsStep::Inline,
             }
         );
         for name in ["status", "derive"] {
@@ -1412,14 +1449,18 @@ mod tests {
         }
         assert_eq!(
             parse(&args(&["refresh"])).unwrap().unwrap(),
-            LocalCommand::Refresh { workspace: None }
+            LocalCommand::Refresh {
+                workspace: None,
+                rows: RowsStep::Inline,
+            }
         );
         assert_eq!(
             parse(&args(&["refresh", "--workspace", "/w"]))
                 .unwrap()
                 .unwrap(),
             LocalCommand::Refresh {
-                workspace: Some(PathBuf::from("/w"))
+                workspace: Some(PathBuf::from("/w")),
+                rows: RowsStep::Inline,
             }
         );
         assert_eq!(
@@ -1427,6 +1468,31 @@ mod tests {
             Err("unknown option for `carrick refresh`: --service".to_string())
         );
         assert!(!HELP.contains("--hosted-only"));
+    }
+
+    /// The two halves of one hook refresh (carrick#3245): hidden, `refresh`
+    /// only, and named nowhere in `--help`.
+    #[test]
+    fn the_rows_flags_are_hidden_and_belong_to_refresh() {
+        for (flag, step) in [
+            ("--rows-later", RowsStep::Later),
+            ("--rows-only", RowsStep::Only),
+        ] {
+            assert_eq!(
+                parse(&args(&["refresh", "--workspace", "/w", flag]))
+                    .unwrap()
+                    .unwrap(),
+                LocalCommand::Refresh {
+                    workspace: Some(PathBuf::from("/w")),
+                    rows: step,
+                }
+            );
+            assert!(!HELP.contains(flag));
+            assert_eq!(
+                parse(&args(&["status", flag])).unwrap(),
+                Err(format!("unknown option for `carrick status`: {flag}"))
+            );
+        }
     }
 
     #[test]
