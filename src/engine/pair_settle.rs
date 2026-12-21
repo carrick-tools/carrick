@@ -110,6 +110,37 @@ struct MainGeneration {
     /// Its record's outcomes by pair key, when the record is this run's to
     /// read: this format, at the blob's commit, by this build, each key once.
     outcomes: Option<HashMap<String, StoredPairOutcome>>,
+    /// What its ends were read as, for [`Self::lost_end`].
+    ends: Ends,
+}
+
+/// The type rows of one stored generation, as far as a passing loss reads
+/// them (carrick#5783, [`crate::passing_loss`]).
+#[derive(Default)]
+struct Ends {
+    /// The aliases of its rows that hold a passing reason. An end lost at
+    /// its site keeps its row, which ends with that reason (carrick#5781,
+    /// #5782), so the row alone says it.
+    passing: HashSet<String>,
+}
+
+impl Ends {
+    fn of(blob: &CloudRepoData) -> Self {
+        Self {
+            passing: blob
+                .type_manifest
+                .iter()
+                .flatten()
+                .filter(|entry| crate::passing_loss::row_is_passing(entry))
+                .map(|entry| entry.type_alias.clone())
+                .collect(),
+        }
+    }
+
+    /// Whether `alias`'s end was lost for a passing reason: its row says so.
+    fn lost(&self, alias: &str) -> bool {
+        self.passing.contains(alias)
+    }
 }
 
 /// Whose run is settling: the pull request's own check, or main's side of
@@ -253,6 +284,7 @@ impl SettleFrom {
                         commit: blob.commit_hash.clone(),
                         usable,
                         outcomes,
+                        ends: Ends::of(blob),
                     },
                 )
             })
@@ -398,6 +430,11 @@ impl SettleFrom {
         }
         let stored = consumer.outcomes.as_ref()?.get(&pair.spec.pair_key)?;
         if !stored.judged || stored.spec_hash != spec_hash(pair) {
+            return None;
+        }
+        // An outcome read from an end main lost for a passing reason is not
+        // main's answer to take: this run judges the pair again (carrick#5783).
+        if producer.ends.lost(&pair.producer_alias) || consumer.ends.lost(&pair.consumer_alias) {
             return None;
         }
         // A procedure call's verdict is the consumer's own compile against
