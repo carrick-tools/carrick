@@ -536,7 +536,7 @@ jobs:
         with:
           version: "2.9.4"
           sha256: c24f955d9fbfe0ea5ae2b501c8e71ae76e31e4c9782390a54a284b3364fda725
-          sha256-darwin-arm64: d17647fdbf9c587a581dba205054c4ccf732dae0a196cc1e9b44c07589db412
+          sha256-darwin-arm64: 6d17647fdbf9c587a581dba205054c4ccf732dae0a196cc1e9b44c07589db412
           sha256-windows-x64: 68ed08b05c56cf887e9aa509947dc3f468f7e12f47a13e5c1abd51d46d1453ef
 
       - name: Build sidecar
