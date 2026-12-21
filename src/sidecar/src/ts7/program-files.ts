@@ -408,7 +408,7 @@ export class ProgramFiles implements FileCallbacks {
     for (const [key, files] of this.#importers) {
       const name = key.slice(key.indexOf('\0') + 1);
       const meaning = (file: string) =>
-        JSON.stringify(this.#read.get(file)!.imports.filter((each) => each.name === name).map((each) => [each.mode, each.answer?.resolvedFileName]).sort());
+        JSON.stringify([...new Set(this.#read.get(file)!.imports.filter((each) => each.name === name).map((each) => JSON.stringify([each.mode, each.answer?.resolvedFileName])))].sort());
       const together = files.filter((file) => !this.#own.has(file));
       for (const file of together.slice(1)) {
         // Two modes of one name in one file are the compiler's to tell apart.
@@ -422,6 +422,15 @@ export class ProgramFiles implements FileCallbacks {
       }
     }
     return this.#own.size > before;
+  }
+  /**
+   * Where a declaration file the compiler wrote for `source` belongs: the folder
+   * of its own the layer gave `source` is the compiler's to see, not the
+   * program's, and the file beside its neighbours is the one its importers name.
+   */
+  outputOf(written: string, source: string | undefined): string {
+    const apart = source !== undefined && this.#byOwn.has(normalized(source));
+    return apart ? normalized(written).replace(new RegExp(`/${OWN_FOLDER}/\\d+/`), '/') : this.fromDisk(written);
   }
   /** The files the host names for `types` and `/// <reference types>`. */
   typeFiles(): string[] {
