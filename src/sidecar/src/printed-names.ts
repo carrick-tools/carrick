@@ -124,10 +124,35 @@ function leftmost(name: ts.EntityName): ts.Identifier {
 }
 
 /**
+ * The names of each text already read, for the life of the process
+ * (carrick#5772): the names are pure in the text, and one run prints the same
+ * texts again and again (three of four, measured), each parse being two
+ * compiler requests on the compiler layer. Bounded by the characters the keys
+ * hold, 8M: past that the map starts over, so a long-lived process cannot grow
+ * it without end.
+ */
+const namesOfText = new Map<string, ReadonlySet<string>>();
+let namesOfTextChars = 0;
+const NAMES_OF_TEXT_MAX_CHARS = 8_000_000;
+
+/**
  * The leftmost names of the type references `text` makes, less the type
  * parameters the text declares itself (`[K in ...]`, `infer U`).
  */
-function referencedNames(text: string): Set<string> {
+export function referencedNames(text: string): ReadonlySet<string> {
+  const known = namesOfText.get(text);
+  if (known) return known;
+  const names = parseReferencedNames(text);
+  if (namesOfTextChars + text.length > NAMES_OF_TEXT_MAX_CHARS) {
+    namesOfText.clear();
+    namesOfTextChars = 0;
+  }
+  namesOfText.set(text, names);
+  namesOfTextChars += text.length;
+  return names;
+}
+
+function parseReferencedNames(text: string): Set<string> {
   const parsed = ts.createSourceFile('printed.ts', `type __Printed = ${text};`, ts.ScriptTarget.Latest, true);
   const names = new Set<string>();
   const declared = new Set<string>();

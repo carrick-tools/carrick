@@ -51,6 +51,7 @@ export const TSRS_JUDGE_FILES = [
   "ts7-layer-implementations",
   "ts7-layer-infer",
   "ts7-layer-program",
+  "ts7-layer-rows",
 ].map((n) => `dist/test/${n}.test.js`);
 
 /**
@@ -128,12 +129,35 @@ export const LAYOUTS = {
  * run, and so does a file on it that passes, until its line is taken out.
  */
 export const LAYER_FAILING = join(root, "scripts", "ts7-layer-failing.json");
-export const listedFailing = () => Object.values(JSON.parse(readFileSync(LAYER_FAILING, "utf8"))).flat().map((n) => `dist/test/${n}.test.js`);
+/**
+ * Files that fail on one platform only sit in `ts7-layer-failing-<platform>.json`
+ * (`process.platform`: darwin, win32), same shape and same rule; the list above
+ * is for every platform.
+ */
+export const platformFailing = (platform = process.platform) => join(root, "scripts", `ts7-layer-failing-${platform}.json`);
+/**
+ * A reason starting `unsteady` names files whose result varies from run to run
+ * on that platform (carrick#5789): they may fail or pass, and neither fails the
+ * run. Every other reason's files must fail.
+ */
+const UNSTEADY = /^unsteady\b/;
+const namesIn = (file, unsteady = false) =>
+  existsSync(file)
+    ? Object.entries(JSON.parse(readFileSync(file, "utf8")))
+        .filter(([reason]) => UNSTEADY.test(reason) === unsteady)
+        .flatMap(([, names]) => names)
+    : [];
+const asFiles = (names) => names.map((n) => `dist/test/${n}.test.js`);
+export const listedFailing = (platform = process.platform) => asFiles([...namesIn(LAYER_FAILING), ...namesIn(platformFailing(platform))]);
+export const listedUnsteady = (platform = process.platform) =>
+  asFiles([...namesIn(LAYER_FAILING, true), ...namesIn(platformFailing(platform), true)]);
 
-/** What is wrong with a run of `files` in which `failed` failed, where `listed` may: one line for each file. */
-export function againstList(files, failed, listed) {
+/** What is wrong with a run of `files` in which `failed` failed, where `listed` may and `unsteady` may either way: one line for each file. */
+export function againstList(files, failed, listed, unsteady = []) {
   return [
-    ...failed.filter((f) => !listed.includes(f)).map((f) => `${f} fails on the compiler layer and is not on the list`),
+    ...failed
+      .filter((f) => !listed.includes(f) && !unsteady.includes(f))
+      .map((f) => `${f} fails on the compiler layer and is not on the list`),
     ...listed.filter((f) => files.includes(f) && !failed.includes(f)).map((f) => `${f} passes on the compiler layer: take it off the list`),
   ].sort();
 }
@@ -210,7 +234,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     }
     if (failed.length) console.error(`${failed.length} file(s) failed: ${failed.join(", ")}`);
     if (shard.startsWith("ts7-layer")) {
-      const wrong = againstList(files, failed, listedFailing());
+      const wrong = againstList(files, failed, listedFailing(), listedUnsteady());
       for (const line of wrong) console.error(line);
       process.exit(wrong.length ? 1 : 0);
     }

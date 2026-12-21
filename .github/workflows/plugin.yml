@@ -117,9 +117,12 @@ jobs:
         working-directory: src/sidecar
         run: npm ci && npm run build
 
+      # Same typecheck, build and tests as `npm test`, then each failed test
+      # file is re-run once and the step fails only if it fails twice
+      # (carrick#4981). More than five failed files is not retried.
       - name: Typecheck and unit tests
         working-directory: npm/carrick
-        run: npm test
+        run: node scripts/test-ci.mjs
 
       # Counts hook contexts and diagnostic attachments separately for every
       # install shape, and fails when a shape delivers on both channels or

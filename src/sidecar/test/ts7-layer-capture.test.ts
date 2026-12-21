@@ -17,6 +17,7 @@ import { runInNewContext } from 'node:vm';
 import ours from '../src/ts7/index.js';
 import { channelOf } from '../src/answer-watch.js';
 import { answerThroughStops } from '../src/compiler-process.js';
+import { normalized } from '../src/ts7/paths.js';
 import { snapshotsHeld } from '../src/ts7/program.js';
 import { compiler } from '../src/ts7/session.js';
 import { NotAnswered } from '../src/ts7/syntax.js';
@@ -113,7 +114,7 @@ describe('what a program reads', () => {
     const read = mock.method(fs, 'readFileSync');
     try {
       ts.createProgram([file], options(root)).getSourceFile(file);
-      assert.ok(read.mock.calls.filter((call) => String(call.arguments[0]) === file).length >= 1, 'the file was read through fs');
+      assert.ok(read.mock.calls.filter((call) => normalized(String(call.arguments[0])) === normalized(file)).length >= 1, 'the file was read through fs');
     } finally {
       read.mock.restore();
     }

@@ -3,8 +3,8 @@
  *
  * A node that was parsed prints as its own source text. A node the checker
  * built (a type on its way to text) goes to the compiler, with the object
- * types it is to keep on one line marked, as TypeScript 6 marks them when it
- * builds them.
+ * types it is to keep on one line and its literal types marked, as TypeScript 6
+ * marks them when it builds them.
  */
 
 import { compiler } from './session.js';
@@ -30,6 +30,8 @@ function marks(root: any): any {
       throw new NotAnswered(`the compiler layer cannot print a built node that holds ${typeof node} where a node belongs`);
     }
     if (ON_ONE_LINE.has(node.kind)) context.setEmitFlags(node, ts.EmitFlags.SingleLine);
+    // A literal type's letters as they are, and not as escapes. A member's quoted name has escapes in both.
+    if (node.kind === SyntaxKind.LiteralType && node.literal.kind === SyntaxKind.StringLiteral) context.setEmitFlags(node.literal, ts.EmitFlags.NoAsciiEscaping);
     node.forEachChild?.(visit);
   };
   visit(root);

@@ -444,5 +444,6 @@ describe('what the layer does not answer about implementations, it says', () => 
     assert.throws(() => at(text, 'send')([]), /every file/);
     assert.throws(at(text, 'const'), /ConstKeyword/);
     assert.throws(at('class A {}\nmodule.exports = { A };\n', 'module', undefined, 'a.js'), /CommonJS/);
+    assert.throws(at('exports.one = () => {};\n', 'exports', undefined, 'a.js'), /CommonJS/);
   });
 });

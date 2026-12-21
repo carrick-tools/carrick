@@ -136,7 +136,7 @@
     "decided": "never"
   },
   "compiler_stopped": {
-    "sentence": "the compiler stopped twice while reading this type, so no type was read here; the next scan reads it again",
+    "sentence": "the compiler stopped twice while reading this type, so it has no type; the next scan asks again",
     "decided": "never"
   }
 }

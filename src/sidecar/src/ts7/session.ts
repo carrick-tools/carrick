@@ -16,11 +16,13 @@
  */
 
 import { createRequire } from 'node:module';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type * as native from 'typescript-native/sync';
 import { channelOf, watchAnswers, type AnswerWatch } from '../answer-watch.js';
 import { registerCompilerProcess } from '../compiler-process.js';
 import { manifestIn, nativeCompiler } from '../native-compiler.js';
+import { normalized } from './paths.js';
 
 const installed = nativeCompiler();
 if (!installed?.api) {
@@ -32,8 +34,12 @@ if (!installed?.api) {
 /** The compiler's version: the executable's, which is also its API's. */
 export const version: string = installed.version;
 
-/** The folder of the `lib.*.d.ts` files the compiler reads: the ones beside its executable. */
-export const libraryFolder: string = path.dirname(installed.executable);
+/**
+ * The folder of the `lib.*.d.ts` files the compiler reads: the ones beside its
+ * executable, under the name it gives them. It finds itself by its real path,
+ * and an install may link to that.
+ */
+export const libraryFolder: string = normalized(path.dirname(fs.realpathSync.native(installed.executable)));
 
 /**
  * The version those files have, which is what the engine states as the

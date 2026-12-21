@@ -16,6 +16,7 @@
  * whose answers the index holds, leaves it out too (carrick#5735).
  */
 
+import { namesCommonJsModule } from './names.js';
 import type { LayerProgram } from './program.js';
 import { NotAnswered, ts } from './syntax.js';
 
@@ -255,7 +256,7 @@ function implementationsAt(node: any, program: LayerProgram): Entry[] | undefine
   if (!symbol) return undefined;
   if (ts.isNamespaceExportDeclaration(node.parent)) throw unanswered('a global namespace export');
   const file = symbol.declarations?.find(ts.isSourceFile);
-  if (symbol.escapedName === 'export=' || (file && (file.commonJsModuleIndicator || symbol.exports.has('export=') || symbol.flags & SymbolFlags.Transient))) {
+  if (namesCommonJsModule(node) || symbol.escapedName === 'export=' || (file && (file.commonJsModuleIndicator || symbol.exports.has('export=') || symbol.flags & SymbolFlags.Transient))) {
     throw unanswered('a CommonJS module, or of several modules in one');
   }
   // A module is implemented wherever it is named.

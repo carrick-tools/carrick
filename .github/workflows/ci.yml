@@ -403,6 +403,7 @@ jobs:
       - lister-artifact
       - release-artifact-steps
       - tsrs-bridge
+      - sidecar-layer-platforms
     runs-on: ubuntu-latest
     steps:
       # Only this file, so the checkout adds a few seconds.
@@ -500,6 +501,53 @@ jobs:
           # The shard lists live in scripts/test-files.mjs, the same file
           # `npm test` reads (carrick#4310).
           node scripts/test-files.mjs run "${{ matrix.shard }}"
+
+  # The compiler layer's tests on the other platforms customers run it on: the
+  # `ts7-layer-N` shards again on macOS arm64 and on Windows x64, on TypeScript
+  # 7.1.2. A file that fails on one platform only goes on
+  # scripts/ts7-layer-failing-<process.platform>.json (darwin, win32) with its
+  # cause; the list may only shrink, as the Linux one does. The Windows list
+  # holds the files that fail on TypeScript 6 on Windows too (carrick#5768).
+  sidecar-layer-platforms:
+    name: Sidecar layer (${{ matrix.platform }}, ${{ matrix.shard }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [darwin-arm64, win32-x64]
+        shard: [ts7-layer-1, ts7-layer-2, ts7-layer-3]
+        include:
+          - platform: darwin-arm64
+            runner: macos-latest
+          - platform: win32-x64
+            runner: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: src/sidecar/package-lock.json
+
+      - name: Install Deno for the Deno project resolution tests
+        uses: ./.github/actions/install-deno
+        with:
+          version: "2.9.4"
+          sha256: c24f955d9fbfe0ea5ae2b501c8e71ae76e31e4c9782390a54a284b3364fda725
+          sha256-darwin-arm64: 6d17647fdbf9c587a581dba205054c4ccf732dae0a196cc1e9b44c07589db412
+          sha256-windows-x64: 68ed08b05c56cf887e9aa509947dc3f468f7e12f47a13e5c1abd51d46d1453ef
+
+      - name: Build sidecar
+        shell: bash
+        run: cd src/sidecar && npm ci && npm run build
+
+      - name: Run sidecar tests on the compiler layer
+        shell: bash
+        working-directory: src/sidecar
+        run: node scripts/test-files.mjs run "${{ matrix.shard }}"
 
   # The surface lister carrick-cloud's library store runs (carrick#1660): the
   # sidecar bundled into one file, on the store's Node 22 runtime. The listing

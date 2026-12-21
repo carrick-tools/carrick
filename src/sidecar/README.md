@@ -1274,7 +1274,12 @@ TypeScript 6. No engine source imports it: a build puts it in place of
 `node scripts/test-files.mjs run ts7-layer-1` (to `-3`) runs the test files on it.
 `scripts/ts7-layer-failing.json` lists the ones that still fail, by what each
 waits for. A file not on the list that fails, or one on it that passes, fails CI,
-so the list only shrinks.
+so the list only shrinks. A file that fails on one platform only is on
+`scripts/ts7-layer-failing-<process.platform>.json` (`darwin`, `win32`), which CI's
+`sidecar-layer-platforms` lanes read; the Windows list holds the files that fail
+on TypeScript 6 on Windows too (carrick#5768). Every file name the layer takes
+or gives goes through `src/ts7/paths.ts` (`normalized`): forward slashes, a
+capital drive letter, as the engine and TypeScript 6 name a file.
 
 `node lister/ts7-bundle.mjs` builds the one-file engine on the layer, with its
 compiler beside it, into `dist/ts7-bundle`. `tests/check_changed_layer_test.rs`
