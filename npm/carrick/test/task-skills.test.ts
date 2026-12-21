@@ -756,3 +756,69 @@ test("the audit skill reads `source` in section A and lists model-stated rows ap
     assert.match(audit, /\*\*Calls only a model states\*\*, from section A: how many of the rows taken had `source: candidate: model`/);
   }
 });
+
+// carrick#5810. Each DUPLICATE, DIVERGED or WRITTEN TWICE item in the fix list
+// says the next edit it eases, the change, what must stay the same and the
+// check, in fixed lead words so a reader and a test can find them. The facts
+// sit in the item's text: the record's fields are unchanged.
+function auditText(): string {
+  return renderTaskSkill("carrick-audit", { slug: "acme-index" }).replace(/\s+/g, " ");
+}
+
+function auditSection(letter: string, next: string): string {
+  const m = new RegExp(`## ${letter}\\. [^]*?(?=## ${next}\\.)`).exec(auditText());
+  assert.ok(m, `section ${letter} is missing`);
+  return m[0];
+}
+
+const FOUR_FACTS = /`Next edit:`, `Change:`, `Must stay the same:`, `Check:`/;
+
+test("the audit report gives each copy item the four facts in fixed order", () => {
+  const report = /## 4\. Report([^]*?)## 5\. Act/.exec(auditText())?.[1] ?? "";
+  assert.match(
+    report,
+    /A DUPLICATE, DIVERGED or WRITTEN TWICE item instead carries four lines copied from its unit, in this order, each starting with its lead words: `Next edit:`, `Change:`, `Must stay the same:`, `Check:`/,
+  );
+  assert.match(report, /In `Change:` add the callers that move, from the item's `Who is hit` line/);
+  assert.match(
+    report,
+    /Where a unit returned such an item without one of the four, write `not returned` after that lead word, and say in the fix list's count line how many items have a line not returned\. Do not run the unit again/,
+  );
+});
+
+test("the audit estimate table has a row for the four facts, left out of the estimate", () => {
+  const text = auditText();
+  assert.match(text, /\| The four facts \(C, D, E\) \| each DUPLICATE, DIVERGED or WRITTEN TWICE item: not known before the units run, so the estimate leaves it out \| 2,000 \|/);
+  assert.match(text, /Step 3 is left out the same way, and so are the four facts: the 2,000 is not measured, and the report states what they cost/);
+});
+
+test("section C's units return the four facts for each DUPLICATE or DIVERGED group", () => {
+  const c = auditSection("C", "D");
+  assert.match(c, /\*\*The four facts\.\*\* For each group you class DUPLICATE or DIVERGED, return four lines/);
+  assert.match(c, /`Next edit:` one line: what someone changing this rule has to discover today/);
+  assert.match(c, /`Change:` which member survives and where[^]*?Make no new index call for this/);
+  assert.match(c, /`Must stay the same:` each default, error path, special value \(null, zero, empty\)[^]*?`none found` only after you read the members side by side/);
+  assert.match(c, /`Check:` the test or assertion that would fail on a bad version of the change[^]*?`no test covers this` and state the one assertion to add/);
+});
+
+test("section D's units return the four facts for each WRITTEN TWICE item", () => {
+  const d = auditSection("D", "E");
+  assert.match(d, /WRITTEN TWICE, DIFFERS or WRITTEN TWICE, SAME, return the four facts of section C/);
+  assert.match(d, FOUR_FACTS);
+  assert.match(d, /Take the callers that move from `consumer_count`/);
+});
+
+test("section E's units return the four facts for each DUPLICATE or DIVERGED set", () => {
+  const e = auditSection("E", "F");
+  assert.match(e, /class DUPLICATE or DIVERGED, return the four facts of section C/);
+  assert.match(e, FOUR_FACTS);
+});
+
+test("the audit skill treats a 'cannot import' comment as a claim to verify", () => {
+  const c = auditSection("C", "D");
+  assert.match(c, /A comment that says "cannot import" or "must stay a copy" is a claim, not a reason/);
+  assert.match(c, /one import that already crosses that same boundary in the same build target/);
+  assert.match(c, /`Boundary: no counterexample found`/);
+  assert.match(auditSection("D", "E"), /`Boundary:` line under the same rule/);
+  assert.match(auditSection("E", "F"), /`Boundary:` line under the same rule/);
+});
