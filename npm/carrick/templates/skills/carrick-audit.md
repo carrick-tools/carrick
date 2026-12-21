@@ -467,6 +467,32 @@ their package.json files for a package they already share. Where one exists,
 the fix is to move the function there and import it; where none does, say so:
 the fix is a new shared package.
 
+**The four facts.** For each group you class DUPLICATE or DIVERGED, return four
+lines after its row, in this order, each starting with its lead words:
+
+- `Next edit:` one line: what someone changing this rule has to discover today,
+  such as "a change to X must be made in N places; M of them are in another
+  service". Count only members you read.
+- `Change:` which member survives and where (file and line, or the package the
+  members already share, or a new one), which members are deleted, and which
+  callers move. Take the callers from those you already hold: the `get_callers`
+  answers of a DIVERGED group, or, for a DUPLICATE group, step 3's `Who is hit`
+  line (write `callers: see Who is hit`). Make no new index call for this.
+- `Must stay the same:` each default, error path, special value (null, zero,
+  empty), wording or build boundary that one member has and another does not,
+  each with its file and line in the member that has it. Write `none found`
+  only after you read the members side by side, and say so on the line.
+- `Check:` the test or assertion that would fail on a bad version of the
+  change. Where a test covers it, name it with its file and line (grep the test
+  files for the members' names). Otherwise write `no test covers this` and state
+  the one assertion to add.
+
+**A comment that says "cannot import" or "must stay a copy" is a claim, not a
+reason.** Where a member's file carries one, look for one import that already
+crosses that same boundary in the same build target (the same package, bundle
+or deploy unit), and write `Boundary:` with its file and line, or `Boundary: no
+counterexample found`. Do not stop at the comment.
+
 Count line: `C listing: <groups listed> groups listed
 (<windows> windows, <pages> pages, <repeats> repeats dropped)`; for a unit: `C
 <first number>-<last number>: <groups given> given, <groups classed> classed`.
@@ -520,6 +546,14 @@ does. Class each candidate:
 - **WRITTEN TWICE, SAME**: the same logic in two files.
 - **NOT A COPY**: the handlers serve different things.
 
+For each candidate you class WRITTEN TWICE, DIFFERS or WRITTEN TWICE, SAME,
+return the four facts of section C (`Next edit:`, `Change:`, `Must stay the
+same:`, `Check:`), and the `Boundary:` line under the same rule. Take the
+callers that move from `consumer_count` and the operations you already
+hold, and make no other index call. In `Must stay the same:` name each status
+code, error body, access check, default or special value that one handler has
+and the other does not, with its file and line.
+
 Count line: `D: <services listed> services listed, <groups returned> groups
 read, <candidates> candidates, <candidates classed> classed`; with no candidate
 it is `D: no candidate`. Across section D the candidates found and classed are
@@ -557,6 +591,11 @@ share a word with the query are not flagged. Read every flagged function at its
 file and lines. Class each set with section C's classes: DIVERGED, DUPLICATE,
 VARIANT or FALSE POSITIVE. A DIVERGED set needs the same proof: the lines that
 differ, and one input with each result beside it.
+
+For each set you class DUPLICATE or DIVERGED, return the four facts of section
+C (`Next edit:`, `Change:`, `Must stay the same:`, `Check:`), and the
+`Boundary:` line under the same rule, with the same rule for the callers: those
+you hold, or step 3's `Who is hit` line.
 
 Count line: `E: 8 jobs searched, <rows read> of <candidates> rows read, <sets
 flagged> sets flagged, <sets classed> classed`. Where a job stopped at 150
@@ -774,9 +813,14 @@ The report, in this order:
 
    Open the fix list with one line of counts for the four groups. Each item
    has its class, every file and line, its `Who is hit` line where step 3
-   wrote one, what the user sees or what it costs, and
-   the change in one line ("send createdAt from formatTaskResponse"; "move
-   validateName into a shared package and delete the two copies"). An item two
+   wrote one, and what the user sees or what it costs. A REAL item then gives
+   the change in one line ("send createdAt from formatTaskResponse"). A
+   DUPLICATE, DIVERGED or WRITTEN TWICE item instead carries four lines
+   copied from its unit, in this order, each starting with its lead words:
+   `Next edit:`, `Change:`, `Must stay the same:`, `Check:`, then a
+   `Boundary:` line where the unit wrote one. In `Change:` add the callers
+   that move, from the item's `Who is hit` line. Run again a unit that
+   returned such an item without all four. An item two
    sections found is one item. An item a unit could not prove to the end is not
    in the fix list: it is CAN'T TELL.
 3. TYPE-ONLY and VARIANT items in a short list, as optional tidying.
