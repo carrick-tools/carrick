@@ -64,7 +64,11 @@ own (named in `recheck.scope.stale`). It never writes `.carrick/index.json` or
 `.carrick/repos`; the temporary generation is deleted on every path. The one thing
 it keeps is the compiler rows of a service it carried and had to walk, in
 `.carrick/positions/`; a later check or re-check reuses them only while the build,
-the commit and every file's hash are the ones they were walked at (carrick#3245). The type
+the commit and every file's hash are the ones they were walked at (carrick#3245).
+`carrick refresh` also downloads the rows the cloud's scan stored into the same folder, but
+only rows written by the same walk (the same stamp). A service the machine did not change
+then need not be walked locally. The download is best effort with a 20 s limit, and a
+service with no downloaded rows is walked locally as before. The type
 checker's finished answers are kept per index in
 `.carrick/judged/<index generation>/`, written by `index` and `refresh` and
 read by every re-check, so an edit that moves no type skips the checker's
