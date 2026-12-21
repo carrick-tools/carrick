@@ -780,6 +780,16 @@ test("the audit report gives each copy item the four facts in fixed order", () =
     /A DUPLICATE, DIVERGED or WRITTEN TWICE item instead carries four lines copied from its unit, in this order, each starting with its lead words: `Next edit:`, `Change:`, `Must stay the same:`, `Check:`/,
   );
   assert.match(report, /In `Change:` add the callers that move, from the item's `Who is hit` line/);
+  assert.match(
+    report,
+    /Where a unit returned such an item without one of the four, write `not returned` after that lead word, and say in the fix list's count line how many items have a line not returned\. Do not run the unit again/,
+  );
+});
+
+test("the audit estimate table has a row for the four facts, left out of the estimate", () => {
+  const text = auditText();
+  assert.match(text, /\| The four facts \(C, D, E\) \| each DUPLICATE, DIVERGED or WRITTEN TWICE item: not known before the units run, so the estimate leaves it out \| 2,000 \|/);
+  assert.match(text, /Step 3 is left out the same way, and so are the four facts: the 2,000 is not measured, and the report states what they cost/);
 });
 
 test("section C's units return the four facts for each DUPLICATE or DIVERGED group", () => {

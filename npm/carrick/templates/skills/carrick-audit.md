@@ -97,10 +97,12 @@ the count is 0.
 | F. What leaves the system | listing, once | 15,000 |
 | | each outside target listed | 4,000 |
 | Who is hit (step 3) | each item it reads, at most 30 and the DIVERGED ones: not known before C has run, so the estimate leaves it out | 8,000 |
+| The four facts (C, D, E) | each DUPLICATE, DIVERGED or WRITTEN TWICE item: not known before the units run, so the estimate leaves it out | 2,000 |
 
 The listing of D is all the estimate charges for D: how many candidates it
 finds is known only once it has run, and the report states what the proof
-cost. Step 3 is left out the same way. The rates for A to F leave start-up out: it has its own line. Start-up is what
+cost. Step 3 is left out the same way, and so are the four facts: the 2,000
+is not measured, and the report states what they cost. The rates for A to F leave start-up out: it has its own line. Start-up is what
 a sub-agent loads before it does anything, and it depends on how much the
 user's own setup puts into every sub-agent (long instruction files, many
 tools, many skills): about 27,500 new tokens on a bare setup and about 57,000
@@ -819,8 +821,10 @@ The report, in this order:
    copied from its unit, in this order, each starting with its lead words:
    `Next edit:`, `Change:`, `Must stay the same:`, `Check:`, then a
    `Boundary:` line where the unit wrote one. In `Change:` add the callers
-   that move, from the item's `Who is hit` line. Run again a unit that
-   returned such an item without all four. An item two
+   that move, from the item's `Who is hit` line. Where a unit returned
+   such an item without one of the four, write `not returned` after that lead
+   word, and say in the fix list's count line how many items have a line not
+   returned. Do not run the unit again. An item two
    sections found is one item. An item a unit could not prove to the end is not
    in the fix list: it is CAN'T TELL.
 3. TYPE-ONLY and VARIANT items in a short list, as optional tidying.
