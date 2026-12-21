@@ -129,7 +129,14 @@ export const LAYOUTS = {
  * run, and so does a file on it that passes, until its line is taken out.
  */
 export const LAYER_FAILING = join(root, "scripts", "ts7-layer-failing.json");
-export const listedFailing = () => Object.values(JSON.parse(readFileSync(LAYER_FAILING, "utf8"))).flat().map((n) => `dist/test/${n}.test.js`);
+/**
+ * Files that fail on one platform only sit in `ts7-layer-failing-<platform>.json`
+ * (`process.platform`: darwin, win32), same shape and same rule; the list above
+ * is for every platform.
+ */
+export const platformFailing = (platform = process.platform) => join(root, "scripts", `ts7-layer-failing-${platform}.json`);
+const namesIn = (file) => (existsSync(file) ? Object.values(JSON.parse(readFileSync(file, "utf8"))).flat() : []);
+export const listedFailing = (platform = process.platform) => [...namesIn(LAYER_FAILING), ...namesIn(platformFailing(platform))].map((n) => `dist/test/${n}.test.js`);
 
 /** What is wrong with a run of `files` in which `failed` failed, where `listed` may: one line for each file. */
 export function againstList(files, failed, listed) {
