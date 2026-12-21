@@ -869,9 +869,10 @@ pub struct PositionIndex {
     /// declares, by the library file (`lib.dom.d.ts`): the symbol of each
     /// identifier row whose declaration is a `lib:` file.
     library_globals: BTreeMap<String, BTreeSet<String>>,
-    /// Whether the walk was asked and wrote no rows: a file the index does
-    /// not hold is then [`HoleReason::WalkLost`] (carrick#4256).
-    walk_lost: bool,
+    /// Why a walk that was asked wrote no rows: a file the index does not
+    /// hold is then this hole, [`HoleReason::WalkLost`] (carrick#4256) or
+    /// [`HoleReason::CompilerStopped`]. `None` reads [`HoleReason::RowsMissing`].
+    lost: Option<HoleReason>,
     /// How many lookups converted a span, for the tests that a reader asks
     /// once per position.
     #[cfg(test)]
@@ -916,8 +917,18 @@ impl PositionIndex {
     /// An index with no rows, for a service whose walk was asked and wrote
     /// none: every lookup is [`HoleReason::WalkLost`] (carrick#4256).
     pub fn walk_lost(scan_root: &Path) -> Self {
+        Self::lost(scan_root, HoleReason::WalkLost)
+    }
+
+    /// An index with no rows, for a service whose walk the compiler stopped
+    /// twice on: every lookup is [`HoleReason::CompilerStopped`].
+    pub fn compiler_stopped(scan_root: &Path) -> Self {
+        Self::lost(scan_root, HoleReason::CompilerStopped)
+    }
+
+    fn lost(scan_root: &Path, why: HoleReason) -> Self {
         Self {
-            walk_lost: true,
+            lost: Some(why),
             ..Self::missing(scan_root)
         }
     }
@@ -1090,11 +1101,7 @@ impl PositionIndex {
         let indexed = self
             .relative(file)
             .and_then(|relative| self.files.get(&relative))
-            .ok_or(if self.walk_lost {
-                HoleReason::WalkLost
-            } else {
-                HoleReason::RowsMissing
-            })?;
+            .ok_or(self.lost.unwrap_or(HoleReason::RowsMissing))?;
         if indexed.skip.is_some() {
             return Err(HoleReason::NotInProgram);
         }
@@ -1286,6 +1293,21 @@ pub struct ServiceWalk<'a> {
     pub service: &'a str,
 }
 
+/// Why a service's walk wrote no rows: the words are for the run log, and
+/// `compiler_stopped` says the compiler stopped twice on the walk, which its
+/// sites then read as ([`HoleReason::CompilerStopped`]).
+#[derive(Debug)]
+pub struct WalkFailed {
+    pub detail: String,
+    pub compiler_stopped: bool,
+}
+
+impl std::fmt::Display for WalkFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
 /// Walk one service in a fresh record-only sidecar from `recipe` and write
 /// its rows to `walk.out`. The process is started here and gone when this
 /// returns, so it never overlaps the service's analysis sidecar.
@@ -1298,14 +1320,19 @@ pub struct ServiceWalk<'a> {
 pub fn record_service_rows(
     recipe: &SidecarRecipe,
     walk: &ServiceWalk<'_>,
-) -> Result<(PositionRowsCounts, Option<u64>), String> {
+) -> Result<(PositionRowsCounts, Option<u64>), WalkFailed> {
     let partial = partial_path(walk.out);
     let record = walked_at_path(walk.out);
     for stale in [walk.out, partial.as_path(), record.as_path()] {
         match std::fs::remove_file(stale) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{} could not be removed: {e}", stale.display())),
+            Err(e) => {
+                return Err(WalkFailed {
+                    detail: format!("{} could not be removed: {e}", stale.display()),
+                    compiler_stopped: false,
+                });
+            }
         }
     }
     let started = Instant::now();
@@ -1350,7 +1377,13 @@ pub fn record_service_rows(
             // walk that died may have left its temporary file.
             let _ = std::fs::remove_file(&partial);
             let _ = std::fs::remove_file(walk.out);
-            Err(error.to_string())
+            Err(WalkFailed {
+                detail: error.to_string(),
+                compiler_stopped: matches!(
+                    error,
+                    crate::services::type_sidecar::SidecarError::CompilerStopped(_)
+                ),
+            })
         }
     }
 }

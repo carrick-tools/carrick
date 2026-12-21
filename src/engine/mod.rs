@@ -7429,6 +7429,8 @@ async fn analyze_current_repo_incremental(
             protocol_extractions.library_verdicts = verified.answered;
             protocol_extractions.library = library;
             protocol_extractions.implementations_unanswered = implementations.unanswered.clone();
+            protocol_extractions.implementations_unanswered_because =
+                implementations.unanswered_because;
             protocol_extractions.implementation_answers = implementations.answered_queries.clone();
             let server_claims = server_claims_of(&claims, &semantics_root);
             laps.lap("library");
@@ -8472,6 +8474,8 @@ struct ProtocolExtractions {
     /// The calls through an interface member whose implementations ask got no
     /// answer ([`crate::request_summary::implementations::Implementations::unanswered`]).
     implementations_unanswered: Vec<(PathBuf, u32, u32)>,
+    /// Why they got none ([`crate::request_summary::implementations::Implementations::unanswered_because`]).
+    implementations_unanswered_because: Option<crate::request_summary::Stop>,
     /// Every implementations question of a whole ask with its answer, saved
     /// on the blob ([`attach_saved_implementations`]).
     implementation_answers: Vec<(
@@ -8929,6 +8933,7 @@ fn scan_protocol_extractions(
         event_bus,
         library: crate::library_claims::LibraryRows::default(),
         implementations_unanswered: Vec::new(),
+        implementations_unanswered_because: None,
         site: crate::site_rows::SiteRows::default(),
         socket_sites: socket_sites::SocketSites::default(),
     }
@@ -10623,7 +10628,6 @@ fn read_library_rows(
                     );
                     answer.verdicts
                 })
-                .map_err(|error| error.to_string())
         });
         verified = how;
         answer
@@ -11935,11 +11939,18 @@ fn append_deterministic_protocol_operations(
             site.unread.clone(),
             &site.leads,
             &extractions.library.unanswered,
+            extractions
+                .library
+                .unanswered_because
+                .unwrap_or(crate::request_summary::Stop::Unanswered),
             Path::new(repo_path),
         );
         let mut unread = crate::unread_sites::with_unanswered_implementations(
             unread,
             &extractions.implementations_unanswered,
+            extractions
+                .implementations_unanswered_because
+                .unwrap_or(crate::request_summary::Stop::Unanswered),
             Path::new(repo_path),
         );
         unread.extend(unplaced_producer_sites(
@@ -12385,6 +12396,7 @@ fn stated_library_rows(
         names: library.names.clone(),
         leads: library.leads.clone(),
         unanswered: library.unanswered.clone(),
+        unanswered_because: library.unanswered_because,
     }
 }
 
@@ -18273,6 +18285,7 @@ async fn analyze_current_repo(
     protocol_extractions.library_verdicts = verified.answered;
     protocol_extractions.library = library;
     protocol_extractions.implementations_unanswered = implementations.unanswered.clone();
+    protocol_extractions.implementations_unanswered_because = implementations.unanswered_because;
     protocol_extractions.implementation_answers = implementations.answered_queries.clone();
     let server_claims = server_claims_of(&claims, &service_root);
     laps.lap("library");
@@ -34694,16 +34707,18 @@ unfollowed_member_calls_total: 0,
         let sites = crate::request_summary::library_sites(&on.inputs);
         let names = crate::request_summary::SiteNames::of(&on.inputs);
         let library = crate::library_claims::read(&sites, &exports, Some(&names), |checks| {
-            Ok(checks
-                .iter()
-                .map(|check| crate::services::type_sidecar::SemanticsResult {
-                    claim_id: check.claim_id.clone(),
-                    receiver: check.receiver.clone(),
-                    verdict: crate::services::type_sidecar::SemanticsVerdict::Verified,
-                    reason: None,
-                    declarations: Vec::new(),
-                })
-                .collect())
+            Ok::<_, String>(
+                checks
+                    .iter()
+                    .map(|check| crate::services::type_sidecar::SemanticsResult {
+                        claim_id: check.claim_id.clone(),
+                        receiver: check.receiver.clone(),
+                        verdict: crate::services::type_sidecar::SemanticsVerdict::Verified,
+                        reason: None,
+                        declarations: Vec::new(),
+                    })
+                    .collect(),
+            )
         });
         let mut from_library: Vec<(String, u32, String)> = library
             .rows
@@ -34798,16 +34813,18 @@ unfollowed_member_calls_total: 0,
         let sites = crate::request_summary::library_sites(&on.inputs);
         let names = crate::request_summary::SiteNames::of(&on.inputs);
         let library = crate::library_claims::read(&sites, &exports, Some(&names), |checks| {
-            Ok(checks
-                .iter()
-                .map(|check| crate::services::type_sidecar::SemanticsResult {
-                    claim_id: check.claim_id.clone(),
-                    receiver: check.receiver.clone(),
-                    verdict: crate::services::type_sidecar::SemanticsVerdict::Verified,
-                    reason: None,
-                    declarations: Vec::new(),
-                })
-                .collect())
+            Ok::<_, String>(
+                checks
+                    .iter()
+                    .map(|check| crate::services::type_sidecar::SemanticsResult {
+                        claim_id: check.claim_id.clone(),
+                        receiver: check.receiver.clone(),
+                        verdict: crate::services::type_sidecar::SemanticsVerdict::Verified,
+                        reason: None,
+                        declarations: Vec::new(),
+                    })
+                    .collect(),
+            )
         });
         let from_library: Vec<(u32, String)> = library
             .rows
@@ -34954,16 +34971,18 @@ unfollowed_member_calls_total: 0,
         let sites = crate::request_summary::library_sites(&on.inputs);
         let names = crate::request_summary::SiteNames::of(&on.inputs);
         let library = crate::library_claims::read(&sites, &exports, Some(&names), |checks| {
-            Ok(checks
-                .iter()
-                .map(|check| crate::services::type_sidecar::SemanticsResult {
-                    claim_id: check.claim_id.clone(),
-                    receiver: check.receiver.clone(),
-                    verdict: crate::services::type_sidecar::SemanticsVerdict::Verified,
-                    reason: None,
-                    declarations: Vec::new(),
-                })
-                .collect())
+            Ok::<_, String>(
+                checks
+                    .iter()
+                    .map(|check| crate::services::type_sidecar::SemanticsResult {
+                        claim_id: check.claim_id.clone(),
+                        receiver: check.receiver.clone(),
+                        verdict: crate::services::type_sidecar::SemanticsVerdict::Verified,
+                        reason: None,
+                        declarations: Vec::new(),
+                    })
+                    .collect(),
+            )
         });
         assert!(library.rows.is_empty(), "{library:#?}");
         assert!(library.leads.is_empty(), "{:?}", library.leads);
@@ -38124,8 +38143,13 @@ unfollowed_member_calls_total: 0,
             )
         });
         assert!(library.rows.is_empty());
-        let saved =
-            crate::unread_sites::with_unanswered(Vec::new(), &[], &library.unanswered, &root);
+        let saved = crate::unread_sites::with_unanswered(
+            Vec::new(),
+            &[],
+            &library.unanswered,
+            crate::request_summary::Stop::Unanswered,
+            &root,
+        );
         assert_eq!(saved.len(), 1, "{saved:?}");
         assert_eq!(saved[0].reason, crate::request_summary::Stop::Unanswered);
         assert_eq!(saved[0].slot, "name");
@@ -38384,7 +38408,13 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             &library.leads,
             &root,
         ));
-        let unread = crate::unread_sites::with_unanswered(saved, &[], &library.unanswered, &root);
+        let unread = crate::unread_sites::with_unanswered(
+            saved,
+            &[],
+            &library.unanswered,
+            crate::request_summary::Stop::Unanswered,
+            &root,
+        );
         let mut data = service_data("monorepo", None);
         crate::unread_sites::attach(&mut data, unread, &[], &BTreeSet::new());
         let by_reason = data.unread_sites_by_reason.clone().unwrap_or_default();
@@ -38545,12 +38575,19 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             Vec::new(),
             &[],
             std::slice::from_ref(&site),
+            crate::request_summary::Stop::Unanswered,
             &root,
         );
         let mut earlier = held[0].clone();
         earlier.reason = crate::request_summary::Stop::MissedInside;
         earlier.also.clear();
-        let merged = crate::unread_sites::with_unanswered(vec![earlier], &[], &[site], &root);
+        let merged = crate::unread_sites::with_unanswered(
+            vec![earlier],
+            &[],
+            &[site],
+            crate::request_summary::Stop::Unanswered,
+            &root,
+        );
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].reason, crate::request_summary::Stop::MissedInside);
         assert_eq!(
@@ -38807,6 +38844,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             site: crate::site_rows::SiteRows::default(),
             socket_sites: Default::default(),
             implementations_unanswered: Vec::new(),
+            implementations_unanswered_because: None,
         };
         let mut file_results: HashMap<String, FileAnalysisResult> = HashMap::new();
         file_results.insert(
@@ -39673,6 +39711,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             site: crate::site_rows::SiteRows::default(),
             socket_sites: Default::default(),
             implementations_unanswered: Vec::new(),
+            implementations_unanswered_because: None,
         };
         let mut entries = Vec::new();
         append_protocol_manifest_entries(
@@ -39719,6 +39758,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             site: crate::site_rows::SiteRows::default(),
             socket_sites: Default::default(),
             implementations_unanswered: Vec::new(),
+            implementations_unanswered_because: None,
         };
         let mut entries = Vec::new();
         append_protocol_manifest_entries(
@@ -40230,6 +40270,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             site: crate::site_rows::SiteRows::default(),
             socket_sites: Default::default(),
             implementations_unanswered: Vec::new(),
+            implementations_unanswered_because: None,
         };
 
         let mut entries = Vec::new();
@@ -40314,6 +40355,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             site: crate::site_rows::SiteRows::default(),
             socket_sites: Default::default(),
             implementations_unanswered: Vec::new(),
+            implementations_unanswered_because: None,
         };
 
         let mut entries = Vec::new();
@@ -40390,6 +40432,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             site: crate::site_rows::SiteRows::default(),
             socket_sites: Default::default(),
             implementations_unanswered: Vec::new(),
+            implementations_unanswered_because: None,
         };
 
         let mut entries = Vec::new();
@@ -40665,6 +40708,7 @@ io.on("bare:in", (event) => {});
             site: crate::site_rows::SiteRows::default(),
             socket_sites: Default::default(),
             implementations_unanswered: Vec::new(),
+            implementations_unanswered_because: None,
         };
         let mut entries = Vec::new();
         append_protocol_manifest_entries(&mut entries, &extractions, &library, "/repo");
@@ -40749,6 +40793,7 @@ io.on("bare:in", (event) => {});
             site: crate::site_rows::SiteRows::default(),
             socket_sites: Default::default(),
             implementations_unanswered: Vec::new(),
+            implementations_unanswered_because: None,
         }
     }
 
@@ -41494,6 +41539,7 @@ io.on("bare:in", (event) => {});
             site: crate::site_rows::SiteRows::default(),
             socket_sites: Default::default(),
             implementations_unanswered: Vec::new(),
+            implementations_unanswered_because: None,
         };
 
         let mut file_results: HashMap<String, FileAnalysisResult> = HashMap::new();
@@ -41923,6 +41969,7 @@ io.on("bare:in", (event) => {});
             site: crate::site_rows::SiteRows::default(),
             socket_sites: Default::default(),
             implementations_unanswered: Vec::new(),
+            implementations_unanswered_because: None,
         };
 
         let mut entries = Vec::new();
@@ -42071,6 +42118,7 @@ io.on("bare:in", (event) => {});
             site: crate::site_rows::SiteRows::default(),
             socket_sites: Default::default(),
             implementations_unanswered: Vec::new(),
+            implementations_unanswered_because: None,
         };
 
         // The producer manifest entry's alias (Producer, Response).
@@ -42146,6 +42194,7 @@ io.on("bare:in", (event) => {});
             site: crate::site_rows::SiteRows::default(),
             socket_sites: Default::default(),
             implementations_unanswered: Vec::new(),
+            implementations_unanswered_because: None,
         };
         assert!(
             orchestrator
