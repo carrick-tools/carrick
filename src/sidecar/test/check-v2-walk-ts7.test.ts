@@ -111,7 +111,7 @@ describe('the walks run on the compiler that judged', () => {
     assert.doesNotMatch(diagnostic ?? '', /'mode'/);
   });
 
-  // The two walks that set verdicts, with the pairs each must fire on: a walk
+  // The walks that set verdicts, with the pairs each must fire on: a walk
   // that finds nothing on either compiler would compare equal and prove nothing.
   const GATES: Record<string, string> = {
     Union: 'producer:union',
@@ -120,6 +120,8 @@ describe('the walks run on the compiler that judged', () => {
     Global: 'foreign:producer',
     GlobalGraphql: 'foreign:producer',
     GlobalSocket: 'foreign:consumer',
+    // carrick#5801: the consumer requires an iterator method no body carries.
+    Keyed: 'consumer:built',
   };
 
   it('reads every shape as the TypeScript 6 walk does', async (t) => {

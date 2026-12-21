@@ -60,6 +60,7 @@ import { pairForeignFindings, probeDeepFindings } from './check-deep.js';
 import { onlyDeclaredOpenMembers } from './deep-walk.js';
 import { pairFieldReports } from './check-fields.js';
 import { pairDispatchUnions } from './check-union.js';
+import { pairBuiltReceivers } from './check-built.js';
 import {
   DEFAULT_WALK_ANSWER_LIMIT_MS,
   openProbeProgram,
@@ -716,6 +717,7 @@ export async function runCheck(
         deepFindings: findings.deep.get(plan.pairId),
         fieldReport: findings.fields.get(plan.pairId),
         dispatchUnion: findings.unions.get(plan.pairId),
+        builtMember: findings.built.get(plan.pairId),
         rawTextSide: rawTextSideOf(plan, aliasRecords),
         foreign: findings.foreign.get(plan.pairId),
       })
@@ -764,6 +766,9 @@ interface WalkFindings {
   /** Which pairs compared a union the expected side takes only in part, the
    * rest failing by nothing but the weak-type check (carrick#1995). */
   unions: ReturnType<typeof pairDispatchUnions>;
+  /** Which pairs' receiving type requires a method no JSON body carries
+   * (carrick#5801): an object built from the body, not the body. */
+  built: ReturnType<typeof pairBuiltReceivers>;
   /** Which sides read a declaration only another service declares
    * (carrick#1047 J1-1). */
   foreign: ReturnType<typeof pairForeignFindings>;
@@ -784,6 +789,7 @@ async function walkProbes(
     deep: probeDeepFindings(opened, plans),
     fields: pairFieldReports(opened, plans),
     unions: pairDispatchUnions(opened, plans),
+    built: pairBuiltReceivers(opened, plans),
     foreign: pairForeignFindings(opened, plans, ws),
   });
   if (plans.length === 0) return walk(undefined);
