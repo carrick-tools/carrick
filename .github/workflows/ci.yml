@@ -549,6 +549,26 @@ jobs:
         working-directory: src/sidecar
         run: node scripts/test-files.mjs run "${{ matrix.shard }}"
 
+  # TEMPORARY probe (carrick#5768 L8f, removed before ready).
+  windows-layer-probe:
+    name: Windows layer probe
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: src/sidecar/package-lock.json
+      - name: Build sidecar
+        shell: bash
+        run: cd src/sidecar && npm ci && npm run build
+      - name: Probe
+        shell: bash
+        working-directory: src/sidecar
+        run: node scripts/probe-paths.mjs
+
   # The surface lister carrick-cloud's library store runs (carrick#1660): the
   # sidecar bundled into one file, on the store's Node 22 runtime. The listing
   # tests also run on Node 24 in the `rest-*` shards above; the artifact test

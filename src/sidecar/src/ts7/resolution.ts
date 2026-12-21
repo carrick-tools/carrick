@@ -160,6 +160,7 @@ export function parseJson(text: string): any {
 /** `folder`'s manifest, read once for each `packages`. */
 export function packageIn(folder: string, host: any, packages: Map<string, PackageInfo | undefined> | undefined): PackageInfo | undefined {
   const dir = folder.replace(/(.)\/$/, '$1');
+  if (process.env.PATHTRACE) console.error(`PATHTRACE packageIn dir=${dir} has=${packages?.has(dir)} keys=${packages ? [...packages.keys()].slice(0, 4).join(',') : 'none'}`);
   if (packages?.has(dir)) return packages.get(dir);
   const file = posix.join(dir, 'package.json');
   const text = folderExists(dir, host) && host.fileExists(file) ? host.readFile(file) ?? '' : undefined;
