@@ -244,6 +244,7 @@ export class LayerProgram implements Values {
   readonly #signatures = new Map<number, LayerSignature>();
   #all: any[] | undefined;
   #redirected: Map<string, any> | undefined;
+  #globals: string[] | undefined;
 
   /** The program this one is, but for a line of text (`added-text.ts`). Its trees are that one's. */
   readonly #of: LayerProgram | undefined;
@@ -328,7 +329,7 @@ export class LayerProgram implements Values {
     // A package can have its declarations twice, one for each module format: the program holds the one that is imported.
     const module = resolved && (this.getSourceFile(resolved) ?? ['ts', 'mts', 'cts'].map((format) => this.getSourceFile(resolved.replace(/\.d\.[cm]?ts$/, `.d.${format}`))).find(Boolean));
     if (!module) return undefined;
-    const exported = this.checker.getSymbolAtLocation(module);
+    const exported = this.symbolOf(module);
     const found = exported && name && named(this.checker.getExportsOfModule(exported), name);
     const symbol = found && found.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(found) : found;
     const file = symbol?.declarations?.[0]?.getSourceFile() ?? module;
@@ -461,6 +462,22 @@ export class LayerProgram implements Values {
   getTypeChecker = () => this.checker;
   getCompilerOptions = () => this.#options;
   getRootFileNames = () => this.#roots;
+  /**
+   * The installed files that declare something no import names: a script, or one
+   * with a `declare global` or a `declare module`. Told by the text, and where
+   * that leaves a doubt, named: one too many declares nothing new.
+   */
+  globalDeclarations(): string[] {
+    return (this.#globals ??= this.#findGlobalDeclarations());
+  }
+  #findGlobalDeclarations(): string[] {
+    const declares = (text = '') => /\bdeclare\s+(global|module)\b/.test(text) || !/^\s*(import|export)\b/m.test(text.replace(/\/\*[^]*?\*\//g, ''));
+    const roots = new Set(this.#roots);
+    return this.#program
+      .getSourceFileNames()
+      .map(this.#given.fromDisk)
+      .filter((name: string) => /\.d\.([^/]+\.)?[cm]?ts$/.test(name) && !isAside(name) && !roots.has(name) && !name.startsWith(`${LIBRARY}/`) && declares(this.#host.readFile?.(name) ?? ts.sys.readFile(name)));
+  }
   getCurrentDirectory = () => this.#host?.getCurrentDirectory?.() ?? process.cwd();
   getSourceFile = (name: string) => this.#redirects().get(name) ?? this.#file(this.#given.toDisk(name));
   getSourceFiles = () => (this.#all ??= [...[...this.#built.names].map((name) => this.#file(this.#given.toDisk(name))).filter(Boolean), ...this.#redirects().values()]);

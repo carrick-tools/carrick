@@ -11,10 +11,11 @@
 import { MadeSymbol, ownerOf, typeMaker, type AddedText } from './added-text.js';
 import { compiler, CompilerStopped } from './session.js';
 import { printAll } from './printer.js';
+import { assignedExport, exportsWhole, firstModule, isNamespaceOfHeritage, isOwnIndex, standsForValue } from './names.js';
 import { namesIn, trackedIn, writtenName } from './printed-symbols.js';
 import { printedFrom } from './nodes.js';
 import { NotAnswered, ts } from './syntax.js';
-import { LayerType, type Values } from './values.js';
+import { LayerSymbol, LayerType, type Values } from './values.js';
 
 const { SyntaxKind, TypeFlags, ObjectFlags } = ts;
 
@@ -208,19 +209,41 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
     return node && visit(node);
   };
 
+  /** What TypeScript 7 itself says of a place: `names.ts` says where TypeScript 6 says another thing. */
+  const symbolAt = aboutNodes(native, within, 'getSymbolAtLocation', (node) => wrap(native.getSymbolAtLocation(unwrap(node))), () => {});
+  const typeAt = aboutNodes(native, within, 'getTypeAtLocation', (node) => wrap(native.getTypeAtLocation(unwrap(node))), (types) => {
+    unprinted = [...new Set([...unprinted, ...types.filter((type) => type instanceof LayerType)])];
+  });
+  /** A file's own symbol, whatever kind of module it is. */
+  const moduleOf = (file: any): any => wrap(native.getSymbolOfSourceFile(program.fileId(file)));
+  /** A symbol, or the value a name of `module.exports = { name }` stands for, read from anywhere but `at` that name. */
+  const valueNamed = (symbol: any, at?: any): any => {
+    // Its kind is known without reading the file it is declared in.
+    if (!(symbol instanceof LayerSymbol) || LayerSymbol.native(symbol).valueDeclaration?.kind !== SyntaxKind.ShorthandPropertyAssignment) return symbol;
+    const declaration = symbol.valueDeclaration;
+    if (!standsForValue(declaration) || (at && at === declaration.name)) return symbol;
+    const value = wrap(native.getShorthandAssignmentValueSymbol(unwrap(declaration)));
+    return value ? aliased(value) : symbol;
+  };
+
   const answered: Record<string, (...args: any[]) => any> = {
     getRootFileNames: () => program.roots,
-    getSymbolAtLocation: aboutNodes(
-      native,
-      within,
-      'getSymbolAtLocation',
-      (node) =>
-        wrap(node.kind === SyntaxKind.SourceFile ? native.getSymbolOfSourceFile(program.fileId(node)) : native.getSymbolAtLocation(unwrap(node))),
-      () => {}
-    ),
-    getTypeAtLocation: aboutNodes(native, within, 'getTypeAtLocation', (node) => wrap(native.getTypeAtLocation(unwrap(node))), (types) => {
-      unprinted = [...new Set([...unprinted, ...types.filter((type) => type instanceof LayerType)])];
-    }),
+    getSymbolAtLocation: (node: any) => {
+      // A script has none, and a CommonJS file is one to TypeScript 6.
+      if (node.kind === SyntaxKind.SourceFile) return ts.isExternalModule(node) ? moduleOf(node) : undefined;
+      const whole = exportsWhole(node);
+      if (whole) return answered.getSymbolOfNode(whole);
+      const exported = assignedExport(node);
+      const symbol = valueNamed((exported && symbolAt(exported)) ?? symbolAt(node), node);
+      if (symbol?.escapedName === ts.InternalSymbolName.Index && !isOwnIndex(symbol, node, answered.getTypeAtLocation)) return undefined;
+      const first = symbol && firstModule(node, symbol);
+      return first ? LayerSymbol.declaredAt(symbol, first) : symbol;
+    },
+    getTypeAtLocation: (node: any) => {
+      const namespace = isNamespaceOfHeritage(node) && answered.getSymbolAtLocation(node);
+      return namespace ? answered.getTypeOfSymbol(aliased(namespace)) : typeAt(node);
+    },
+    getSymbolOfNode: (node: any) => wrap(native.getSymbolOfNode(unwrap(node))),
     typeToTypeNode: (type: LayerType, at?: any, flags?: number, internal?: number, tracker?: Tracker) => {
       if (tracker?.trackSymbol) {
         const { moduleResolverHost } = tracker;
@@ -269,8 +292,8 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
     },
   };
   const aliased = (symbol: any): any => (symbol.flags & ts.SymbolFlags.Alias ? answered.getAliasedSymbol(symbol) : symbol);
-  answered.getAliasedSymbol = (symbol: any) => wrap(native.getAliasedSymbol(unwrap(symbol)));
-  const exportsOf = (module: any): any[] => wrap(native.getExportsOfModule(unwrap(module)));
+  answered.getAliasedSymbol = (symbol: any) => valueNamed(wrap(native.getAliasedSymbol(unwrap(symbol))));
+  answered.getExportsOfModule = (module: any) => wrap(native.getExportsOfModule(unwrap(module))).map((each: any) => valueNamed(each));
   const isModule = (symbol: any): boolean => !!symbol.declarations?.some((d: any) => d.kind === SyntaxKind.SourceFile || (d.kind === SyntaxKind.ModuleDeclaration && d.name.kind === SyntaxKind.StringLiteral));
   const isReached = (symbol: any, at: any, meaning: number): boolean => {
     const named = answered.resolveName(writtenName(symbol), at, meaning | ts.SymbolFlags.Alias, false);
@@ -280,8 +303,8 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
     if (symbol.parent) return isReached(symbol.parent, at, ts.SymbolFlags.Namespace);
     // Declared without `export`, and exported by a line of its own.
     return !!symbol.declarations?.some((d: any) => {
-      const module = d.parent?.kind === SyntaxKind.SourceFile && answered.getSymbolAtLocation(d.parent);
-      return module && exportsOf(module).some((each) => aliased(each) === symbol);
+      const module = d.parent?.kind === SyntaxKind.SourceFile && moduleOf(d.parent);
+      return module && answered.getExportsOfModule(module).some((each: any) => aliased(each) === symbol);
     });
   };
   /** Answered above with an order or a batch of their own, so not kept a second time. */
