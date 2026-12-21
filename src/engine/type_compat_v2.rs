@@ -14074,7 +14074,13 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             )],
             Some(api_artifact),
         );
-        crate::engine::resolve_per_endpoint_definitions(&sidecar, &mut api, &api_stub, &|_| false);
+        crate::engine::resolve_per_endpoint_definitions(
+            &sidecar,
+            &mut api,
+            &api_stub,
+            &|_| false,
+            &Default::default(),
+        );
         let _ = std::fs::remove_dir_all(&api_stub);
         let published = api.type_manifest.as_ref().unwrap()[0].clone();
         assert!(

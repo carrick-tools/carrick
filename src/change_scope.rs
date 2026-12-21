@@ -1113,13 +1113,24 @@ fn extends_could_name(spec: &str, path: &str) -> bool {
 }
 
 /// What a stored blob says it still owed when it was written: degraded types,
-/// an extraction config that never arrived, files the model never answered,
+/// a passing loss ([`crate::passing_loss`]), an extraction config that never arrived, files the model never answered,
 /// candidates no model was asked about.
 fn owed_work(stored: &CloudRepoData, this_run: ThisRun<'_>) -> Option<String> {
     if let Some(degraded) = &stored.types_degraded {
         return Some(format!(
             "the stored index lost its types ({})",
             degraded.stage
+        ));
+    }
+    // A loss for a passing reason (the compiler stopped, the walk was lost)
+    // is not carried: the next try usually reads it (carrick#5773). Once per
+    // run: a fresh scan that loses it again is stored as it is. No model is
+    // asked for it, so a run that asks none owes it too.
+    let passing = crate::passing_loss::held(stored);
+    if passing.any() {
+        return Some(format!(
+            "the stored index has {} site(s) and {} type(s) the compiler stopped on, or a lost walk",
+            passing.sites, passing.types
         ));
     }
     // The extraction config was asked for and did not arrive, so the blob's
@@ -3385,6 +3396,69 @@ mod tests {
                 "{p}"
             );
         }
+    }
+
+    /// carrick#5773: a stored generation that lost something for a passing
+    /// reason is scanned again, by a run that asks a model and one that asks
+    /// none; one whose losses all last is still carried.
+    #[test]
+    fn a_passing_loss_is_owed_and_a_lasting_one_is_carried() {
+        use crate::passing_loss::fixtures::{row, site};
+        use crate::request_summary::Stop;
+        let changes: Vec<ChangedPath> = Vec::new();
+        let no_model = ThisRun {
+            asks_model: false,
+            ..THIS
+        };
+        let scope = |blob: &CloudRepoData, run: ThisRun<'_>| {
+            reason(&decide(
+                Some(blob),
+                run,
+                Some("{\"serviceName\":\"api\"}"),
+                Ok(&changes),
+                |_| false,
+                |_, _| false,
+                |_| false,
+                |_| DependencyReach::Unread,
+                api_inputs,
+            ))
+        };
+        let mut walk_lost = stored("abcdef1234");
+        walk_lost.unread_sites_by_reason = Some([(Stop::WalkLost, 1)].into_iter().collect());
+        let mut stopped_site = stored("abcdef1234");
+        stopped_site.unread_sites_by_reason =
+            Some([(Stop::CompilerStopped, 2)].into_iter().collect());
+        let mut stopped_also = stored("abcdef1234");
+        stopped_also.unread_sites_by_reason = Some([(Stop::Unanswered, 1)].into_iter().collect());
+        stopped_also.unread_sites = Some(vec![site(Stop::Unanswered, &[Stop::CompilerStopped])]);
+        let mut stopped_type = stored("abcdef1234");
+        stopped_type.type_manifest = Some(vec![row("A", "src/a.ts", 3, Some("compiler_stopped"))]);
+        for owed in [&walk_lost, &stopped_site, &stopped_also, &stopped_type] {
+            assert_eq!(scope(owed, THIS), Some(Reason::StoredIncomplete));
+            assert_eq!(scope(owed, no_model), Some(Reason::StoredIncomplete));
+        }
+        let Err(Scope::Analysed { detail, .. }) =
+            stored_gate(Some(&stopped_type), THIS, Some("{\"serviceName\":\"api\"}"))
+        else {
+            panic!("a stored compiler stop is owed");
+        };
+        assert_eq!(
+            detail,
+            "the stored index has 0 site(s) and 1 type(s) the compiler stopped on, or a lost walk"
+        );
+        let mut lasting = stored("abcdef1234");
+        lasting.unread_sites_by_reason = Some(
+            [(Stop::Unanswered, 2), (Stop::RowsMissing, 1)]
+                .into_iter()
+                .collect(),
+        );
+        lasting.unread_sites = Some(vec![site(Stop::Unanswered, &[Stop::RowsMissing])]);
+        lasting.type_manifest = Some(vec![
+            row("A", "src/a.ts", 3, Some("declared")),
+            row("B", "src/b.ts", 5, Some("budget_exhausted")),
+        ]);
+        assert_eq!(scope(&lasting, THIS), None);
+        assert_eq!(scope(&lasting, no_model), None);
     }
 
     #[test]

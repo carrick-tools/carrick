@@ -13927,6 +13927,7 @@ mod tests {
             anchor_changes: vec![],
             request_files: Default::default(),
             hand_back_bodies: Default::default(),
+            infer_stopped: Default::default(),
         };
         let result = FileOrchestrator::append_inline_aliases(
             result,
@@ -13958,6 +13959,7 @@ mod tests {
             anchor_changes: vec![],
             request_files: Default::default(),
             hand_back_bodies: Default::default(),
+            infer_stopped: Default::default(),
         };
         let result = FileOrchestrator::append_inline_aliases(
             result,

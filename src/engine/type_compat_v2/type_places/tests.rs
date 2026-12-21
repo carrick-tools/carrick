@@ -465,6 +465,7 @@ fn resolution(inferred: Vec<InferredType>) -> TypeResolutionResult {
         ]
         .into(),
         hand_back_bodies: Default::default(),
+        infer_stopped: Default::default(),
     }
 }
 

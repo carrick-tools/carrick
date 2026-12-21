@@ -798,7 +798,13 @@ pub(crate) fn decide_with(inputs: &Inputs<'_>, files: &FileReach) -> Decided {
 
     let repo_path = inputs.repo_path;
     let mut main_keys: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    // A main row that lost its type for a passing reason is no answer to
+    // stand in: the pull request reads the alias again (carrick#5773).
+    let mut main_passing: BTreeSet<&str> = BTreeSet::new();
     for entry in stored.type_manifest.as_deref().unwrap_or_default() {
+        if crate::passing_loss::row_is_passing(entry) {
+            main_passing.insert(base_alias(&entry.type_alias));
+        }
         main_keys
             .entry(entry.type_alias.as_str())
             .or_default()
@@ -844,7 +850,9 @@ pub(crate) fn decide_with(inputs: &Inputs<'_>, files: &FileReach) -> Decided {
             .get(alias)
             .is_some_and(|main| keys.is_subset(main));
         let files = key_files.remove(alias).unwrap_or_default();
-        let is_reached = !on_main || files.iter().any(|file| reached_files.contains(file));
+        let is_reached = !on_main
+            || main_passing.contains(alias)
+            || files.iter().any(|file| reached_files.contains(file));
         if is_reached {
             reached.insert(alias.to_string());
         } else {
@@ -3537,6 +3545,25 @@ mod tests {
         let decided = case.decide(&Fake::reaching(&["src/a.ts"]));
         assert_eq!(reached_of(&decided), vec!["A"]);
         assert!(!decided.decision.keeps_main_types());
+    }
+
+    /// carrick#5773: an alias whose main row lost its type for a passing
+    /// reason is read again by the pull request, though its change reaches
+    /// nothing; main's row with a lasting reason still stands in.
+    #[test]
+    fn an_alias_main_lost_for_a_passing_reason_is_read_again() {
+        let mut case = Case::clean();
+        let stored = case.stored.as_mut().unwrap();
+        let rows = stored.type_manifest.as_mut().unwrap();
+        rows[0].any_provenance =
+            crate::passing_loss::fixtures::row("A", "src/a.ts", 3, Some("declared")).any_provenance;
+        rows[1].any_provenance =
+            crate::passing_loss::fixtures::row("B", "src/b.ts", 5, Some("compiler_stopped"))
+                .any_provenance;
+        let decided = case.decide(&Fake::reaching(&[]));
+        assert_eq!(reached_of(&decided), vec!["B"]);
+        assert!(!decided.decision.keeps_main_types());
+        assert_eq!(decided.decision.unsent(), Some(["A".to_string()].into()));
     }
 
     // ---- Reached only (carrick#3105) -----------------------------------
