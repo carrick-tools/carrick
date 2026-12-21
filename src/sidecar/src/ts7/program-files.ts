@@ -136,7 +136,7 @@ export class ProgramFiles implements FileCallbacks {
   /** The compiler's name for a file of the engine's. */
   toDisk = (file: string): string => this.#own.get(file) ?? (file.startsWith(`${LIBRARY}/`) ? libraryFolder + file.slice(LIBRARY.length) : file);
   fromDisk = (given: string): string => {
-    const file = normalized(given);
+    const file = given;
     return this.#byOwn.get(file) ?? (isLibrary(file) ? LIBRARY + file.slice(libraryFolder.length) : file);
   };
 

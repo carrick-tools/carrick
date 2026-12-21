@@ -403,7 +403,7 @@ ts.getOutputFileNames = (config: any, input: string, ignoreCase: boolean): strin
   const home = posix.dirname(options.configFilePath);
   const sources = options.rootDir ? absolute(home, options.rootDir) : home;
   const inside = isUnder(sources, file, !ignoreCase) ? file.slice(sources.length + 1) : posix.relative(sources, file);
-  const placed = (folder: string | undefined) => (folder ? normalized(`${folder}/${inside}`) : file);
+  const placed = (folder: string | undefined) => (folder ? posix.resolve(folder, inside) : file);
   const isJson = file.endsWith('.json');
   const js = changed(
     placed(options.outDir),
