@@ -395,7 +395,6 @@ ts.resolveProjectReferencePath = (reference: { path: string }) =>
 const changed = (file: string, ext: string): string => stemOf(file) + ext;
 ts.getOutputFileNames = (config: any, input: string, ignoreCase: boolean): string[] => {
   const { options } = config;
-  if (process.env.PATHTRACE) console.error(`PATHTRACE getOutputFileNames input=${input} cfg=${options.configFilePath} outDir=${options.outDir} rootDir=${options.rootDir} declDir=${options.declarationDir} first=${config.fileNames[0]}`);
   const file = normalized(input);
   if (options.outFile) throw new NotAnswered('the compiler layer does not answer ts.getOutputFileNames for a project that writes one file');
   const key = (name: string) => (ignoreCase ? name.toLowerCase() : name);

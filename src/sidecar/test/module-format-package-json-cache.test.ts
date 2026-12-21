@@ -85,7 +85,7 @@ function countingFileSystem(): { fileSystem: FileSystemHost; reads: () => number
       const fn = value.bind(target) as (...args: any[]) => any;
       if (prop !== 'readFileSync') return fn;
       return (p: string, e?: string) => {
-        if (path.basename(p) === 'package.json') { reads += 1; console.error(`PATHTRACE read ${p} n=${reads}`); if (reads >= 5 && reads <= 7) console.error('PATHTRACE stack ' + (new Error().stack ?? '').split('\n').slice(2, 14).map((l) => l.trim().replace(/file:\/\/\/[^ ]*\/dist\//, '')).join(' <- ')); }
+        if (path.basename(p) === 'package.json') reads += 1;
         return fn(p, e);
       };
     },
