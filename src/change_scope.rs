@@ -1122,17 +1122,6 @@ fn owed_work(stored: &CloudRepoData, this_run: ThisRun<'_>) -> Option<String> {
             degraded.stage
         ));
     }
-    // A loss for a passing reason (the compiler stopped, the walk was lost)
-    // is not carried: the next try usually reads it (carrick#5773). Once per
-    // run: a fresh scan that loses it again is stored as it is. No model is
-    // asked for it, so a run that asks none owes it too.
-    let passing = crate::passing_loss::held(stored);
-    if passing.any() {
-        return Some(format!(
-            "the stored index has {} site(s) and {} type(s) the compiler stopped on, or a lost walk",
-            passing.sites, passing.types
-        ));
-    }
     // The extraction config was asked for and did not arrive, so the blob's
     // types kept their machinery wrappers and are what a contract check would
     // compare. A blob keeps the config it was analysed with, an empty rule
@@ -1152,6 +1141,19 @@ fn owed_work(stored: &CloudRepoData, this_run: ThisRun<'_>) -> Option<String> {
     // analyse the service again (`check --changed`, carrick#2826).
     if !this_run.asks_model {
         return None;
+    }
+    // A loss for a passing reason (the compiler stopped, the walk was lost)
+    // is not carried: the next try usually reads it (carrick#5773). A fresh
+    // scan that loses it again is stored as it is. Only a run that stores
+    // its result owes it: a run that asks no model (`check --changed` on a
+    // machine) cannot repair the stored copy, so it would pay for the re-read
+    // on every check and keep the loss; it shows the stored reason instead.
+    let passing = crate::passing_loss::held(stored);
+    if passing.any() {
+        return Some(format!(
+            "the stored index has {} site(s) and {} type(s) the compiler stopped on, or a lost walk",
+            passing.sites, passing.types
+        ));
     }
     let boundary = stored.boundary.as_ref()?;
     // A file whose answer was final is lost the same way by every scan of
@@ -3435,7 +3437,8 @@ mod tests {
         stopped_type.type_manifest = Some(vec![row("A", "src/a.ts", 3, Some("compiler_stopped"))]);
         for owed in [&walk_lost, &stopped_site, &stopped_also, &stopped_type] {
             assert_eq!(scope(owed, THIS), Some(Reason::StoredIncomplete));
-            assert_eq!(scope(owed, no_model), Some(Reason::StoredIncomplete));
+            // A machine's check cannot repair the stored copy: it carries it.
+            assert_eq!(scope(owed, no_model), None);
         }
         let Err(Scope::Analysed { detail, .. }) =
             stored_gate(Some(&stopped_type), THIS, Some("{\"serviceName\":\"api\"}"))
