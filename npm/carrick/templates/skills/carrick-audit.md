@@ -294,9 +294,20 @@ Then grep the workspace for the last two segments of the path, or for the
 name, to see whether a route, a proxy rule or a rewrite serves it somewhere the
 index did not read.
 
+Read `source` on each row. `source: candidate: model` means only a model
+states the call: the compiler did not prove it. Any other value, such as
+`fact: request summary`, is a call the compiler read. In the first paid run, 14
+of 20 model-stated rows were not calls at all (local function calls and
+stage-name strings). Count the model-stated rows, and class them as below, but
+never as REAL: a model-stated row is **MODEL-STATED** and is listed apart. Open
+its line anyway, and say on the row whether the line makes the call.
+
 Class each row:
 
-- **REAL**: the line makes this call and nothing in the workspace serves it.
+- **MODEL-STATED**: the row's `source` is `candidate: model`. It is never REAL
+  and never in the fix list. Say whether the line makes the call and, if a
+  route serves it, name the route's file and line.
+- **REAL**: the row's `source` is not `candidate: model`, the line makes this call and nothing in the workspace serves it.
   Say what stops working for the user, and name the nearest route the index
   holds, such as the same handler under another prefix. A relative path a
   browser sends to its own origin is REAL when no route, proxy rule or rewrite
@@ -309,7 +320,7 @@ Class each row:
 - **CAN'T TELL**: you cannot settle it. Say what you looked for.
 
 Count line: `A <services>: <rows taken> no-route rows, <rows classed> classed,
-<rows read> of <rows given> no-route rows read`. Across the units of A, the rows
+<rows read> of <rows given> no-route rows read, <n> model-stated`. Across the units of A, the rows
 read add up to the no-route count from step 1, with a call site counted once.
 
 ## B. Type verdicts, pair by pair
@@ -758,6 +769,9 @@ The report, in this order:
    - **Copies outside production code.** The items step 3 set aside, by name,
      largest group first.
 
+   A MODEL-STATED row from section A is not in the fix list and not under
+   "Start here": a model stated it, the compiler did not prove it.
+
    Open the fix list with one line of counts for the four groups. Each item
    has its class, every file and line, its `Who is hit` line where step 3
    wrote one, what the user sees or what it costs, and
@@ -766,21 +780,24 @@ The report, in this order:
    sections found is one item. An item a unit could not prove to the end is not
    in the fix list: it is CAN'T TELL.
 3. TYPE-ONLY and VARIANT items in a short list, as optional tidying.
-4. **Everything else the index returned**, section by section, so every row is
+4. **Calls only a model states**, from section A: how many of the rows taken
+   had `source: candidate: model`, and then each one by name, with whether its
+   line makes the call. Say these are stated by a model and not proved.
+5. **Everything else the index returned**, section by section, so every row is
    accounted for: each FALSE, FALSE POSITIVE, OUTSIDE, NOT A COPY and CAN'T
    TELL row by name, with its class and the reason in a few words.
-5. **What leaves the system**, from section F: one table of the outside
+6. **What leaves the system**, from section F: one table of the outside
    services and one of the stores, each row with its services, call sites and
    one quoted call site; then the targets reached only through call sites not
    read, with their counts.
-6. **What the index could not tell you**: calls compared against calls not
+7. **What the index could not tell you**: calls compared against calls not
    compared, from section B; the call sites Carrick could not resolve, with the
    three largest reasons from `unread_sites_by_reason`; and the rows only a
    model states, from the map.
-7. Every refused or failed call, including any you then worked around. An item
+8. Every refused or failed call, including any you then worked around. An item
    you could not settle without it is CAN'T TELL with the reason `refused: <the
    command>`.
-8. The protocols the items came from (HTTP, GraphQL, sockets, pub/sub, queues,
+9. The protocols the items came from (HTTP, GraphQL, sockets, pub/sub, queues,
    RPC routers) and the ones that held none.
 
 Not covered yet: routes nobody calls, functions nothing calls, routes that
