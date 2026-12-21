@@ -546,6 +546,47 @@ jobs:
         working-directory: src/sidecar
         run: node scripts/test-files.mjs run "${{ matrix.shard }}"
 
+  # TEMPORARY probe (carrick#5768, never merged): which engine test files fail on Windows.
+  windows-probe:
+    name: Windows probe (${{ matrix.shard }})
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [heavy, rest-1, rest-2, rest-3, ts7-layer-1, ts7-layer-2, ts7-layer-3]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: src/sidecar/package-lock.json
+
+      - name: Install Deno for the Deno project resolution tests
+        uses: ./.github/actions/install-deno
+        with:
+          version: "2.9.4"
+          sha256: c24f955d9fbfe0ea5ae2b501c8e71ae76e31e4c9782390a54a284b3364fda725
+          sha256-darwin-arm64: 6d17647fdbf9c587a581dba205054c4ccf732dae0a196cc1e9b44c07589db412
+          sha256-windows-x64: 68ed08b05c56cf887e9aa509947dc3f468f7e12f47a13e5c1abd51d46d1453ef
+
+      - name: Build sidecar
+        shell: bash
+        run: cd src/sidecar && npm ci && npm run build
+
+      - name: Run sidecar tests
+        shell: bash
+        working-directory: src/sidecar
+        run: node scripts/test-files.mjs run "${{ matrix.shard }}" 2>&1 | tee ../../probe-${{ matrix.shard }}.log; exit ${PIPESTATUS[0]}
+
+      - name: Failed files
+        if: always()
+        shell: bash
+        run: grep -E "file\(s\) failed|TIMED OUT" probe-${{ matrix.shard }}.log || echo "no failed-file line"
+
   # The surface lister carrick-cloud's library store runs (carrick#1660): the
   # sidecar bundled into one file, on the store's Node 22 runtime. The listing
   # tests also run on Node 24 in the `rest-*` shards above; the artifact test
