@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.236](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.235...carrick-v0.3.236) (2026-12-21)
+
+
+### Features
+
+* **refresh:** refresh downloads the position rows this build can use ([#3245](https://github.com/carrick-tools/carrick/issues/3245)) ([#5790](https://github.com/carrick-tools/carrick/issues/5790)) ([0ed1d6e](https://github.com/carrick-tools/carrick/commit/0ed1d6e015e813addaf9eed981cc2e14b94de430))
+
+
+### Bug Fixes
+
+* **scanner:** a stopped body ask keeps its row; a PR judges again a pair main lost for a passing reason ([#5788](https://github.com/carrick-tools/carrick/issues/5788)) ([7b49a36](https://github.com/carrick-tools/carrick/commit/7b49a36ed085a07ab6f3cf1915806a6a9d61ba50))
+
+
+### Documentation
+
+* refresh downloads the cloud's position rows ([#3245](https://github.com/carrick-tools/carrick/issues/3245)) ([#5796](https://github.com/carrick-tools/carrick/issues/5796)) ([96bfaa3](https://github.com/carrick-tools/carrick/commit/96bfaa391ecbf9d0bafbacc5f19ed8a6ae0abe88))
+
 ## [0.3.235](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.234...carrick-v0.3.235) (2026-12-21)
 
 

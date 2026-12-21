@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "carrick"
-version = "0.3.235"
+version = "0.3.236"
 dependencies = [
  "async-trait",
  "base64",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "carrick-match"
-version = "0.3.235"
+version = "0.3.236"
 dependencies = [
  "serde",
  "serde_json",
