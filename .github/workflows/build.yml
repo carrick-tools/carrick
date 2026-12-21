@@ -14,6 +14,9 @@ name: Build
 # Artifacts, kept 14 days, named by the full commit id <sha>:
 #   carrick-linux-x64-<sha>, carrick-linux-arm64-<sha>, carrick-darwin-arm64-<sha>
 #       the binary, a file named `carrick` at the root (artifacts do not keep the executable bit: chmod +x)
+#       linux-x64 also holds carrick-engine-layer.tar.gz: the engine bundle on the compiler
+#       layer (src/sidecar/lister/ts7-bundle.mjs) with the TypeScript 7 files laid beside it,
+#       lib/package.json included (carrick#5766); `tar -xzf` it and point CARRICK_SIDECAR_DIR at the folder
 #   carrick-cli-<sha>
 #       the npm package tarball (`npm pack`; it bundles the type sidecar)
 #   cloud-package-<sha>
@@ -147,6 +150,23 @@ jobs:
         shell: bash
         run: cd src/sidecar && npm ci && npm run build
 
+      # The engine on the compiler layer, as the box proofs run it (carrick#5766):
+      # one folder (dist/src/index.js, package.json, node_modules with the
+      # TypeScript 7 files and lib/package.json), packed as one file so the
+      # manifest hashes it. -h: node_modules/typescript-native is a link to the
+      # runner's install; the pack holds what it points at.
+      - name: Build the engine bundle on the compiler layer
+        if: matrix.platform == 'linux-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd src/sidecar
+          npm ci --prefix lister
+          node lister/ts7-bundle.mjs --out "$RUNNER_TEMP/engine-layer"
+          tar -chzf "$RUNNER_TEMP/carrick-engine-layer.tar.gz" -C "$RUNNER_TEMP/engine-layer" .
+          ls -l "$RUNNER_TEMP/carrick-engine-layer.tar.gz"
+          tar -tzf "$RUNNER_TEMP/carrick-engine-layer.tar.gz" | grep -E 'dist/src/index.js$|lib/package.json$'
+
       # Run the binary just built (carrick#2197), so a break only a release
       # build has is found here and not at the RC scan.
       - name: Smoke the binary (scan)
@@ -173,6 +193,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/artifact"
           cp "$BIN" "$RUNNER_TEMP/artifact/carrick"
           cp "${{ steps.addon.outputs.path }}" "$RUNNER_TEMP/artifact/carrick-tsrs.node"
+          if [ "${{ matrix.platform }}" = linux-x64 ]; then
+            cp "$RUNNER_TEMP/carrick-engine-layer.tar.gz" "$RUNNER_TEMP/artifact/"
+          fi
 
       - name: Upload the binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -181,6 +204,7 @@ jobs:
           path: |
             ${{ runner.temp }}/artifact/carrick
             ${{ runner.temp }}/artifact/carrick-tsrs.node
+            ${{ runner.temp }}/artifact/carrick-engine-layer.tar.gz
           if-no-files-found: error
           retention-days: 14
 
