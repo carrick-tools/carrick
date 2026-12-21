@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.3.235](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.234...carrick-v0.3.235) (2026-12-21)
+
+
+### Features
+
+* **compiler engine:** position rows come from the compiler layer (L6) ([#5753](https://github.com/carrick-tools/carrick/issues/5753)) ([74db787](https://github.com/carrick-tools/carrick/commit/74db787c54b1739c341b9de54a42433d4c285905))
+* **pair judge:** a stored answer's read span can name a sibling repo ([#5795](https://github.com/carrick-tools/carrick/issues/5795)) ([8a7a5cb](https://github.com/carrick-tools/carrick/commit/8a7a5cbe94b6bf300f9199610a4a01323fb768dc))
+
+
+### Bug Fixes
+
+* **compiler engine:** the compiler layer reads a Windows file name as one form, and CI runs it on Windows ([#5780](https://github.com/carrick-tools/carrick/issues/5780)) ([0344f64](https://github.com/carrick-tools/carrick/commit/0344f64a8720f3edcd45831c9e2fc202cd152806))
+* **scanner:** a compiler stop is shown where it happened and never carried ([#5781](https://github.com/carrick-tools/carrick/issues/5781)) ([b3fddc8](https://github.com/carrick-tools/carrick/commit/b3fddc8f04ce646423a7eccd56acffad37d812b4))
+* **scanner:** save sites unread as compiler_stopped when the compiler stops twice ([#5769](https://github.com/carrick-tools/carrick/issues/5769)) ([031ac6f](https://github.com/carrick-tools/carrick/commit/031ac6f92bc9b1d5f56380f8b763d02c99ae2553))
+
+
+### Performance
+
+* **compiler engine:** read SyntaxKind once and keep printed-text names per process ([#5776](https://github.com/carrick-tools/carrick/issues/5776)) ([6ad6aca](https://github.com/carrick-tools/carrick/commit/6ad6acabe53d6ec367aba3620f75a41f61a03d86))
+
 ## [0.3.234](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.233...carrick-v0.3.234) (2026-12-20)
 
 
