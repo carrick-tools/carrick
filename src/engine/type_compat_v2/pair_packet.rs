@@ -173,6 +173,13 @@ impl SiblingCheckouts {
         self.by_repo.is_empty()
     }
 
+    /// The root of the checkout of the repository named `repo_name`, at
+    /// whatever commit it holds: a `read` span is held by content, so it
+    /// needs no commit match.
+    pub(crate) fn root_of(&self, repo_name: &str) -> Option<&Path> {
+        self.by_repo.get(repo_name).map(|c| c.path.as_path())
+    }
+
     /// The checkout that holds `repo`'s code at its indexed commit.
     pub(crate) fn of(&self, repo: &CloudRepoData) -> Option<&SiblingCheckout> {
         self.by_repo

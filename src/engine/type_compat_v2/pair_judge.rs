@@ -117,6 +117,12 @@ pub struct ReadSpan {
     pub name: String,
     pub lines: u32,
     pub sha256: String,
+    /// The sibling repository the function was read in, spelled as
+    /// [`SiblingCheckouts`] keys it (the repository's `repo_name`). Absent:
+    /// this run's tree. Present with no checkout of that repository in this
+    /// run: the span does not hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 fn is_word_char(c: char) -> bool {
@@ -130,7 +136,19 @@ impl ReadSpan {
     /// Does some window of `lines` lines in `file`, starting on a line where
     /// `name` occurs as a word, hash to `sha256`? A file that cannot be read,
     /// or a path outside the root, does not hold.
-    fn holds(&self, root: &Path, files: &mut HashMap<String, ReadLines>) -> bool {
+    fn holds(
+        &self,
+        root: Option<&Path>,
+        siblings: &SiblingCheckouts,
+        files: &mut HashMap<(Option<String>, String), ReadLines>,
+    ) -> bool {
+        let root = match &self.repo {
+            Some(repo) => siblings.root_of(repo),
+            None => root,
+        };
+        let Some(root) = root else {
+            return false;
+        };
         let path = Path::new(&self.file);
         let inside = !path.is_absolute()
             && path
@@ -140,7 +158,7 @@ impl ReadSpan {
             return false;
         }
         let lines = files
-            .entry(self.file.clone())
+            .entry((self.repo.clone(), self.file.clone()))
             .or_insert_with(|| {
                 std::fs::read_to_string(root.join(path))
                     .ok()
@@ -167,7 +185,7 @@ impl ReadSpan {
 /// record and file for the whole run.
 struct ReadCheck<'p> {
     root: Option<&'p Path>,
-    files: HashMap<String, ReadLines>,
+    files: HashMap<(Option<String>, String), ReadLines>,
     memo: HashMap<(String, usize), bool>,
 }
 
@@ -181,18 +199,23 @@ impl<'p> ReadCheck<'p> {
     }
 
     /// A record with no `read` holds. One with spans holds only when every
-    /// span does; with no tree to read, none does.
-    fn holds(&mut self, service: &str, i: usize, record: &StoredPairJudgement) -> bool {
+    /// span does; a span with no tree to read it in does not.
+    fn holds(
+        &mut self,
+        service: &str,
+        i: usize,
+        record: &StoredPairJudgement,
+        siblings: &SiblingCheckouts,
+    ) -> bool {
         let Some(spans) = record.read.as_deref().filter(|spans| !spans.is_empty()) else {
             return true;
         };
         if let Some(known) = self.memo.get(&(service.to_string(), i)) {
             return *known;
         }
-        let held = match self.root {
-            Some(root) => spans.iter().all(|span| span.holds(root, &mut self.files)),
-            None => false,
-        };
+        let held = spans
+            .iter()
+            .all(|span| span.holds(self.root, siblings, &mut self.files));
         self.memo.insert((service.to_string(), i), held);
         held
     }
@@ -793,7 +816,7 @@ pub(crate) fn apply(
                 let mut fresh: Vec<usize> = Vec::new();
                 for (i, record) in records.iter().enumerate() {
                     if record.packet_sha256 == keys.packet_sha256
-                        && read_check.holds(&outcome.consumer_service, i, record)
+                        && read_check.holds(&outcome.consumer_service, i, record, siblings)
                     {
                         fresh.push(i);
                     }
