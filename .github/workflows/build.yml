@@ -14,7 +14,7 @@ name: Build
 # Artifacts, kept 14 days, named by the full commit id <sha>:
 #   carrick-linux-x64-<sha>, carrick-linux-arm64-<sha>, carrick-darwin-arm64-<sha>
 #       the binary, a file named `carrick` at the root (artifacts do not keep the executable bit: chmod +x)
-#       linux-x64 also holds carrick-engine-layer.tar.gz: the engine bundle on the compiler
+#       linux-arm64 (the replay box's platform) also holds carrick-engine-layer.tar.gz: the engine bundle on the compiler
 #       layer (src/sidecar/lister/ts7-bundle.mjs) with the TypeScript 7 files laid beside it,
 #       lib/package.json included (carrick#5766); `tar -xzf` it and point CARRICK_SIDECAR_DIR at the folder
 #   carrick-cli-<sha>
@@ -156,7 +156,7 @@ jobs:
       # manifest hashes it. -h: node_modules/typescript-native is a link to the
       # runner's install; the pack holds what it points at.
       - name: Build the engine bundle on the compiler layer
-        if: matrix.platform == 'linux-x64'
+        if: matrix.platform == 'linux-arm64'
         shell: bash
         run: |
           set -euo pipefail
@@ -193,7 +193,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/artifact"
           cp "$BIN" "$RUNNER_TEMP/artifact/carrick"
           cp "${{ steps.addon.outputs.path }}" "$RUNNER_TEMP/artifact/carrick-tsrs.node"
-          if [ "${{ matrix.platform }}" = linux-x64 ]; then
+          if [ "${{ matrix.platform }}" = linux-arm64 ]; then
             cp "$RUNNER_TEMP/carrick-engine-layer.tar.gz" "$RUNNER_TEMP/artifact/"
           fi
 
