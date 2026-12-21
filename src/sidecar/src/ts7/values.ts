@@ -268,6 +268,15 @@ export class LayerSymbol extends Asked {
   static owner(symbol: LayerSymbol): Values {
     return symbol.#in;
   }
+  /** A symbol with its declaration at another place: made once for each place. */
+  static declaredAt(symbol: LayerSymbol, node: any): LayerSymbol {
+    return symbol.ask(`at ${node.index}`, () => {
+      const moved = new LayerSymbol(symbol.#symbol, symbol.#in);
+      moved.ask('declarations', () => [node]);
+      moved.ask('valueDeclaration', () => node);
+      return moved;
+    });
+  }
   #table(method: 'getMembers' | 'getExports'): Map<string, any> {
     return this.ask(method, () => {
       const entries: Iterable<[string, unknown]> = this.#symbol[method]() ?? [];

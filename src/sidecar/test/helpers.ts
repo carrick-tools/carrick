@@ -7,7 +7,7 @@ import type { DefinitionAlias } from '../src/types.js';
 import * as crypto from 'node:crypto';
 import * as http from 'node:http';
 import * as zlib from 'node:zlib';
-import type { Project } from 'ts-morph';
+import { ts, type Project } from 'ts-morph';
 import type { ExpandOrigin } from '../src/type-structural-expander.js';
 import { FLAG_MODULE_DEFAULT, FLAG_PUBLISHED } from '../src/position-rows.js';
 import * as fs from 'node:fs';
@@ -604,6 +604,9 @@ function asVersionRows(text: string, v: number, kinds: Set<string>, cleared: num
 export function asVersion1Rows(text: string): string {
   return asVersionRows(text, 1, VERSION_1_KINDS, LATER_FLAGS);
 }
+
+/** Whether the engine under test runs on the compiler layer (src/ts7): `typescript` is then the layer, which alone has the native compiler's handles. */
+export const onCompilerLayer = 'NodeHandle' in ts;
 
 /** A decompressed rows file as version 2 wrote it. */
 export function asVersion2Rows(text: string): string {

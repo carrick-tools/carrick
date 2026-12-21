@@ -84,6 +84,7 @@ import { attributedDeclaration, installedPackageOf } from './declaration-attribu
 import { endLineOf, startLineOf } from './line-index.js';
 import { declaredTypeName, homeOfSchemaValue, homeOfTypeDeclaration, isTypeSpaceDeclaration } from './type-home.js';
 import {
+  SYNTAX_LIST,
   callsOf,
   descendantsOf,
   descendantsOnLine,
@@ -13574,7 +13575,7 @@ export class TypeInferrer {
     kind?: PlaceRead['kind']
   ): Node | undefined {
     const starting = descendantsOf(sourceFile).filter(
-      (entry) => entry.kind !== SyntaxKind.SyntaxList && entry.start === start
+      (entry) => entry.kind !== SYNTAX_LIST && entry.start === start
     );
     const exact = starting.filter((entry) => entry.end === end);
     if (exact.length > 0) {
@@ -13773,7 +13774,7 @@ export class TypeInferrer {
       : descendantsOf(sourceFile);
     const found = nodeByLocatorText(
       sourceFile.compilerNode,
-      inWindow.filter((entry) => entry.kind !== SyntaxKind.SyntaxList).map((entry) => entry.node),
+      inWindow.filter((entry) => entry.kind !== SYNTAX_LIST).map((entry) => entry.node),
       expressionText,
       lineNumber,
       searchRadius
@@ -13858,7 +13859,7 @@ export class TypeInferrer {
     const containing = descendantsOf(sourceFile).filter(
       // Skip SyntaxList nodes as they have unreliable types
       (entry) =>
-        entry.kind !== SyntaxKind.SyntaxList && entry.start <= spanStart && spanEnd <= entry.end
+        entry.kind !== SYNTAX_LIST && entry.start <= spanStart && spanEnd <= entry.end
     );
 
     if (containing.length === 0) {

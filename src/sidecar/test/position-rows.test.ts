@@ -23,7 +23,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { SidecarClient, asVersion1Rows } from './helpers.js';
+import { SidecarClient, asVersion1Rows, onCompilerLayer } from './helpers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE = path.join(__dirname, '..', '..', '..', '..', 'tests', 'fixtures', 'position-rows');
@@ -42,6 +42,26 @@ const SERVICE_FILES = [
   'apps/api/src/legacy.js',
   'apps/api/src/view.tsx',
 ];
+
+/**
+ * The two rows whose type TypeScript 7 says another way, which the compiler
+ * layer (src/ts7) keeps: `module.exports = { shout }` is the object to it, and
+ * the file's module to TypeScript 6.
+ */
+const ON_THE_LAYER: [row: string, six: string, seven: string][] = [
+  ['["member",109,123,', 'typeof import(\\"apps/api/src/legacy.js\\")', '{ shout: (name: any) => string; }'],
+  ['["ident",109,115,', '{ exports: typeof import(\\"apps/api/src/legacy.js\\"); }', '{ exports: { shout: (name: any) => string; }; }'],
+];
+function committed(name: string): string {
+  let text = fs.readFileSync(path.join(FIXTURE, name), 'utf8');
+  if (!onCompilerLayer) return text;
+  for (const [row, six, seven] of ON_THE_LAYER) {
+    const at = text.indexOf(six, text.indexOf(row, text.indexOf('"f":"apps/api/src/legacy.js"')));
+    assert.ok(at > 0, `${name} has no ${row} row with the type ${six}`);
+    text = text.slice(0, at) + seven + text.slice(at + six.length);
+  }
+  return text;
+}
 
 interface Workspace {
   root: string;
@@ -119,13 +139,13 @@ describe('position_rows (carrick#2405)', () => {
   });
 
   it('writes the committed rows, exactly', () => {
-    const expected = fs.readFileSync(path.join(FIXTURE, 'api.expected.jsonl'), 'utf8');
+    const expected = committed('api.expected.jsonl');
     assert.strictEqual(first.text, expected);
   });
 
   // `api.v1-kinds.jsonl` is what the version-1 walk wrote (carrick#2430).
   it('leaves every row of a version-1 kind byte-identical', () => {
-    const expected = fs.readFileSync(path.join(FIXTURE, 'api.v1-kinds.jsonl'), 'utf8');
+    const expected = committed('api.v1-kinds.jsonl');
     assert.strictEqual(asVersion1Rows(first.text), expected);
   });
 

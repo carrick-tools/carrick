@@ -12,13 +12,13 @@
  */
 import { constants, copyFileSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const built = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "src", "native-compiler.js");
 
 /** Lay the compiler the engine finds from `from` (a `node_modules`) into `to`. TypeScript 7 only: tsrs's package has its own shape. */
 export async function layCompiler(from, to) {
-  const { nativeCompiler } = await import(built);
+  const { nativeCompiler } = await import(pathToFileURL(built).href);
   const installed = nativeCompiler(dirname(from));
   if (installed?.name !== "typescript") throw new Error(`lay-compiler: no TypeScript 7 is installed at ${from}`);
   const own = dirname(dirname(installed.executable));
