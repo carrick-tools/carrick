@@ -1,5 +1,5 @@
 /**
- * carrick#5771 and carrick#5772: two repeats the engine paid for on the
+ * carrick#5771 and carrick#5772: two repeats the engine made on the
  * compiler layer.
  *
  * - The node index and the span and text locators filter every entry of a
