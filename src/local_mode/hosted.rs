@@ -14,6 +14,9 @@ use crate::cloud_storage::CloudRepoData;
 use crate::credentials::{API_BASE, Credential};
 use crate::git_state::{origin, valid_repo_name};
 
+mod rows_download;
+pub(super) use rows_download::fetch as fetch_position_rows;
+
 const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -367,6 +370,26 @@ impl Reader {
         serde_json::from_slice(&bytes).map_err(|_| "Invalid hosted JSON response".into())
     }
 
+    /// `raw` as a URL this reader may fetch with no credential attached:
+    /// https, no user or password, a host. Loopback http only under test.
+    fn secure_url(&self, raw: &str) -> Result<reqwest::Url, String> {
+        let url = reqwest::Url::parse(raw).map_err(|_| "Invalid staged URL")?;
+        let secure = url.scheme() == "https";
+        #[cfg(test)]
+        let secure = secure
+            || (self.allow_http_staging
+                && url.scheme() == "http"
+                && url.host_str() == Some("127.0.0.1"));
+        if !secure
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.host_str().is_none()
+        {
+            return Err("Invalid staged URL".into());
+        }
+        Ok(url)
+    }
+
     async fn post(
         &self,
         credential: &Credential,
@@ -402,20 +425,7 @@ impl Reader {
                 .get("staged_url")
                 .and_then(|v| v.as_str())
                 .ok_or("Missing staged URL")?;
-            let url = reqwest::Url::parse(url).map_err(|_| "Invalid staged URL")?;
-            let secure = url.scheme() == "https";
-            #[cfg(test)]
-            let secure = secure
-                || (self.allow_http_staging
-                    && url.scheme() == "http"
-                    && url.host_str() == Some("127.0.0.1"));
-            if !secure
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.host_str().is_none()
-            {
-                return Err("Invalid staged URL".into());
-            }
+            let url = self.secure_url(url)?;
             value = Self::body(
                 self.client
                     .get(url)
@@ -2453,6 +2463,8 @@ pub(super) fn can_read_index(index: &super::read_model::LocalIndex) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod rows_download_tests;
+
     use super::*;
     use crate::git_state::tests::committed_repo;
     use serde_json::json;

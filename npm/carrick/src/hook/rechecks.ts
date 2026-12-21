@@ -820,6 +820,8 @@ export async function runQueue(root: string, options: RunOptions = {}): Promise<
   // An edit returned to the queue because the read model was being rebuilt:
   // this runner stops once the lock goes, rather than take it again at once.
   let requeued = false;
+  // A refresh ran under this lock and left the position rows for after it.
+  let rowsOwed = false;
   // A first hosted read in flight (`hasNoReadModel`): it runs beside the queue,
   // not ahead of it. With no read model here an edit's re-check has nothing to
   // wait for, so it is answered at once rather than held behind a download
@@ -927,6 +929,7 @@ export async function runQueue(root: string, options: RunOptions = {}): Promise<
         limitMs: limit,
         env: { ...base, CARRICK_NO_KEEP_AWAKE: "1", CARRICK_TIMEOUT_MS: String(limit) },
         bin,
+        rows: "later",
       }).then((done) => {
         clearInterval(keep);
         if (done.failure) log(`the background ${job} failed`, done.failure);
@@ -934,6 +937,7 @@ export async function runQueue(root: string, options: RunOptions = {}): Promise<
       if (first) firstRead = running;
       else await running;
       ran = true;
+      rowsOwed = true;
     }
     if (ran) continue;
     // The queue is empty and a first read is still going: wait for it, or for
@@ -947,6 +951,14 @@ export async function runQueue(root: string, options: RunOptions = {}): Promise<
       continue;
     }
     releaseLock(lockPath(root), pid);
+    // The refresh left the cloud's position rows to this second process, which
+    // starts only now: a check waiting on the lock never waits on rows, and a
+    // runner started by that check runs beside it (one rows fetch at a time is
+    // the binary's own lock). Detached, never awaited (carrick#3245).
+    if (rowsOwed) {
+      rowsOwed = false;
+      startDetached(bin, ["refresh", "--workspace", root, "--rows-only"], { ...base, CARRICK_NO_KEEP_AWAKE: "1" }, root);
+    }
     await options.afterRelease?.();
     // Anything queued between the last look and the release would otherwise
     // wait for the next hook to notice: look once more, and go on if so.

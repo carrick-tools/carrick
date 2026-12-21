@@ -124,10 +124,61 @@ test("the hosted refresh is run by the runner under its lock, after the queued r
     });
     const run = argvs(s.log);
     assert.equal(run[0]![1], "a.ts");
-    assert.deepEqual(run.slice(1), [["refresh", "--workspace", s.root]]);
+    assert.deepEqual(run.slice(1, 2), [["refresh", "--workspace", s.root, "--rows-later"]]);
     assert.equal(rebuildsBeforeRelease, 1);
     assert.equal(fs.existsSync(requestPath(s.root, "forward")), false);
     assert.equal(fs.existsSync(lockPath(s.root)), false);
+  } finally {
+    s.cleanup();
+  }
+});
+
+// carrick#3245: the cloud's position rows are fetched by a second `carrick
+// refresh`, started after the runner has released its lock, so a check waiting
+// on the lock is answered without waiting for rows.
+test("the position rows are fetched after the lock is released, and no check waits for them", async () => {
+  const s = scratch();
+  try {
+    askJob(s.root, "forward", { now: Date.now(), start: () => {} });
+    let lockHeldWhenRowsStarted: boolean | null = null;
+    const running = runQueue(s.root, {
+      env: env(s, { CARRICK_FAKE_REFRESH_DELAY_MS: "1500", CARRICK_FAKE_ROWS_DELAY_MS: "6000" }),
+      home: s.home,
+      spawner: process.pid,
+      afterRelease: () => {
+        lockHeldWhenRowsStarted = fs.existsSync(lockPath(s.root));
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    // A check queued while the forward runs.
+    enqueue(s.root, "s1", [s.file("a.ts")], Date.now(), { home: s.home });
+    const began = Date.now();
+    await running;
+    const waited = Date.now() - began;
+    assert.ok(waited < 4000, `the runner returned after ${waited} ms, while the rows fetch (6000 ms) was still running`);
+    assert.equal(lockHeldWhenRowsStarted, false, "the lock was released before the rows step");
+    const order = argvs(s.log).map((argv) => (argv[0] === "refresh" ? argv[argv.length - 1] : argv[1]));
+    assert.deepEqual(order.slice(0, 2), ["--rows-later", "a.ts"], "the check was answered after the forward, before any rows");
+    // The rows step is its own process, started once the lock was gone.
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline && !argvs(s.log).some((argv) => argv.includes("--rows-only"))) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    const rows = argvs(s.log).filter((argv) => argv.includes("--rows-only"));
+    assert.deepEqual(rows, [["refresh", "--workspace", s.root, "--rows-only"]]);
+    assert.equal(fs.existsSync(lockPath(s.root)), false);
+  } finally {
+    s.cleanup();
+  }
+});
+
+test("a runner that ran no refresh starts no rows step", async () => {
+  const s = scratch();
+  try {
+    enqueue(s.root, "s1", [s.file("a.ts")], Date.now(), { home: s.home });
+    await runQueue(s.root, { env: env(s), home: s.home, spawner: process.pid });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.ok(!argvs(s.log).some((argv) => argv.includes("--rows-only")));
   } finally {
     s.cleanup();
   }
@@ -138,7 +189,9 @@ function timeouts(envLog: string): number[] {
     .readFileSync(envLog, "utf8")
     .split("\n")
     .filter(Boolean)
-    .map((line) => Number((JSON.parse(line) as { timeout: string }).timeout));
+    .map((line) => Number((JSON.parse(line) as { timeout: string }).timeout))
+    // The rows step (`--rows-only`) sets no limit of its own: the binary's 20 s deadline is its limit.
+    .filter((limit) => limit > 0);
 }
 
 // carrick#5321 review finding 1: a refresh may read the hosted index in whole

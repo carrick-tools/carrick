@@ -515,6 +515,12 @@ pub fn holds_record(rows: &Path, walked_by: &str, commit: &str) -> bool {
             .is_ok_and(|record| record == format!("{walked_by}\n{commit}\n"))
 }
 
+/// The stamp a rows file this build walks carries, for the readers that must
+/// match it (`carrick refresh`'s rows download, carrick#3245).
+pub(crate) fn current_walk_stamp() -> String {
+    walk_stamp()
+}
+
 /// Write a stored record's rows at `to` with the record beside them that
 /// [`kept_rows`] reads: walked by `walked_by` (the build that walked them),
 /// stated at `commit` (the stored blob's, which the service is carried at).
