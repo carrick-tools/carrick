@@ -35,6 +35,9 @@ const REMOVED_VALUE = 5108;
 /** "'{0}' is declared but its value is never read", and the same of a type, a type parameter or a whole statement. */
 const UNUSED = new Set([6133, 6192, 6196, 6198, 6199, 6205]);
 
+/** The errors `noImplicitAny` brings ("... implicitly has an 'any' type", and the ones that offer a better type). Not 7027 to 7030, 7041: those are other options'. */
+const IMPLICIT_ANY = (code: number): boolean => code >= 7005 && code <= 7057 && !(code >= 7027 && code <= 7030) && code !== 7035 && code !== 7036 && code !== 7037 && code !== 7038 && code !== 7040 && code !== 7041 && code !== 7042 && code !== 7056;
+
 /** What a diagnostic says, with what follows from it: TypeScript 6's chain. */
 const partOf = (d: any): any => ({ messageText: d.text, category: d.category, code: d.code, next: d.messageChain?.length > 0 ? d.messageChain.map(partOf) : undefined });
 /** One that stands alone is plain text in TypeScript 6. */
@@ -517,6 +520,8 @@ export class LayerProgram implements Values {
       const script = file && d.code === NO_MODULE ? this.#given.untyped(file, name) : undefined;
       // An import the host found, and found to be JavaScript: an error only where an implicit `any` is one.
       if (d.code === REMOVED_VALUE) return [];
+      // The compiler runs with `noImplicitAny` on (`modules.ts`); where the project's options leave it off, so do its errors.
+      if (IMPLICIT_ANY(d.code) && !(this.#options.noImplicitAny ?? this.#options.strict ?? true)) return [];
       if (script !== undefined && !(this.#options.noImplicitAny ?? this.#options.strict ?? true)) return [];
       return [
         {
