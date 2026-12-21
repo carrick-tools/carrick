@@ -174,3 +174,54 @@ describe("the compiler's copy of a program", () => {
     assert.ok(snapshotsHeld() <= base + 1);
   });
 });
+
+describe('the declaration files of sibling files that import each other by `.js`', () => {
+  /** Every declaration file a program writes, by where, and the text of each. */
+  const written = (root: string, names: string[], host?: (base: any) => any) => {
+    const opts = options(root, { moduleResolution: ts.ModuleResolutionKind.Bundler, module: ts.ModuleKind.ESNext });
+    const base = ts.createCompilerHost(opts);
+    const program = ts.createProgram(names.map((name) => path.join(root, name)), opts, host?.(base) ?? base);
+    const files: Record<string, string> = {};
+    for (const file of program.getSourceFiles().filter((each: any) => !program.isSourceFileFromExternalLibrary(each) && !each.isDeclarationFile)) {
+      program.emit(file, (name: string, text: string) => void (files[path.relative(root, name)] = text), undefined, true);
+    }
+    return files;
+  };
+  const SOURCES = {
+    'src/index.ts': "export * from './left.js';\nexport * from './right.js';\n",
+    'src/left.ts': "import type { Shared } from './shared.js';\nimport { make } from './shared.js';\nexport const left: Shared = make();\n",
+    'src/right.ts': "import type { Shared } from './shared.js';\nexport const right: Shared = { id: '' };\n",
+    'src/shared.ts': 'export interface Shared { id: string }\nexport function make(): Shared { return { id: "" }; }\n',
+  };
+  const NAMES = Object.keys(SOURCES);
+
+  it('are written where TypeScript 6 writes them when one file imports a name in two statements and its neighbour in one', () => {
+    const files = written(tree(SOURCES), NAMES);
+    assert.deepStrictEqual(Object.keys(files).sort(), ['out/src/index.d.ts', 'out/src/left.d.ts', 'out/src/right.d.ts', 'out/src/shared.d.ts']);
+  });
+
+  it('are written where TypeScript 6 writes them when a neighbour means another file by one name', () => {
+    // `dep` means one file to `left.ts` and another to `right.ts`, as the files of a Deno graph's remote modules do.
+    const sources = {
+      ...SOURCES,
+      'src/left.ts': "import { v } from 'dep';\nexport const left = v;\n",
+      'src/right.ts': "import { v } from 'dep';\nexport const right = v;\n",
+      'one/dep.ts': 'export const v = 1 as number;\n',
+      'two/dep.ts': 'export const v = "" as string;\n',
+    };
+    const root = tree(sources);
+    const files = written(root, [...NAMES, 'one/dep.ts', 'two/dep.ts'], (base) => ({
+      ...base,
+      resolveModuleNames: (names: string[], from: string) =>
+        names.map((name) =>
+          name === 'dep'
+            ? { resolvedFileName: path.join(root, from.endsWith('left.ts') ? 'one/dep.ts' : 'two/dep.ts'), extension: '.ts' }
+            : ts.resolveModuleName(name, from, options(root, { moduleResolution: ts.ModuleResolutionKind.Bundler }), base).resolvedModule
+        ),
+    }));
+    assert.deepStrictEqual(Object.keys(files).sort(), ['out/one/dep.d.ts', 'out/src/index.d.ts', 'out/src/left.d.ts', 'out/src/right.d.ts', 'out/src/shared.d.ts', 'out/two/dep.d.ts']);
+    assert.match(files['out/src/left.d.ts'], /left: number/);
+    assert.match(files['out/src/right.d.ts'], /right: string/);
+  });
+});
+

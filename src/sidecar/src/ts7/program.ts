@@ -562,7 +562,7 @@ export class LayerProgram implements Values {
     for (const [name, output] of result.outputFiles) {
       if (output.sourceFileName && failed.has(output.sourceFileName)) continue;
       written.push(name);
-      write(this.#given.fromDisk(name), output.text, false, undefined, output.sourceFileName ? [this.#file(output.sourceFileName)] : []);
+      write(this.#given.outputOf(name, output.sourceFileName), output.text, false, undefined, output.sourceFileName ? [this.#file(output.sourceFileName)] : []);
     }
     return {
       emitSkipped: result.emitSkipped || written.length < result.outputFiles.size,
