@@ -547,7 +547,7 @@ fn type_service(
                 Vec::new()
             })
     };
-    super::join_capture_answers(&mut entries, resolved, &records);
+    super::join_capture_answers(&mut entries, resolved, &records, &resolution.infer_stopped);
     let _ = std::fs::remove_dir_all(&stub_dir);
     Ok(ServiceTypes { artifact, entries })
 }

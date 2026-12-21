@@ -2815,6 +2815,19 @@ fn compiler_stopped(frame: &serde_json::Value) -> bool {
     frame.get("code").and_then(|code| code.as_str()) == Some(COMPILER_STOPPED)
 }
 
+/// An infer answer: [`SidecarError::CompilerStopped`] when its frame is the
+/// error the compiler stopped twice on (carrick#5770), else the frame as it
+/// came, an unmarked error frame included (its rows go untyped with its
+/// errors, as before the mark).
+fn infer_answer(response: SidecarResponse) -> Result<SidecarResponse, SidecarError> {
+    if response.status != "success" && response.code.as_deref() == Some(COMPILER_STOPPED) {
+        return Err(SidecarError::CompilerStopped(
+            response.errors.unwrap_or_default().join("; "),
+        ));
+    }
+    Ok(response)
+}
+
 /// The error an error frame answers with: [`SidecarError::CompilerStopped`]
 /// when its `code` says so, else `failed` of its words.
 fn frame_failure(frame: &serde_json::Value, failed: fn(String) -> SidecarError) -> SidecarError {
@@ -2957,6 +2970,11 @@ pub struct TypeResolutionResult {
     /// named the body member it read (carrick#4196, [`hand_back_bodies`]).
     /// Every other such row was never inferred and keeps no response entry.
     pub hand_back_bodies: std::collections::BTreeSet<String>,
+    /// The aliases of the infer requests the compiler stopped twice on
+    /// (carrick#5770). A row of one that ends with no type says so
+    /// ([`crate::passing_loss::COMPILER_STOPPED`]); one a later read types
+    /// does not.
+    pub infer_stopped: std::collections::BTreeSet<String>,
 }
 
 /// A bare `unknown` whose root finding is `body_member_undecided`: the engine
@@ -4882,7 +4900,7 @@ impl TypeSidecar {
             .lock()
             .unwrap()
             .note_infer(started.elapsed().as_millis() as u64, requests.len());
-        response
+        infer_answer(response?)
     }
 
     /// Resolve surface type definitions from a v2 capture stub package.
@@ -5567,24 +5585,39 @@ impl TypeSidecar {
             anchor_changes: vec![],
             request_files: Default::default(),
             hand_back_bodies: Default::default(),
+            infer_stopped: Default::default(),
         };
 
         // Infer implicit types FIRST: a successful inference is the compiler's
         // view of the actual use site, and it carries the resolved array depth
         // relative to its anchor symbol. The explicit bundle below needs that
         // depth before it runs (#306).
+        // A compiler that stopped twice on the infer request takes only the
+        // infer rows' types: the bundle below still runs, and each infer
+        // alias is noted so its row's final reason says so (carrick#5770).
         if !infer.is_empty() {
-            let infer_response = self.infer_types_beside_model_symbols(
+            match self.infer_types_beside_model_symbols(
                 infer,
                 extraction_config,
                 &model_symbols_for_reads(explicit, infer),
                 server_claims,
-            )?;
-            if let Some(inferred) = infer_response.inferred_types {
-                result.inferred_types = inferred;
-            }
-            if let Some(errors) = infer_response.errors {
-                result.errors.extend(errors);
+            ) {
+                Ok(infer_response) => {
+                    if let Some(inferred) = infer_response.inferred_types {
+                        result.inferred_types = inferred;
+                    }
+                    if let Some(errors) = infer_response.errors {
+                        result.errors.extend(errors);
+                    }
+                }
+                Err(SidecarError::CompilerStopped(words)) => {
+                    result.errors.push(format!("Compiler stopped: {words}"));
+                    result.infer_stopped = infer
+                        .iter()
+                        .filter_map(|request| request.alias.clone())
+                        .collect();
+                }
+                Err(other) => return Err(other),
             }
         }
 

@@ -134,5 +134,9 @@
   "model_read_stale": {
     "sentence": "a model did not confirm this mismatch and the code has changed since, so it stays unreported until it is read again",
     "decided": "never"
+  },
+  "compiler_stopped": {
+    "sentence": "the compiler stopped twice while reading this type, so it has no type; the next scan asks again",
+    "decided": "never"
   }
 }

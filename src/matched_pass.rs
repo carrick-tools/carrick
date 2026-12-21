@@ -1462,9 +1462,10 @@ fn end_decided(
 
 /// Words an end's type never keeps. The words decided before the engine is
 /// asked are worked out again on every pass; `site_unreadable` is also what
-/// a failed service writes on every end; `budget_exhausted` is retried; and
-/// `service_over_budget` is the over-budget skip's, not a type.
-const NEVER_KEPT: [&str; 10] = [
+/// a failed service writes on every end; `budget_exhausted` is retried;
+/// `service_over_budget` is the over-budget skip's, not a type; and
+/// `compiler_stopped` is a passing loss ([`crate::passing_loss`]), read again.
+const NEVER_KEPT: [&str; 11] = [
     PROTOCOL_NOT_READ,
     NOT_TYPESCRIPT_SOURCE,
     NOT_LOCATED,
@@ -1475,6 +1476,7 @@ const NEVER_KEPT: [&str; 10] = [
     "site_unreadable",
     "budget_exhausted",
     SERVICE_OVER_BUDGET,
+    crate::passing_loss::COMPILER_STOPPED,
 ];
 
 /// Whether the types the input's ends hold may be kept at all: read by this
@@ -3355,7 +3357,13 @@ await fetch('/top');
     fn only_a_read_type_or_an_engine_word_is_kept() {
         let (_dir, repo, fake, _log) = services_repo(&[("aa", 1)]);
         let word = |reason: &str| json!({ "basis": "compiler", "type_kind": "response", "reason": reason });
-        for reason in ["budget_exhausted", "site_unreadable", NOT_LOCATED] {
+        // `compiler_stopped`: a passing loss is read again (carrick#5773).
+        for reason in [
+            "budget_exhausted",
+            "site_unreadable",
+            NOT_LOCATED,
+            "compiler_stopped",
+        ] {
             let mut record = held_record(&["aa"]);
             record["ends"][0]["type"] = word(reason);
             keep_pass(&repo, &fake, &mut record, Some(&commit()), None);

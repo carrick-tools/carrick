@@ -7902,6 +7902,7 @@ async fn analyze_current_repo_incremental(
                     type_reach,
                     sent,
                     place_refused: refused,
+                    stopped,
                 } = if let Some(kept) = kept_main {
                     // A caller row asked at its own call keeps its response entry
                     // where main's kept one (carrick#4196).
@@ -7981,6 +7982,7 @@ async fn analyze_current_repo_incremental(
                                 .as_ref()
                                 .is_some_and(|only| only.carries(alias))
                         },
+                        &stopped,
                     );
                 }
                 if kept_main.is_none() {
@@ -14410,6 +14412,9 @@ struct TypesOutcome {
     /// The sides whose model place the compiler engine refused to read
     /// (model-built index T3): each states `question_failed_check`.
     place_refused: BTreeSet<String>,
+    /// The aliases the compiler stopped twice on
+    /// ([`crate::services::type_sidecar::TypeResolutionResult::infer_stopped`]).
+    stopped: BTreeSet<String>,
 }
 
 /// Resolve types through the sidecar, read the service's type-reach record
@@ -14696,6 +14701,7 @@ fn resolve_types_stage(
                             type_reach,
                             sent: type_resolution.request_files.keys().cloned().collect(),
                             place_refused: placed.refused,
+                            stopped: type_resolution.infer_stopped.clone(),
                         },
                         type_resolution.hand_back_bodies,
                     )
@@ -16556,11 +16562,15 @@ fn merge_any_provenance(
 /// definitions with it ([`type_reach::ReachedOnly::take_main`]), and this
 /// run's stub does not declare it. Main's row is the saved answer, and the
 /// type reach that carried the alias is the rule that it still holds.
+///
+/// `stopped`: the aliases the compiler stopped twice on in the type stage
+/// ([`stamp_capture_provenance`]).
 fn resolve_per_endpoint_definitions(
     sidecar: &TypeSidecar,
     cloud_data: &mut CloudRepoData,
     stub_dir: &Path,
     carried: &dyn Fn(&str) -> bool,
+    stopped: &BTreeSet<String>,
 ) {
     crate::scan_stage::enter(crate::scan_stage::Stage::Definitions);
     let Some(ref mut manifest) = cloud_data.type_manifest else {
@@ -16590,7 +16600,7 @@ fn resolve_per_endpoint_definitions(
             }
         }
     };
-    let count = join_capture_answers(manifest, resolved, &records);
+    let count = join_capture_answers(manifest, resolved, &records, stopped);
     debug!("Resolved {} type definition(s)", count);
 }
 
@@ -16613,9 +16623,10 @@ fn join_capture_answers(
     manifest: &mut [TypeManifestEntry],
     resolved: Vec<crate::services::type_sidecar::ResolvedDefinitionResult>,
     records: &HashMap<String, crate::services::type_sidecar::CaptureAliasRecord>,
+    stopped: &BTreeSet<String>,
 ) -> usize {
     let count = apply_resolved_definitions(manifest, resolved, records);
-    stamp_capture_provenance(manifest, records);
+    stamp_capture_provenance(manifest, records, stopped);
     count
 }
 
@@ -16937,30 +16948,46 @@ fn read_capture_records(
 ///
 /// Only `no_request_body` is a verdict input (carrick#2674), and it is stamped only on a consumer
 /// request whose verb carries no body (carrick#4159). The finding carries no detail.
+///
+/// `stopped` holds the aliases whose infer request the compiler stopped
+/// twice on (carrick#5770). Their entry, still `Unknown` with no finding,
+/// reads `compiler_stopped` in place of the record's cause, record or none:
+/// what the capture could not read alone, the lost answer might have. An
+/// entry a later read typed or explained says nothing of the stop, and a
+/// body-less verb's decided `no_request_body` stands.
 fn stamp_capture_provenance(
     manifest: &mut [TypeManifestEntry],
     records: &HashMap<String, crate::services::type_sidecar::CaptureAliasRecord>,
+    stopped: &BTreeSet<String>,
 ) {
     for entry in manifest.iter_mut() {
-        let Some(record) = records.get(&entry.type_alias) else {
+        let record = records.get(&entry.type_alias);
+        let was_stopped = stopped.contains(&entry.type_alias);
+        if record.is_none() && !was_stopped {
             continue;
-        };
-        merge_any_provenance(
-            &mut entry.any_provenance,
-            record
-                .any_provenance
-                .iter()
-                .chain(&record.unresolved_in_tree)
-                .cloned(),
-        );
+        }
+        if let Some(record) = record {
+            merge_any_provenance(
+                &mut entry.any_provenance,
+                record
+                    .any_provenance
+                    .iter()
+                    .chain(&record.unresolved_in_tree)
+                    .cloned(),
+            );
+        }
         if entry.type_state != ManifestTypeState::Unknown || !entry.any_provenance.is_empty() {
             continue;
         }
-        let cause = record.unread_cause.as_deref().unwrap_or("not_recorded");
+        let cause = record
+            .and_then(|record| record.unread_cause.as_deref())
+            .unwrap_or("not_recorded");
         // carrick#4159: a call whose verb carries no body sends none, so a
         // request no scan located is decided, not unlocated.
         let cause = if cause == "not_located" && consumer_call_sends_no_body(entry) {
             "no_request_body"
+        } else if was_stopped {
+            crate::passing_loss::COMPILER_STOPPED
         } else {
             cause
         };
@@ -18606,6 +18633,7 @@ async fn analyze_current_repo(
         stub_dir,
         type_reach,
         place_refused,
+        stopped,
         ..
     } = resolve_types_if_available(
         sidecar,
@@ -18634,7 +18662,7 @@ async fn analyze_current_repo(
 
     // 6b. Resolve per-endpoint definitions from the capture stub tree
     if let (Some(sidecar), Some(stub_dir)) = (sidecar, stub_dir.as_deref()) {
-        resolve_per_endpoint_definitions(sidecar, &mut cloud_data, stub_dir, &|_| false);
+        resolve_per_endpoint_definitions(sidecar, &mut cloud_data, stub_dir, &|_| false, &stopped);
     }
     if let Some(stub_dir) = &stub_dir {
         let _ = std::fs::remove_dir_all(stub_dir);
@@ -20348,6 +20376,7 @@ mod tests {
             anchor_changes: vec![],
             request_files: Default::default(),
             hand_back_bodies: Default::default(),
+            infer_stopped: Default::default(),
         };
         run_capture_for_service(
             &sidecar,
@@ -20568,6 +20597,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                     anchor_changes: vec![],
                     request_files: Default::default(),
                     hand_back_bodies: Default::default(),
+                    infer_stopped: Default::default(),
                 },
                 &BTreeMap::new(),
                 &mut data,
@@ -29799,6 +29829,7 @@ unfollowed_member_calls_total: 0,
             anchor_changes: vec![],
             request_files: Default::default(),
             hand_back_bodies: Default::default(),
+            infer_stopped: Default::default(),
         }
     }
 
@@ -29844,7 +29875,11 @@ unfollowed_member_calls_total: 0,
 
         let mut manifest = vec![consumer_entry("OrderView"), consumer_entry("Untouched")];
         assert_eq!(manifest[0].type_state, ManifestTypeState::Unknown);
-        stamp_capture_provenance(&mut manifest, &read_capture_records(dir.path()));
+        stamp_capture_provenance(
+            &mut manifest,
+            &read_capture_records(dir.path()),
+            &BTreeSet::new(),
+        );
 
         assert_eq!(manifest[0].any_provenance.len(), 1);
         assert_eq!(manifest[0].any_provenance[0].path, "meta");
@@ -29853,6 +29888,82 @@ unfollowed_member_calls_total: 0,
             manifest[1].any_provenance.is_empty(),
             "an alias with no capture record must be left alone, not blanked"
         );
+    }
+
+    /// carrick#5770: a row whose infer request the compiler stopped twice on
+    /// and that ends untyped says `compiler_stopped`, in place of the
+    /// capture's own cause and with no record at all; a stopped row a later
+    /// read typed, or explained, says nothing of the stop; a row the compiler
+    /// did not stop on keeps the capture's cause.
+    #[test]
+    fn a_stopped_row_ends_with_compiler_stopped_unless_a_later_read_settled_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let record = |alias: &str, cause: Option<&str>, findings: serde_json::Value| {
+            serde_json::json!({
+                "alias": alias,
+                "anchor_kind": "infer",
+                "source_file": "lib/api.ts",
+                "anchor_origin": "deterministic-infer",
+                "serialization": "structural_fallback",
+                "self_check": "decayed_internal",
+                "top_type_at_self_check": false,
+                "any_provenance": findings,
+                "unread_cause": cause,
+            })
+        };
+        std::fs::write(
+            dir.path().join("carrick-manifest.json"),
+            serde_json::json!({
+                "aliases": [
+                    record("Stopped", Some("site_unreadable"), serde_json::json!([])),
+                    record("Typed", None, serde_json::json!([])),
+                    record(
+                        "Explained",
+                        None,
+                        serde_json::json!([{ "path": "", "kind": "unknown", "reason": "no_success_payload" }])
+                    ),
+                    record("Plain", Some("site_unreadable"), serde_json::json!([])),
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write manifest");
+        let mut typed = consumer_entry("Typed");
+        typed.type_state = ManifestTypeState::Implicit;
+        let mut manifest = vec![
+            consumer_entry("Stopped"),
+            typed,
+            consumer_entry("Explained"),
+            consumer_entry("NoRecord"),
+            consumer_entry("Plain"),
+        ];
+        let stopped: BTreeSet<String> = ["Stopped", "Typed", "Explained", "NoRecord"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        stamp_capture_provenance(&mut manifest, &read_capture_records(dir.path()), &stopped);
+        let reasons: Vec<Vec<&str>> = manifest
+            .iter()
+            .map(|entry| {
+                entry
+                    .any_provenance
+                    .iter()
+                    .map(|finding| finding.reason.as_str())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            vec![
+                vec!["compiler_stopped"],
+                vec![],
+                vec!["no_success_payload"],
+                vec!["compiler_stopped"],
+                vec!["site_unreadable"],
+            ]
+        );
+        assert_eq!(manifest[0].any_provenance[0].kind, "unknown");
+        assert!(manifest[0].any_provenance[0].path.is_empty());
     }
 
     /// A types-degraded service says so on every still-empty Unknown entry;
@@ -32077,7 +32188,7 @@ unfollowed_member_calls_total: 0,
                 "any_provenance": findings
             }),
         )]));
-        stamp_capture_provenance(manifest, &records);
+        stamp_capture_provenance(manifest, &records, &BTreeSet::new());
         records
     }
 
@@ -32421,7 +32532,12 @@ unfollowed_member_calls_total: 0,
         let mut manifest = vec![answered_entry(), consumer_entry("Untouched")];
         let shape = "{ meta: any; items: { status: OrderStatus; }[]; }";
 
-        join_capture_answers(&mut manifest, vec![captured("OrderView", shape)], &records);
+        join_capture_answers(
+            &mut manifest,
+            vec![captured("OrderView", shape)],
+            &records,
+            &BTreeSet::new(),
+        );
 
         assert_eq!(manifest[0].expanded_definition.as_deref(), Some(shape));
         assert_eq!(
@@ -32450,7 +32566,12 @@ unfollowed_member_calls_total: 0,
         )]));
         let mut manifest = vec![answered_entry()];
 
-        join_capture_answers(&mut manifest, vec![captured("OrderView", "any")], &records);
+        join_capture_answers(
+            &mut manifest,
+            vec![captured("OrderView", "any")],
+            &records,
+            &BTreeSet::new(),
+        );
 
         assert_eq!(manifest[0].resolved_definition, None);
         assert_eq!(manifest[0].type_state, ManifestTypeState::Implicit);
@@ -32481,6 +32602,7 @@ unfollowed_member_calls_total: 0,
                 "{ id: string; notes: unknown; status: OrderStatus; }",
             )],
             &records,
+            &BTreeSet::new(),
         );
 
         assert_eq!(manifest[0].type_state, ManifestTypeState::Implicit);
@@ -32522,6 +32644,7 @@ unfollowed_member_calls_total: 0,
             &mut manifest,
             vec![captured("OrderView", "unknown")],
             &records,
+            &BTreeSet::new(),
         );
 
         assert_eq!(manifest[0].type_state, ManifestTypeState::Unknown);
@@ -32545,7 +32668,12 @@ unfollowed_member_calls_total: 0,
         )]));
         let mut manifest = vec![consumer_entry("OrderView"), consumer_entry("NoRecord")];
 
-        join_capture_answers(&mut manifest, vec![captured("OrderView", "any")], &records);
+        join_capture_answers(
+            &mut manifest,
+            vec![captured("OrderView", "any")],
+            &records,
+            &BTreeSet::new(),
+        );
 
         assert_eq!(
             root_findings(&manifest[0]),
@@ -32580,6 +32708,7 @@ unfollowed_member_calls_total: 0,
             &mut manifest,
             vec![captured("OrderView", "unknown")],
             &records,
+            &BTreeSet::new(),
         );
         manifest.remove(0)
     }
@@ -32641,7 +32770,7 @@ unfollowed_member_calls_total: 0,
                 }
                 let records = records_from(serde_json::json!([record_json("OrderView", extra)]));
 
-                join_capture_answers(&mut manifest, Vec::new(), &records);
+                join_capture_answers(&mut manifest, Vec::new(), &records, &BTreeSet::new());
 
                 assert_eq!(
                     root_findings(&manifest[0]),
@@ -32673,7 +32802,7 @@ unfollowed_member_calls_total: 0,
                 }),
             )]));
 
-            join_capture_answers(&mut manifest, Vec::new(), &records);
+            join_capture_answers(&mut manifest, Vec::new(), &records, &BTreeSet::new());
 
             assert_eq!(
                 root_findings(&manifest[0]),
@@ -32703,7 +32832,7 @@ unfollowed_member_calls_total: 0,
             detail: None,
         }];
 
-        join_capture_answers(&mut manifest, Vec::new(), &records);
+        join_capture_answers(&mut manifest, Vec::new(), &records, &BTreeSet::new());
 
         assert_eq!(
             provenance_of(&manifest[0]),
@@ -32728,6 +32857,7 @@ unfollowed_member_calls_total: 0,
             &mut manifest,
             vec![captured("OrderView", "{ id: string; }")],
             &records,
+            &BTreeSet::new(),
         );
 
         assert_eq!(manifest[0].type_state, ManifestTypeState::Implicit);
@@ -32754,6 +32884,7 @@ unfollowed_member_calls_total: 0,
             &mut manifest,
             vec![captured("OrderView", "{ id: string; notes: unknown; }")],
             &records,
+            &BTreeSet::new(),
         );
 
         assert_eq!(manifest[0].type_state, ManifestTypeState::Implicit);

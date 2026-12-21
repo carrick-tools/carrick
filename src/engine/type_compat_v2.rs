@@ -9586,7 +9586,7 @@ mod tests {
     #[test]
     fn every_listed_reason_decides_as_the_list_says() {
         let list: BTreeMap<String, serde_json::Value> = serde_json::from_str(TYPE_REASONS).unwrap();
-        assert_eq!(list.len(), 34, "{:?}", list.keys());
+        assert_eq!(list.len(), 35, "{:?}", list.keys());
         for (reason, row) in &list {
             let decided = row["decided"].as_str().unwrap();
             for kind in [InferKind::CallResult, InferKind::ResponseBody] {
@@ -9638,6 +9638,13 @@ mod tests {
             &InferKind::ResponseBody
         ));
         assert!(!reason_decided("declared", &InferKind::CallResult));
+        // A stop is passing, never a decision that there is no contract
+        // (carrick#5770).
+        assert!(!reason_decided("compiler_stopped", &InferKind::CallResult));
+        assert!(!reason_decided(
+            "compiler_stopped",
+            &InferKind::ResponseBody
+        ));
         assert!(!reason_decided("not_a_listed_word", &InferKind::CallResult));
     }
 
@@ -14074,7 +14081,13 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
             )],
             Some(api_artifact),
         );
-        crate::engine::resolve_per_endpoint_definitions(&sidecar, &mut api, &api_stub, &|_| false);
+        crate::engine::resolve_per_endpoint_definitions(
+            &sidecar,
+            &mut api,
+            &api_stub,
+            &|_| false,
+            &Default::default(),
+        );
         let _ = std::fs::remove_dir_all(&api_stub);
         let published = api.type_manifest.as_ref().unwrap()[0].clone();
         assert!(

@@ -72,6 +72,7 @@ pub mod operation;
 pub mod packages;
 pub mod panic_report;
 pub mod parser;
+pub mod passing_loss;
 pub mod phase_timing;
 pub mod position_rows;
 pub mod possible_calls;
