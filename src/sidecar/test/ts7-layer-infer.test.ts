@@ -361,7 +361,7 @@ export declare const held: Held;
     for (const [specifier, file] of named) assert.ok(file === undefined || path.basename(file, '.ts') === path.basename(specifier), JSON.stringify(named));
   });
   describe('a member printed as its declaration wrote it', () => {
-    // The compiler copies a member's annotation where the type has no part to read it beside:
+    // The compiler copies a member's annotation, or the type its value is asserted as, where the type has no part to read it beside:
     // `unknown | null` is `unknown`, a union with a name that resolves to nothing is `any`,
     // `x?: never` is `undefined`, and `State` and `NonNullable<…>` leave no alias on their types.
     // Printed in `main.ts`, which imports none of these names, and the key's symbol is out of reach.
@@ -375,15 +375,22 @@ import type { Missing } from 'not-installed';
 export type Query = { card?: { shade?: Shade | null; note?: unknown | null; state: State; never?: never; labels: NonNullable<Settings['labels']>; gone: Missing | null } | null };
 export declare function tagged(): { key: string[] & { [brand]: true } };
 export type Pair = { one: State } | { two: { labels: NonNullable<Settings['labels']> } };
+type Infer<T> = T extends { out: infer O } ? O : never;
+declare const schema: { out: 'queued' | 'done' };
+export type Step = Infer<typeof schema>;
+export const stepped = { step: null! as Step | undefined };
+export function made() { return { step: 'done' as Step }; }
 `,
       'main.ts': `import type { Query, Pair } from './shapes';
-import { tagged } from './shapes';
+import { made, stepped, tagged } from './shapes';
 declare const query: Query;
 declare const pair: Pair;
 export const held = query.card;
 export const listed = [query.card!];
 export const both = pair;
 export const tag = tagged();
+export const stated = stepped;
+export const named = made();
 `,
     });
     const heard = (opened: Opened, name: string) => {
@@ -406,6 +413,9 @@ export const tag = tagged();
       ['listed', all],
       ['both', all.filter((each) => !each.startsWith('Shade'))],
       ['tag', ['brand in shapes.ts']],
+      // `Step` names a type made before it; the compiler copies it from the assertion.
+      ['stated', ['Step in shapes.ts']],
+      ['named', ['Step in shapes.ts']],
     ];
     for (const [name, expected] of cases) {
       it(name, () => {

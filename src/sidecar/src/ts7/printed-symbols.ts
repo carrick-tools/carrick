@@ -119,12 +119,14 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
    * `unknown`, a union with a name that resolves to nothing is `any`,
    * `x?: never` is `undefined`, and an alias of a type made before it leaves no
    * trace on that type. Each name then stands for what it means where the
-   * declaration wrote it.
+   * declaration wrote it. `{ key: value as T }` writes its annotation in the
+   * assertion.
    */
   const asDeclared = (node: any, property: any): Fit | undefined => {
     for (const declaration of property.declarations ?? []) {
       const pairs: [any, any][] = [];
-      if (!declaration.type || !alike(node, declaration.type, pairs)) continue;
+      const annotation = declaration.type ?? asserted(declaration.initializer);
+      if (!annotation || !alike(node, annotation, pairs)) continue;
       const referring = new Set(referencesIn(node));
       return fit(true, new Map(pairs.filter(([id]) => referring.has(id)).map(([id, at]) => [id, meaningAt(at)])));
     }
@@ -427,6 +429,11 @@ const spelled = (node: any): string => {
   return said.join('\n');
 };
 
+/** The type `value as T` and `<T>value` state. */
+const asserted = (value: any): any => {
+  if (value?.kind === SyntaxKind.ParenthesizedExpression) return asserted(value.expression);
+  return value?.kind === SyntaxKind.AsExpression || value?.kind === SyntaxKind.TypeAssertionExpression ? value.type : undefined;
+};
 export const childrenOf = (node: any): any[] => {
   const children: any[] = [];
   node.forEachChild((child: any) => void children.push(child));
