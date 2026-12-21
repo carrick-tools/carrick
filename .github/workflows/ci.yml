@@ -508,6 +508,10 @@ jobs:
   # scripts/ts7-layer-failing-<process.platform>.json (darwin, win32) with its
   # cause; the list may only shrink, as the Linux one does. The Windows list
   # holds the files that fail on TypeScript 6 on Windows too (carrick#5768).
+  # On Windows the lane reports and does not fail the run: some files there
+  # pass on one run and fail on the next (carrick#5789, #5797), and three
+  # unrelated merge-queue entries dropped on them on 21 Dec. It gates again
+  # when carrick#5768 says which Windows files are steady.
   sidecar-layer-platforms:
     name: Sidecar layer (${{ matrix.platform }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.runner }}
@@ -547,6 +551,7 @@ jobs:
       - name: Run sidecar tests on the compiler layer
         shell: bash
         working-directory: src/sidecar
+        continue-on-error: ${{ matrix.platform == 'win32-x64' }}
         run: node scripts/test-files.mjs run "${{ matrix.shard }}"
 
   # The surface lister carrick-cloud's library store runs (carrick#1660): the
