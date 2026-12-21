@@ -35,6 +35,14 @@ export interface IndexedNode {
   order: number;
 }
 
+/**
+ * Read once. In the engine bundle a `SyntaxKind.` name is an interop getter,
+ * and the index loop and the locators' filters read it once per entry
+ * (carrick#5771).
+ */
+export const SYNTAX_LIST = SyntaxKind.SyntaxList;
+const CALL_EXPRESSION = SyntaxKind.CallExpression;
+
 interface FileIndex {
   /** Every descendant, in `getDescendants()` order. */
   all: IndexedNode[];
@@ -93,7 +101,7 @@ function buildIndex(sourceFile: SourceFile): FileIndex {
       order: all.length,
     };
     all.push(entry);
-    if (entry.kind === SyntaxKind.CallExpression) calls.push(entry);
+    if (entry.kind === CALL_EXPRESSION) calls.push(entry);
     const onLine = byLine.get(entry.line);
     if (onLine) onLine.push(entry);
     else byLine.set(entry.line, [entry]);
