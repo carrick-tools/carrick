@@ -1315,6 +1315,7 @@ function emitClosure(
     const result = program.emit(
       sf,
       (fileName, text, _bom, _error, sources) => {
+        if (process.env.PATHTRACE) console.error(`PATHTRACE write fileName=${fileName} staging=${args.staging} entryDir=${args.entryDir} source0=${sources?.[0]?.fileName} sf=${sf.fileName} rel=${path.relative(args.staging, fileName)}`);
         emitted.set(fileName, text);
         if (sources?.[0]) sourceByEmitted.set(path.relative(args.staging, fileName).split(path.sep).join('/'), sources[0].fileName);
         writes.push([fileName, text]);

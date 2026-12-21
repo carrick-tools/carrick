@@ -547,6 +547,7 @@ export class LayerProgram implements Values {
   emit = (target: any, write: any): any => this.#now.#declarations(target, write);
   #declarations(target: any, write: any): any {
     const result = this.#program.getDeclarationEmit(target ? [this.#given.toDisk(target.fileName)] : undefined);
+    if (process.env.PATHTRACE) console.error(`PATHTRACE layer emit target=${target?.fileName} toDisk=${target && this.#given.toDisk(target.fileName)} outDir=${JSON.stringify(this.#options.outDir)} rootDir=${JSON.stringify(this.#options.rootDir)} outputs=${JSON.stringify([...result.outputFiles].map(([n, o]: any) => [n, o.sourceFileName]))}`);
     const failed = new Set<string>();
     for (const d of result.diagnostics) if (d.category === ts.DiagnosticCategory.Error && d.fileName) failed.add(d.fileName);
     const written: string[] = [];

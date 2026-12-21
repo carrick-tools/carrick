@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createRequire } from "node:module";
 import { LAYOUTS, engineLayout, runFiles } from "./test-files.mjs";
 
+process.env.PATHTRACE = "1";
 const layout = await engineLayout("carrick-probe-", LAYOUTS["ts7-layer-1"]);
 const top = mkdtempSync(join(tmpdir(), "carrick-probe-fx-"));
 mkdirSync(join(top, "src"));
@@ -28,7 +29,8 @@ const show = (label, ts) => {
   console.log("rootNames sent:", JSON.stringify(rootNames));
   console.log("program.getSourceFiles():", JSON.stringify(program.getSourceFiles().map((f) => f.fileName).filter((n) => !/lib\./.test(n))));
   const written = [];
-  program.emit(undefined, (name) => written.push(name), undefined, true);
+  try { program.emit(undefined, (name) => written.push(name), undefined, true); } catch (e) { console.log("emit threw:", e.message); }
+  try { const sf = program.getSourceFiles().find((f) => /a\.ts$/.test(f.fileName)); program.emit(sf, (name) => written.push(name), undefined, true); } catch (e) { console.log("emit(sf) threw:", e.message); }
   console.log("emit writeFile names:", JSON.stringify(written));
 };
 try {
