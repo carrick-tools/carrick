@@ -51,7 +51,7 @@ runs:
           done
         done
         if [ -z "$ok" ]; then echo "::error::install-deno: no source served Deno $DENO_VERSION"; exit 1; fi
-        if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$dest/$zip" | cut -d' ' -f1); else got=$(shasum -a 256 "$dest/$zip" | cut -d' ' -f1); fi
+        if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum < "$dest/$zip" | cut -d' ' -f1); else got=$(shasum -a 256 < "$dest/$zip" | cut -d' ' -f1); fi
         if [ "$got" != "$want" ]; then echo "::error::install-deno: $zip is $got, pinned $want"; exit 1; fi
         if [ "$RUNNER_OS" = Windows ]; then
           # Git Bash has no unzip; 7-Zip is on every Windows runner.
