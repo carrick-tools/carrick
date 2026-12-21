@@ -82,6 +82,9 @@ export function optionsFor(options: any, roots: readonly string[]): any {
     given.paths = Object.fromEntries(Object.entries<string[]>(given.paths).map(([name, places]) => [name, places.map((place) => normalized(path.resolve(base, place)))]));
   }
   delete given.baseUrl;
+  // TypeScript 6 types a JavaScript `let x;` from its assignments whatever the options say; TypeScript 7 only under `noImplicitAny`.
+  // It is on for the compiler and the errors it brings are dropped where the project's options leave it off (`program.ts`).
+  given.noImplicitAny = true;
   // Said where there is none too: the compiler would look above the folder this process runs in.
   given.typeRoots ??= typeRootsFrom(projectFolder(options, roots));
   if (Array.isArray(given.lib)) given.lib = given.lib.map((lib: string) => path.basename(lib));
