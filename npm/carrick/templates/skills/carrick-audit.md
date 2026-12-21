@@ -296,9 +296,9 @@ index did not read.
 
 Read `source` on each row. `source: candidate: model` means only a model
 states the call: the compiler did not prove it. Any other value, such as
-`fact: request summary`, is a call the compiler read. In the first paid run, 14
-of 20 model-stated rows were not calls at all (local function calls and
-stage-name strings). Count the model-stated rows, and class them as below, but
+`fact: request summary`, is a call the compiler read. A model-stated row is often
+not a call at all, such as a local function call or a string that looks like a
+path. Count the model-stated rows, and class them as below, but
 never as REAL: a model-stated row is **MODEL-STATED** and is listed apart. Open
 its line anyway, and say on the row whether the line makes the call.
 
