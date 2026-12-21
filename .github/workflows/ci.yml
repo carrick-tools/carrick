@@ -502,11 +502,12 @@ jobs:
           # `npm test` reads (carrick#4310).
           node scripts/test-files.mjs run "${{ matrix.shard }}"
 
-  # The compiler layer's tests on another platform customers run it on: the
-  # `ts7-layer-N` shards again on macOS arm64, on TypeScript 7.1.2. A file that
-  # fails on one platform only goes on scripts/ts7-layer-failing-<platform>.json
-  # with its cause; the list may only shrink, as the Linux one does. Windows
-  # waits on the engine's own Windows failures (carrick#5768).
+  # The compiler layer's tests on the other platforms customers run it on: the
+  # `ts7-layer-N` shards again on macOS arm64 and on Windows x64, on TypeScript
+  # 7.1.2. A file that fails on one platform only goes on
+  # scripts/ts7-layer-failing-<process.platform>.json (darwin, win32) with its
+  # cause; the list may only shrink, as the Linux one does. The Windows list
+  # holds the files that fail on TypeScript 6 on Windows too (carrick#5768).
   sidecar-layer-platforms:
     name: Sidecar layer (${{ matrix.platform }}, ${{ matrix.shard }})
     runs-on: ${{ matrix.runner }}
@@ -514,11 +515,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [darwin-arm64]
+        platform: [darwin-arm64, win32-x64]
         shard: [ts7-layer-1, ts7-layer-2, ts7-layer-3]
         include:
           - platform: darwin-arm64
             runner: macos-latest
+          - platform: win32-x64
+            runner: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 

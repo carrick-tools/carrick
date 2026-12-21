@@ -15,6 +15,7 @@
  */
 
 import * as path from 'node:path';
+import { normalized } from './paths.js';
 import { ts } from './syntax.js';
 
 const { posix } = path;
@@ -107,7 +108,7 @@ function conditionsOf(options: any, mode: number | undefined): string[] {
 const isRelative = (name: string): boolean => /^\.\.?($|[\\/])/.test(name);
 const isNamedByPath = (name: string): boolean => isRelative(name) || path.isAbsolute(name);
 const isString = (value: unknown): value is string => typeof value === 'string';
-const at = (folder: string, name: string): string => posix.normalize(path.isAbsolute(name) ? name : `${folder}/${name}`);
+const at = (folder: string, name: string): string => normalized(path.isAbsolute(name) ? name : `${folder}/${name}`);
 const isWithin = (folder: string, file: string): boolean => file === folder || file.startsWith(folder.endsWith('/') ? folder : `${folder}/`);
 const DECLARATIONS = ['.d.ts', '.d.mts', '.d.cts'];
 const EXTENSIONS = [...DECLARATIONS, '.mjs', '.mts', '.cjs', '.cts', '.ts', '.js', '.tsx', '.jsx', '.json'];
@@ -556,7 +557,8 @@ function resolve(name: string, from: string, options: any, host: any, packages: 
   return lookUp(name, folder, kinds, state);
 }
 
-ts.resolveModuleName = (name: string, from: string, given: any, host: any, cache?: ResolutionCache, redirected?: any, mode?: number) => {
+ts.resolveModuleName = (name: string, containing: string, given: any, host: any, cache?: ResolutionCache, redirected?: any, mode?: number) => {
+  const from = normalized(containing);
   const options = redirected ? redirected.commandLine.options : given;
   const key = cache && `${redirected ? keyOf(options) : ''}\0${posix.dirname(from)}\0${mode ?? ''}\0${name}`;
   if (key && cache.answers.has(key)) return cache.answers.get(key);
@@ -590,10 +592,11 @@ ts.createModuleResolutionCache = (_folder: string, _canonical: unknown, _options
 ts.getEmitModuleResolutionKind = moduleResolutionOf;
 
 const typeRootsOf = (options: any, host: any): string[] =>
-  options.typeRoots ?? [...upFrom(options.configFilePath ? posix.dirname(options.configFilePath) : host.getCurrentDirectory?.() ?? process.cwd())].map((dir) => posix.join(dir, 'node_modules/@types'));
+  options.typeRoots ?? [...upFrom(options.configFilePath ? posix.dirname(normalized(options.configFilePath)) : normalized(host.getCurrentDirectory?.() ?? process.cwd()))].map((dir) => posix.join(dir, 'node_modules/@types'));
 
-ts.resolveTypeReferenceDirective = (name: string, from: string | undefined, given: any, host: any, redirected?: any, cache?: ResolutionCache, mode?: number) => {
+ts.resolveTypeReferenceDirective = (name: string, containing: string | undefined, given: any, host: any, redirected?: any, cache?: ResolutionCache, mode?: number) => {
   const options = redirected ? redirected.commandLine.options : given;
+  const from = containing === undefined ? undefined : normalized(containing);
   const folder = from === undefined ? undefined : posix.dirname(from);
   const features = (mode === undefined ? featuresOf(options) : featuresOf(options) | ALL) | (mode === 99 && isNodeNative(options) ? ESM : 0);
   const state: State = { options, host, packages: cache?.packages, features, conditions: features & EXPORTS ? conditionsOf(options, mode) : [], asking: folder ?? '' };
@@ -625,7 +628,8 @@ ts.resolveTypeReferenceDirective = (name: string, from: string | undefined, give
 
 // ---- the module format of a file, and the mode of an import in it
 
-ts.getImpliedNodeFormatForFile = (file: string, packages: ResolutionCache['packages'] | undefined, host: any, options: any): number | undefined => {
+ts.getImpliedNodeFormatForFile = (given: string, packages: ResolutionCache['packages'] | undefined, host: any, options: any): number | undefined => {
+  const file = normalized(given);
   const { ESNext, CommonJS } = ts.ModuleKind;
   if (/\.m[jt]s$/.test(file)) return ESNext;
   if (/\.c[jt]s$/.test(file)) return CommonJS;

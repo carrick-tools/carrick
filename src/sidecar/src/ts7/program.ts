@@ -12,6 +12,7 @@ import { AddedText, homeOf } from './added-text.js';
 import { asModule, createChecker } from './checker.js';
 import { optionsFor } from './modules.js';
 import { boundBy } from './nodes.js';
+import { normalized } from './paths.js';
 import { asGiven, isAside, LIBRARY, ProgramFiles, sameHost } from './program-files.js';
 import { defaultModeOf } from './resolution.js';
 import { compiler, CompilerStopped, libraryFolder, readingThrough } from './session.js';
@@ -479,7 +480,10 @@ export class LayerProgram implements Values {
       .filter((name: string) => /\.d\.([^/]+\.)?[cm]?ts$/.test(name) && !isAside(name) && !roots.has(name) && !name.startsWith(`${LIBRARY}/`) && declares(this.#host.readFile?.(name) ?? ts.sys.readFile(name)));
   }
   getCurrentDirectory = () => this.#host?.getCurrentDirectory?.() ?? process.cwd();
-  getSourceFile = (name: string) => this.#redirects().get(name) ?? this.#file(this.#given.toDisk(name));
+  getSourceFile = (given: string) => {
+    const name = normalized(given);
+    return this.#redirects().get(name) ?? this.#file(this.#given.toDisk(name));
+  };
   getSourceFiles = () => (this.#all ??= [...[...this.#built.names].map((name) => this.#file(this.#given.toDisk(name))).filter(Boolean), ...this.#redirects().values()]);
   /** The second installs of a package, each a file that stands for the one that was read, as TypeScript 6 has them. */
   #redirects(): Map<string, any> {
@@ -570,7 +574,8 @@ const lastOf = new WeakMap<object, WeakRef<LayerProgram>>();
  * `replaced`. ts-morph's program and its language service each ask for one of
  * the same files after every edit: the second is moved on from the first.
  */
-export function programFor(roots: readonly string[], options: any, host: any, replaced?: LayerProgram): LayerProgram {
+export function programFor(given: readonly string[], options: any, host: any, replaced?: LayerProgram): LayerProgram {
+  const roots = given.map(normalized);
   const standing = replaced?.standing();
   if (standing?.stands(roots, options, host)) return standing;
   const last = host.fileExists && lastOf.get(host.fileExists)?.deref();
