@@ -360,6 +360,71 @@ export declare const held: Held;
     const named = node.types.map((part: any) => [part.argument.literal.text, part.qualifier.symbol?.declarations[0].getSourceFile().fileName]);
     for (const [specifier, file] of named) assert.ok(file === undefined || path.basename(file, '.ts') === path.basename(specifier), JSON.stringify(named));
   });
+  describe('a member printed as its declaration wrote it', () => {
+    // The compiler copies a member's annotation, or the type its value is asserted as, where the type has no part to read it beside:
+    // `unknown | null` is `unknown`, a union with a name that resolves to nothing is `any`,
+    // `x?: never` is `undefined`, and `State` and `NonNullable<…>` leave no alias on their types.
+    // Printed in `main.ts`, which imports none of these names, and the key's symbol is out of reach.
+    const copied = folder({
+      'shapes.ts': `const states = ['open', 'shut'] as const;
+export type State = (typeof states)[number];
+export type Shade = 'light' | 'dark';
+export const brand: unique symbol = Symbol();
+export interface Settings { labels?: Record<string, string> | null }
+import type { Missing } from 'not-installed';
+export type Query = { card?: { shade?: Shade | null; note?: unknown | null; state: State; never?: never; labels: NonNullable<Settings['labels']>; gone: Missing | null } | null };
+export declare function tagged(): { key: string[] & { [brand]: true } };
+export type Pair = { one: State } | { two: { labels: NonNullable<Settings['labels']> } };
+type Infer<T> = T extends { out: infer O } ? O : never;
+declare const schema: { out: 'queued' | 'done' };
+export type Step = Infer<typeof schema>;
+export const stepped = { step: null! as Step | undefined };
+export function made() { return { step: 'done' as Step }; }
+`,
+      'main.ts': `import type { Query, Pair } from './shapes';
+import { made, stepped, tagged } from './shapes';
+declare const query: Query;
+declare const pair: Pair;
+export const held = query.card;
+export const listed = [query.card!];
+export const both = pair;
+export const tag = tagged();
+export const stated = stepped;
+export const named = made();
+`,
+    });
+    const heard = (opened: Opened, name: string) => {
+      const { ts, checker, source } = opened;
+      const type = checker.getTypeAtLocation(opened.find(name));
+      const told: string[] = [];
+      checker.typeToTypeNode(type, source, ts.NodeBuilderFlags.NoTruncation | ts.NodeBuilderFlags.UseStructuralFallback | ts.NodeBuilderFlags.InTypeAlias, undefined, {
+        trackSymbol(symbol: six.Symbol) {
+          const meant = symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+          told.push(`${meant.name} in ${(meant.declarations ?? []).map((d: six.Node) => path.basename(d.getSourceFile().fileName)).join()}`);
+          return false;
+        },
+      });
+      return [...new Set(told)].sort();
+    };
+    const all = ['NonNullable in lib.es5.d.ts', 'Settings in shapes.ts', 'Shade in shapes.ts', 'State in shapes.ts'];
+    // The name nothing declares is told of to no one.
+    const cases: [string, string[]][] = [
+      ['held', all],
+      ['listed', all],
+      ['both', all.filter((each) => !each.startsWith('Shade'))],
+      ['tag', ['brand in shapes.ts']],
+      // `Step` names a type made before it; the compiler copies it from the assertion.
+      ['stated', ['Step in shapes.ts']],
+      ['named', ['Step in shapes.ts']],
+    ];
+    for (const [name, expected] of cases) {
+      it(name, () => {
+        const ours = heard(open(layer, copied), name);
+        assert.deepStrictEqual(ours, heard(open(six, copied), name));
+        assert.deepStrictEqual(ours, expected);
+      });
+    }
+  });
 });
 
 describe('the compiler layer says whether a symbol can be reached', () => {

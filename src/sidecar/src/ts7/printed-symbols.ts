@@ -107,6 +107,48 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
     }
     return fit(false);
   };
+  /** What a name of the program's own text stands for: undefined where it resolves to nothing. */
+  const meaningAt = (id: any): any => {
+    const symbol = checker.getSymbolAtLocation(id);
+    const meant = symbol && symbol.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+    return meant?.declarations?.length ? meant : undefined;
+  };
+  /**
+   * A member the compiler printed by copying the annotation its declaration
+   * writes, where the type has no part to read it beside: `unknown | null` is
+   * `unknown`, a union with a name that resolves to nothing is `any`,
+   * `x?: never` is `undefined`, and an alias of a type made before it leaves no
+   * trace on that type. Each name then stands for what it means where the
+   * declaration wrote it. `{ key: value as T }` writes its annotation in the
+   * assertion.
+   */
+  const asDeclared = (node: any, property: any): Fit | undefined => {
+    for (const declaration of property.declarations ?? []) {
+      const pairs: [any, any][] = [];
+      const annotation = declaration.type ?? asserted(declaration.initializer);
+      if (!annotation || !alike(node, annotation, pairs)) continue;
+      const referring = new Set(referencesIn(node));
+      return fit(true, new Map(pairs.filter(([id]) => referring.has(id)).map(([id, at]) => [id, meaningAt(at)])));
+    }
+    return undefined;
+  };
+  /** The tree says what `declared` says: a name written as `import("…").Name` is its `Name`. Pairs each written identifier with the one it copies. */
+  const alike = (written: any, declared: any, pairs: [any, any][]): boolean => {
+    if (written.kind === SyntaxKind.ParenthesizedType) return alike(written.type, declared, pairs);
+    if (declared.kind === SyntaxKind.ParenthesizedType) return alike(written, declared.type, pairs);
+    if (written.kind === SyntaxKind.ImportType && declared.kind === SyntaxKind.TypeReference) {
+      if (!written.qualifier || written.isTypeOf) return false;
+      const [ours, theirs] = [chainOf(written.qualifier), chainOf(declared.typeName)];
+      if (ours.length !== theirs.length || ours.some((id, i) => id.text !== theirs[i].text)) return false;
+      ours.forEach((id, i) => pairs.push([id, theirs[i]]));
+      return listsAlike(written.typeArguments ?? [], declared.typeArguments ?? [], pairs);
+    }
+    if (written.kind !== declared.kind || written.text !== declared.text || written.operator !== declared.operator) return false;
+    if (written.kind === SyntaxKind.Identifier) pairs.push([written, declared]);
+    return listsAlike(childrenOf(written), childrenOf(declared), pairs);
+  };
+  const listsAlike = (written: readonly any[], declared: readonly any[], pairs: [any, any][]): boolean =>
+    written.length === declared.length && written.every((each, i) => alike(each, declared[i], pairs));
   const reference = (chain: any[], args: readonly any[] = [], type: any, isQuery = false): Fit => {
     const own = type.symbol;
     const candidates: { symbol: any; types: readonly any[] }[] = [];
@@ -215,6 +257,11 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
       // A key of the program's own is the one in reach whose type is that very symbol.
       const own = found.length === 1 && key.kind === SyntaxKind.Identifier ? inScope(key.text)?.find((each) => nativeOf(typeOf(each.symbol)).escapedName === found[0].escapedName) : undefined;
       if (own) keys.set(key, own.symbol);
+      // Out of reach, it is the one the member's declaration writes there.
+      else if (found.length === 1 && key.kind === SyntaxKind.Identifier) {
+        const written = found[0].declarations?.map((each: any) => each.name?.expression).find((each: any) => each?.kind === SyntaxKind.Identifier && each.text === key.text);
+        if (written) keys.set(key, meaningAt(written));
+      }
       return found.length === 1 ? found[0] : undefined;
     };
     const partOf = (member: any): Fit => {
@@ -236,7 +283,9 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
         const of = typeOf(property).getNonNullableType();
         return signature(member, of.getCallSignatures()[nth(name)]);
       }
-      return member.type ? read(member.type, typeOf(property)) : fit(true);
+      if (!member.type) return fit(true);
+      const written = read(member.type, typeOf(property));
+      return written.fits ? written : (asDeclared(member.type, property) ?? written);
     };
     const parts: Fit[] = [];
     for (const member of trying > 0 ? ordered : node.members) {
@@ -378,6 +427,17 @@ const spelled = (node: any): string => {
   };
   visit(node);
   return said.join('\n');
+};
+
+/** The type `value as T` and `<T>value` state. */
+const asserted = (value: any): any => {
+  if (value?.kind === SyntaxKind.ParenthesizedExpression) return asserted(value.expression);
+  return value?.kind === SyntaxKind.AsExpression || value?.kind === SyntaxKind.TypeAssertionExpression ? value.type : undefined;
+};
+export const childrenOf = (node: any): any[] => {
+  const children: any[] = [];
+  node.forEachChild((child: any) => void children.push(child));
+  return children;
 };
 
 /** Each chain of names in a tree that refers to something, in the order they are written. */
