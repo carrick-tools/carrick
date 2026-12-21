@@ -738,3 +738,21 @@ test("every find_similar call in the reuse skill names its mode: `functions` or 
   assert.ok(calls.length >= 2, `expected the targeted call and the group count, got ${calls.length}`);
   for (const call of calls) assert.match(call, /functions:|audit: true/, call);
 });
+
+// carrick#5490 item 1. Rows the index marks `source: candidate: model` are a
+// model's statement, not a compiler proof. In the first paid run 14 of 20
+// "calls that reach no route" were not calls, so section A sets them apart,
+// counts them, and keeps them out of the fix list.
+test("the audit skill reads `source` in section A and lists model-stated rows apart, counted", () => {
+  for (const scope of [{ slug: "acme-index" }, { slug: null }]) {
+    const audit = renderTaskSkill("carrick-audit", scope).replace(/\s+/g, " ");
+    const a = /## A\. Calls that reach no route([^]*?)## B\./.exec(audit);
+    assert.ok(a, "section A is missing");
+    const text = a[1] ?? "";
+    assert.match(text, /Read `source` on each row\. `source: candidate: model` means only a model states the call/);
+    assert.match(text, /\*\*MODEL-STATED\*\*: the row's `source` is `candidate: model`\. It is never REAL and never in the fix list/);
+    assert.match(text, /<rows read> of <rows given> no-route rows read, <n> model-stated/);
+    assert.match(audit, /A MODEL-STATED row from section A is not in the fix list and not under "Start here"/);
+    assert.match(audit, /\*\*Calls only a model states\*\*, from section A: how many of the rows taken had `source: candidate: model`/);
+  }
+});
