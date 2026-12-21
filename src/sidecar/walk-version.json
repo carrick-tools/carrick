@@ -1,0 +1,17 @@
+{
+  "walk": 1,
+  "pins": {
+    "typescript-native": "7.1.2",
+    "tsrs": "7.1.0"
+  },
+  "digests": {
+    "typescript-6 6.0": {
+      "walk": 1,
+      "sha256": "b89f73dafb2a330087dbb3598d2d84dc9e82930f897210a36b50a9321b56a872"
+    },
+    "layer 7.1": {
+      "walk": 1,
+      "sha256": "b89f73dafb2a330087dbb3598d2d84dc9e82930f897210a36b50a9321b56a872"
+    }
+  }
+}

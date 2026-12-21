@@ -6282,7 +6282,7 @@ fn would_take_saved_answers(
         saved,
         reached,
         repo_path,
-        crate::position_rows::clean_walk_stamp().as_deref(),
+        crate::position_rows::clean_build_stamp().as_deref(),
         &stored.commit_hash,
     ) else {
         return 0;
@@ -6306,7 +6306,7 @@ fn saved_answers_reuse<'a>(
         stored.implementation_answers.as_ref()?,
         reuse_reach(repo_path, reach)?,
         repo_path,
-        crate::position_rows::clean_walk_stamp().as_deref(),
+        crate::position_rows::clean_build_stamp().as_deref(),
         &stored.commit_hash,
     )
 }
@@ -6342,7 +6342,7 @@ fn saved_library_reuse<'a>(
     crate::request_summary::saved_library_verdicts::LibraryReuse::new(
         stored.library_verdicts.as_ref()?,
         internal,
-        crate::position_rows::clean_walk_stamp().as_deref(),
+        crate::position_rows::clean_build_stamp().as_deref(),
         &stored.commit_hash,
     )
 }
@@ -6355,7 +6355,7 @@ fn attach_saved_implementations(
     extractions: &ProtocolExtractions,
     repo_path: &str,
 ) {
-    let stamp = crate::position_rows::clean_walk_stamp();
+    let stamp = crate::position_rows::clean_build_stamp();
     cloud_data.implementation_answers = stamp.as_deref().and_then(|stamp| {
         crate::request_summary::saved_implementations::SavedImplementations::of(
             &extractions.implementation_answers,

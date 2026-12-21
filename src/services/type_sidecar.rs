@@ -738,6 +738,15 @@ pub struct PositionRowsCounts {
     /// `program_files` entries the sidecar could not load.
     #[serde(default)]
     pub program_files_skipped: usize,
+    /// The compiler the walk ran on, in the words of the rows' stamp
+    /// (carrick#3245). `None` from an engine that does not state it.
+    #[serde(default)]
+    pub walked_with: Option<crate::position_rows::WalkCompiler>,
+    /// Set by [`crate::position_rows::record_service_rows`]: the walk's own
+    /// compiler is not the one the stamp was made from, so no record of the
+    /// walk is written.
+    #[serde(skip)]
+    pub stamp_disagrees: bool,
 }
 
 /// One `implementations` question (carrick#2432): a call that goes through a

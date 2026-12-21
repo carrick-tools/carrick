@@ -1462,6 +1462,18 @@ export interface PositionRowsCounts {
   walk_ms: number;
   /** `program_files` entries that could not be added to a program. */
   program_files_skipped: number;
+  /** The compiler that walked, as the stamp of its rows names it (carrick#3245). */
+  walked_with: WalkedWith;
+}
+
+/** What decides a walk's answer beyond the walk's own code: `walk-compiler.json` states it before the walk, this states it after. */
+export interface WalkedWith {
+  /** `typescript-6`, or `layer` (the compiler layer, src/ts7). */
+  engine: string;
+  /** The answering compiler's major.minor: `6.0` for TypeScript 6, `7.1` for TypeScript 7.1.x and tsrs 7.1.x alike. */
+  lang: string;
+  /** The version of the library files the compiler read. */
+  lib: string;
 }
 
 /**

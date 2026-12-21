@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { apiModule, libraryVersion } from './session.js';
+import { apiModule, libraryVersion, version as nativeVersion } from './session.js';
 
 const ast = apiModule('ast/index.js');
 
@@ -48,6 +48,8 @@ const GLOBAL_AUGMENTATION = 1 << 30;
 const NAMESPACE = 1 << 29;
 
 ts.version = libraryVersion;
+/** The native compiler's own version (7.1.x for TypeScript 7 and for tsrs): which compiler answers, as `version` states which library files it reads. */
+ts.nativeVersion = nativeVersion;
 ts.versionMajorMinor = libraryVersion.split('.').slice(0, 2).join('.');
 ts.EmitHint = enumOf(['SourceFile', 'Expression', 'IdentifierName', 'MappedTypeParameter', 'Unspecified', 'EmbeddedStatement', 'JsxAttributeValue']);
 ts.IndentStyle = enumOf(['None', 'Block', 'Smart']);

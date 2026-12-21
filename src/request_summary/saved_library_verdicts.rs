@@ -44,7 +44,7 @@ use crate::services::type_sidecar::{LibraryCheck, SemanticsResult};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedLibraryVerdicts {
     /// The build that asked: the walk's stamp
-    /// (`<version> <commit>`, [`crate::position_rows::clean_walk_stamp`]).
+    /// (`<version> <commit>`, [`crate::position_rows::clean_build_stamp`]).
     pub made_by: String,
     /// The commit the request was asked at: the commit of the blob that
     /// saved it.

@@ -3,6 +3,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { typescriptSix, writeWalkCompiler } from "../../../src/sidecar/scripts/lay-compiler.mjs";
 
 const ENTRY = path.join("dist", "src", "index.js");
 
@@ -68,6 +69,9 @@ export function copySidecar({ source, target, dependencies = {}, declaredIn }) {
       2,
     )}\n`,
   );
+  // The compiler the rows walk with, named once for the scanner (carrick#3245):
+  // both packages that carry the engine walk on the TypeScript 6 they declare.
+  writeWalkCompiler(target, typescriptSix(dependencies.typescript));
   const missing = [...importedPackages(path.join(target, "dist", "src"))].filter(
     (name) => !(name in dependencies),
   );

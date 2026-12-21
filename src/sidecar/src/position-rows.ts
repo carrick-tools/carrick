@@ -62,7 +62,7 @@ import { WriteGuard, installedPackageDirectory, isDeclarationFileName, isRelativ
 import { attributedDeclaration, installedPackageOf, typeDeclaration } from './declaration-attribution.js';
 import { typeToStringAsDeclared } from './print-type.js';
 import type { ProjectLoader } from './project-loader.js';
-import type { PositionRowsCounts } from './types.js';
+import type { PositionRowsCounts, WalkedWith } from './types.js';
 
 /** The format's version, written in the header. */
 export const POSITION_ROWS_VERSION = 7;
@@ -169,6 +169,22 @@ interface FileLine {
 }
 
 /**
+ * The compiler this process walks with, in the words of the rows' stamp
+ * (carrick#3245). The compiler layer (`src/ts7`) states its executable's
+ * version as `nativeVersion` and the library files' as `ts.version`;
+ * TypeScript 6 states its own as `ts.version`. The scanner compares this with
+ * the identity file the package build wrote (`walk-compiler.json`), so a file
+ * that lies costs reuse and never gives a wrong row.
+ */
+export function walkedWith(compiler: { version: string; nativeVersion?: string } = ts as never): WalkedWith {
+  const majorMinor = (version: string) => version.split('.').slice(0, 2).join('.');
+  if (compiler.nativeVersion !== undefined) {
+    return { engine: 'layer', lang: majorMinor(compiler.nativeVersion), lib: compiler.version };
+  }
+  return { engine: 'typescript-6', lang: majorMinor(compiler.version), lib: compiler.version };
+}
+
+/**
  * Walk `files`, write their rows to `outPath` and say what was written.
  *
  * The file is written beside `outPath` as `<outPath>.partial` and renamed
@@ -193,6 +209,7 @@ export function writePositionRows(options: PositionRowsOptions): PositionRowsCou
     load_ms: 0,
     walk_ms: 0,
     program_files_skipped: 0,
+    walked_with: walkedWith(),
   };
 
   // Files in request order within each owner's group; groups in the order

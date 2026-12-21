@@ -9,6 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { CLOUD_PACKAGE, build, manifest } from "../../cloud/build.mjs";
+import { copySidecar } from "../scripts/copy-sidecar.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const readJson = (...parts: string[]): Record<string, any> =>
@@ -85,6 +86,27 @@ test("the engine and the addon sit where the scanner looks from its own path", (
   const shipped = JSON.parse(fs.readFileSync(path.join(out, "package.json"), "utf8"));
   const left = fs.readdirSync(out).filter((name) => name !== "package.json" && !shipped.files.includes(name));
   assert.deepEqual(left, [], "every folder built is in `files`");
+});
+
+// carrick#3245: the scanner stamps a rows file with the compiler its package walks with,
+// read from this file before any walk. Every package that carries the engine writes it.
+test("both packages that carry the engine name the compiler their rows walk with", (t) => {
+  const typescript = customer["dependencies"]["typescript"];
+  assert.match(typescript, /^6\.\d+\.\d+$/);
+  const lang = typescript.split(".").slice(0, 2).join(".");
+  const expected = { engine: "typescript-6", lang, lib: typescript };
+  const named = (sidecar: string) => JSON.parse(fs.readFileSync(path.join(sidecar, "walk-compiler.json"), "utf8"));
+  const out = build(scratch(t));
+  assert.deepEqual(named(path.join(out, "sidecar")), expected, "the cloud package");
+  const options = scratch(t);
+  const target = path.join(path.dirname(options.out), "customer-sidecar");
+  copySidecar({ source: options.sidecar, target, dependencies: customer["dependencies"], declaredIn: "npm/carrick/package.json" });
+  assert.deepEqual(named(target), expected, "the customer package");
+  // A package that cannot say which TypeScript 6 it carries writes no file, and stops the build.
+  assert.throws(
+    () => copySidecar({ source: options.sidecar, target, dependencies: { zod: "^3", typescript: "^6.0.2" }, declaredIn: "x" }),
+    /not an exact 6\.x\.y/,
+  );
 });
 
 test("a missing addon, binary or engine package stops the build", (t) => {

@@ -66,7 +66,7 @@ use crate::utils::Utf16Offsets;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::cloud_storage::{CACHE_DIR_ENV, blob_stem};
 use crate::request_summary::HoleReason;
@@ -556,9 +556,108 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Which build wrote a rows file: the walk's own code is part of this binary.
-fn walk_stamp() -> String {
-    let build = match crate::cloud_storage::ScannerBuild::current() {
+/// The version of the walk: bumped by any change to what a walk writes for
+/// the same input, in `src/sidecar/walk-version.json` (carrick#3245). That
+/// file's `digests` and the sidecar test `walk-version.test.ts` hold it to the
+/// rows the walk writes.
+fn walk_version() -> u32 {
+    static VERSION: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        walk_version_in(include_str!("sidecar/walk-version.json"))
+            .expect("walk-version.json names its walk")
+    })
+}
+
+/// The `walk` of a `walk-version.json`'s text.
+fn walk_version_in(text: &str) -> Option<u32> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    u32::try_from(value.get("walk")?.as_u64()?).ok()
+}
+
+/// The file at a sidecar's root that names the compiler its rows walk with,
+/// written by every package build (`src/sidecar/scripts/lay-compiler.mjs`).
+pub const WALK_COMPILER_FILE: &str = "walk-compiler.json";
+
+/// The compiler a rows walk runs on, as far as it decides the walk's answer:
+/// the engine (`typescript-6`, or `layer`), the answering compiler's
+/// major.minor, and the version of the library files it reads. Read from
+/// [`WALK_COMPILER_FILE`] before any walk, and stated again by the walk's own
+/// reply ([`PositionRowsCounts::walked_with`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalkCompiler {
+    pub engine: String,
+    pub lang: String,
+    pub lib: String,
+}
+
+impl WalkCompiler {
+    /// Whether each value is one word of printable ASCII, so that the stamp
+    /// stays one line the cloud's `WALKED_BY` (128 characters) accepts.
+    fn is_one_word_each(&self) -> bool {
+        [&self.engine, &self.lang, &self.lib]
+            .into_iter()
+            .all(|value| {
+                !value.is_empty()
+                    && value.len() <= 32
+                    && value.bytes().all(|b| b.is_ascii_graphic())
+            })
+    }
+
+    /// The identity file's text read as one, or `None` when it names no usable compiler.
+    pub fn from_json(text: &str) -> Option<Self> {
+        serde_json::from_str::<Self>(text)
+            .ok()
+            .filter(Self::is_one_word_each)
+    }
+}
+
+/// The compiler this run's rows walk with: the identity file beside the
+/// sidecar the run resolves, read once. `None` for a package that wrote none
+/// (an older one), a source checkout, or a file that names no usable compiler:
+/// the stamp then keeps its build form.
+fn walk_compiler() -> Option<&'static WalkCompiler> {
+    static COMPILER: std::sync::OnceLock<Option<WalkCompiler>> = std::sync::OnceLock::new();
+    COMPILER
+        .get_or_init(|| {
+            let entry = crate::engine_stamp::discover_sidecar_path()?.0;
+            // `<root>/dist/src/index.js`
+            let root = entry.parent()?.parent()?.parent()?;
+            let text = std::fs::read_to_string(root.join(WALK_COMPILER_FILE)).ok()?;
+            WalkCompiler::from_json(&text)
+        })
+        .as_ref()
+}
+
+/// The stamp of a rows file: which walk wrote it.
+///
+/// A clean, stamped build with a named compiler stamps the walk:
+/// `walk <W> rows <F> engine <E> lang <M.m> lib <L>`. Any release that walks
+/// the same way with the same compiler writes the same stamp, so rows another
+/// release walked are read (carrick#3245). A dirty or unstamped build (every
+/// debug build), or one with no identity file, stamps the build
+/// (`<version> <commit>`): a half-changed walk never reads rows another build
+/// wrote.
+fn walk_stamp_from(
+    build: Option<&crate::cloud_storage::ScannerBuild>,
+    compiler: Option<&WalkCompiler>,
+) -> String {
+    match (build, compiler) {
+        (Some(build), Some(compiler)) if !build.dirty => format!(
+            "walk {} rows {FORMAT_VERSION} engine {} lang {} lib {}",
+            walk_version(),
+            compiler.engine,
+            compiler.lang,
+            compiler.lib
+        ),
+        _ => build_stamp_from(build),
+    }
+}
+
+/// `<version> <commit>`, with `+dirty` on a build that is, and `unstamped`
+/// on a build that names no commit.
+fn build_stamp_from(build: Option<&crate::cloud_storage::ScannerBuild>) -> String {
+    let commit = match build {
         Some(build) => format!(
             "{}{}",
             build.commit,
@@ -566,17 +665,34 @@ fn walk_stamp() -> String {
         ),
         None => "unstamped".to_string(),
     };
-    format!("{} {build}", env!("CARGO_PKG_VERSION"))
+    format!("{} {commit}", env!("CARGO_PKG_VERSION"))
 }
 
-/// The walk's stamp of a build that is stamped and clean, or `None`: what
-/// the saved implementations answers are made by and read against
-/// ([`crate::request_summary::saved_implementations`]). A dirty or unstamped
-/// build neither saves nor reads them.
-pub(crate) fn clean_walk_stamp() -> Option<String> {
-    crate::cloud_storage::ScannerBuild::current()
-        .filter(|build| !build.dirty)
-        .map(|_| walk_stamp())
+fn walk_stamp() -> String {
+    walk_stamp_from(
+        crate::cloud_storage::ScannerBuild::current().as_ref(),
+        walk_compiler(),
+    )
+}
+
+/// The build's stamp (`<version> <commit>`) of a build that is stamped and
+/// clean, or `None`: what the saved implementations answers and the saved
+/// library verdicts are made by and read against
+/// ([`crate::request_summary::saved_implementations`]). Those answers come
+/// from other code than the walk, which changes every release, so they stay
+/// with the build and not with the walk. A dirty or unstamped build neither
+/// saves nor reads them.
+pub(crate) fn clean_build_stamp() -> Option<String> {
+    let build = crate::cloud_storage::ScannerBuild::current().filter(|build| !build.dirty)?;
+    Some(build_stamp_from(Some(&build)))
+}
+
+/// Whether a walk's reply disagrees with the identity file this run read: the
+/// file names a compiler and the walk says it ran on another (or says
+/// nothing). The stamp was made from the file, so such a walk's rows are not
+/// vouched for.
+pub fn walked_with_disagrees(file: Option<&WalkCompiler>, reply: Option<&WalkCompiler>) -> bool {
+    file.is_some_and(|file| reply != Some(file))
 }
 
 /// The record beside a rows file of what its walk was a walk of.
@@ -591,10 +707,22 @@ pub fn walked_at_path(rows: &Path) -> PathBuf {
 /// that is not a clean checkout of a commit), that nothing vouches for them.
 /// Any earlier record is removed first.
 pub fn record_walked_at(rows: &Path, commit: Option<&str>) {
+    record_walked_by(rows, commit, &walk_stamp());
+}
+
+/// [`record_walked_at`] for a walk whose reply may not agree with the
+/// identity file ([`PositionRowsCounts::stamp_disagrees`]): such a walk's
+/// rows serve this run and leave no record, so they cost reuse, never a wrong
+/// row (carrick#3245).
+pub fn record_walked_at_unless(rows: &Path, commit: Option<&str>, stamp_disagrees: bool) {
+    record_walked_at(rows, commit.filter(|_| !stamp_disagrees));
+}
+
+fn record_walked_by(rows: &Path, commit: Option<&str>, stamp: &str) {
     let record = walked_at_path(rows);
     let _ = std::fs::remove_file(&record);
     if let Some(commit) = commit
-        && let Err(error) = std::fs::write(&record, format!("{}\n{commit}\n", walk_stamp()))
+        && let Err(error) = std::fs::write(&record, format!("{stamp}\n{commit}\n"))
     {
         debug!(
             "The walk record {} was not written: {error}",
@@ -640,9 +768,15 @@ pub fn kept_rows(
 /// Whether the record beside `rows` says this build walked them from the
 /// inputs of `commit`.
 fn check_record(rows: &Path, commit: &str) -> Result<(), Miss> {
+    check_record_by(rows, commit, &walk_stamp())
+}
+
+/// [`check_record`] against `stamp`, which equals the record's first line or
+/// the rows are another walk's: no range, no translation of an old stamp.
+fn check_record_by(rows: &Path, commit: &str, stamp: &str) -> Result<(), Miss> {
     let record = std::fs::read_to_string(walked_at_path(rows)).map_err(|_| Miss::NotKept)?;
     let mut lines = record.lines();
-    if lines.next() != Some(walk_stamp().as_str()) {
+    if lines.next() != Some(stamp) {
         return Err(Miss::OtherBuild);
     }
     if lines.next() != Some(commit) {
@@ -1324,7 +1458,17 @@ pub fn record_service_rows(
             counts.map(|counts| (counts, peak))
         });
     match answer {
-        Ok((counts, peak)) => {
+        Ok((mut counts, peak)) => {
+            if walked_with_disagrees(walk_compiler(), counts.walked_with.as_ref()) {
+                warn!(
+                    "Position rows for service {}: the walk ran on {:?}, not the compiler this \
+                     package names ({:?}); no record of this walk is kept",
+                    walk.service,
+                    counts.walked_with,
+                    walk_compiler(),
+                );
+                counts.stamp_disagrees = true;
+            }
             debug!(
                 "Position rows for service {}: {} row(s) over {} file(s), {} byte(s) \
                  ({} resolved, {} any, {} error type, {} jsx); load {} ms, walk {} ms, \
@@ -2072,5 +2216,187 @@ mod tests {
         // The Action and the cloud runner keep nothing.
         assert_eq!(path(None, None), None);
         assert_eq!(path(Some(Path::new("")), Some(Path::new(""))), None);
+    }
+
+    // carrick#3245: the stamp names the walk, not the build.
+
+    fn clean(version_commit: &str) -> crate::cloud_storage::ScannerBuild {
+        crate::cloud_storage::ScannerBuild {
+            commit: version_commit.repeat(40)[..40].to_string(),
+            dirty: false,
+        }
+    }
+
+    fn six() -> WalkCompiler {
+        WalkCompiler {
+            engine: "typescript-6".to_string(),
+            lang: "6.0".to_string(),
+            lib: "6.0.2".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_walk_stamp_names_the_walk_not_the_build() {
+        let (one, other) = (clean("a"), clean("b"));
+        let stamp = walk_stamp_from(Some(&one), Some(&six()));
+        assert_eq!(
+            stamp,
+            format!(
+                "walk {} rows {FORMAT_VERSION} engine typescript-6 lang 6.0 lib 6.0.2",
+                walk_version()
+            )
+        );
+        assert!(stamp.len() < 128 && stamp.is_ascii(), "{stamp}");
+        // Another release, another commit, one identity: one stamp.
+        assert_eq!(walk_stamp_from(Some(&other), Some(&six())), stamp);
+        // Another engine, language or library: another stamp.
+        for changed in [
+            WalkCompiler {
+                engine: "layer".into(),
+                ..six()
+            },
+            WalkCompiler {
+                lang: "7.1".into(),
+                ..six()
+            },
+            WalkCompiler {
+                lib: "6.0.3".into(),
+                ..six()
+            },
+        ] {
+            assert_ne!(walk_stamp_from(Some(&one), Some(&changed)), stamp);
+        }
+        // Dirty, unstamped, or no identity file: the build form, as before.
+        let dirty = crate::cloud_storage::ScannerBuild {
+            dirty: true,
+            ..clean("a")
+        };
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            walk_stamp_from(Some(&dirty), Some(&six())),
+            format!("{version} {}+dirty", "a".repeat(40))
+        );
+        assert_eq!(
+            walk_stamp_from(None, Some(&six())),
+            format!("{version} unstamped")
+        );
+        assert_eq!(
+            walk_stamp_from(Some(&one), None),
+            format!("{version} {}", "a".repeat(40))
+        );
+    }
+
+    #[test]
+    fn rows_another_clean_build_walked_are_kept() {
+        let (dir, rows, files) = kept_repo(&[("a.ts", "export {}\n")], None);
+        // Walked by one release; this run is another release, same identity.
+        let walked = walk_stamp_from(Some(&clean("a")), Some(&six()));
+        let reading = walk_stamp_from(Some(&clean("b")), Some(&six()));
+        record_walked_by(&rows, Some("c1"), &walked);
+        assert_eq!(check_record_by(&rows, "c1", &reading), Ok(()));
+        // Rows the build form stamped (the last release's) are another walk's.
+        record_walked_by(
+            &rows,
+            Some("c1"),
+            "0.3.230 c4c3de87c1f2a2ee28ad78e60e6b684aeae0bd3b",
+        );
+        assert_eq!(
+            check_record_by(&rows, "c1", &reading),
+            Err(Miss::OtherBuild)
+        );
+        // The commit is still compared.
+        record_walked_by(&rows, Some("c1"), &walked);
+        assert_eq!(
+            check_record_by(&rows, "c2", &reading),
+            Err(Miss::OtherCommit)
+        );
+        let _ = (dir, files);
+    }
+
+    #[test]
+    fn saved_answers_keep_the_build_stamp() {
+        let build = clean("a");
+        assert_eq!(
+            build_stamp_from(Some(&build)),
+            format!("{} {}", env!("CARGO_PKG_VERSION"), "a".repeat(40))
+        );
+        // The walk's stamp is not what they are read against.
+        assert_ne!(
+            build_stamp_from(Some(&build)),
+            walk_stamp_from(Some(&build), Some(&six()))
+        );
+        // A debug build is unstamped, and neither saves nor reads them.
+        if cfg!(debug_assertions) {
+            assert_eq!(clean_build_stamp(), None);
+        }
+    }
+
+    #[test]
+    fn a_walk_whose_compiler_is_not_the_file_s_records_nothing() {
+        let named = six();
+        let layer = WalkCompiler {
+            engine: "layer".into(),
+            lang: "7.1".into(),
+            lib: "6.0.2".into(),
+        };
+        assert!(!walked_with_disagrees(Some(&named), Some(&named)));
+        assert!(walked_with_disagrees(Some(&named), Some(&layer)));
+        // The file names a compiler and the walk says nothing: not vouched for.
+        assert!(walked_with_disagrees(Some(&named), None));
+        // No file, no stamp of the walk to be wrong about.
+        assert!(!walked_with_disagrees(None, Some(&layer)));
+        assert!(!walked_with_disagrees(None, None));
+
+        let (_dir, rows, _) = kept_repo(&[("a.ts", "export {}\n")], Some("c1"));
+        assert!(walked_at_path(&rows).is_file());
+        record_walked_at_unless(&rows, Some("c1"), true);
+        assert!(
+            !walked_at_path(&rows).exists(),
+            "the old record is gone and none is written"
+        );
+        record_walked_at_unless(&rows, Some("c1"), false);
+        assert!(walked_at_path(&rows).is_file());
+    }
+
+    #[test]
+    fn the_identity_file_names_one_word_each() {
+        let ok = r#"{"engine":"typescript-6","lang":"6.0","lib":"6.0.2"}"#;
+        assert_eq!(WalkCompiler::from_json(ok), Some(six()));
+        for bad in [
+            r#"{"engine":"type script","lang":"6.0","lib":"6.0.2"}"#,
+            r#"{"engine":"","lang":"6.0","lib":"6.0.2"}"#,
+            r#"{"engine":"typescript-6","lang":"6.0"}"#,
+            r#"{"engine":"typescript-6","lang":"6.0","lib":"6.0.2","extra":1}"#,
+            r#"{"engine":"typescript-é","lang":"6.0","lib":"6.0.2"}"#,
+            "not json",
+        ] {
+            assert_eq!(WalkCompiler::from_json(bad), None, "{bad}");
+        }
+    }
+
+    /// The compilers the engine pins are listed in `walk-version.json`, so a
+    /// compiler bump cannot pass without that file being looked at.
+    #[test]
+    fn the_pinned_compilers_are_listed_in_the_walk_version() {
+        let package: serde_json::Value =
+            serde_json::from_str(include_str!("sidecar/package.json")).unwrap();
+        let listed: serde_json::Value =
+            serde_json::from_str(include_str!("sidecar/walk-version.json")).unwrap();
+        let native = package["dependencies"]["typescript-native"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            listed["pins"]["typescript-native"].as_str(),
+            native.rsplit('@').next(),
+            "src/sidecar/package.json pins typescript-native {native}: list it in walk-version.json and re-bless the digests"
+        );
+        assert_eq!(
+            listed["pins"]["tsrs"], package["devDependencies"]["tsrs"],
+            "src/sidecar/package.json pins tsrs: list it in walk-version.json and re-bless the digests"
+        );
+        assert_eq!(
+            walk_version_in(include_str!("sidecar/walk-version.json")),
+            Some(walk_version())
+        );
     }
 }
