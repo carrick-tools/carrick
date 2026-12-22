@@ -8,6 +8,8 @@
  *   then asked for in one request. Nothing in it depends on an earlier answer.
  */
 
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { MadeSymbol, ownerOf, typeMaker, type AddedText } from './added-text.js';
 import { compiler, CompilerStopped } from './session.js';
 import { printAll } from './printer.js';
@@ -158,6 +160,24 @@ const leftmost = (name: any): any => (name?.left ? leftmost(name.left) : name);
 /** A file as a printed type names it: without its extension. */
 export const asModule = (file: string): string => file.replace(/(\.d)?\.[cm]?tsx?$/, '');
 /** The file a symbol is declared in, as a module. Absent for what an ambient module declares. */
+/**
+ * Whether a bare specifier names a package that the install links to a folder
+ * elsewhere (a workspace package): `node_modules/<name>` above `from` is a link.
+ */
+const isLinkedPackage = (specifier: string, from: string): boolean => {
+  if (/^(\.|\/|[A-Za-z]:)/.test(specifier)) return false;
+  const parts = specifier.split('/');
+  const name = specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
+  for (let dir = path.dirname(from); ; dir = path.dirname(dir)) {
+    try {
+      if (fs.lstatSync(path.join(dir, 'node_modules', name)).isSymbolicLink()) return true;
+    } catch {
+      // Nothing here: look one folder up.
+    }
+    if (path.dirname(dir) === dir) return false;
+  }
+};
+
 const fileOf = (symbol: any): string | undefined => {
   const file = symbol?.declarations?.[0]?.getSourceFile();
   return file?.externalModuleIndicator ? asModule(file.fileName) : undefined;
@@ -198,12 +218,12 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
    * does not take, leads nowhere. The name after it still says what it is of.
    * `only` keeps the compiler's own specifier for a module it does not take.
    */
-  const byDeclaringFile = (node: any, from: any, only?: (file: string) => boolean): any => {
+  const byDeclaringFile = (node: any, from: any, only?: (specifier: string) => boolean): any => {
     const visit = (at: any): any => {
       const visited = ts.visitEachChild(at, visit);
       const specifier = visited.kind === SyntaxKind.ImportType && visited.argument?.literal?.text;
       const file = specifier && (program.declaringFile(specifier, from, leftmost(visited.qualifier)?.text) ?? fileOf(printedFrom.get(node)?.().known.get(leftmost(at.qualifier) ?? at)));
-      if (!file || (only && !only(file))) return visited;
+      if (!file || (only && !only(specifier))) return visited;
       const argument = ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(file));
       return ts.factory.updateImportTypeNode(visited, argument, visited.attributes, visited.qualifier, visited.typeArguments);
     };
@@ -252,7 +272,7 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
         // A workspace package reached through an install's link has no place in a stub
         // that pins installed packages only: its specifier would dangle there, so it is
         // written as the file that declares it. An installed package keeps its own.
-        const node = at?.getSourceFile && printed ? byDeclaringFile(printed, at.getSourceFile(), (file) => !/(^|[\\/])node_modules[\\/]/.test(file)) : printed;
+        const node = at?.getSourceFile && printed ? byDeclaringFile(printed, at.getSourceFile(), (specifier) => isLinkedPackage(specifier, program.fileId(at.getSourceFile()))) : printed;
         const own = answered.typeToTypeNode(type, at, flags);
         for (const { symbol, meaning } of own ? trackedIn(own, printedFrom.get(own)!()) : []) tracker.trackSymbol(symbol, at, meaning);
         return node;
