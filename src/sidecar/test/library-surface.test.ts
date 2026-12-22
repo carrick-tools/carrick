@@ -1150,6 +1150,26 @@ export declare function failure(): Failure;
     assert.strictEqual(returns('maker'), '(new () => object) | Function');
   });
 
+  it('lists a print whose names the compiler layer cannot tell apart, as TypeScript 6 lists it', async () => {
+    // Two interfaces of one name from two files, in one union: the print
+    // writes each as `Options`. The lister counts no symbol on the compiler
+    // layer (its print cannot be stopped part way), so it never asks which
+    // `Options` each is; it used to, and the listing was refused (carrick#5836).
+    const installed = await sidecarOn({
+      'tsconfig.json': TSCONFIG,
+      'node_modules/fixture-two-options/package.json': packageJson('fixture-two-options', '1.0.0'),
+      'node_modules/fixture-two-options/a.d.ts': 'export interface Options { conf?: string; a: 1 }\n',
+      'node_modules/fixture-two-options/b.d.ts': 'export interface Options { conf?: string; b: 2 }\n',
+      'node_modules/fixture-two-options/index.d.ts': `import { Options as A } from './a';
+import { Options as B } from './b';
+export declare function configure(options: Omit<A | B, 'conf'>): void;
+`,
+    });
+    const listed = await lister(installed.client, installed.root)(['fixture-two-options']);
+    const configure = listed.surfaces[0].exports.find(e => e.export === 'configure')!;
+    assert.strictEqual(configure.receivers[0].call![0].params[0].type, 'Omit<Options | Options, "conf">');
+  });
+
   it('lists members and keys by name, so a mapped type lists the same in any declaration order', async () => {
     // A client typed by a mapped type over a key map, and an options type
     // mapped over another: their properties come in key order.

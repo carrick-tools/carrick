@@ -6039,23 +6039,26 @@ class DeclarationReader {
 
   /**
    * The print of `type`, or `NOT_PRINTED` when building it reaches more than
-   * `PRINT_SYMBOL_BUDGET` symbol references. The compiler reports each one to
-   * the tracker, so counting there stops the print wherever it is.
+   * `PRINT_SYMBOL_BUDGET` symbol references. TypeScript 6 reports each one to
+   * the tracker, so counting there stops the print wherever it is. The
+   * compiler layer's builder cannot be stopped part way: it is given no
+   * tracker, and a finished print over the guard is listed as not printed
+   * (carrick#5836).
    */
   private printedWithinBudget(type: ts.Type): string {
     const stop = {};
     let references = 0;
-    const tracker = {
-      trackSymbol: () => {
-        if (++references > PRINT_SYMBOL_BUDGET) throw stop;
-        return false;
-      },
-    };
+    const tracker = ON_COMPILER_LAYER
+      ? undefined
+      : {
+          trackSymbol: () => {
+            if (++references > PRINT_SYMBOL_BUDGET) throw stop;
+            return false;
+          },
+        };
     try {
       const node = (this.checker as InternalTypeChecker).typeToTypeNode(type, undefined, PRINT_FLAGS, undefined, tracker);
       const text = node === undefined ? this.checker.typeToString(type) : printTypeNode(this.orderUnions(node));
-      // The compiler layer's builder takes no tracker, so it cannot be stopped
-      // part way; a finished print over the guard is listed as not printed.
       if (printOverGuard(text.length, ON_COMPILER_LAYER)) return NOT_PRINTED;
       return truncate(this.scrubbed(text));
     } catch (err) {
