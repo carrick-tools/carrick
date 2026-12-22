@@ -1229,6 +1229,85 @@ pub struct CloudRepoData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_verdicts:
         Option<crate::request_summary::saved_library_verdicts::SavedLibraryVerdicts>,
+    /// What a writing scan already tried on this service's unchanged inputs
+    /// and lost the same way (carrick#5784, carrick#3245 L10 S3b): at most
+    /// one mark per [`TriedOutcome`], each naming the build that tried. A
+    /// later run of that build carries the copy instead of trying again; a
+    /// new build, or a change to the service, tries once more. Written by
+    /// the scanner and carried forward with the blob by its own carry; the
+    /// cloud stores it as sent. Read leniently: a mark this build cannot
+    /// read is no mark, and a blob written before the field has none, so
+    /// it is tried as before. Not part of `CACHE_VERSION`.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "lenient_tried"
+    )]
+    pub tried: Vec<TriedMark>,
+}
+
+/// One "already tried at this build" mark on a blob ([`CloudRepoData::tried`]).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct TriedMark {
+    /// What was tried and lost.
+    pub outcome: TriedOutcome,
+    /// The build that tried: [`crate::change_scope::ThisRun::tried_key`] for
+    /// an analysis, the walk stamp ([`crate::position_rows::walk_stamp`])
+    /// for a rows walk.
+    pub at: String,
+}
+
+/// What a [`TriedMark`] says was tried and lost.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TriedOutcome {
+    /// An analysis run for a stored passing loss ([`crate::passing_loss`])
+    /// that held a passing loss again.
+    PassingLoss,
+    /// A walk of a carried service whose rows could not be sent (the walk
+    /// failed, its rows were over the record cap, or it left no record).
+    RowsNotSent,
+}
+
+impl CloudRepoData {
+    /// Whether this blob says the build `at` already tried it for `outcome`.
+    pub fn tried_at(&self, outcome: TriedOutcome, at: &str) -> bool {
+        self.tried
+            .iter()
+            .any(|mark| mark.outcome == outcome && mark.at == at)
+    }
+
+    /// Record that the build `at` tried this blob's service for `outcome`,
+    /// replacing any earlier mark for that outcome.
+    pub fn mark_tried(&mut self, outcome: TriedOutcome, at: &str) {
+        self.clear_tried(outcome);
+        self.tried.push(TriedMark {
+            outcome,
+            at: at.to_string(),
+        });
+    }
+
+    /// Drop the mark for `outcome`, if any.
+    pub fn clear_tried(&mut self, outcome: TriedOutcome) {
+        self.tried.retain(|mark| mark.outcome != outcome);
+    }
+}
+
+/// [`CloudRepoData::tried`] read leniently: a value that is not a list of
+/// marks this build reads is no mark, and so is any single mark it cannot
+/// read (an outcome word a later build added).
+fn lenient_tried<'de, D>(deserializer: D) -> Result<Vec<TriedMark>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer).unwrap_or(None);
+    Ok(match value {
+        Some(serde_json::Value::Array(items)) => items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
 }
 
 /// The measured memory peaks of one service's analysis (carrick#3083), in MB.
@@ -1466,6 +1545,7 @@ impl CloudRepoData {
             pair_outcomes: None,
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
         }
     }
 }
@@ -3130,6 +3210,7 @@ mod tests {
         CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: repo_name.to_string(),
             service_name: service_name.map(String::from),
             endpoints: vec![],

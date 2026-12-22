@@ -605,6 +605,7 @@ mod tests {
         let mut data = CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: "orders".to_string(),
             service_name: None,
             endpoints,

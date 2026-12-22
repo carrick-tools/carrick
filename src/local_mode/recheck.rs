@@ -2577,6 +2577,7 @@ fn rescan_rereads_beyond(held: &Held, tree: &Tree, reached: &[String]) -> bool {
         scanner_version: env!("CARGO_PKG_VERSION"),
         cache_version: crate::engine::CACHE_VERSION,
         asks_model: false,
+        pr_run: false,
     };
     configs.iter().any(|config| {
         let stored = previous

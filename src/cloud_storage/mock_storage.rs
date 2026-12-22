@@ -243,6 +243,7 @@ impl CloudStorage for MockStorage {
                 CloudRepoData {
                     implementation_answers: None,
                     library_verdicts: None,
+                    tried: Vec::new(),
                     repo_name: "repo-a".to_string(),
                     service_name: None,
                     endpoints: vec![],
@@ -308,6 +309,7 @@ impl CloudStorage for MockStorage {
                 CloudRepoData {
                     implementation_answers: None,
                     library_verdicts: None,
+                    tried: Vec::new(),
                     repo_name: "repo-b".to_string(),
                     service_name: None,
                     endpoints: vec![],
