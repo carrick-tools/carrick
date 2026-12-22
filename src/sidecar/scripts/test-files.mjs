@@ -33,9 +33,12 @@ export function allTestFiles(dir = join(root, "dist", "test")) {
     .map((f) => `dist/test/${f}`);
 }
 
-// The judge's test files that run the compiler end to end (the six that walk)
-// and the compiler layer's own, run a second time with `typescript-native` pointing at tsrs, the compiler the
-// cloud package installs (carrick#5701). The rest shards run them on TypeScript 7.
+// The judge's test files that run the compiler end to end (the seven `check-v2`
+// files) and the compiler layer's own, run a second time with `typescript-native`
+// pointing at tsrs, the compiler the cloud package installs (carrick#5701). The
+// rest shards run them on TypeScript 7. The walk-version guard is not here: the
+// judge's engine does not walk rows, so it would walk on TypeScript 6; it runs on
+// tsrs in the `tsrs-layer` shard.
 export const TSRS_JUDGE_FILES = [
   "check-v2",
   "check-v2-abnormal-tsc",
@@ -54,8 +57,13 @@ export const TSRS_JUDGE_FILES = [
   "ts7-layer-program",
   "ts7-layer-js-let",
   "ts7-layer-rows",
-  "walk-version",
 ].map((n) => `dist/test/${n}.test.js`);
+
+/** What runs on the layer over tsrs: the walk-version guard, which states what compiler walked. */
+export const TSRS_LAYER_FILES = ["walk-version"].map((n) => `dist/test/${n}.test.js`);
+
+/** The compiler a shard's files must run on: `<name> <version>`, as the layer logs it. A test reads it from `CARRICK_EXPECT_LAYER_COMPILER`. */
+export const EXPECTED_LAYER_COMPILER = { "tsrs-layer": "tsrs 7.1.0" };
 
 /**
  * A copy of the built engine whose `node_modules` is the real one, except for
@@ -118,9 +126,25 @@ const onLayer = {
   },
 };
 
+/**
+ * The engine with the compiler layer (src/ts7) over tsrs: the same layout as
+ * `onLayer`, with tsrs under `typescript-native`, laid under `@tsrs` by the
+ * function a package build lays it with (over TypeScript 6's library files), and
+ * `@typescript` left empty so TypeScript 7 cannot be reached. Every entry the
+ * layout does not name is linked, so `@tsrs` is replaced, never written through
+ * into the real `node_modules`.
+ */
+const onLayerTsrs = {
+  ...onLayer,
+  "typescript-native": onTsrs["typescript-native"],
+  "@tsrs": (at, nm) => layCompiler(nm, dirname(at), "tsrs"),
+  "@typescript": (at) => mkdirSync(at),
+};
+
 /** The packages each shard's run replaces; a shard not named runs in place. */
 export const LAYOUTS = {
   "tsrs-judge": onTsrs,
+  "tsrs-layer": onLayerTsrs,
   "ts7-layer-1": onLayer,
   "ts7-layer-2": onLayer,
   "ts7-layer-3": onLayer,
@@ -169,6 +193,7 @@ export function shardFiles(shard, files = allTestFiles()) {
   const name = (f) => f.slice("dist/test/".length);
   if (shard === "all") return files;
   if (shard === "tsrs-judge") return TSRS_JUDGE_FILES;
+  if (shard === "tsrs-layer") return TSRS_LAYER_FILES;
   // Every file again on the compiler layer (src/ts7), in three parts.
   const layer = /^ts7-layer-([123])$/.exec(shard);
   if (layer) return files.filter((_, i) => i % 3 === Number(layer[1]) - 1);
@@ -228,6 +253,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.log(files.join("\n"));
   } else {
     console.error(`${shard}: ${files.length} files`);
+    if (EXPECTED_LAYER_COMPILER[shard]) process.env.CARRICK_EXPECT_LAYER_COMPILER = EXPECTED_LAYER_COMPILER[shard];
     const layout = LAYOUTS[shard] && (await engineLayout(`carrick-${shard}-`, LAYOUTS[shard]));
     let failed;
     try {

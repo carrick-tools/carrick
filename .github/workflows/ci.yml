@@ -461,8 +461,10 @@ jobs:
   # job log where nobody read it, and instrumenting every file made the
   # suite three times slower (349 s against 114 s, measured on the same
   # machine). `npm run test:coverage` still produces it on demand.
-  # `tsrs-judge` runs the six files that judge end to end a second time with the
+  # `tsrs-judge` runs the files that judge end to end a second time with the
   # compiler the cloud package installs (tsrs) in place of TypeScript 7's.
+  # `tsrs-layer` runs the walk-version guard on the compiler layer over tsrs
+  # (TypeScript 7 unreachable), and checks the layer's log names tsrs 7.1.0.
   # `ts7-layer-1` to `-3` run every file a second time with the compiler layer
   # (src/ts7) in place of TypeScript 6, against the checked-in list of files
   # that still fail (scripts/ts7-layer-failing.json), which may only shrink.
@@ -475,7 +477,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [heavy, rest-1, rest-2, rest-3, tsrs-judge, ts7-layer-1, ts7-layer-2, ts7-layer-3]
+        shard: [heavy, rest-1, rest-2, rest-3, tsrs-judge, tsrs-layer, ts7-layer-1, ts7-layer-2, ts7-layer-3]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -526,6 +528,10 @@ jobs:
             runner: macos-latest
           - platform: win32-x64
             runner: windows-latest
+          # The cloud package runs on linux-arm64: the walk guard on tsrs's own build there.
+          - platform: linux-arm64
+            shard: tsrs-layer
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -537,6 +543,8 @@ jobs:
           cache-dependency-path: src/sidecar/package-lock.json
 
       - name: Install Deno for the Deno project resolution tests
+        # The walk guard resolves no Deno project.
+        if: matrix.platform != 'linux-arm64'
         uses: ./.github/actions/install-deno
         with:
           version: "2.9.4"

@@ -44,9 +44,14 @@ export const libraryFolder: string = normalized(path.dirname(fs.realpathSync.nat
 /**
  * The version those files have, which is what the engine states as the
  * compiler's: the library store keys its answers by it. A package that lays
- * other files there names their version beside them (`scripts/lay-compiler.mjs`).
+ * other files there names their version beside them: `libraryVersion` in the
+ * folder's `package.json` (tsrs's own manifest carries it), or `version` when
+ * the folder is a library folder of its own (`scripts/lay-compiler.mjs`).
  */
-export const libraryVersion: string = manifestIn(libraryFolder)?.version ?? version;
+export const libraryVersion: string = (() => {
+  const manifest = manifestIn(libraryFolder);
+  return manifest?.libraryVersion ?? manifest?.version ?? version;
+})();
 
 /** A module of the compiler's own JavaScript API, loaded from the installed package. */
 export function apiModule<T = any>(file: string): T {
@@ -140,7 +145,7 @@ export function compiler(): native.API {
   }
   asked.starts += 1;
   session = started;
-  console.error(`[sidecar] compiler layer: ${version} at ${installed!.executable}`);
+  console.error(`[sidecar] compiler layer: ${installed!.name} ${version} at ${installed!.executable}`);
   return session;
 }
 
