@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.237](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.236...carrick-v0.3.237) (2026-12-22)
+
+
+### Features
+
+* **compiler engine:** empty the compiler layer's failing list (L9 P2) ([#5819](https://github.com/carrick-tools/carrick/issues/5819)) ([9dde86c](https://github.com/carrick-tools/carrick/commit/9dde86c29900cd2ce28a5f3b7787e327aa28305b))
+* **compiler engine:** one laying function for both compilers, and the walk-version guard on tsrs ([#5813](https://github.com/carrick-tools/carrick/issues/5813)) ([c2e0449](https://github.com/carrick-tools/carrick/commit/c2e0449f103988c29295e0e85bd67afb4d07b37f))
+* **compiler engine:** the layer reads the engine's own library files, and no package lays a compiler ([#5820](https://github.com/carrick-tools/carrick/issues/5820)) ([83fe82c](https://github.com/carrick-tools/carrick/commit/83fe82c141763c897f332d13153d975f09e22c5d))
+* **npm:** customer packages ship without the tsrs addon ([#5701](https://github.com/carrick-tools/carrick/issues/5701)) ([#5705](https://github.com/carrick-tools/carrick/issues/5705)) ([3b66cda](https://github.com/carrick-tools/carrick/commit/3b66cda53ed63f2fb21bfc2874a0fbb65ae99949))
+* **skills:** each audit fix item says its next edit, change, what must stay the same and its check ([#5812](https://github.com/carrick-tools/carrick/issues/5812)) ([4af68f7](https://github.com/carrick-tools/carrick/commit/4af68f768c603d19dcfadef816be9fa4970796f2))
+
+
+### Bug Fixes
+
+* **compiler engine:** a JavaScript let without an initialiser is typed from its assignments on the layer ([#5804](https://github.com/carrick-tools/carrick/issues/5804)) ([9cb0648](https://github.com/carrick-tools/carrick/commit/9cb064806ce3ff8b4ce9bd748cb51bbd518853c8))
+* **compiler engine:** a receiving type that requires a method is built from the body, not judged against it ([#5801](https://github.com/carrick-tools/carrick/issues/5801)) ([#5805](https://github.com/carrick-tools/carrick/issues/5805)) ([7f9ea0c](https://github.com/carrick-tools/carrick/commit/7f9ea0c9799b09d8771eec8d8f6f5ae3ced9ae00))
+* **compiler engine:** read a member the compiler copied from its declaration ([#5800](https://github.com/carrick-tools/carrick/issues/5800)) ([#5806](https://github.com/carrick-tools/carrick/issues/5806)) ([73ff6fb](https://github.com/carrick-tools/carrick/commit/73ff6fb428633d236b89fe3cfe67759d91e6f81c))
+* **compiler engine:** the layer writes a split file's declaration where its importers name it ([#5808](https://github.com/carrick-tools/carrick/issues/5808)) ([ec83f5f](https://github.com/carrick-tools/carrick/commit/ec83f5ff0137450f827901a3c2d8e7c714f969c0))
+* **scanner:** an untyped-key element access reads as an untyped receiver on the layer ([#5815](https://github.com/carrick-tools/carrick/issues/5815)) ([#5817](https://github.com/carrick-tools/carrick/issues/5817)) ([892553a](https://github.com/carrick-tools/carrick/commit/892553af0373de9c5cc34b6a02c98584b59b119e))
+* **skills:** the audit sets calls only a model states apart from proved ones, and counts them ([#5809](https://github.com/carrick-tools/carrick/issues/5809)) ([d0e154d](https://github.com/carrick-tools/carrick/commit/d0e154d4359c0023d944d8c45bff5fbbef0084cc))
+
 ## [0.3.236](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.235...carrick-v0.3.236) (2026-12-21)
 
 
