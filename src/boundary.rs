@@ -156,6 +156,14 @@ pub struct ServiceBoundary {
     /// absent as 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_not_parsed: Option<Counted>,
+    /// Single-file components (`.vue`, `.svelte`, `.astro`) the walk found and
+    /// did not open (carrick#5824). Every call, import and function in one is
+    /// missing from this blob, so a caller count is a minimum and "no caller"
+    /// is not proof. Reasons are `path: component_file_unread`. `Some` with
+    /// `total` 0 is a service that holds none; `None` is a blob from a scanner
+    /// that did not count them, which readers treat as not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component_files_unread: Option<Counted>,
     /// Retired (carrick#3762): always 0, and nothing reads it. Still written
     /// on every blob because releases up to 0.3.153 require it, and a sibling
     /// on such a release fails to read the whole blob without it. Delete it
@@ -343,6 +351,24 @@ fn files_not_parsed(data: &CloudRepoData, prefix: &str) -> Counted {
     )
 }
 
+/// The code [`ServiceBoundary::component_files_unread`] names each file with.
+const COMPONENT_FILE_UNREAD: &str = "component_file_unread";
+
+/// The component files a walk did not open, as the boundary states them: the
+/// path relative to the scan root, then [`COMPONENT_FILE_UNREAD`]. The one
+/// writer, for an analysed service and for a carried one read at HEAD.
+pub fn component_files_unread(files: impl IntoIterator<Item = String>, repo_path: &str) -> Counted {
+    Counted::from_reasons(
+        files
+            .into_iter()
+            .map(|path| {
+                let path = crate::utils::repo_relative_source_path(&path, repo_path);
+                format!("{path}: {COMPONENT_FILE_UNREAD}")
+            })
+            .collect(),
+    )
+}
+
 fn final_losses(data: &CloudRepoData, repo_path: &str) -> Counted {
     Counted::from_reasons(
         crate::scan_health::final_losses_for(data.service_name.as_deref())
@@ -404,6 +430,10 @@ impl ServiceBoundary {
             files_lost: Counted::new(stats.files_analysis_failed, lost),
             final_losses: Some(final_losses(data, repo_path)),
             files_not_parsed: Some(files_not_parsed(data, &prefix)),
+            component_files_unread: crate::scan_health::component_files_unread_for(
+                data.service_name.as_deref(),
+            )
+            .map(|files| component_files_unread(files, repo_path)),
             unemitted_literal_candidates: 0,
             unemitted_literal_sites: Vec::new(),
             candidates_awaiting_model: Some(stats.candidates_awaiting_model),
@@ -614,6 +644,19 @@ pub fn rows_not_carried<'a>(
         }
     }
     ran.then_some(sum)
+}
+
+/// How many component files this repository's services hold that no scan opens
+/// (carrick#5824), summed. `None` when no service's boundary states the count.
+/// Read by the PR result's `checked.component_files_unread`.
+pub fn component_files_in<'a>(
+    services: impl IntoIterator<Item = &'a ServiceBoundary>,
+) -> Option<usize> {
+    services
+        .into_iter()
+        .filter_map(|boundary| boundary.component_files_unread.as_ref())
+        .map(|count| count.total)
+        .reduce(|sum, total| sum + total)
 }
 
 impl ServiceBoundary {
@@ -1508,6 +1551,67 @@ mod tests {
         older.as_object_mut().unwrap().remove("final_losses");
         let older: ServiceBoundary = serde_json::from_value(older).unwrap();
         assert_eq!(older.final_losses, None, "an older blob did not count them");
+    }
+
+    /// carrick#5824. A service that holds component files states how many and
+    /// names them; one that holds none states 0; a service whose walk was not
+    /// recorded, and a blob from before the field, state nothing.
+    #[test]
+    fn component_files_are_counted_on_the_blob_and_absent_is_not_zero() {
+        const REPO: &str = "/work/app";
+        let blob = |service: &str| -> crate::cloud_storage::CloudRepoData {
+            serde_json::from_value(serde_json::json!({
+                "repo_name": "acme/app", "service_name": service,
+                "endpoints": [], "calls": [], "mounts": [], "apps": {},
+                "imported_handlers": [], "function_definitions": {},
+                "last_updated": "2026-01-01T00:00:00Z", "commit_hash": "abc1234"
+            }))
+            .unwrap()
+        };
+        let record = |service: &str, files: &[&str]| {
+            let files: Vec<std::path::PathBuf> = files.iter().map(Into::into).collect();
+            crate::current_service::sync_scope(Some(service.to_string()), || {
+                crate::scan_health::record_component_files_unread(&files);
+            });
+        };
+        record(
+            "components-some",
+            &["/work/app/src/Cart.vue", "/work/app/src/Menu.vue"],
+        );
+        record("components-none", &[]);
+        let collect = |service: &str| {
+            ServiceBoundary::collect(
+                &blob(service),
+                &ProcessingStats::default(),
+                &HashMap::new(),
+                REPO,
+            )
+        };
+        let (some, none, unknown) = (
+            collect("components-some"),
+            collect("components-none"),
+            collect("components-unrecorded"),
+        );
+        assert_eq!(
+            serde_json::to_value(&some).unwrap()["component_files_unread"],
+            serde_json::json!({
+                "total": 2,
+                "reasons": [
+                    "src/Cart.vue: component_file_unread",
+                    "src/Menu.vue: component_file_unread"
+                ]
+            })
+        );
+        assert_eq!(none.component_files_unread, Some(Counted::default()));
+        assert_eq!(unknown.component_files_unread, None);
+        let older = serde_json::to_value(&unknown).unwrap();
+        assert!(older.get("component_files_unread").is_none(), "{older:#}");
+        let older: ServiceBoundary = serde_json::from_value(older).unwrap();
+        assert_eq!(older.component_files_unread, None);
+
+        assert_eq!(component_files_in([&some, &none, &older]), Some(2));
+        assert_eq!(component_files_in([&none]), Some(0));
+        assert_eq!(component_files_in([&older]), None);
     }
 
     /// A route the analysis states sends no body (a redirect, a 204) has no

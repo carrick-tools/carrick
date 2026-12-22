@@ -666,6 +666,8 @@ async fn a_pr_result_names_the_index_it_compared_with_and_counts_what_it_checked
             "pairs": { "compatible": 3, "unverifiable": 0, "incompatible": 0, "not_compared": 0 },
             "pairs_left_uncompared": 0,
             "dependencies": { "shared": 1, "changed": 1 },
+            // Counted, and none (carrick#5824).
+            "component_files_unread": 0,
         }),
         "{payload:#}"
     );

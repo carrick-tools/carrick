@@ -111,6 +111,11 @@ struct Registry {
     /// a count a reader needs to know the rows were dropped on purpose. A
     /// service analysed twice in one run keeps its last count.
     in_process_pubsub: BTreeMap<Scope, usize>,
+    /// The component files each service's walk found and did not open
+    /// (carrick#5824), by path as the walk named them. Not a loss: no scan of
+    /// this build reads them. A service analysed twice in one run keeps its
+    /// last list, and a service whose walk found none keeps an empty one.
+    component_files_unread: BTreeMap<Scope, Vec<String>>,
     /// The library packages each service's scan ended without, after the wait
     /// for the store's builds (carrick#2496): pending at the last answer, or
     /// still building when the wait ran out. A service that asked the store
@@ -894,6 +899,31 @@ pub fn library_pending_lines() -> Vec<String> {
         .lock()
         .expect("scan health lock")
         .library_pending_lines()
+}
+
+/// Records the component files the current service's walk did not open
+/// (carrick#5824), an empty list when it found none.
+pub fn record_component_files_unread(files: &[std::path::PathBuf]) {
+    let files = files
+        .iter()
+        .map(|file| file.display().to_string())
+        .collect();
+    registry()
+        .lock()
+        .expect("scan health lock")
+        .component_files_unread
+        .insert(crate::current_service::name(), files);
+}
+
+/// The component files `service`'s walk did not open, or `None` when no walk
+/// of it was recorded.
+pub fn component_files_unread_for(service: Option<&str>) -> Option<Vec<String>> {
+    registry()
+        .lock()
+        .expect("scan health lock")
+        .component_files_unread
+        .get(&service.map(str::to_string))
+        .cloned()
 }
 
 /// Records how many pub/sub rows the current service left out as in-process
