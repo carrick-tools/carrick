@@ -17,7 +17,7 @@ fn manifest_dir() -> PathBuf {
 /// in CI a missing build fails, so a green tick means the test ran.
 fn sidecar_built() -> bool {
     let built = manifest_dir()
-        .join("src/sidecar/dist/src/tsq-main.js")
+        .join("src/sidecar/dist/engine/dist/src/tsq-main.js")
         .exists();
     assert!(
         built || std::env::var("CI").is_err(),

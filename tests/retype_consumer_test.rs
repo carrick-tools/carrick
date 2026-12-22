@@ -91,7 +91,7 @@ fn checkout_matches(projection: &serde_json::Value) -> Vec<&serde_json::Value> {
 
 fn sidecar_built() -> bool {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("src/sidecar/dist/src/index.js")
+        .join("src/sidecar/dist/engine/dist/src/index.js")
         .exists()
 }
 
@@ -744,7 +744,8 @@ fn a_reached_pair_settles_only_when_its_judge_input_is_mains() {
 fn counting_shim(notes: &Path, prescreen_off: bool) -> PathBuf {
     let shim = notes.join("shim");
     std::fs::create_dir_all(shim.join("dist/src")).expect("shim dir");
-    let real = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let real =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     std::fs::write(
         shim.join("dist/src/index.js"),
         format!(

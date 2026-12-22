@@ -102,7 +102,7 @@ fn scan(labelled: bool) -> Scan {
         .env("CARRICK_SKIP_INTENTS", "1")
         .env(
             "CARRICK_SIDECAR_DIR",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine"),
         );
     for var in [
         "GITHUB_REPOSITORY",

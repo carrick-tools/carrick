@@ -9164,7 +9164,7 @@ mod tests {
     #[serial(v2_capture_sidecar)]
     fn a_line_only_registration_request_is_not_answered_by_the_registration_call() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -13298,7 +13298,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
         extra: &[LiteralPair],
     ) -> Option<(TypeSidecar, OperationKey, Vec<CloudRepoData>)> {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return None;
@@ -13474,7 +13474,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn a_service_paired_with_itself_is_judged_by_the_same_check() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -13724,7 +13724,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn untyped_consumer_call_is_judged_by_retyping_it() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -13991,7 +13991,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn producer_type_wider_than_its_handler_returns_is_its_own_class() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -14230,7 +14230,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn fetch_body_read_is_judged_by_retyping_it() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -14450,7 +14450,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn a_body_read_as_raw_text_is_not_judged_against_a_json_body() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -14639,7 +14639,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     fn a_moded_response_is_judged_against_the_case_each_call_states() {
         use crate::services::type_sidecar::MessageSource;
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -15006,8 +15006,8 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[test]
     #[serial(v2_capture_sidecar)]
     fn a_subscriber_anchor_is_captured_by_the_parameter_it_names() {
-        let sidecar_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        let sidecar_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -15129,8 +15129,8 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[test]
     #[serial(v2_capture_sidecar)]
     fn explicit_config_survives_initial_capture_and_backfill() {
-        let sidecar_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        let sidecar_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built");
             return;
@@ -15200,7 +15200,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn demoted_alias_literal_backfill_end_to_end() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;
@@ -15425,7 +15425,7 @@ require('readline').createInterface({{ input: process.stdin, terminal: false }})
     #[serial(v2_capture_sidecar)]
     fn unknown_state_producer_with_resolved_surface_verifies_end_to_end() {
         let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+        let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_path.exists() {
             eprintln!("Skipping test: sidecar not built (cd src/sidecar && npm run build)");
             return;

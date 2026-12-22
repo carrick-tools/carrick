@@ -245,7 +245,8 @@ fn set_consumer_count_type(repo: &Path, ty: &str) {
 }
 
 fn sidecar_for(repo: &Path) -> Option<TypeSidecar> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !path.exists() {
         return None;
     }
@@ -2932,7 +2933,7 @@ fn snapshot_key() -> String {
         format!("{}:{}:{modified}", path.display(), meta.len())
     };
     add(stamp(&std::env::current_exe().unwrap()).as_bytes());
-    let sidecar = manifest.join("src/sidecar/dist/src");
+    let sidecar = manifest.join("src/sidecar/dist/engine/dist/src");
     if sidecar.is_dir() {
         for file in files_under(&sidecar) {
             add(stamp(&file).as_bytes());

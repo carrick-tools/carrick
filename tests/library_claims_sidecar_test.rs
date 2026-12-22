@@ -59,7 +59,8 @@ fn fixture(root: &Path) {
 }
 
 fn real_sidecar(repo: &Path) -> TypeSidecar {
-    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let entry =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     assert!(
         entry.exists(),
         "build the sidecar first: cd src/sidecar && npm ci && npm run build"
@@ -354,7 +355,8 @@ fn the_scanner_structs_round_trip_through_the_real_sidecar() {
 /// file that is not an addon proves the path reaches the process.
 #[test]
 fn the_init_answer_says_what_became_of_the_named_addon() {
-    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let entry =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     assert!(
         entry.exists(),
         "build the sidecar first: cd src/sidecar && npm ci && npm run build"

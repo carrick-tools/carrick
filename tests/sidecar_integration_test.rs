@@ -719,7 +719,7 @@ fn test_multiline_call_result_bundles_array_definition() {
         return;
     }
     let sidecar_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !sidecar_path.exists() {
         eprintln!("Skipping test: Sidecar not built (run: cd src/sidecar && npm run build)");
         return;
@@ -921,7 +921,7 @@ fn test_swc_span_call_result_bundles_array_definition() {
         return;
     }
     let sidecar_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !sidecar_path.exists() {
         eprintln!("Skipping test: Sidecar not built (run: cd src/sidecar && npm run build)");
         return;
@@ -1127,7 +1127,7 @@ fn test_untyped_client_call_result_bundles_array_definition() {
         return;
     }
     let sidecar_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !sidecar_path.exists() {
         eprintln!("Skipping test: Sidecar not built (run: cd src/sidecar && npm run build)");
         return;
@@ -1361,7 +1361,7 @@ fn test_pubsub_witnessed_borrow_demotes_to_inferred_payload_type() {
         return;
     }
     let sidecar_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !sidecar_path.exists() {
         eprintln!("Skipping test: Sidecar not built (run: cd src/sidecar && npm run build)");
         return;
@@ -1604,7 +1604,7 @@ fn test_signature_pass_logs_where_its_time_went() {
     use std::time::Duration;
 
     let sidecar_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     assert!(
         sidecar_path.exists(),
         "build the sidecar first: cd src/sidecar && npm ci && npm run build"

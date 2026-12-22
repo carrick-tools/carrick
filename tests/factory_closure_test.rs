@@ -66,7 +66,7 @@ fn scan() -> Vec<serde_json::Value> {
         .env("CARRICK_SKIP_INTENTS", "1")
         .env(
             "CARRICK_SIDECAR_DIR",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine"),
         );
     for var in [
         "GITHUB_REPOSITORY",
@@ -137,7 +137,8 @@ fn possible_calls(blobs: &[serde_json::Value]) -> Vec<String> {
 
 #[test]
 fn a_closure_over_a_factory_parameter_states_its_row_at_the_caller() {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !script.exists() {
         assert!(
             std::env::var("CI").is_err(),
@@ -217,7 +218,8 @@ fn a_closure_over_a_factory_parameter_states_its_row_at_the_caller() {
 /// from the call's options; the answer key is the fixture's README.
 #[test]
 fn a_method_from_the_returned_functions_own_parameter_states_its_row() {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !script.exists() {
         assert!(
             std::env::var("CI").is_err(),

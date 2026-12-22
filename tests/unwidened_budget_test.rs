@@ -19,7 +19,7 @@ fn fixture_dir() -> PathBuf {
 
 fn sidecar_built() -> bool {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("src/sidecar/dist/src/index.js")
+        .join("src/sidecar/dist/engine/dist/src/index.js")
         .exists()
 }
 

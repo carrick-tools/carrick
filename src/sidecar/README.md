@@ -34,16 +34,15 @@ A type printed at an enclosing node goes through `src/print-type.ts`, which runs
 ```bash
 cd src/sidecar
 npm install
-npm ci --prefix lister   # the bundler the lister artifact test builds with
-npm run build   # tsc, output in dist/
-npm test        # node --test over dist/test
+npm run build   # tsc into dist/, the library files into lib/, the engine bundle into dist/engine
+npm test        # node --test over dist/test, on the compiler layer
 ```
 
-`npm test` runs the COMPILED tests, so a stale `dist/` makes the suite lie. The Rust integration tests spawn `dist/src/index.js` for the same reason; the pre-commit hook rebuilds it.
+`npm run build` installs the bundler (`npm ci --prefix lister`) and builds the engine bundle (`lister/ts7-bundle.mjs`) into `dist/engine`: the engine with the compiler layer (`src/ts7`) in place of TypeScript 6, with two entries, `dist/src/index.js` and `dist/src/tsq-main.js` (`carrick __tsq`). A source checkout runs it: the scanner looks for `src/sidecar/dist/engine` (`src/engine_stamp.rs`), and every Rust test names it. `npm test` and CI's shards run the compiled tests on the layer (`scripts/test-files.mjs`), with no TypeScript 6 in reach. A stale `dist/` makes both lie; the pre-commit hook rebuilds it.
 
 ### Build stamp
 
-`npm run build` also writes `dist/src/engine-stamp.json`: a sha256 over `package.json`, `package-lock.json`, `tsconfig*.json` and `src/**` (not `test/**`), by `scripts/write-engine-stamp.mjs`. The scanner (`src/engine_stamp.rs`) logs it on every spawn. An engine found in a source checkout (the compile-time `src/sidecar` folder or the relative `src/sidecar` fallback) is re-hashed and refused when the stamp is missing or differs. An engine from `CARRICK_SIDECAR_DIR` or next to the binary is never refused; a missing stamp is a warning. Both packagings copy `dist/src`, so the stamp ships with them. The two hashes must stay identical: `tests/engine_stamp_test.rs`.
+`npm run build` also writes `dist/src/engine-stamp.json`: a sha256 over `package.json`, `package-lock.json`, `tsconfig*.json` and `src/**` (not `test/**`), by `scripts/write-engine-stamp.mjs`. The scanner (`src/engine_stamp.rs`) logs it on every spawn. An engine found in a source checkout (the bundle in the compile-time `src/sidecar/dist/engine` folder or the relative one) has the stamp the bundle copied checked against `src/sidecar`'s inputs, re-hashed, and is refused when the stamp is missing or differs. An engine from `CARRICK_SIDECAR_DIR` or next to the binary is never refused; a missing stamp is a warning. Both packagings copy `dist/src`, so the stamp ships with them. The two hashes must stay identical: `tests/engine_stamp_test.rs`.
 
 ### The surface lister artifact
 
@@ -1280,7 +1279,7 @@ TypeScript 6. No engine source imports it: a build puts it in place of
   version `lib/package.json` names, because the library store keys its answers
   by it.
 
-`node scripts/test-files.mjs run ts7-layer-1` (to `-3`) runs the test files on it.
+`node scripts/test-files.mjs run layer-1` (to `-3`, `heavy`, and `tsrs` over tsrs) runs the test files on it.
 `scripts/ts7-layer-failing.json` lists the ones that still fail, by what each
 waits for. A file not on the list that fails, or one on it that passes, fails CI,
 so the list only shrinks. A file that fails on one platform only is on
@@ -1290,9 +1289,9 @@ on TypeScript 6 on Windows too (carrick#5768). Every file name the layer takes
 or gives goes through `src/ts7/paths.ts` (`normalized`): forward slashes, a
 capital drive letter, as the engine and TypeScript 6 name a file.
 
-`node lister/ts7-bundle.mjs` builds the one-file engine on the layer, with its
-library files beside it, into `dist/ts7-bundle`. `tests/check_changed_layer_test.rs`
-compares its `check --changed` answers with today's engine.
+`node lister/ts7-bundle.mjs` (run by `npm run build`) builds the engine on the
+layer, with its library files beside it, into `dist/engine`.
+`tests/check_changed_layer_test.rs` checks its `check --changed` answers.
 
 ## Files
 

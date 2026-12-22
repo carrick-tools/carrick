@@ -16,15 +16,14 @@ test("every compiled top-level test file is in exactly one CI shard", () => {
     .sort();
   const all: string[] = lib.shardFiles("all");
   assert.deepEqual(all, onDisk);
-  const shards = ["heavy", "rest-1", "rest-2", "rest-3"].flatMap((s) => lib.shardFiles(s) as string[]);
+  const shards = ["heavy", "layer-1", "layer-2", "layer-3"].flatMap((s) => lib.shardFiles(s) as string[]);
   assert.equal(new Set(shards).size, shards.length, "a file is in two shards");
   assert.deepEqual([...shards].sort(), onDisk);
 });
 
-test("the compiler layer's shards run every file, against a list that only shrinks", () => {
+test("every shard runs on the compiler layer, against a list that only shrinks", () => {
   const all: string[] = lib.shardFiles("all");
-  const layer = ["ts7-layer-1", "ts7-layer-2", "ts7-layer-3"].flatMap((s) => lib.shardFiles(s) as string[]);
-  assert.deepEqual([...layer].sort(), all);
+  for (const shard of ["all", "heavy", "layer-1", "layer-2", "layer-3", "tsrs"]) assert.ok(lib.LAYOUTS[shard], `${shard} runs in place`);
   const listed: string[] = lib.listedFailing();
   assert.deepEqual(listed.filter((f) => !all.includes(f)), [], "a listed file is gone");
   assert.equal(new Set(listed).size, listed.length, "a file is listed twice");
@@ -47,6 +46,6 @@ test("npm test and the CI sidecar job both read scripts/test-files.mjs", () => {
   assert.match(pkg.scripts.test, /scripts\/test-files\.mjs run all/);
   assert.doesNotMatch(pkg.scripts.test, /\*\*/);
   const ci = readFileSync(join(root, "..", "..", ".github", "workflows", "ci.yml"), "utf8");
-  for (const shard of Object.keys(lib.LAYOUTS)) assert.match(ci, new RegExp(`shard: \\[.*\\b${shard}\\b`));
+  for (const shard of Object.keys(lib.LAYOUTS).filter((s) => s !== "all")) assert.match(ci, new RegExp(`shard: \\[.*\\b${shard}\\b`));
   assert.match(ci, /node scripts\/test-files\.mjs run "\$\{\{ matrix\.shard \}\}"/);
 });

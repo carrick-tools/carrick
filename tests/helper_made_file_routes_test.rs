@@ -56,7 +56,7 @@ fn blobs() -> &'static BTreeMap<String, serde_json::Value> {
             .env("CARRICK_NO_UPDATE_CHECK", "1")
             .env(
                 "CARRICK_SIDECAR_DIR",
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"),
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine"),
             );
         for var in [
             "GITHUB_REPOSITORY",

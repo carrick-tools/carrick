@@ -212,7 +212,8 @@ fn mock_env(cassette: &Path) {
 /// either side of the protocol would show up, because the Rust protocol tests
 /// read hand-written JSON.
 fn real_sidecar(repo: &Path) -> TypeSidecar {
-    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let entry =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     assert!(
         entry.exists(),
         "build the sidecar first: cd src/sidecar && npm ci && npm run build"

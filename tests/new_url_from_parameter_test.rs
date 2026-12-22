@@ -46,7 +46,8 @@ fn run_git(dir: &Path, args: &[&str]) {
 }
 
 fn sidecar_built() -> bool {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !script.exists() {
         assert!(
             std::env::var("CI").is_err(),
@@ -98,7 +99,7 @@ fn scan() -> Option<&'static (Vec<String>, Vec<String>)> {
             .env("CARRICK_NO_UPDATE_CHECK", "1")
             .env(
                 "CARRICK_SIDECAR_DIR",
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"),
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine"),
             );
         for var in [
             "GITHUB_REPOSITORY",

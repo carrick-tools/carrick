@@ -619,9 +619,9 @@ impl WalkCompiler {
 }
 
 /// The compiler this run's rows walk with: the identity file beside the
-/// sidecar the run resolves, read once. `None` for a package that wrote none
-/// (an older one), a source checkout, or a file that names no usable compiler:
-/// the stamp then keeps its build form.
+/// sidecar the run resolves, read once (a source checkout's bundle has one,
+/// `npm run build`). `None` for a package that wrote none (an older one) or a
+/// file that names no usable compiler: the stamp then keeps its build form.
 fn walk_compiler() -> Option<&'static WalkCompiler> {
     static COMPILER: std::sync::OnceLock<Option<WalkCompiler>> = std::sync::OnceLock::new();
     COMPILER

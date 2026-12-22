@@ -200,7 +200,9 @@ fn sidecar() -> Option<PathBuf> {
     // another built copy of `src/sidecar`.
     let dir = std::env::var_os("CARRICK_SIDECAR_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"));
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine")
+        });
     let built = dir.join("dist/src/capture/service-config.js").is_file()
         && dir.join("dist/src/capture/project-references.js").is_file()
         && dir.join("node_modules/typescript").is_dir();

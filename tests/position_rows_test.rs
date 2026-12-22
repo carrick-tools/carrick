@@ -46,7 +46,7 @@ fn fixture() -> PathBuf {
 }
 
 fn sidecar_script() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js")
 }
 
 /// Whether the live sidecar can run. CI builds it before the Rust tests, so
