@@ -1170,6 +1170,36 @@ export declare function configure(options: Omit<A | B, 'conf'>): void;
     assert.strictEqual(configure.receivers[0].call![0].params[0].type, 'Omit<Options | Options, "conf">');
   });
 
+  it('lists a destructured parameter with the comma its declaration ends its names with', async () => {
+    // A parameter written as a pattern prints as written, a comma after its
+    // last name included, as TypeScript 6 and 7 both print it (carrick#5836).
+    const installed = await sidecarOn({
+      'tsconfig.json': TSCONFIG,
+      'node_modules/fixture-pattern-comma/package.json': packageJson('fixture-pattern-comma', '1.0.0'),
+      'node_modules/fixture-pattern-comma/index.d.ts': `export interface Size { w: number }
+export interface Sizes {
+  onChange(
+    handler: ({
+      inner,
+      outer,
+    }: {
+      inner: Size;
+      outer: Size;
+    }) => void,
+  ): void;
+  onResize(handler: ({ inner, outer }: { inner: Size; outer: Size }, [first, rest,]: Size[]) => void): void;
+}
+export declare const sizes: Sizes;
+`,
+    });
+    const listed = await lister(installed.client, installed.root)(['fixture-pattern-comma']);
+    const sizes = listed.surfaces[0].exports.find(e => e.export === 'sizes')!;
+    const handler = (name: string) => sizes.receivers.find(r => r.receiver === 'export')!.members.find(m => m.name === name)!.signatures[0].params[0].type;
+    assert.strictEqual(handler('onChange'), '({ inner, outer, }: { inner: Size; outer: Size; }) => void');
+    // Written with no comma after its names, a pattern prints with none.
+    assert.strictEqual(handler('onResize'), '({ inner, outer }: { inner: Size; outer: Size; }, [first, rest,]: Size[]) => void');
+  });
+
   it('lists no prototype key for a parameter typed by a class instantiated as an expression', async () => {
     // \`typeof Base<E>\` has the \`prototype\` every class has, which no
     // declaration in the package writes (carrick#5836).

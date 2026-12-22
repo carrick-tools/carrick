@@ -15,7 +15,7 @@ import { compiler, CompilerStopped } from './session.js';
 import { printAll } from './printer.js';
 import { assignedExport, exportsWhole, firstModule, isNamespaceOfHeritage, isOwnIndex, standsForValue } from './names.js';
 import { namesIn, trackedIn, writtenName } from './printed-symbols.js';
-import { printedFrom } from './nodes.js';
+import { commaAfter, printedFrom } from './nodes.js';
 import { NotAnswered, ts } from './syntax.js';
 import { LayerSymbol, LayerType, type Values } from './values.js';
 
@@ -113,6 +113,19 @@ function aboutNodes(native: any, within: Values, question: string, one: (node: a
  * Its 7 keeps the quotes of the source the literal was read from. A member's
  * name keeps its own in both.
  */
+/** The binding patterns in a tree, in the order it prints them. */
+function patternsIn(node: any): any[] {
+  const found: any[] = [];
+  const visit = (at: any) => {
+    if (at.kind === SyntaxKind.ObjectBindingPattern || at.kind === SyntaxKind.ArrayBindingPattern) found.push(at);
+    at.forEachChild?.(visit);
+  };
+  if (node) visit(node);
+  return found;
+}
+/** The names a pattern binds, as one text to compare two patterns by. */
+const namesOfPattern = (pattern: any): string => pattern.elements.map((each: any) => (each.name?.kind === SyntaxKind.Identifier ? each.name.text : '')).join(',');
+
 function inDoubleQuotes(node: any): any {
   const visit = (at: any) => {
     if (at.kind === SyntaxKind.LiteralType && at.literal.kind === SyntaxKind.StringLiteral) {
@@ -211,12 +224,28 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
     if (node) printedFrom.set(node, () => (names ??= namesIn(node, type, at, within)));
     return node;
   };
+  /**
+   * `node`, the build of `type`, with each pattern its declaration ends with a
+   * comma marked to print with it (`commaAfter`). The built nodes carry no
+   * sign of the comma; TypeScript 7's own print of the type does, and its
+   * patterns, parsed, are the tree's in the same order. Left unmarked unless
+   * the two lists name the same names.
+   */
+  const commas = (type: LayerType, at: any, flags: number | undefined, node: any): any => {
+    const built = patternsIn(node);
+    if (built.length === 0) return node;
+    const text = native.typeToString(unwrap(type), unwrap(at), ((flags ?? 0) & ts.TypeFormatFlags.NodeBuilderFlagsMask) | ts.TypeFormatFlags.NoTruncation);
+    const parsed = patternsIn(ts.createSourceFile('pattern.ts', `type Printed = ${text};`).statements[0]);
+    if (parsed.length !== built.length || parsed.some((each, i) => namesOfPattern(each) !== namesOfPattern(built[i]))) return node;
+    parsed.forEach((each, i) => each.elements.hasTrailingComma && commaAfter.add(built[i]));
+    return node;
+  };
   const toNodes = (types: LayerType[], flags: number | undefined) => {
     for (let from = 0; from < types.length; from += IN_ONE) {
       const part = types.slice(from, from + IN_ONE);
       try {
         const nodes = compiler().batch(...part.map((type) => native.typeToTypeNode.gen(unwrap(type), undefined, flags))) as any[];
-        nodes.forEach((node, i) => printed.set(printKey(part[i], flags, undefined), keepPrint(part[i], undefined, node)));
+        nodes.forEach((node, i) => printed.set(printKey(part[i], flags, undefined), keepPrint(part[i], undefined, commas(part[i], undefined, flags, node))));
         printAll(nodes.filter(Boolean));
       } catch (error) {
         if (error instanceof CompilerStopped) throw error;
@@ -323,7 +352,7 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
         toNodes([...new Set([type, ...wanted])], flags);
         if (printed.has(key)) return printed.get(key);
       }
-      const node = keepPrint(type, at, inDoubleQuotes(native.typeToTypeNode(unwrap(type), unwrap(at), flags)));
+      const node = keepPrint(type, at, commas(type, at, flags, inDoubleQuotes(native.typeToTypeNode(unwrap(type), unwrap(at), flags))));
       printed.set(key, node);
       return node;
     },
