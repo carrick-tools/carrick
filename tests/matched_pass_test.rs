@@ -616,6 +616,7 @@ fn without_the_variable_an_uploading_run_is_unchanged() {
         String::from_utf8_lossy(&output.stderr)
     );
     // The run's own paths, timings and memory figures vary; its words do not.
+    // The compiler layer's lines name this host's compiler and where it is installed.
     // The line that counts the model requests is kept exactly: it is the
     // request log.
     let scratch = dir.path().to_string_lossy().to_string();
@@ -632,6 +633,7 @@ fn without_the_variable_an_uploading_run_is_unchanged() {
                 "stamp",
                 "by memory",
                 "machine awake",
+                "compiler layer:",
             ]
             .iter()
             .any(|noise| line.contains(noise))
