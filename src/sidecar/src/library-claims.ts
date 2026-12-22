@@ -6054,6 +6054,9 @@ class DeclarationReader {
     try {
       const node = (this.checker as InternalTypeChecker).typeToTypeNode(type, undefined, PRINT_FLAGS, undefined, tracker);
       const text = node === undefined ? this.checker.typeToString(type) : printTypeNode(this.orderUnions(node));
+      // The compiler layer's builder takes no tracker, so it cannot be stopped
+      // part way; a finished print over the guard is listed as not printed.
+      if (text.length > PRINT_LENGTH_GUARD) return NOT_PRINTED;
       return truncate(this.scrubbed(text));
     } catch (err) {
       if (err === stop) return NOT_PRINTED;
@@ -6691,6 +6694,15 @@ const PRINT_FLAGS =
  * point on every run; no finished print in the packages measured came near it.
  */
 const PRINT_SYMBOL_BUDGET = 100_000;
+/**
+ * Characters past which a finished print is listed as `NOT_PRINTED`. TypeScript
+ * 7 bounds an uncut print itself but writes a plain `any` for what it left out,
+ * so a long print can carry a silent `any`. Measured on the 390 packages of the
+ * stored library questions: the shortest uncut print carrying one is 743,428
+ * characters, so 700,000 catches each; the longest clean prints of 3 of the 390
+ * (743,873 to 1,221,713) also read "too large", a known cost.
+ */
+const PRINT_LENGTH_GUARD = 700_000;
 const NOT_PRINTED = '<not printed: too large>';
 
 const TYPE_PRINTER = ts.createPrinter({ removeComments: true });

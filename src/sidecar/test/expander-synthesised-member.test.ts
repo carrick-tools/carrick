@@ -16,7 +16,7 @@ import { describe, it } from 'node:test';
 import * as assert from 'node:assert';
 import { Project } from 'ts-morph';
 import { expandTypeStructural } from '../src/type-structural-expander.js';
-import { expandOriginOf } from './helpers.js';
+import { expandOriginOf, onCompilerLayer } from './helpers.js';
 
 const SOURCE = `
   interface Row { id: string; name: string; createdAt: Date; secret: boolean }
@@ -64,7 +64,11 @@ describe('a synthesised member prints its real type (carrick#1433)', () => {
 
   it('prints the computed member types, not any', () => {
     const printed = expand('Projection');
-    assert.strictEqual(printed, '{ id: string; name: string; createdAt: Date; }', printed);
+    // The same three members either way. TypeScript 7 sorts the union a mapped
+    // type runs over, so it lists them in that order; TypeScript 6 keeps the
+    // declared order. The file still runs on TypeScript 6 in the lister's lanes.
+    const expected = onCompilerLayer ? '{ createdAt: Date; id: string; name: string; }' : '{ id: string; name: string; createdAt: Date; }';
+    assert.strictEqual(printed, expected, printed);
   });
 
   it('prints a mapping over another type the same way', () => {

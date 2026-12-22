@@ -14,7 +14,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { SidecarClient } from './helpers.js';
+import { SidecarClient, onCompilerLayer } from './helpers.js';
 
 const TSCONFIG = JSON.stringify({
   compilerOptions: {
@@ -813,7 +813,12 @@ describe('list_library_surface (carrick#1660)', () => {
   });
 
   it('lists no default where a default import does not compile, as the verifier answers there', async () => {
-    // Without esModuleInterop, \`import x from "node:events"\` is an error.
+    // Without esModuleInterop, \`import x from "node:events"\` is an error on
+    // TypeScript 6. TypeScript 7 removed \`esModuleInterop: false\` (TS5108), so on
+    // the compiler layer the default import of a CommonJS \`export =\` module
+    // always resolves and the module lists \`default\` (carrick L-11: TypeScript 7's
+    // own rule, accepted). The expectation is keyed by the compiler under test
+    // because the lister's lanes still run this file on TypeScript 6.
     const noInterop = JSON.stringify({
       compilerOptions: { target: 'es2020', module: 'commonjs', moduleResolution: 'node', strict: true, skipLibCheck: true },
       include: ['src/**/*.ts'],
@@ -825,7 +830,10 @@ describe('list_library_surface (carrick#1660)', () => {
     });
     const events = (await lister(bare.client, bare.root)(['node:events'])).surfaces[0];
     assert.strictEqual(events.reason, undefined, JSON.stringify(events));
-    assert.deepStrictEqual(events.exports.map(e => e.export), ['EventEmitter', 'from']);
+    assert.deepStrictEqual(
+      events.exports.map(e => e.export),
+      onCompilerLayer ? ['EventEmitter', 'default', 'from'] : ['EventEmitter', 'from']
+    );
     const verdicts = await bare.client.send<VerdictResponse>(
       {
         request_id: `claims-${requestId++}`,
@@ -837,7 +845,7 @@ describe('list_library_surface (carrick#1660)', () => {
       },
       60_000
     );
-    assert.deepStrictEqual(verdicts.verdicts.map(v => [v.verdict, v.reason]), [['unchecked', 'export_missing']]);
+    assert.deepStrictEqual(verdicts.verdicts.map(v => [v.verdict, v.reason]), onCompilerLayer ? [['verified', undefined]] : [['unchecked', 'export_missing']]);
   });
 
   it('lists no member or key keyed by a symbol, and such a key never blocks a name', async () => {
