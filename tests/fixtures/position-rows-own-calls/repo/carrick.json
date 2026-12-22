@@ -1,0 +1,6 @@
+{
+  "services": [
+    { "name": "own", "directory": "services/own", "tsconfig": "tsconfig.json" },
+    { "name": "imports", "directory": "services/imports", "tsconfig": "tsconfig.json" }
+  ]
+}

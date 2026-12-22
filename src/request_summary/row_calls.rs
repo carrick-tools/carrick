@@ -1669,4 +1669,39 @@ mod tests {
         }
         assert_eq!(positions.lookups(), before);
     }
+
+    /// L10-E5: a service whose calls of its own file's definition are of the
+    /// error type does not wait for every other service's walk; one whose
+    /// call goes through an import that did not resolve still does.
+    #[test]
+    fn only_a_call_through_an_unresolved_import_waits_for_every_walk() {
+        let fixture = "position-rows-own-calls";
+        let Some(own) = walked(fixture, "services/own", "own", &[], true) else {
+            return;
+        };
+        let positions = own.inputs.positions.as_ref().unwrap();
+        let own_file_errors = positions
+            .call_rows()
+            .filter(|row| {
+                row.flags() & FLAG_ERROR_TYPE != 0
+                    && row.symbol() == Some("lookup")
+                    && row.decl_file() == Some("services/own/src/lookup.ts")
+            })
+            .count();
+        assert_eq!(
+            own_file_errors, 2,
+            "both calls of lookup are of the error type"
+        );
+        assert!(!positions.may_call_through_an_unresolved_import());
+
+        let imports = walked(fixture, "services/imports", "imports", &[], true).unwrap();
+        assert!(
+            imports
+                .inputs
+                .positions
+                .as_ref()
+                .unwrap()
+                .may_call_through_an_unresolved_import()
+        );
+    }
 }
