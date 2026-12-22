@@ -96,9 +96,17 @@ runs:
           src/sidecar/node_modules
           src/sidecar/dist
           src/sidecar/lib
-        key: ${{ runner.os }}-sidecar-build-node24-${{ hashFiles('src/sidecar/package-lock.json', 'src/sidecar/package.json', 'src/sidecar/tsconfig.json', 'src/sidecar/src/**', 'src/sidecar/test/**', 'src/sidecar/scripts/write-engine-stamp.mjs', 'src/sidecar/scripts/lay-library.mjs', 'src/sidecar/lister/package.json', 'src/sidecar/lister/package-lock.json', 'src/sidecar/lister/build.mjs', 'src/sidecar/lister/ts7-bundle.mjs') }}
+        key: ${{ runner.os }}-r0b-unbundled-gone-sidecar-build-node24-${{ hashFiles('src/sidecar/package-lock.json', 'src/sidecar/package.json', 'src/sidecar/tsconfig.json', 'src/sidecar/src/**', 'src/sidecar/test/**', 'src/sidecar/scripts/write-engine-stamp.mjs', 'src/sidecar/scripts/lay-library.mjs', 'src/sidecar/lister/package.json', 'src/sidecar/lister/package-lock.json', 'src/sidecar/lister/build.mjs', 'src/sidecar/lister/ts7-bundle.mjs') }}
 
     - name: Build sidecar
       if: steps.sidecar.outputs.cache-hit != 'true'
       shell: bash
       run: cd src/sidecar && npm ci && npm run build
+
+    # Throwaway proof (not for merge): with the unbundled entries gone, every
+    # Rust test must still pass, so none of them runs the unbundled build.
+    - name: "Proof: remove the unbundled entries"
+      shell: bash
+      run: |
+        rm -f src/sidecar/dist/src/index.js src/sidecar/dist/src/tsq-main.js
+        ls src/sidecar/dist/engine/dist/src/index.js
