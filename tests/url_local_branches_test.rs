@@ -101,10 +101,10 @@ fn a_way_the_callers_literal_rules_out_states_no_row() {
     // The prefix test is false for a path: the absolute way is dropped, so
     // no bare `/items.list` is stated.
     assert_eq!(rows_at(20), ["POST /api/items.list"]);
-    // It is true for an absolute URL: only the URL itself is sent, an
-    // outside host this projection holds no call for, so the based way
-    // (`/api/https://…`) states nothing here.
-    assert_eq!(rows_at(23), Vec::<String>::new());
+    // It is true for an absolute URL: only the URL itself is sent, so the
+    // call states that URL (its literal origin in front, carrick#5312) and
+    // the based way (`/api/https://…`) states nothing.
+    assert_eq!(rows_at(23), ["POST https://other.test/x"]);
 }
 
 #[test]
