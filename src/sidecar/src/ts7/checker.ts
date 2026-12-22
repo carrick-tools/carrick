@@ -197,7 +197,7 @@ const fileOf = (symbol: any): string | undefined => {
   return file?.externalModuleIndicator ? asModule(file.fileName) : undefined;
 };
 
-export function createChecker(native: any, within: Values, program: { fileId(file: any): string; roots: readonly string[]; declaringFile(specifier: string, from: any, name: string | undefined): string | undefined; withText(added: AddedText): any; successor(): Values | undefined }): any {
+export function createChecker(native: any, within: Values, program: { fileId(file: any): string; roots: readonly string[]; declaringFile(specifier: string, from: any, name: string | undefined): string | undefined; fileSpecifier(specifier: string, from: any, name: string | undefined, declared: string | undefined): string | undefined; withText(added: AddedText): any; successor(): Values | undefined }): any {
   const { wrap, unwrap } = within;
   /** Types a walk was just given and has not printed: the next print asks for all of them. */
   let unprinted: LayerType[] = [];
@@ -231,15 +231,35 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
    * A specifier made for a place no file of the project is in (`program-files.ts`
    * gives some files a folder of their own), or that the project's own resolver
    * does not take, leads nowhere. The name after it still says what it is of.
-   * `only` keeps the compiler's own specifier for a module it does not take.
    */
-  const byDeclaringFile = (node: any, from: any, only?: (specifier: string) => boolean): any => {
+  const byDeclaringFile = (node: any, from: any): any => {
     const visit = (at: any): any => {
       const visited = ts.visitEachChild(at, visit);
       const specifier = visited.kind === SyntaxKind.ImportType && visited.argument?.literal?.text;
       const file = specifier && (program.declaringFile(specifier, from, leftmost(visited.qualifier)?.text) ?? fileOf(printedFrom.get(node)?.().known.get(leftmost(at.qualifier) ?? at)));
-      if (!file || (only && !only(specifier))) return visited;
+      if (!file) return visited;
       const argument = ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(file));
+      return ts.factory.updateImportTypeNode(visited, argument, visited.attributes, visited.qualifier, visited.typeArguments);
+    };
+    return node && visit(node);
+  };
+  /**
+   * A built node with each workspace package it names through an install's link
+   * written as TypeScript 6 writes it: the path from `from` to the file that
+   * declares it. The stub pins installed packages only, so the package's own
+   * specifier would dangle there; the path brings that file into the emit. A
+   * module with no such path keeps the compiler's specifier, which the
+   * capture's self-check then reports.
+   */
+  const linkedByPath = (node: any, from: any): any => {
+    const visit = (at: any): any => {
+      const visited = ts.visitEachChild(at, visit);
+      const specifier = visited.kind === SyntaxKind.ImportType && visited.argument?.literal?.text;
+      if (!specifier || !isLinkedPackage(specifier, program.fileId(from), linkedKnown)) return visited;
+      const declared = printedFrom.get(node)?.().known.get(leftmost(at.qualifier) ?? at)?.declarations?.[0]?.getSourceFile();
+      const written = program.fileSpecifier(specifier, from, leftmost(visited.qualifier)?.text, declared?.externalModuleIndicator ? declared.fileName : undefined);
+      if (!written) return visited;
+      const argument = ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(written));
       return ts.factory.updateImportTypeNode(visited, argument, visited.attributes, visited.qualifier, visited.typeArguments);
     };
     return node && visit(node);
@@ -284,10 +304,7 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
       if (tracker?.trackSymbol) {
         const { moduleResolverHost } = tracker;
         const printed = answered.typeToTypeNode(type, at, flags, internal, { moduleResolverHost });
-        // A workspace package reached through an install's link has no place in a stub
-        // that pins installed packages only: its specifier would dangle there, so it is
-        // written as the file that declares it. An installed package keeps its own.
-        const node = at?.getSourceFile && printed ? byDeclaringFile(printed, at.getSourceFile(), (specifier) => isLinkedPackage(specifier, program.fileId(at.getSourceFile()), linkedKnown)) : printed;
+        const node = at?.getSourceFile && printed ? linkedByPath(printed, at.getSourceFile()) : printed;
         const own = answered.typeToTypeNode(type, at, flags);
         for (const { symbol, meaning } of own ? trackedIn(own, printedFrom.get(own)!()) : []) tracker.trackSymbol(symbol, at, meaning);
         return node;

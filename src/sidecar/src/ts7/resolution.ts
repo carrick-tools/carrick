@@ -73,7 +73,7 @@ export const moduleResolutionOf = (options: any): number => {
   if (module === 0 || (module >= 2 && module <= 4)) return R.Classic;
   return module === ts.ModuleKind.NodeNext ? R.NodeNext : module >= ts.ModuleKind.Node16 && module < ts.ModuleKind.NodeNext ? R.Node16 : R.Bundler;
 };
-const isNodeNative = (options: any): boolean => moduleResolutionOf(options) >= 3 && moduleResolutionOf(options) <= 99;
+export const isNodeNative = (options: any): boolean => moduleResolutionOf(options) >= 3 && moduleResolutionOf(options) <= 99;
 export const readsJson = (options: any): boolean => {
   if (options.resolveJsonModule !== undefined) return options.resolveJsonModule;
   const module = moduleOf(options);
