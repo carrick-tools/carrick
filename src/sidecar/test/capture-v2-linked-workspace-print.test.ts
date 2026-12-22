@@ -28,6 +28,7 @@ function write(root: string, rel: string, text: string): void {
 const HOOK = [
   'import type { SessionInput } from "@acme/shapes/lib";',
   'import type { Zeta } from "zeta-kit";',
+  'import type { Stored } from "pnpmkit";',
   '',
   'export function body(): Pick<SessionInput, "owner" | "tags"> & { preview?: boolean } {',
   '  return { owner: "a", tags: [] };',
@@ -38,7 +39,12 @@ const HOOK = [
   '}',
   '',
   'export const linked = body();',
+  'export function stored(): Pick<Stored, "depth"> & { more?: boolean } {',
+  '  return { depth: 1 };',
+  '}',
+  '',
   'export const installed = zeta();',
+  'export const storedValue = stored();',
   '',
 ].join('\n');
 
@@ -80,19 +86,24 @@ describe('a linked workspace package is printed as its declaring file', { skip: 
       compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler', strict: true, skipLibCheck: true, rootDir: 'src' },
       include: ['src'],
     }));
-    write(app, 'package.json', JSON.stringify({ name: 'app', version: '0.0.0', dependencies: { '@acme/shapes': 'workspace:*', 'zeta-kit': '2.1.0' } }));
+    write(app, 'package.json', JSON.stringify({ name: 'app', version: '0.0.0', dependencies: { '@acme/shapes': 'workspace:*', 'zeta-kit': '2.1.0', pnpmkit: '1.0.0' } }));
     fs.mkdirSync(path.join(app, 'node_modules/@acme'), { recursive: true });
     fs.symlinkSync(path.join('..', '..', '..', 'shapes'), path.join(app, 'node_modules/@acme/shapes'), 'dir');
     write(scratch, 'node_modules/zeta-kit/package.json', JSON.stringify({ name: 'zeta-kit', version: '2.1.0', types: 'index.d.ts' }));
     write(scratch, 'node_modules/zeta-kit/index.d.ts', 'export interface Zeta { level: number; label: string }\n');
     write(app, 'src/hook.ts', HOOK);
 
+    // A pnpm-shaped install: the link leads into the store, which is under node_modules.
+    write(scratch, 'node_modules/.pnpm/pnpmkit@1.0.0/node_modules/pnpmkit/package.json', JSON.stringify({ name: 'pnpmkit', version: '1.0.0', types: 'index.d.ts' }));
+    write(scratch, 'node_modules/.pnpm/pnpmkit@1.0.0/node_modules/pnpmkit/index.d.ts', 'export interface Stored { depth: number; label: string }\n');
+    fs.symlinkSync(path.join('.pnpm', 'pnpmkit@1.0.0', 'node_modules', 'pnpmkit'), path.join(scratch, 'node_modules/pnpmkit'), 'dir');
+
     result = captureStub({
       repoRoot: scratch,
       tsconfigPath: 'packages/app/tsconfig.json',
       serviceName: 'linked-print',
       outDir: path.join(outer, 'stub'),
-      anchors: [anchor('A_linked', 'body()'), anchor('A_installed', 'zeta()')],
+      anchors: [anchor('A_linked', 'body()'), anchor('A_installed', 'zeta()'), anchor('A_stored', 'stored()')],
     });
     assert.ok(result.success, `capture failed: ${JSON.stringify(result.errors)}`);
     surface = fs.readFileSync(path.join(result.stub_dir, 'types/surface.d.ts'), 'utf8');
@@ -124,5 +135,10 @@ describe('a linked workspace package is printed as its declaring file', { skip: 
   it('keeps an installed package by its own specifier and pins it', () => {
     assert.match(aliasLine('A_installed'), /import\("zeta-kit"\)/);
     assert.strictEqual(result.pinned_dependencies['zeta-kit'], '2.1.0');
+  });
+
+  it('keeps a package the install links into its own store by its specifier and pin', () => {
+    assert.match(aliasLine('A_stored'), /import\("pnpmkit"\)/);
+    assert.strictEqual(result.pinned_dependencies.pnpmkit, '1.0.0');
   });
 });

@@ -159,25 +159,39 @@ interface Tracker {
 const leftmost = (name: any): any => (name?.left ? leftmost(name.left) : name);
 /** A file as a printed type names it: without its extension. */
 export const asModule = (file: string): string => file.replace(/(\.d)?\.[cm]?tsx?$/, '');
-/** The file a symbol is declared in, as a module. Absent for what an ambient module declares. */
 /**
- * Whether a bare specifier names a package that the install links to a folder
- * elsewhere (a workspace package): `node_modules/<name>` above `from` is a link.
+ * Whether a bare specifier names a workspace package: the nearest `node_modules/<name>` above `from`
+ * is a link whose real folder lies outside every `node_modules` folder. An installed package is not
+ * one, even where the install links it (pnpm links each into its store under `node_modules/.pnpm`).
+ * `known` keeps the answer for each package and starting folder.
  */
-const isLinkedPackage = (specifier: string, from: string): boolean => {
+const isLinkedPackage = (specifier: string, from: string, known: Map<string, boolean>): boolean => {
   if (/^(\.|\/|[A-Za-z]:)/.test(specifier)) return false;
   const parts = specifier.split('/');
   const name = specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
-  for (let dir = path.dirname(from); ; dir = path.dirname(dir)) {
-    try {
-      if (fs.lstatSync(path.join(dir, 'node_modules', name)).isSymbolicLink()) return true;
-    } catch {
-      // Nothing here: look one folder up.
+  const start = path.dirname(from);
+  const key = `${name}\0${start}`;
+  const kept = known.get(key);
+  if (kept !== undefined) return kept;
+  let answer = false;
+  for (let dir = start; ; dir = path.dirname(dir)) {
+    const place = path.join(dir, 'node_modules', name);
+    const found = fs.lstatSync(place, { throwIfNoEntry: false });
+    if (found) {
+      try {
+        answer = found.isSymbolicLink() && !/(^|[\\/])node_modules[\\/]/.test(fs.realpathSync(place));
+      } catch {
+        // A link that leads nowhere is no package.
+      }
+      break;
     }
-    if (path.dirname(dir) === dir) return false;
+    if (path.dirname(dir) === dir) break;
   }
+  known.set(key, answer);
+  return answer;
 };
 
+/** The file a symbol is declared in, as a module. Absent for what an ambient module declares. */
 const fileOf = (symbol: any): string | undefined => {
   const file = symbol?.declarations?.[0]?.getSourceFile();
   return file?.externalModuleIndicator ? asModule(file.fileName) : undefined;
@@ -189,6 +203,7 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
   let unprinted: LayerType[] = [];
   let prints = 0;
   const printed = new Map<string, any>();
+  const linkedKnown = new Map<string, boolean>();
   const printKey = (type: LayerType, flags: unknown, at: unknown) => `${type.id} ${flags} ${at ? idOf(at) : ''}`;
   /** What a tree says of its names is worked out when one is first asked for. */
   const keepPrint = (type: LayerType, at: any, node: any): any => {
@@ -272,7 +287,7 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
         // A workspace package reached through an install's link has no place in a stub
         // that pins installed packages only: its specifier would dangle there, so it is
         // written as the file that declares it. An installed package keeps its own.
-        const node = at?.getSourceFile && printed ? byDeclaringFile(printed, at.getSourceFile(), (specifier) => isLinkedPackage(specifier, program.fileId(at.getSourceFile()))) : printed;
+        const node = at?.getSourceFile && printed ? byDeclaringFile(printed, at.getSourceFile(), (specifier) => isLinkedPackage(specifier, program.fileId(at.getSourceFile()), linkedKnown)) : printed;
         const own = answered.typeToTypeNode(type, at, flags);
         for (const { symbol, meaning } of own ? trackedIn(own, printedFrom.get(own)!()) : []) tracker.trackSymbol(symbol, at, meaning);
         return node;
