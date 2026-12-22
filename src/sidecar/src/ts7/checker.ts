@@ -336,6 +336,26 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
       return wrap(unwrap(type).getIndexInfos().find((info: any) => info.keyType.flags & key));
     },
     getAugmentedPropertiesOfType: (type: LayerType) => type.getApparentProperties(),
+    /**
+     * A union's properties as TypeScript 6 lists them
+     * (`getPropertiesOfUnionOrIntersectionType`): each name a member has,
+     * kept when the union has it, an object member counting what it has from
+     * `Object`. TypeScript 7 leaves out what a member has only from
+     * `Object`, so `string | Key` had no `toString` (carrick#5836).
+     */
+    getPropertiesOfType: (type: LayerType) => {
+      if (!(type.flags & TypeFlags.Union)) return wrap(native.getPropertiesOfType(unwrap(type)));
+      const found = new Map<string, any>();
+      for (const member of type.types) {
+        for (const property of answered.getPropertiesOfType(member)) {
+          if (found.has(property.name)) continue;
+          const combined = type.getProperty(property.name);
+          if (combined) found.set(property.name, combined);
+        }
+        if (unwrap(member).getIndexInfos().length === 0) break;
+      }
+      return [...found.values()];
+    },
     getPropertyOfType: (type: LayerType, name: string) => type.getProperty(name),
     getPromisedTypeOfPromise: (type: LayerType) => {
       const awaited = wrap(native.getAwaitedType(unwrap(type)));

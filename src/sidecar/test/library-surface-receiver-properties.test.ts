@@ -77,6 +77,15 @@ export interface Factory {
 export declare const initRoot: Factory;
 `;
 
+// A key an object, bytes or a string: every member has `toString` and `valueOf`,
+// the object from `Object`.
+const UNION_KEY = `export interface Key { pem: string }
+export declare class Client {
+  constructor();
+  readonly signingKey: string | Uint8Array | Key;
+}
+`;
+
 interface Listed {
   status: string;
   errors?: string[];
@@ -128,6 +137,8 @@ describe('list_library_surface: receiver properties (carrick#3696)', () => {
         types: 'index.d.ts',
       }),
       'node_modules/fixture-foreign-base/index.d.ts': FOREIGN,
+      'node_modules/fixture-union-key/package.json': JSON.stringify({ name: 'fixture-union-key', version: '1.0.0', types: 'index.d.ts' }),
+      'node_modules/fixture-union-key/index.d.ts': UNION_KEY,
     };
     for (const [rel, text] of Object.entries(files)) {
       const file = path.join(root, rel);
@@ -209,6 +220,17 @@ describe('list_library_surface: receiver properties (carrick#3696)', () => {
     assert.ok((tiny.surfaces[0].properties_left_out ?? 0) > 0, 'the tiny budget leaves nothing out');
     const full = await list();
     assert.strictEqual(full.surfaces[0].properties_left_out, undefined);
+  });
+
+  it('lists a property typed by a union with an object member, by what every member has, from Object too', async () => {
+    // TypeScript 6 counts \`toString\` a property of \`string | Uint8Array | Key\`, \`Key\` having it from \`Object\`; TypeScript 7
+    // leaves it out of the union's properties, so the compiler layer listed
+    // no \`signingKey\` (carrick#5836).
+    const made = receiverOf(await list({}, ['fixture-union-key']), 'instance:new');
+    assert.deepStrictEqual(
+      made.properties?.map(p => [p.name, p.type, p.members.map(m => m.name)]),
+      [['signingKey', 'Key | Uint8Array<ArrayBufferLike> | string', ['toString', 'valueOf']]]
+    );
   });
 
   it('lists no properties for a package with no made instance', async () => {
