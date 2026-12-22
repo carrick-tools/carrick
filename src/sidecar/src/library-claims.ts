@@ -6056,7 +6056,7 @@ class DeclarationReader {
       const text = node === undefined ? this.checker.typeToString(type) : printTypeNode(this.orderUnions(node));
       // The compiler layer's builder takes no tracker, so it cannot be stopped
       // part way; a finished print over the guard is listed as not printed.
-      if (text.length > PRINT_LENGTH_GUARD) return NOT_PRINTED;
+      if (printOverGuard(text.length, ON_COMPILER_LAYER)) return NOT_PRINTED;
       return truncate(this.scrubbed(text));
     } catch (err) {
       if (err === stop) return NOT_PRINTED;
@@ -6703,6 +6703,17 @@ const PRINT_SYMBOL_BUDGET = 100_000;
  * (743,873 to 1,221,713) also read "too large", a known cost.
  */
 const PRINT_LENGTH_GUARD = 700_000;
+/** Whether `typescript` here is the compiler layer (src/ts7), the one that has native handles. */
+const ON_COMPILER_LAYER = 'NodeHandle' in ts;
+
+/**
+ * Whether a print of `length` characters is listed as not printed. Only on the
+ * compiler layer: TypeScript 6 stops a runaway print at its symbol budget, so
+ * the guard would only move what the lister (still on TypeScript 6) lists.
+ */
+export function printOverGuard(length: number, onLayer: boolean): boolean {
+  return onLayer && length > PRINT_LENGTH_GUARD;
+}
 const NOT_PRINTED = '<not printed: too large>';
 
 const TYPE_PRINTER = ts.createPrinter({ removeComments: true });

@@ -12,6 +12,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { SidecarClient } from './helpers.js';
 import { writeDeepPrintProject } from './deep-print-fixture.js';
+import { printOverGuard } from '../src/library-claims.js';
 
 interface Listed {
   status: string;
@@ -65,5 +66,14 @@ describe('list_library_surface: bounded print (carrick#3744)', () => {
     assert.strictEqual(entry(deep, 'fixture-deep-print'), entry(plain, 'fixture-plain-print'));
     const again = await list(['fixture-deep-print']);
     assert.strictEqual(again.surface_sha256, deep.surface_sha256);
+  });
+});
+
+describe('the print length guard (gate G6)', () => {
+  it('stops a print over 700,000 characters on the compiler layer only', () => {
+    assert.strictEqual(printOverGuard(700_001, true), true);
+    assert.strictEqual(printOverGuard(700_000, true), false);
+    // TypeScript 6 has its symbol budget; its listings do not move.
+    assert.strictEqual(printOverGuard(1_221_713, false), false);
   });
 });
