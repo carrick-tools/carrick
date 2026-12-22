@@ -3087,7 +3087,10 @@ pub fn refreshed_carried(
 }
 
 /// What a scan writes of a service's manifests, read at HEAD: `packages` and
-/// its serialized `package_json`.
+/// its serialized `package_json`, and the component files its walk does not
+/// open (carrick#5824). A changed component file is no input of the service,
+/// so without the last a carried blob keeps the count of an older tree: a
+/// service that gained its first `.vue` file would still state none.
 ///
 /// The setup gate's `package_json_hash` is not part of it. It says which
 /// manifests the stored detection, guidance and extraction config were made
@@ -3098,6 +3101,7 @@ pub fn refreshed_carried(
 pub struct ManifestProjection {
     pub packages: crate::packages::Packages,
     pub package_json: Option<String>,
+    pub component_files_unread: crate::boundary::Counted,
 }
 
 impl ManifestProjection {
@@ -3105,11 +3109,17 @@ impl ManifestProjection {
     /// holds. `package_json` is the sorted serialization of `packages`.
     fn differs_from(&self, stored: &CloudRepoData) -> bool {
         self.package_json != stored.package_json
+            || stored.boundary.as_ref().is_some_and(|boundary| {
+                boundary.component_files_unread.as_ref() != Some(&self.component_files_unread)
+            })
     }
 
     fn apply(&self, payload: &mut CloudRepoData) {
         payload.packages = Some(self.packages.clone());
         payload.package_json = self.package_json.clone();
+        if let Some(boundary) = payload.boundary.as_mut() {
+            boundary.component_files_unread = Some(self.component_files_unread.clone());
+        }
     }
 }
 
@@ -5104,6 +5114,7 @@ mod tests {
         let head = ManifestProjection {
             package_json: serde_json::to_string(&packages).ok(),
             packages,
+            component_files_unread: Default::default(),
         };
         (stored, head)
     }
@@ -5162,6 +5173,44 @@ mod tests {
         assert_eq!(written.package_json, head.package_json);
     }
 
+    /// carrick#5824. A component file is no input of a service, so a push that
+    /// adds one carries it: the written blob states HEAD's count, also over a
+    /// stored blob from before the field.
+    #[test]
+    fn a_carried_write_takes_heads_component_file_count() {
+        use crate::boundary::{Counted, ServiceBoundary, component_files_unread};
+        let count = |files: &[&str]| {
+            component_files_unread(files.iter().map(|file| file.to_string()), "/repo")
+        };
+        let head_count = count(&["/repo/src/Cart.vue"]);
+        for stored_count in [Some(Counted::default()), None] {
+            let (mut stored, mut head) = projections();
+            head.package_json = stored.package_json.clone();
+            head.component_files_unread = head_count.clone();
+            stored.boundary = Some(ServiceBoundary {
+                component_files_unread: stored_count,
+                ..Default::default()
+            });
+            let commit = stored.commit_hash.clone();
+            let write = |head: &ManifestProjection| {
+                refreshed_carried(
+                    stored.clone(),
+                    &stored,
+                    &[],
+                    &commit,
+                    false,
+                    true,
+                    Some(head),
+                )
+            };
+            let written = write(&head).expect("the count moved, so the service is written");
+            assert_eq!(
+                written.boundary.unwrap().component_files_unread,
+                Some(head_count.clone())
+            );
+        }
+    }
+
     /// The same projection at HEAD, or none read, writes nothing on a run
     /// that writes a local folder, and nothing on an uploading run whose
     /// stored blob is already at HEAD.
@@ -5171,6 +5220,7 @@ mod tests {
         let same = ManifestProjection {
             packages: stored.packages.clone().unwrap(),
             package_json: stored.package_json.clone(),
+            component_files_unread: Default::default(),
         };
         for head in [Some(&same), None] {
             assert!(

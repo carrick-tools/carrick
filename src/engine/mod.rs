@@ -3566,6 +3566,9 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                         .iter()
                         .map(|(id, boundary)| (carried_services.contains(id), boundary)),
                 ),
+                component_files_unread: crate::boundary::component_files_in(
+                    boundaries.iter().map(|(_, boundary)| boundary),
+                ),
                 dependencies: evidence.dependencies,
             }),
         functions: pr_functions,
@@ -13967,7 +13970,18 @@ fn head_manifest_projection(
 ) -> Option<crate::change_scope::ManifestProjection> {
     let mut packages = load_packages_for_service(repo_path, service).ok()?;
     relativize_packages(&mut packages, &canonical_repo_path(repo_path));
+    let walk = crate::file_finder::walk_service_quietly(
+        repo_path,
+        service,
+        &service_ignore_patterns(service),
+    );
     Some(crate::change_scope::ManifestProjection {
+        component_files_unread: crate::boundary::component_files_unread(
+            walk.component_files_unread
+                .iter()
+                .map(|file| file.display().to_string()),
+            repo_path,
+        ),
         package_json: serde_json::to_string(&packages).ok(),
         packages,
     })
@@ -15807,6 +15821,9 @@ fn discover_with_positions(
     } else {
         crate::file_finder::walk_service_quietly(repo_path, service, &ignore_patterns)
     };
+    if own {
+        crate::scan_health::record_component_files_unread(&walk.component_files_unread);
+    }
     let files = walk.files;
     // Timed separately from the parse that follows: the walk and the parse
     // scale with different things, and a scan that spends minutes in the walk
@@ -21253,6 +21270,41 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             head.package_json
         );
         assert_eq!(head.package_json, analysed.package_json);
+    }
+
+    /// carrick#5824. Discovery records the component files it lists and does
+    /// not open, and a carried service's count read at HEAD is the one an
+    /// analysis of the same tree states.
+    #[test]
+    fn discovery_and_a_carry_count_the_same_unread_component_files() {
+        const SERVICE: &str = "components-discovery";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/format.ts"),
+            "export const f = (n: number) => n;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/Cart.vue"),
+            "<script setup lang=\"ts\">\nimport { f } from './format';\nf(1);\n</script>\n",
+        )
+        .unwrap();
+        let repo_path = root.to_str().unwrap();
+        let service = Config::default();
+        let found = crate::current_service::sync_scope(Some(SERVICE.to_string()), || {
+            discover_files_and_symbols(repo_path, &service, Default::default()).unwrap()
+        });
+        assert_eq!(found.files.len(), 1);
+        let analysed = crate::boundary::component_files_unread(
+            crate::scan_health::component_files_unread_for(Some(SERVICE)).unwrap(),
+            repo_path,
+        );
+        assert_eq!(analysed.total, 1);
+        assert_eq!(analysed.reasons, ["src/Cart.vue: component_file_unread"]);
+        let head = head_manifest_projection(repo_path, &service).unwrap();
+        assert_eq!(head.component_files_unread, analysed);
     }
 
     #[test]

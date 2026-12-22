@@ -60,6 +60,25 @@ pub fn has_source_extension(path: &Path) -> bool {
         .is_some_and(is_source_extension)
 }
 
+/// Single-file component extensions the scan never opens (carrick#5824). Such
+/// a file holds a script block and a template the scan has no reader for, so
+/// the calls, imports and functions in it are missing from the index. The walk
+/// lists them so the service's boundary can say how many there are. Add a
+/// format here only while no reader opens it; one a reader learns to open
+/// moves to [`SOURCE_EXTENSIONS`].
+const COMPONENT_EXTENSIONS: [&str; 3] = ["vue", "svelte", "astro"];
+
+/// Whether `path` ends in one of [`COMPONENT_EXTENSIONS`], any case.
+fn is_component_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            COMPONENT_EXTENSIONS
+                .iter()
+                .any(|component| component.eq_ignore_ascii_case(extension))
+        })
+}
+
 /// File-name endings of a minified bundle, lower case (carrick#5167).
 const MINIFIED_SUFFIXES: &[&str] = &[".min.js", ".min.mjs", ".min.cjs", "-min.js"];
 
@@ -755,6 +774,9 @@ struct Stopped {
     /// Minified bundles the walk met and did not read ([`is_minified`],
     /// carrick#5167): source files by extension, left out by name.
     minified: Vec<PathBuf>,
+    /// Component files the walk met and has no reader for
+    /// ([`is_component_file`], carrick#5824).
+    components: Vec<PathBuf>,
 }
 
 /// What a service's carrick.json `exclude` leaves out (carrick#1990): paths
@@ -1012,6 +1034,13 @@ fn find_files_leaving_out(
             continue;
         }
 
+        // The folders whose tests the scan leaves out are left out here too:
+        // a test's component is no caller the index would have held.
+        if !ignored && is_component_file(path) && !has_test_dir(path, root_path) {
+            stopped.borrow_mut().components.push(path.to_path_buf());
+            continue;
+        }
+
         if is_scanned_source(path, root_path) {
             js_ts_files.push(Found {
                 path: path.to_path_buf(),
@@ -1145,6 +1174,9 @@ pub struct ServiceWalk {
     /// How many minified bundles the walk did not read (carrick#5167),
     /// each once however many roots reach it.
     pub minified: usize,
+    /// The component files the walk found and did not open (carrick#5824),
+    /// sorted, each once however many roots reach it.
+    pub component_files_unread: Vec<PathBuf>,
     /// In untrusted mode, the links the walk did not follow because their
     /// real path is outside the checkout (carrick#2230), sorted, each under
     /// `repo_path` as given.
@@ -1329,6 +1361,7 @@ pub fn walk_service_quietly(
         stopped.ignored.extend(included.stopped.ignored);
         stopped.outside.extend(included.stopped.outside);
         stopped.minified.extend(included.stopped.minified);
+        stopped.components.extend(included.stopped.components);
         // Only what the directory walk did not already count.
         let new: Vec<PathBuf> = included
             .stopped
@@ -1388,10 +1421,14 @@ pub fn walk_service_quietly(
     links_outside.dedup();
 
     // Not under a path the service's `exclude` already counts.
-    let mut minified = stopped.minified;
-    minified.sort();
-    minified.dedup();
-    minified.retain(|path| !stopped.excluded.iter().any(|seen| path.starts_with(seen)));
+    let not_excluded = |mut paths: Vec<PathBuf>| {
+        paths.sort();
+        paths.dedup();
+        paths.retain(|path| !stopped.excluded.iter().any(|seen| path.starts_with(seen)));
+        paths
+    };
+    let minified = not_excluded(stopped.minified);
+    let component_files_unread = not_excluded(stopped.components);
 
     ServiceWalk {
         files,
@@ -1404,6 +1441,7 @@ pub fn walk_service_quietly(
             files: excluded_files,
         },
         minified: minified.len(),
+        component_files_unread,
         links_outside,
     }
 }
@@ -2820,6 +2858,50 @@ mod tests {
         let walk = walk_service(root.to_str().unwrap(), service, ARTIFACT_IGNORES);
         assert_eq!(walk.minified, 5);
         assert_eq!(walk.excluded, ExcludedFiles::default());
+    }
+
+    /// carrick#5824. The walk lists the component files it does not open, each
+    /// once, and lists none it would not have read as source either: a test
+    /// folder, an `exclude`d folder, a nested service's own directory.
+    #[test]
+    fn component_files_are_listed_and_not_read() {
+        let tmp = tempdir().expect("temp dir");
+        let root = tmp.path();
+        for file in [
+            "web/src/main.ts",
+            "web/src/Cart.vue",
+            "web/src/Upper.VUE",
+            "web/src/Menu.svelte",
+            "web/src/page.astro",
+            "web/tests/Fixture.vue",
+            "web/old/Gone.vue",
+            "web/admin/Panel.vue",
+            "web/admin/main.ts",
+            "shared/Button.vue",
+        ] {
+            touch(root, file);
+        }
+        let mut services = resolved(&[("web", ""), ("web/admin", "")]);
+        // `shared` twice: a file two roots reach is listed once.
+        services[0].include = vec!["shared".to_string(), "shared".to_string()];
+        services[0].exclude = vec!["old/".to_string()];
+        let walk = walk_service(root.to_str().unwrap(), &services[0], ARTIFACT_IGNORES);
+        let listed: Vec<String> = walk
+            .component_files_unread
+            .iter()
+            .map(|path| path.strip_prefix(root).unwrap().display().to_string())
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "shared/Button.vue",
+                "web/src/Cart.vue",
+                "web/src/Menu.svelte",
+                "web/src/Upper.VUE",
+                "web/src/page.astro",
+            ]
+        );
+        assert_eq!(read_by(root, &services[0]), ["web/src/main.ts"]);
     }
 
     /// One statement of what is read: the walk, `service_would_read` and the

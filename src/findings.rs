@@ -1652,6 +1652,12 @@ pub struct Checked {
     /// and dropped nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rows_not_carried: Option<std::collections::BTreeMap<String, usize>>,
+    /// Component files (`.vue`, `.svelte`, `.astro`) this repo's services hold
+    /// that no scan opens (carrick#5824), so a caller this result names may
+    /// not be the only one. Absent when no service states the count: absent is
+    /// never zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub component_files_unread: Option<usize>,
     pub dependencies: DependencyCounts,
 }
 
@@ -2351,6 +2357,7 @@ mod tests {
             pairs_left_uncompared: 1,
             removals_not_checked: 0,
             rows_not_carried: None,
+            component_files_unread: None,
             dependencies: DependencyCounts {
                 shared: 41,
                 changed: Some(2),
@@ -2389,6 +2396,10 @@ mod tests {
             v["checked"]["rows_not_carried"],
             json!({"no_matching_call": 2})
         );
+        assert!(v["checked"].get("component_files_unread").is_none());
+        payload.checked.as_mut().unwrap().component_files_unread = Some(6);
+        let v = serde_json::to_value(&payload).unwrap();
+        assert_eq!(v["checked"]["component_files_unread"], 6);
 
         let Some(baseline) = &mut payload.baseline else {
             unreachable!()
