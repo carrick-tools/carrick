@@ -441,7 +441,11 @@ impl RequestSummaryInputs {
                 *out.counts.entry("kept".to_string()).or_default() += 1;
                 continue;
             }
-            let reach = self.row_reach(file, call.site.lo, call.site.hi);
+            let reach = self.untyped_key_reach(
+                file,
+                call,
+                self.row_reach(file, call.site.lo, call.site.hi),
+            );
             let key = match (&reach, graph) {
                 (Reach::Unknown(reason), Some(_)) => {
                     format!("graph_only/{}", Stop::from(*reason).as_str())
@@ -462,6 +466,46 @@ impl RequestSummaryInputs {
                 .insert((file.to_path_buf(), call.site.lo, call.site.hi), reach);
         }
         Some(out)
+    }
+
+    /// `reach`, the rows' answer for `call`, with an element access by an
+    /// untyped key read as an untyped receiver (carrick#5815).
+    ///
+    /// `channels[kind].send()` with `kind` untyped, in JavaScript, is `any`
+    /// on TypeScript 6 and the error type on TypeScript 7: the compiler
+    /// names nothing either way, and the call row reads `unresolved_name`
+    /// where `untyped_receiver` is true. The object's row has the error
+    /// type, and the key's own row is `any`: nothing is unresolved, the key
+    /// is untyped. A key that is itself the error type is a name that did
+    /// not resolve, and keeps `unresolved_name`.
+    fn untyped_key_reach(&self, file: &Path, call: &CallIr, reach: Reach) -> Reach {
+        if reach != Reach::Unknown(HoleReason::UnresolvedName) {
+            return reach;
+        }
+        let (Some(positions), Some(ir)) = (&self.positions, self.files.get(file)) else {
+            return reach;
+        };
+        let (Some((olo, ohi, discovery::ObjectForm::Member)), Some((klo, khi, key_form))) =
+            (call.receiver_object, call.receiver_key)
+        else {
+            return reach;
+        };
+        let key_kind = match key_form {
+            discovery::ObjectForm::Name => Kind::Ident,
+            discovery::ObjectForm::Member => Kind::Member,
+            discovery::ObjectForm::Call => Kind::Call,
+            discovery::ObjectForm::Other => return reach,
+        };
+        let object = positions.lookup(file, ir.swc_start(olo), ir.swc_start(ohi), Kind::Member);
+        let key = positions.lookup(file, ir.swc_start(klo), ir.swc_start(khi), key_kind);
+        match (object, key) {
+            (Ok(object), Ok(key))
+                if object.flags() & FLAG_ERROR_TYPE != 0 && key.flags() & FLAG_ANY != 0 =>
+            {
+                Reach::Unknown(HoleReason::UntypedReceiver)
+            }
+            _ => reach,
+        }
     }
 
     /// What the call spanning exactly `lo..hi` (discovery numbering) in

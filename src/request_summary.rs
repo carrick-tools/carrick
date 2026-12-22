@@ -1113,6 +1113,11 @@ struct CallIr {
     /// as: its span (discovery numbering) and form. `None` when the callee
     /// is no member access. Read by the receiver trace alone (carrick#2474).
     receiver_object: Option<(u32, u32, discovery::ObjectForm)>,
+    /// The key an element access reads, when that access is the object the
+    /// callee's member is read on (`channels[kind].send(…)`), as its span
+    /// and form. Read by the rows' answer for the call alone
+    /// ([`RequestSummaryInputs::untyped_key_reach`]).
+    receiver_key: Option<(u32, u32, discovery::ObjectForm)>,
     /// What the receiver trace walks an instance from (carrick#2474 R2a).
     /// Read by the trace alone.
     instance: InstanceIr,
@@ -8993,6 +8998,10 @@ impl Visit for CallWalker<'_, '_, '_> {
                 Callee::Expr(callee) => discovery::receiver_object(callee),
                 _ => None,
             },
+            receiver_key: match &call.callee {
+                Callee::Expr(callee) => discovery::receiver_key(callee),
+                _ => None,
+            },
             instance: self.reader.instance_ir(
                 match &call.callee {
                     Callee::Expr(callee) => Some(&**callee),
@@ -9077,6 +9086,7 @@ impl Visit for CallWalker<'_, '_, '_> {
                 spread_args: Vec::new(),
                 receiver_spans: Vec::new(),
                 receiver_object: None,
+                receiver_key: None,
                 instance: InstanceIr::default(),
                 constructs: false,
                 language_call: None,

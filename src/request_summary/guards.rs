@@ -1591,6 +1591,7 @@ impl CallWalker<'_, '_, '_> {
             spread_args: Vec::new(),
             receiver_spans: super::discovery::receiver_spans(&new.callee),
             receiver_object: super::discovery::receiver_object(&new.callee),
+            receiver_key: super::discovery::receiver_key(&new.callee),
             // The instance each argument holds, for a constructor parameter a
             // field is set from (carrick#1670 T3).
             instance: self.reader.instance_ir(None, args, self.scope),
@@ -1655,6 +1656,7 @@ impl CallWalker<'_, '_, '_> {
             spread_args: self.reader.spread_args(&call.args, self.scope),
             receiver_spans: super::discovery::receiver_spans(&call.callee),
             receiver_object: super::discovery::receiver_object(&call.callee),
+            receiver_key: super::discovery::receiver_key(&call.callee),
             instance: self.reader.instance_ir(Some(&call.callee), &[], self.scope),
             constructs: false,
             language_call: None,

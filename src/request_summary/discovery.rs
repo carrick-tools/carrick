@@ -728,6 +728,44 @@ pub(crate) fn receiver_object(callee: &Expr) -> Option<(u32, u32, ObjectForm)> {
     Some((span.lo.0, span.hi.0, form))
 }
 
+/// The key an element access reads, when the object the callee's member is
+/// read on is one (`channels[kind].send(…)`): the key's span (discovery
+/// numbering) and how it is written. `None` for any other object, and for a
+/// key that is no name, member access or call (a literal is no untyped
+/// key). Read where the compiler gives the object the error type, to tell
+/// an untyped key from a name that did not resolve ([`RequestSummaryInputs::untyped_key_reach`]).
+pub(crate) fn receiver_key(callee: &Expr) -> Option<(u32, u32, ObjectForm)> {
+    use crate::graphql_document_sites::unwrap_expression;
+    let object = match unwrap_expression(callee) {
+        Expr::Member(member) => &member.obj,
+        Expr::OptChain(OptChainExpr { base, .. }) => match &**base {
+            OptChainBase::Member(member) => &member.obj,
+            OptChainBase::Call(_) => return None,
+        },
+        _ => return None,
+    };
+    let element = match unwrap_expression(object) {
+        Expr::Member(member) => member,
+        Expr::OptChain(OptChainExpr { base, .. }) => match &**base {
+            OptChainBase::Member(member) => member,
+            OptChainBase::Call(_) => return None,
+        },
+        _ => return None,
+    };
+    let MemberProp::Computed(computed) = &element.prop else {
+        return None;
+    };
+    let key = unwrap_expression(&computed.expr);
+    let form = match key {
+        Expr::Ident(_) => ObjectForm::Name,
+        Expr::Member(_) => ObjectForm::Member,
+        Expr::Call(_) => ObjectForm::Call,
+        _ => return None,
+    };
+    let span = key.span();
+    Some((span.lo.0, span.hi.0, form))
+}
+
 /// What holds the receiver a labelled call is made on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
