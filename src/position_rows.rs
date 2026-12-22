@@ -679,7 +679,7 @@ fn build_stamp_from(build: Option<&crate::cloud_storage::ScannerBuild>) -> Strin
     format!("{} {commit}", env!("CARGO_PKG_VERSION"))
 }
 
-fn walk_stamp() -> String {
+pub(crate) fn walk_stamp() -> String {
     walk_stamp_from(
         crate::cloud_storage::ScannerBuild::current().as_ref(),
         walk_compiler(),
