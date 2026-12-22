@@ -142,4 +142,64 @@ describe('capture reads a serialised request body through JSON.stringify (#1162)
     assert.match(declared('Endpoint_link_Request'), /billId: string/);
     assert.match(declared('Endpoint_search_Request'), /limit: number/);
   });
+  // The model's located payload for `body: JSON.stringify(body)` is the
+  // serialised value's own text, `body`. The first node with that text in
+  // source order is the property KEY, which reads as the property's `string`;
+  // a member or key name is not a value the text names, so the locator skips
+  // it and reads the argument.
+  it('reads the argument, not the key that shares its name', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-keyname-'));
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: { strict: true, target: 'es2022', module: 'esnext', moduleResolution: 'bundler' },
+        include: ['src'],
+      })
+    );
+    const source = `export interface CompleteBody {
+  completion: { id: string };
+  attempts: number;
+}
+
+declare function wrap(url: string, init: { method: string; body?: string }): Promise<unknown>;
+
+export function complete(body: CompleteBody) {
+  return wrap("/complete", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+`;
+    fs.writeFileSync(path.join(dir, 'src', 'client.ts'), source);
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-keyname-out-'));
+    try {
+      const line = source.slice(0, source.indexOf('body: JSON.stringify(body)')).split('\n').length;
+      const result = captureStub({
+        repoRoot: dir,
+        serviceName: 'key-name',
+        outDir,
+        anchors: [
+          {
+            kind: 'infer',
+            alias: 'Endpoint_complete_Request',
+            source_file: 'src/client.ts',
+            anchor_origin: 'deterministic-infer',
+            line_number: line,
+            expression_text: 'body',
+          },
+        ],
+      });
+      assert.ok(result.success, `capture failed: ${JSON.stringify(result.errors)}`);
+      const surface = fs.readFileSync(path.join(outDir, 'types/surface.d.ts'), 'utf-8');
+      const start = surface.indexOf('export type Endpoint_complete_Request =');
+      assert.ok(start >= 0, surface);
+      const declared = surface.slice(start).split(/export type (?!Endpoint_complete_Request)/)[0].replace(/\s+/g, ' ');
+      assert.ok(!/=\s*string;/.test(declared), `the key's string, not the body: ${declared}`);
+      assert.ok(/attempts/.test(declared) || /CompleteBody/.test(declared), declared);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(outDir, { recursive: true, force: true });
+    }
+  });
 });

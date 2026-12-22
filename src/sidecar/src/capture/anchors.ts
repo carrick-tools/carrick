@@ -25,6 +25,7 @@ import {
   callNamedBy,
   callResultNamesNoCall,
   firstExactLocatorMatch,
+  isMemberName,
   isPreferredTarget,
 } from './site-node.js';
 import { readResultLabel } from './result-label.js';
@@ -1712,14 +1713,21 @@ function tightestCoveringNode(
 /**
  * The node a locator's text names: the first exact match on or after the line
  * among the nodes a value type can be read at (`firstExactLocatorMatch`,
- * carrick#3500).
+ * carrick#3500). A member or key name is not one: in `body:
+ * JSON.stringify(body)` the text `body` names the argument, and the key
+ * before it reads as the property's `string`, not the object serialised.
  */
 export function nodeByExpressionText(
   sourceFile: ts.SourceFile,
   text: string,
   fromLine?: number
 ): ts.Node | undefined {
-  return firstExactLocatorMatch(sourceFile, text, fromLine, isPreferredTarget);
+  return firstExactLocatorMatch(
+    sourceFile,
+    text,
+    fromLine,
+    (node) => isPreferredTarget(node) && !isMemberName(node)
+  );
 }
 
 function firstExpressionOnLine(

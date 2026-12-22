@@ -578,7 +578,7 @@ export function isPreferredTarget(node: ts.Node): boolean {
  * member's name. A variable's or parameter's own name stays: it names the
  * value the text does, and it is where the source states its type.
  */
-function isMemberName(node: ts.Node): boolean {
+export function isMemberName(node: ts.Node): boolean {
   const parent = node.parent;
   if (!parent) return false;
   return (
