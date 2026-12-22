@@ -21,7 +21,10 @@ const lib = await import(path.join(SIDECAR, 'scripts', 'lay-compiler.mjs'));
 const tsrsFolder = `${process.platform}-${process.arch}${process.platform === 'linux' ? '-gnu' : ''}`;
 const exe = process.platform === 'win32' ? 'tsrs.exe' : 'tsrs';
 
-describe('layCompiler lays the native compiler beside TypeScript 6 library files', () => {
+// The layer's shards replace `typescript` with the layer's own folder, which has no library files to lay.
+const hasTypescriptSix = fs.existsSync(path.join(FROM, 'typescript', 'lib', 'lib.d.ts'));
+
+describe('layCompiler lays the native compiler beside TypeScript 6 library files', { skip: !hasTypescriptSix && 'TypeScript 6 is not installed in this layout' }, () => {
   let to: string;
   before(() => {
     to = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-lay-compiler-'));
