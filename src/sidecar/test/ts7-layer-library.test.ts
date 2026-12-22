@@ -15,6 +15,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type six from 'typescript';
 import ours from '../src/ts7/index.js';
+import { programsBuilt } from '../src/ts7/program.js';
 import { libraryFolder, libraryVersion, ownLibrary } from '../src/ts7/session.js';
 
 type Compiler = typeof six;
@@ -33,13 +34,14 @@ const SOURCE = [
 ].join('\n');
 
 /** A program of one file over `esnext`, whose library reaches the names only the native compiler files under other names. */
-function program(text: string, before?: { made: six.Program; file: string }) {
+function program(text: string, before?: { made: six.Program; file: string }, target = layer.ScriptTarget.ESNext) {
   const root = before ? path.dirname(before.file) : fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ts7-library-')));
   if (!before) homes.push(root);
   const file = path.join(root, 'a.ts');
   fs.writeFileSync(file, text);
-  const options = { target: layer.ScriptTarget.ESNext, module: layer.ModuleKind.ESNext, strict: true, noEmit: true, types: [] } as six.CompilerOptions;
+  const options = { target, module: layer.ModuleKind.ESNext, strict: true, noEmit: true, types: [] } as six.CompilerOptions;
   const made = layer.createProgram([file], options, layer.createCompilerHost(options), before?.made);
+  void made.getTypeChecker();
   return { made, file, source: made.getSourceFile(file)! };
 }
 
@@ -102,5 +104,36 @@ describe('the compiler layer reads the engine\'s own library files', () => {
     const next = program(`${SOURCE}\nexport const more = items.length;`, first);
     assert.deepStrictEqual(next.made.getSemanticDiagnostics(next.source).map((d) => d.code), []);
     assert.strictEqual(arrayLine(next.made, next.source), lineOf(own, 'interface Array<T> {'));
+  });
+
+  it('an edit that reaches a library file the program did not have reads it from the engine\'s folder too', () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ts7-library-edit-')));
+    homes.push(root);
+    const file = path.join(root, 'a.ts');
+    const options = { target: layer.ScriptTarget.ES2022, module: layer.ModuleKind.ESNext, strict: true, noEmit: true, types: [] } as six.CompilerOptions;
+    // One host whose file the edit changes, as ts-morph's project is.
+    let text = 'export const items = [1, 2, 3];';
+    const disk = layer.createCompilerHost(options);
+    const held = new Map<string, six.SourceFile>();
+    const host = {
+      ...disk,
+      readFile: (name: string) => (name === file ? text : disk.readFile(name)),
+      fileExists: (name: string) => name === file || disk.fileExists(name),
+      getSourceFile: (name: string, target: any) => {
+        if (name !== file) return disk.getSourceFile(name, target);
+        if (held.get(name)?.text !== text) held.set(name, layer.createSourceFile(name, text, target, true));
+        return held.get(name);
+      },
+    } as six.CompilerHost;
+    const first = layer.createProgram([file], options, host);
+    void first.getTypeChecker();
+    const { whole, moved } = programsBuilt;
+    text = `/// <reference lib="esnext.array" />\n${SOURCE}`;
+    const next = layer.createProgram([file], options, host, first);
+    const source = next.getSourceFile(file)!;
+    // The compiler was told of the edit, and built no program anew.
+    assert.deepStrictEqual({ whole: programsBuilt.whole - whole, moved: programsBuilt.moved - moved }, { whole: 0, moved: 1 });
+    assert.strictEqual(typeOf(next, source, 1), 'Promise<number[]>');
+    assert.strictEqual(arrayLine(next, source), lineOf(own, 'interface Array<T> {'));
   });
 });
