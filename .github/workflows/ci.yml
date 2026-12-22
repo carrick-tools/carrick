@@ -168,7 +168,7 @@ jobs:
           - shard: ts7-layer
             runner: cargo
             targets: >-
-              --test check_changed_layer_test
+              --test check_changed_layer_test --test untyped_key_receiver_test
           - shard: steps
             runner: steps
             targets: >-
