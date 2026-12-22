@@ -1885,9 +1885,10 @@ fn a_client_base_reads_through_the_resolver() {
         Vec::<String>::new(),
         "{rows:#?}"
     );
-    // An options object the resolver cannot read keeps the host-free reading
-    // of today and is counted (R3): only a spread, an exported object, one
-    // handed to more than one maker call.
+    // An options object the resolver cannot read keeps the path the call
+    // writes and is counted (R3): only a spread, an exported object, one
+    // handed to more than one maker call. Its row states an unread base
+    // (carrick#5825).
     for file in ["b-opts-spread-only", "b-opts-exported", "b-opts-written"] {
         assert_eq!(paths(file), vec![format!("/p/{file}")], "{file}: {rows:#?}");
     }
@@ -1899,6 +1900,19 @@ fn a_client_base_reads_through_the_resolver() {
         ],
         "{rows:#?}"
     );
+    let bases = graph_bases(&on);
+    for at in [
+        "src/b-opts-spread-only.ts:4 /p/b-opts-spread-only",
+        "src/b-opts-exported.ts:4 /p/b-opts-exported",
+        "src/b-opts-written.ts:5 /p/b-opts-written",
+        "src/b-opts-twice.ts:5 /p/b-opts-twice",
+    ] {
+        assert_eq!(
+            bases.get(at).map(String::as_str),
+            Some("injected - -"),
+            "{at}: {bases:#?}"
+        );
+    }
     let unread = log.split("bases_options_unread=").nth(1).map(|rest| {
         rest.chars()
             .take_while(char::is_ascii_digit)
@@ -1922,6 +1936,88 @@ fn a_client_base_reads_through_the_resolver() {
         vec!["/p/b-opts-const-nobase".to_string()],
         "{rows:#?}"
     );
+}
+
+/// Every HTTP call row of the blobs' mount graphs, as `file:line path` to the
+/// base it states: `kind written env_var`, `-` for a part it states none of,
+/// and `none` for a row with no base.
+fn graph_bases(blobs: &Blobs) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for text in blobs.values() {
+        let blob: serde_json::Value = serde_json::from_str(text).unwrap();
+        for row in blob["mount_graph"]["data_calls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+        {
+            let word = |value: &serde_json::Value| match value.as_str() {
+                Some(text) if !text.is_empty() => text.to_string(),
+                _ => "-".to_string(),
+            };
+            let base = match &row["base"] {
+                serde_json::Value::Null => "none".to_string(),
+                base => format!(
+                    "{} {} {}",
+                    word(&base["kind"]),
+                    word(&base["written"]),
+                    word(&base["env_var"])
+                ),
+            };
+            out.insert(
+                format!(
+                    "{} {}",
+                    word(&row["file_location"]),
+                    word(&row["canonical_path"])
+                ),
+                base,
+            );
+        }
+    }
+    out
+}
+
+/// carrick#5825: a request through a client whose base the code does not
+/// state as one text says so, on whichever row states it, and names the
+/// environment variable the base reads; it never states a relative base. A
+/// client made with no base, or with a literal relative one, stays relative,
+/// and so does its request beside an unread one on the same line. Protocols:
+/// HTTP clients (the one operation a base is joined to today).
+#[test]
+fn a_client_whose_base_is_unread_states_no_relative_base() {
+    let on = scan_fixture("client-base-unread");
+    let bases = graph_bases(&on);
+    let vite = "injected ${import.meta.env.VITE_API_URL} VITE_API_URL";
+    let process = "injected ${process.env.API_URL} API_URL";
+    let relative = "relative - -";
+    for (at, want) in [
+        ("src/use.ts:3 /p/spread", vite),
+        ("src/use.ts:4 /p/spread-imported", vite),
+        // The options are an object the resolver does not read.
+        ("src/use.ts:5 /p/spread-only", "injected - -"),
+        ("src/use.ts:6 /p/imported", "injected - -"),
+        ("src/use.ts:7 /p/plain", process),
+        ("src/use.ts:8 /p/imported-value", "injected - -"),
+        ("src/use.ts:9 /p/fallback", process),
+        // Two literals: no one base.
+        ("src/use.ts:10 /p/conditional", "injected - -"),
+        ("src/use.ts:11 /p/none", relative),
+        ("src/use.ts:12 /p/no-key", relative),
+        ("src/use.ts:17 /p/no-key-imported", relative),
+        ("src/use.ts:18 /p/no-key-options", relative),
+        ("src/use.ts:13 /p/relative", relative),
+        ("src/use.ts:16 /p/spread", vite),
+        ("src/use.ts:16 /p/none", relative),
+        // Rows the site pass states itself.
+        ("src/direct.ts:4 /p/direct", "injected - -"),
+        ("src/direct.ts:7 /p/direct-none", "none"),
+        ("src/handed.ts:7 /p/handed", "injected - -"),
+    ] {
+        assert_eq!(
+            bases.get(at).map(String::as_str),
+            Some(want),
+            "{at}: {bases:#?}"
+        );
+    }
 }
 
 /// carrick#3504 S5b: a walk root's base follows the agreement the reader's

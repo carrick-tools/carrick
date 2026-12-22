@@ -1161,6 +1161,48 @@ pub struct Decided {
     /// ([`super::discovery::Discovery::declarations_unanswered`]); the
     /// tests of carrick#4155 hold both halves to every move.
     pub scopes_unanswered: BTreeSet<(String, u32, u32)>,
+    /// The requests through an instance whose base the code does not state
+    /// as one text ([`Self::carry_instance_bases`], carrick#5825): no row of
+    /// one states a relative base.
+    pub unread_bases: Vec<UnreadBase>,
+}
+
+/// A request through a library instance made with a base this pass could not
+/// read as one text (carrick#5825), and what the rows stated for it say
+/// their base is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadBase {
+    /// The labelled call: its repo-relative file, and its line.
+    pub request: (String, u32),
+    /// Where a row for the request may stand: the labelled call, the call
+    /// that decides it, and each summary row it yielded to.
+    pub places: BTreeSet<(String, u32)>,
+    /// The path as the deciding call states it, where it states one.
+    pub path: Option<String>,
+    pub base: crate::call_base::CallBaseResolution,
+}
+
+impl UnreadBase {
+    fn of(site: &DecidedSite, rows: &[(String, u32)], env: Option<&EnvRead>) -> Self {
+        let request = (site.end.file.clone(), site.end.line);
+        UnreadBase {
+            places: rows
+                .iter()
+                .cloned()
+                .chain([request.clone(), (site.file.clone(), site.line)])
+                .collect(),
+            request,
+            path: site.name_text(),
+            base: match env {
+                Some(env) => crate::call_base::unread_base_reading(
+                    &env.base.written,
+                    &env.base.name,
+                    env.fallback.as_deref(),
+                ),
+                None => crate::call_base::unread_base(),
+            },
+        }
+    }
 }
 
 /// A discovered call whose request is decided lower down its chain
@@ -5776,7 +5818,12 @@ enum MadeBase {
     Text(String),
     /// A maker was handed a base the code does not state as text, the
     /// makers disagree, or the instance is used in a way that may change it.
-    Unstated,
+    /// Holds the one environment read the base is, where it is one.
+    Unstated(Option<EnvRead>),
+    /// Whether a maker was handed a base is not read: an options object the
+    /// resolver does not read, or no maker the code names. The site keeps
+    /// its path, and its base is unread (carrick#5825), never absent.
+    Unread(Option<EnvRead>),
 }
 
 /// The base one maker call of `export` was handed, as the export's make
@@ -5809,29 +5856,33 @@ fn maker_base(
         && let Some(read) = reads.fold.arg_texts(file, span, arg, key)
     {
         return match read {
-            super::resolve::ArgTexts::Values(values) => agreed_text(&values),
-            // An options object the resolver cannot read keeps today's
-            // host-free reading, counted: ruled on once main's check
-            // reports it (R3).
+            super::resolve::ArgTexts::Values(values) => match agreed_text(&values) {
+                MadeBase::Unstated(_) => MadeBase::Unstated(reads.env_read(file, span, arg, key)),
+                base => base,
+            },
+            // An options object the resolver cannot read may hold the key.
             super::resolve::ArgTexts::Unread(_) => {
                 reads.options_unread += 1;
-                MadeBase::None
+                MadeBase::Unread(reads.env_read(file, span, arg, key))
             }
         };
     }
     if !super::library_sites::arg_supplied(args, arg, key) {
         // An options object the resolver does not read at all (a parameter
-        // no caller fills, a call result) reads as absent, as it always did.
-        // Counted: ruled on once main's check reports it (R3).
-        if args
-            .get(arg)
-            .is_some_and(|held| held.object.is_none() && held.text.is_none() && !held.spread)
-        {
-            reads.options_unread += 1;
+        // no caller fills, a call result), or one a spread or a computed key
+        // may write the key in, may hold a base. A value that is no object
+        // holds none.
+        let may_hold = args.get(arg).is_some_and(|held| match &held.object {
+            Some(object) => object.open,
+            None => held.text.is_none() && !held.non_string && !held.function,
+        });
+        if !may_hold {
+            return MadeBase::None;
         }
-        return MadeBase::None;
+        reads.options_unread += 1;
+        return MadeBase::Unread(None);
     }
-    MadeBase::Unstated
+    MadeBase::Unstated(None)
 }
 
 /// The base slot the make claim of `export` names for a maker call of
@@ -5861,6 +5912,15 @@ fn base_slot<'e>(
     })
 }
 
+/// Whether a maker the claims of `export` label takes a base.
+fn takes_base(export: &crate::library_claims::ExportClaims) -> bool {
+    use crate::services::type_sidecar::LibraryClaim;
+    export
+        .claims
+        .iter()
+        .any(|claim| matches!(claim, LibraryClaim::Make { base: Some(_), .. }))
+}
+
 /// One environment read a maker's base is: the read as the source writes it
 /// (`import.meta.env.VITE_ORDERS_URL`, never re-spelled) and the variable it
 /// names (`VITE_ORDERS_URL`).
@@ -5868,6 +5928,59 @@ fn base_slot<'e>(
 pub struct EnvBase {
     pub written: String,
     pub name: String,
+}
+
+/// An environment read a base is, and the literal written beside it
+/// (`import.meta.env.URL ?? "http://localhost:3000"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct EnvRead {
+    base: EnvBase,
+    fallback: Option<String>,
+}
+
+/// The one environment read `term`, written in `file`, is, read through the
+/// module's bindings and the callers: `Some` only where every value it reads
+/// renders as exactly one read of that one variable, spelled one way, with
+/// one fallback. The one reading [`maker_base_env`] and
+/// [`BaseReads::env_read`] share.
+fn one_env_read(
+    resolver: &Resolver<'_>,
+    file: &Path,
+    term: &super::resolve::ValueAt,
+) -> Option<EnvRead> {
+    let mut reads: BTreeSet<EnvRead> = BTreeSet::new();
+    for value in &resolver.pieces_through_callers(file, term) {
+        if falls_back(resolver, value).is_some() {
+            return None;
+        }
+        match rendered(resolver, value, value.callers.len()).as_slice() {
+            [
+                Piece::Opaque {
+                    end:
+                        super::Root::Env {
+                            written,
+                            name,
+                            fallback,
+                        },
+                    ..
+                },
+            ] => {
+                reads.insert(EnvRead {
+                    base: EnvBase {
+                        written: written.clone(),
+                        name: name.clone(),
+                    },
+                    fallback: fallback.clone(),
+                });
+            }
+            _ => return None,
+        }
+    }
+    let mut reads = reads.into_iter();
+    match (reads.next(), reads.next()) {
+        (Some(read), None) => Some(read),
+        _ => None,
+    }
 }
 
 /// The environment read the maker call `site` of `export` is handed as its
@@ -5893,37 +6006,9 @@ pub(in crate::request_summary) fn maker_base_env(
         return None;
     }
     let term = site.arg_texts.get(slot.arg as usize)?.as_ref()?;
-    let values = resolver.pieces_through_callers(&site.file, term);
-    let mut reads: BTreeSet<EnvBase> = BTreeSet::new();
-    for value in &values {
-        if falls_back(resolver, value).is_some() {
-            return None;
-        }
-        match rendered(resolver, value, value.callers.len()).as_slice() {
-            [
-                Piece::Opaque {
-                    end:
-                        super::Root::Env {
-                            written,
-                            name,
-                            fallback: None,
-                        },
-                    ..
-                },
-            ] => {
-                reads.insert(EnvBase {
-                    written: written.clone(),
-                    name: name.clone(),
-                });
-            }
-            _ => return None,
-        }
-    }
-    let mut reads = reads.into_iter();
-    match (reads.next(), reads.next()) {
-        (Some(read), None) => Some(read),
-        _ => None,
-    }
+    one_env_read(resolver, &site.file, term)
+        .filter(|read| read.fallback.is_none())
+        .map(|read| read.base)
 }
 
 /// The environment variables this service's own maker calls of a `served`
@@ -5984,7 +6069,7 @@ fn agreed_text(values: &[TextValue]) -> MadeBase {
                 texts.insert(text);
             }
             TextValue::Text { .. } | TextValue::Hole { .. } | TextValue::Pieced(_) => {
-                return MadeBase::Unstated;
+                return MadeBase::Unstated(None);
             }
         }
     }
@@ -5992,7 +6077,7 @@ fn agreed_text(values: &[TextValue]) -> MadeBase {
     match (texts.next(), texts.next()) {
         (None, _) => MadeBase::None,
         (Some(text), None) => MadeBase::Text(text.to_string()),
-        _ => MadeBase::Unstated,
+        _ => MadeBase::Unstated(None),
     }
 }
 
@@ -6005,23 +6090,64 @@ struct BaseReads<'f, 'r> {
     options_unread: usize,
 }
 
+impl BaseReads<'_, '_> {
+    /// The environment read the base slot of the maker call at `span` in
+    /// `file` is ([`one_env_read`]).
+    fn env_read(
+        &mut self,
+        file: &str,
+        span: (u32, u32),
+        arg: usize,
+        key: Option<&str>,
+    ) -> Option<EnvRead> {
+        let (file, term) = self.fold.arg_term(file, span, arg, key)?;
+        one_env_read(self.fold.resolver(), file, &term)
+    }
+}
+
 /// One instance's base from the bases of its makers: every maker handed the
 /// same literal, or none handed one. Makers that disagree, or a base one
-/// maker does not state as text, are `Unstated`.
+/// maker does not state as text, are `Unstated`; makers handed no base the
+/// code states, one of whose options are unread, are `Unread`. Either names
+/// an environment read only where every maker's base is that read.
 fn agreed_base(bases: impl IntoIterator<Item = MadeBase>) -> MadeBase {
-    let mut seen: BTreeSet<Option<String>> = BTreeSet::new();
+    let mut stated: BTreeSet<Option<String>> = BTreeSet::new();
+    let mut envs: BTreeSet<Option<EnvRead>> = BTreeSet::new();
+    let (mut unstated, mut unread) = (false, false);
     for base in bases {
         match base {
-            MadeBase::Unstated => return MadeBase::Unstated,
-            MadeBase::None => seen.insert(None),
-            MadeBase::Text(text) => seen.insert(Some(text)),
-        };
+            MadeBase::Unstated(env) => {
+                unstated = true;
+                envs.insert(env);
+            }
+            MadeBase::Unread(env) => {
+                unread = true;
+                envs.insert(env);
+            }
+            MadeBase::None => {
+                stated.insert(None);
+            }
+            MadeBase::Text(text) => {
+                stated.insert(Some(text));
+            }
+        }
     }
-    let mut seen = seen.into_iter();
-    match (seen.next(), seen.next()) {
+    let texts = stated.iter().any(Option::is_some);
+    let env = match envs.pop_first() {
+        Some(env) if envs.is_empty() && stated.is_empty() => env,
+        _ => None,
+    };
+    if unstated || (unread && texts) {
+        return MadeBase::Unstated(env);
+    }
+    if unread {
+        return MadeBase::Unread(env);
+    }
+    let mut stated = stated.into_iter();
+    match (stated.next(), stated.next()) {
         (None | Some(None), None) => MadeBase::None,
         (Some(Some(text)), None) => MadeBase::Text(text),
-        _ => MadeBase::Unstated,
+        _ => MadeBase::Unstated(None),
     }
 }
 
@@ -6068,7 +6194,7 @@ fn made_base(
 /// could not read inside the code (R1, D6).
 fn instance_base(bases: impl IntoIterator<Item = MadeBase>, may_change: bool) -> MadeBase {
     match agreed_base(bases) {
-        MadeBase::Text(_) if may_change => MadeBase::Unstated,
+        MadeBase::Text(_) if may_change => MadeBase::Unstated(None),
         base => base,
     }
 }
@@ -6081,10 +6207,13 @@ fn instance_base(bases: impl IntoIterator<Item = MadeBase>, may_change: bool) ->
 /// service) adds nothing; a hole inside it that the walk could not read
 /// (`Unread`, `RunsByLibrary`, `CallbackOption`) may hold another base, so a
 /// stated base is dropped (carrick#3504 S5b, R1). Roots that disagree are
-/// `Unstated`, and no root is `None`. `receiver_written` is whether the
+/// `Unstated`. Holes and no root are an instance the code hands no maker of
+/// (`Unread`) where a maker of the labelled export may take a base, and a
+/// call through no instance is `None`. `receiver_written` is whether the
 /// code writes through the site's own receiver (`api.defaults.baseURL = u`),
 /// the walk root's `contested`.
 fn walked_base(
+    end: &LabelledEnd,
     instances: &[InstanceEnd],
     exports: &[crate::library_claims::ExportClaims],
     receiver_written: bool,
@@ -6096,6 +6225,14 @@ fn walked_base(
             Some(InstanceHole::Unread | InstanceHole::RunsByLibrary | InstanceHole::CallbackOption)
         )
     });
+    if !instances.is_empty()
+        && instances.iter().all(|end| end.hole().is_some())
+        && exports.iter().any(|claims| {
+            claims.package == end.package && claims.export == end.export && takes_base(claims)
+        })
+    {
+        return MadeBase::Unread(None);
+    }
     let bases: Vec<MadeBase> = instances
         .iter()
         .filter_map(|end| {
@@ -6127,7 +6264,11 @@ fn walked_base(
             )
         })
         .collect();
-    instance_base(bases, receiver_written || unread_in_code)
+    match instance_base(bases, receiver_written || unread_in_code) {
+        // The instance the walk could not read may hold a base.
+        MadeBase::None if unread_in_code => MadeBase::Unread(None),
+        base => base,
+    }
 }
 
 /// Whether the code writes through the receiver of the call at `site`
@@ -6280,9 +6421,12 @@ impl Decided {
     /// to that base, so the base is joined to the path as the summaries join
     /// one. A base the code does not state as text, or one the path cannot
     /// be written on, leaves the site out: a host-free path would read as a
-    /// call into this system. Returns how many sites were left out, and how
-    /// many options arguments of a maker the resolver could not read at all
-    /// (carrick#3504 S5a, R3).
+    /// call into this system. Every site whose base is not read as one text,
+    /// left out or not, is saved in [`Self::unread_bases`], and so is each of
+    /// `yielded`: the summaries, or a model, state its request with no base,
+    /// and that row must not claim one is absent (carrick#5825). Returns how
+    /// many sites were left out, and how many options arguments of a maker
+    /// the resolver could not read at all (carrick#3504 S5a, R3).
     pub fn carry_instance_bases(
         &mut self,
         root: &Path,
@@ -6290,6 +6434,7 @@ impl Decided {
         exports: &[crate::library_claims::ExportClaims],
         inputs: &RequestSummaryInputs,
         siblings: &[&RequestSummaryInputs],
+        yielded: &[Yielded],
     ) -> BaseCarry {
         let mut fold = super::site_record::NameFold::new(inputs, siblings, root);
         let calls = Calls::index(inputs);
@@ -6309,14 +6454,13 @@ impl Decided {
                 )
             })
             .collect();
-        let before = self.sites.len();
-        self.sites.retain_mut(|site| {
+        // The reader's makers first; where it holds no instance for the
+        // call, the roots the instance walk ends at (carrick#3488).
+        let mut base_of = |site: &DecidedSite| {
             if site.end.role != "http_client" || site.key.is_some() || site.name.is_empty() {
-                return true;
+                return MadeBase::None;
             }
-            // The reader's makers first; where it holds no instance for the
-            // call, the roots the instance walk ends at (carrick#3488).
-            let base = match at.get(&(
+            match at.get(&(
                 site.end.file.clone(),
                 site.end.span_start,
                 site.end.span_end,
@@ -6326,18 +6470,33 @@ impl Decided {
                 }
                 _ => {
                     let written = receiver_written(&calls, inputs, root, site);
-                    walked_base(&site.instances, exports, written, &mut reads)
-                }
-            };
-            match base {
-                MadeBase::None => true,
-                MadeBase::Unstated => false,
-                MadeBase::Text(base) => {
-                    site.name = super::join_base(&[Piece::Lit(base)], &site.name);
-                    site.name_text().is_some()
+                    walked_base(&site.end, &site.instances, exports, written, &mut reads)
                 }
             }
+        };
+        let mut unread = Vec::new();
+        for gone in yielded {
+            if let MadeBase::Unstated(env) | MadeBase::Unread(env) = base_of(&gone.site) {
+                unread.push(UnreadBase::of(&gone.site, &gone.rows, env.as_ref()));
+            }
+        }
+        let before = self.sites.len();
+        self.sites.retain_mut(|site| match base_of(site) {
+            MadeBase::None => true,
+            MadeBase::Unstated(env) => {
+                unread.push(UnreadBase::of(site, &[], env.as_ref()));
+                false
+            }
+            MadeBase::Unread(env) => {
+                unread.push(UnreadBase::of(site, &[], env.as_ref()));
+                true
+            }
+            MadeBase::Text(base) => {
+                site.name = super::join_base(&[Piece::Lit(base)], &site.name);
+                site.name_text().is_some()
+            }
         });
+        self.unread_bases = unread;
         BaseCarry {
             left_out: before - self.sites.len(),
             options_unread: reads.options_unread,
@@ -6351,7 +6510,7 @@ pub struct BaseCarry {
     /// Sites left out: their instance's base is not stated as one text.
     pub left_out: usize,
     /// Makers handed an options object the resolver does not read at all,
-    /// whose base reads as absent (carrick#3504 S5a, R3).
+    /// whose base reads as unread (carrick#3504 S5a, R3).
     pub options_unread: usize,
 }
 
@@ -9103,7 +9262,7 @@ pub(crate) mod tests {
         let root = decided_fixture();
         assert_eq!(
             decided
-                .carry_instance_bases(&root, &library, &http_claims(), &inputs, &[])
+                .carry_instance_bases(&root, &library, &http_claims(), &inputs, &[], &[])
                 .left_out,
             1
         );
@@ -9125,7 +9284,7 @@ pub(crate) mod tests {
         let (mut unclaimed, _, _) = decided_at(INSTANCES, &calls, &http_get_label());
         assert_eq!(
             unclaimed
-                .carry_instance_bases(&root, &library, &[], &inputs, &[])
+                .carry_instance_bases(&root, &library, &[], &inputs, &[], &[])
                 .left_out,
             0
         );
@@ -9223,11 +9382,28 @@ pub(crate) mod tests {
                     &http_claims(),
                     &inputs,
                     &[],
+                    &[],
                 )
                 .left_out;
             let got = decided.sites.first().and_then(|site| site.name_text());
             assert_eq!(got.as_deref(), want, "{case}");
             assert_eq!(left, usize::from(want.is_none()), "{case}");
+            // A base left unread is said to be, on the site left out and on
+            // the one that keeps its path (carrick#5825).
+            let unread: Vec<Option<&str>> = decided
+                .unread_bases
+                .iter()
+                .map(|site| {
+                    assert_eq!(site.base, crate::call_base::unread_base(), "{case}");
+                    site.path.as_deref()
+                })
+                .collect();
+            let want_unread = if want.is_none() || case == "holes only" {
+                vec![Some("/status")]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(unread, want_unread, "{case}");
         }
     }
 

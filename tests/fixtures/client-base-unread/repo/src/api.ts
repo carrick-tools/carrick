@@ -1,0 +1,33 @@
+import {
+  spread,
+  spreadImported,
+  spreadOnly,
+  imported,
+  plain,
+  importedValue,
+  fallback,
+  conditional,
+  none,
+  noKey,
+  noKeyImported,
+  noKeyOptions,
+  relative,
+  literal,
+} from './clients';
+
+export default {
+  spread: () => spread.get('/p/spread'),
+  spreadImported: () => spreadImported.get('/p/spread-imported'),
+  spreadOnly: () => spreadOnly.get('/p/spread-only'),
+  imported: () => imported.get('/p/imported'),
+  plain: () => plain.get('/p/plain'),
+  importedValue: () => importedValue.get('/p/imported-value'),
+  fallback: () => fallback.get('/p/fallback'),
+  conditional: () => conditional.get('/p/conditional'),
+  none: () => none.get('/p/none'),
+  noKey: () => noKey.get('/p/no-key'),
+  noKeyImported: () => noKeyImported.get('/p/no-key-imported'),
+  noKeyOptions: () => noKeyOptions.get('/p/no-key-options'),
+  relative: () => relative.get('/p/relative'),
+  literal: () => literal.get('/p/literal'),
+};

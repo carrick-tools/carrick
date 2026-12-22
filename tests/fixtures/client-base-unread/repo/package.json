@@ -1,0 +1,8 @@
+{
+  "name": "client-base-unread",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@fixture/mk": "^3.0.0"
+  }
+}

@@ -226,6 +226,10 @@ pub struct SiteRows {
     /// read as internal for every consumer key of the service
     /// ([`key_learned_bases`]).
     pub served_bases: std::collections::BTreeMap<String, Vec<(String, String)>>,
+    /// The requests whose client's base was not read
+    /// (`decided_sites::Decided::unread_bases`): the graph's rows for them
+    /// state that ([`state_unread_bases`]).
+    pub unread_bases: Vec<crate::request_summary::decided_sites::UnreadBase>,
     /// The sites that are possible calls whatever the fold does: leads,
     /// unanswered sites, and sites whose answer states no row.
     pub leads: Vec<PossibleCall>,
@@ -1283,6 +1287,7 @@ pub fn of(
         enabled: true,
         rows: Vec::new(),
         served_bases: Default::default(),
+        unread_bases: decided.unread_bases.clone(),
         leads: crate::possible_calls::from_sites(decided, records),
         routes: Vec::new(),
         unread: Vec::new(),
@@ -1631,6 +1636,81 @@ fn unstate_relative_where_path_unread(
     }
 }
 
+/// The graph's rows for a request whose client's base was not read state an
+/// unread base, not a relative one (carrick#5825): whichever pass stated the
+/// row (a fact, a request summary, a model) wrote the path the call writes,
+/// and no base on it says the request goes to the service's own origin. The
+/// one place an unread client base reaches a row, whatever left it unread.
+/// A row that states a base, or an absolute target, keeps it. Two requests on
+/// one line are told apart by the request the row reaches, else by the path.
+fn state_unread_bases(
+    graph: &mut crate::mount_graph::MountGraph,
+    unread: &[crate::request_summary::decided_sites::UnreadBase],
+    root: &Path,
+) {
+    use crate::call_base::{CallBaseKind, unread_base};
+    if unread.is_empty() {
+        return;
+    }
+    let place_of = |text: &str| -> Option<(String, u32)> {
+        let (file, line) = text.rsplit_once(':')?;
+        Some((relative(root, file), line.parse().ok()?))
+    };
+    let mut at_place: std::collections::HashMap<(String, u32), usize> = Default::default();
+    for place in graph
+        .data_calls
+        .iter()
+        .filter_map(|call| place_of(&call.file_location))
+    {
+        *at_place.entry(place).or_default() += 1;
+    }
+    let normalizer = crate::url_normalizer::UrlNormalizer::default();
+    let unread: Vec<_> = unread
+        .iter()
+        .map(|site| {
+            let path = site
+                .path
+                .as_deref()
+                .map(|path| normalizer.consumer_call_path(path, None));
+            (site, path)
+        })
+        .collect();
+    for call in graph.data_calls.iter_mut().filter(|call| {
+        call.canonical_path.starts_with('/')
+            && !call.canonical_path.starts_with("//")
+            && call
+                .base
+                .as_ref()
+                .is_none_or(|base| base.kind == CallBaseKind::Relative)
+    }) {
+        let Some(place) = place_of(&call.file_location) else {
+            continue;
+        };
+        let reaches = call.reaches_request.as_deref().and_then(place_of);
+        let mut bases = unread
+            .iter()
+            .filter(|(site, path)| {
+                site.places.contains(&place)
+                    && match &reaches {
+                        Some(request) => *request == site.request,
+                        None => {
+                            at_place.get(&place) == Some(&1)
+                                || path.as_deref() == Some(call.canonical_path.as_str())
+                        }
+                    }
+            })
+            .map(|(site, _)| &site.base);
+        let Some(first) = bases.next() else {
+            continue;
+        };
+        call.base = Some(if bases.all(|base| base == first) {
+            first.clone()
+        } else {
+            unread_base()
+        });
+    }
+}
+
 /// A row's `file:line`, relative to `root`.
 pub(crate) fn place(root: &Path, row: &ApiEndpointDetails) -> Option<(String, u32)> {
     let text = row.file_path.to_string_lossy();
@@ -1825,6 +1905,8 @@ pub fn fold(
                 claim: None,
             });
         }
+        // After every row is in the graph, so each one is asked.
+        state_unread_bases(graph, &site.unread_bases, root);
     }
     fold
 }

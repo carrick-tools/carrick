@@ -1078,6 +1078,88 @@ impl<'r> NameFold<'r> {
         key: Option<&str>,
     ) -> Option<ArgTexts> {
         use super::guards::HoleReason;
+        let root = self.sources.root;
+        let hole = |reason| ArgTexts::Values(vec![TextValue::hole(reason)]);
+        Some(match self.arg_written(file, span, arg, key)? {
+            ArgWritten::Whole(expr) => {
+                let set = self.resolver.text_set(root, file, &expr);
+                return (!set.is_empty()).then_some(ArgTexts::Values(set));
+            }
+            ArgWritten::Named(expr) => {
+                return self
+                    .resolver
+                    .keyed_text_set(root, file, &expr, key?, span.0);
+            }
+            ArgWritten::Entry(value) => {
+                let set = self.resolver.text_set(root, file, &value);
+                if set.is_empty() {
+                    hole(HoleReason::OutsideService)
+                } else {
+                    ArgTexts::Values(set)
+                }
+            }
+            ArgWritten::NoKey => ArgTexts::Values(Vec::new()),
+            ArgWritten::Unstated => hole(HoleReason::UnreadExpression),
+            // A spread of an object that writes no such key adds none.
+            ArgWritten::Spread(objects) => {
+                let key = key?;
+                let adds_none = |object: &Expr| {
+                    matches!(
+                        self.resolver.keyed_text_set(root, file, object, key, span.0),
+                        Some(ArgTexts::Values(values)) if values.is_empty()
+                    )
+                };
+                if objects.iter().all(adds_none) {
+                    ArgTexts::Values(Vec::new())
+                } else {
+                    ArgTexts::Unread(Stop::UnreadExpression)
+                }
+            }
+        })
+    }
+
+    /// The term the argument [`Self::arg_texts`] reads is written as, with
+    /// the file it is written in, for a reader of its pieces
+    /// ([`Resolver::pieces_through_callers`]). `None` where no one term is
+    /// written there.
+    pub(super) fn arg_term(
+        &mut self,
+        file: &str,
+        span: (u32, u32),
+        arg: usize,
+        key: Option<&str>,
+    ) -> Option<(&'r Path, super::resolve::ValueAt)> {
+        let written = self.arg_written(file, span, arg, key)?;
+        let absolute = self.sources.root.join(file);
+        let (path, ir) = self
+            .resolver
+            .inputs_for(&absolute)
+            .files
+            .get_key_value(&absolute)?;
+        let term = |expr: &Expr| super::resolve::text_of(expr, &|lo| ir.discovery_start(lo));
+        let term = match written {
+            ArgWritten::Whole(expr) | ArgWritten::Entry(expr) => term(&expr),
+            ArgWritten::Named(expr) => super::resolve::handed(&term(&expr), &[key?.to_string()])?,
+            ArgWritten::NoKey | ArgWritten::Unstated | ArgWritten::Spread(_) => return None,
+        };
+        Some((path, term))
+    }
+
+    /// The resolver the fold reads through.
+    pub(super) fn resolver(&self) -> &Resolver<'r> {
+        &self.resolver
+    }
+
+    /// How the argument `arg` of the call at `span` in `file` writes its
+    /// entry `key`, or itself where `key` is `None`. `None` where the call
+    /// or the argument is not found.
+    fn arg_written(
+        &mut self,
+        file: &str,
+        span: (u32, u32),
+        arg: usize,
+        key: Option<&str>,
+    ) -> Option<ArgWritten> {
         let expr = {
             let parsed = self.sources.get(file)?;
             let mut finder = CallFinder {
@@ -1089,23 +1171,26 @@ impl<'r> NameFold<'r> {
             parsed.module.visit_with(&mut finder);
             finder.found?.arg_exprs.get(arg)?.clone()
         };
-        let root = self.sources.root;
         let Some(key) = key else {
-            let set = self.resolver.text_set(root, file, &expr);
-            return (!set.is_empty()).then_some(ArgTexts::Values(set));
+            return Some(ArgWritten::Whole(expr));
         };
         let Expr::Object(object) = super::unwrap_value(&expr) else {
-            return self.resolver.keyed_text_set(root, file, &expr, key, span.0);
+            return Some(ArgWritten::Named(expr));
         };
         // `Some(None)`: the key is written with a value no reader states.
         let mut last: Option<Option<Expr>> = None;
         let mut may_overwrite = false;
         // A computed key may be the key; a spread may carry it.
         let mut computed = false;
+        let mut spreads = Vec::new();
         for prop in &object.props {
-            let PropOrSpread::Prop(prop) = prop else {
-                may_overwrite = true;
-                continue;
+            let prop = match prop {
+                PropOrSpread::Prop(prop) => prop,
+                PropOrSpread::Spread(spread) => {
+                    spreads.push((*spread.expr).clone());
+                    may_overwrite = true;
+                    continue;
+                }
             };
             let named = |name: &PropName| match name {
                 PropName::Computed(_) => None,
@@ -1134,29 +1219,39 @@ impl<'r> NameFold<'r> {
                 Some(false) => {}
             }
         }
-        // Only spreads and no entry with the key: an object the resolver does
-        // not read (R3). A key written before a spread stays a hole.
+        // Only spreads and no entry with the key: one of them may write it. A
+        // key written before a spread stays a hole.
         if may_overwrite && last.is_none() && !computed {
-            return Some(ArgTexts::Unread(Stop::UnreadExpression));
+            return Some(ArgWritten::Spread(spreads));
         }
         if may_overwrite {
-            return Some(ArgTexts::Values(vec![TextValue::hole(
-                HoleReason::UnreadExpression,
-            )]));
+            return Some(ArgWritten::Unstated);
         }
-        Some(ArgTexts::Values(match last {
-            None => Vec::new(),
-            Some(None) => vec![TextValue::hole(HoleReason::UnreadExpression)],
-            Some(Some(value)) => {
-                let set = self.resolver.text_set(root, file, &value);
-                if set.is_empty() {
-                    vec![TextValue::hole(HoleReason::OutsideService)]
-                } else {
-                    set
-                }
-            }
-        }))
+        Some(match last {
+            None => ArgWritten::NoKey,
+            Some(None) => ArgWritten::Unstated,
+            Some(Some(value)) => ArgWritten::Entry(value),
+        })
     }
+}
+
+/// How a call writes one argument, or one entry of it
+/// ([`NameFold::arg_written`]).
+enum ArgWritten {
+    /// The argument itself: no entry was asked for.
+    Whole(Expr),
+    /// The argument is no object literal (a name, a call): the entry is
+    /// read off what it holds.
+    Named(Expr),
+    /// The object literal's last entry with the key.
+    Entry(Expr),
+    /// The object literal writes no such key, and nothing in it may.
+    NoKey,
+    /// The key is written with a value no reader states, or something after
+    /// it may overwrite it.
+    Unstated,
+    /// Only one of these spread objects may write the key.
+    Spread(Vec<Expr>),
 }
 
 /// The file of a compiler row's declaration (`file:line`, or the file

@@ -52,8 +52,10 @@ pub struct CallBaseResolution {
     pub written: String,
     /// Which of the three shapes `written` is.
     pub kind: CallBaseKind,
-    /// The environment variable the base reads. `None` for every kind but
-    /// [`CallBaseKind::Env`].
+    /// The environment variable the base reads: always on a
+    /// [`CallBaseKind::Env`], and on a [`CallBaseKind::Injected`] where the
+    /// scan followed the handed-in base to one read
+    /// ([`unread_base_reading`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_var: Option<String>,
     /// The literal default written next to the environment read
@@ -166,6 +168,24 @@ pub fn unread_base() -> CallBaseResolution {
         fallback: None,
         fallback_is_loopback: false,
         declared_optional: None,
+    }
+}
+
+/// [`unread_base`], where the scan followed the base to one environment read:
+/// the read as the source writes it, the variable it names, and the literal
+/// default beside it. The row's target still states no base, so the kind stays
+/// `injected`: a reader places it by the variable.
+pub fn unread_base_reading(
+    written: &str,
+    env_var: &str,
+    fallback: Option<&str>,
+) -> CallBaseResolution {
+    CallBaseResolution {
+        written: format!("${{{written}}}"),
+        env_var: Some(env_var.to_string()),
+        fallback: fallback.map(str::to_string),
+        fallback_is_loopback: fallback.is_some_and(is_loopback_origin),
+        ..unread_base()
     }
 }
 
