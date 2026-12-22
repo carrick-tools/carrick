@@ -564,3 +564,35 @@ describe('the compiler layer reports as TypeScript 6 does', () => {
     assert.ok(unreachable.includes('J'));
   });
 });
+
+describe('the compiler layer prints a built type as TypeScript 6 does', () => {
+  it('writes the comma a destructured parameter ends its names with, and none where it has none', () => {
+    // TypeScript 7 and tsrs send a built pattern with no sign of its comma (carrick#5836).
+    const home = folder({
+      'main.ts': `interface Size { w: number }
+export interface Sizes {
+  onChange(handler: ({
+    inner,
+    outer,
+  }: { inner: Size; outer: Size }) => void): void;
+  onResize(handler: ({ inner, outer }: { inner: Size; outer: Size }, [first, rest,]: Size[]) => void): void;
+}
+export declare const sizes: Sizes;
+`,
+    });
+    const printed = (opened: Opened) => {
+      const { ts, checker } = opened;
+      const sizes = checker.getTypeAtLocation(opened.find('sizes'));
+      return ['onChange', 'onResize'].map((name) => {
+        const node = checker.typeToTypeNode(checker.getTypeOfSymbol(checker.getPropertyOfType(sizes, name)), undefined, ts.NodeBuilderFlags.NoTruncation);
+        return ts.createPrinter({ removeComments: true }).printNode(ts.EmitHint.Unspecified, node, undefined as unknown as six.SourceFile);
+      });
+    };
+    const ours = printed(open(layer, home));
+    assert.deepStrictEqual(ours, printed(open(six, home)));
+    assert.deepStrictEqual(ours, [
+      '(handler: ({ inner, outer, }: { inner: Size; outer: Size; }) => void) => void',
+      '(handler: ({ inner, outer }: { inner: Size; outer: Size; }, [first, rest,]: Size[]) => void) => void',
+    ]);
+  });
+});
