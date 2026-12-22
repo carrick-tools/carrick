@@ -59,6 +59,7 @@ export const TSRS_JUDGE_FILES = [
   "ts7-layer-program",
   "ts7-layer-js-let",
   "ts7-layer-rows",
+  "capture-v2-linked-workspace-print",
 ].map((n) => `dist/test/${n}.test.js`);
 
 /**

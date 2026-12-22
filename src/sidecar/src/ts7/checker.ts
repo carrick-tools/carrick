@@ -196,13 +196,14 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
    * A specifier made for a place no file of the project is in (`program-files.ts`
    * gives some files a folder of their own), or that the project's own resolver
    * does not take, leads nowhere. The name after it still says what it is of.
+   * `only` keeps the compiler's own specifier for a module it does not take.
    */
-  const byDeclaringFile = (node: any, from: any): any => {
+  const byDeclaringFile = (node: any, from: any, only?: (file: string) => boolean): any => {
     const visit = (at: any): any => {
       const visited = ts.visitEachChild(at, visit);
       const specifier = visited.kind === SyntaxKind.ImportType && visited.argument?.literal?.text;
       const file = specifier && (program.declaringFile(specifier, from, leftmost(visited.qualifier)?.text) ?? fileOf(printedFrom.get(node)?.().known.get(leftmost(at.qualifier) ?? at)));
-      if (!file) return visited;
+      if (!file || (only && !only(file))) return visited;
       const argument = ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(file));
       return ts.factory.updateImportTypeNode(visited, argument, visited.attributes, visited.qualifier, visited.typeArguments);
     };
@@ -247,7 +248,11 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
     typeToTypeNode: (type: LayerType, at?: any, flags?: number, internal?: number, tracker?: Tracker) => {
       if (tracker?.trackSymbol) {
         const { moduleResolverHost } = tracker;
-        const node = answered.typeToTypeNode(type, at, flags, internal, { moduleResolverHost });
+        const printed = answered.typeToTypeNode(type, at, flags, internal, { moduleResolverHost });
+        // A workspace package reached through an install's link has no place in a stub
+        // that pins installed packages only: its specifier would dangle there, so it is
+        // written as the file that declares it. An installed package keeps its own.
+        const node = at?.getSourceFile && printed ? byDeclaringFile(printed, at.getSourceFile(), (file) => !/(^|[\\/])node_modules[\\/]/.test(file)) : printed;
         const own = answered.typeToTypeNode(type, at, flags);
         for (const { symbol, meaning } of own ? trackedIn(own, printedFrom.get(own)!()) : []) tracker.trackSymbol(symbol, at, meaning);
         return node;
