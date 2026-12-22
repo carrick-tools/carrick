@@ -2738,12 +2738,6 @@ pub struct SidecarResponse {
     /// Initialization time in milliseconds (for init/health)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub init_time_ms: Option<u64>,
-    /// Whether the tsrs addon loaded in the sidecar process (for init).
-    #[serde(default)]
-    pub type_engine_available: Option<bool>,
-    /// Why the addon is not in use, as the sidecar names it (for init).
-    #[serde(default)]
-    pub type_engine_signal: Option<String>,
     /// Bundled .d.ts content (for bundle)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dts_content: Option<String>,
@@ -3287,11 +3281,11 @@ fn is_program_built_line(line: &str) -> bool {
     line.contains("program built in ")
 }
 
-/// The compiler engine's lines saying which type engine answered
-/// (`infer engine: ...`, `implementations engine: ...`, `tsrs shadow
-/// written|failed: ...`): printed only when
-/// `CARRICK_TYPE_ENGINE` selects the tsrs engine (src/sidecar/src/index.ts,
-/// `tsrsEngineSelected`), logged at info so a run's log names the engine.
+/// The compiler engine's lines saying which compiler answered (`compiler
+/// layer: tsrs 7.1.0 at <path>` when it starts one, its counts when it ends,
+/// and the one line naming the fix when none is installed,
+/// src/sidecar/src/ts7/session.ts): logged at info, so a run's log names the
+/// compiler and a missing one is said to the person running it.
 fn is_engine_choice_line(line: &str) -> bool {
     let line = line.trim_start();
     // The engine process prefixes its lines with `[sidecar:<tag>] `.
@@ -3299,9 +3293,7 @@ fn is_engine_choice_line(line: &str) -> bool {
         .strip_prefix('[')
         .and_then(|r| r.split_once("] "))
         .map_or(line, |(_, r)| r);
-    ["infer engine:", "implementations engine:", "tsrs shadow"]
-        .iter()
-        .any(|choice| line.starts_with(choice))
+    line.starts_with("compiler layer:")
 }
 
 /// Whether one stderr line is V8's fatal heap-exhaustion line (`Reached heap
@@ -3566,58 +3558,11 @@ struct StderrEvidence {
     closed: AtomicBool,
 }
 
-/// The environment variable that names the tsrs addon for the sidecar process
-/// (READY-tsrs-infer T2). The sidecar loads the file only when it is a
-/// readable, loadable addon, and otherwise says why in its init answer.
-pub const TSRS_ADDON_ENV: &str = "CARRICK_TSRS_ADDON";
-
-/// The addon's file name in the platform package, beside the binary.
-pub const TSRS_ADDON_FILE: &str = "carrick-tsrs.node";
-
-/// The addon path the sidecar is started with: the variable's value when it is
-/// set (an explicit choice, kept even when the file is bad so the sidecar names
-/// the signal), otherwise `carrick-tsrs.node` beside `exe_dir`'s binary when
-/// that file exists, otherwise none.
-fn tsrs_addon_path(
-    configured: Option<std::ffi::OsString>,
-    exe_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    if let Some(value) = configured.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(value));
-    }
-    let beside = exe_dir?.join(TSRS_ADDON_FILE);
-    beside.is_file().then_some(beside)
-}
-
-/// [`tsrs_addon_path`] for this process: its environment and its own binary.
-fn tsrs_addon_for_this_process() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok();
-    tsrs_addon_path(
-        std::env::var_os(TSRS_ADDON_ENV),
-        exe.as_deref().and_then(Path::parent),
-    )
-}
-
-/// Whether the sidecar process was given a tsrs addon file, from its init answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TypeEngineStatus {
-    /// The addon file is there. Init does not load it: the first infer that
-    /// selects tsrs does, and says so if the load fails.
-    Present,
-    /// Not in use; `signal` is the sidecar's own name for why (`addon_missing`).
-    Unavailable { signal: String },
-}
-
 impl SidecarProcess {
     /// Start `node <sidecar_path>` with `heap_cap_mb` as its heap flag (none
-    /// when `None`), `tsrs_addon` as `CARRICK_TSRS_ADDON` (removed
-    /// from its environment when `None`) and both reader threads. Returns as soon as the process
+    /// when `None`) and both reader threads. Returns as soon as the process
     /// exists; nothing has been asked of it yet.
-    fn spawn(
-        sidecar_path: &Path,
-        heap_cap_mb: Option<u64>,
-        tsrs_addon: Option<&Path>,
-    ) -> Result<Self, SidecarError> {
+    fn spawn(sidecar_path: &Path, heap_cap_mb: Option<u64>) -> Result<Self, SidecarError> {
         debug!("[type_sidecar] Spawning sidecar from: {:?}", sidecar_path);
 
         // Spawn the Node.js process. V8 flags MUST precede the script path,
@@ -3627,13 +3572,6 @@ impl SidecarProcess {
             debug!("[type_sidecar] Sidecar heap flag: {}", heap_arg);
             command.arg(heap_arg);
         }
-        // `None` means no addon is named, so an inherited variable must not
-        // name one either: the callers that want the process's own
-        // environment pass it in ([`tsrs_addon_for_this_process`]).
-        match tsrs_addon {
-            Some(addon) => command.env(TSRS_ADDON_ENV, addon),
-            None => command.env_remove(TSRS_ADDON_ENV),
-        };
         let mut child = command
             .arg(sidecar_path)
             .stdin(Stdio::piped())
@@ -4028,9 +3966,6 @@ pub struct TypeSidecar {
     /// Where a record-only process's memory death is noted for the caller
     /// ([`SidecarRecipe::noting_memory_deaths`]).
     memory_death_note: Option<MemoryDeathNote>,
-    /// Whether the process has the tsrs addon, as its last init answered
-    /// ([`Self::type_engine_status`]). `None` before one has.
-    type_engine: Mutex<Option<TypeEngineStatus>>,
 }
 
 /// What a record-only process's death was, when it was memory: set when the
@@ -4198,33 +4133,11 @@ impl TypeSidecar {
         Self::spawn_with_heap_cap(sidecar_path, heap_cap_mb())
     }
 
-    /// [`Self::spawn`] with the tsrs addon named by `tsrs_addon` instead of the
-    /// one this process would find (`CARRICK_TSRS_ADDON`, or `carrick-tsrs.node`
-    /// beside the binary). `None` starts the sidecar with no addon named.
-    pub fn spawn_with_tsrs_addon(
-        sidecar_path: &Path,
-        tsrs_addon: Option<&Path>,
-    ) -> Result<Self, SidecarError> {
-        Self::spawn_with_addon(sidecar_path, heap_cap_mb(), tsrs_addon)
-    }
-
     /// [`Self::spawn`], its processes started with `heap_cap_mb` as their V8
     /// old-space cap (V8's own when `None`) instead of the run's.
     fn spawn_with_heap_cap(
         sidecar_path: &Path,
         heap_cap_mb: Option<u64>,
-    ) -> Result<Self, SidecarError> {
-        Self::spawn_with_addon(
-            sidecar_path,
-            heap_cap_mb,
-            tsrs_addon_for_this_process().as_deref(),
-        )
-    }
-
-    fn spawn_with_addon(
-        sidecar_path: &Path,
-        heap_cap_mb: Option<u64>,
-        tsrs_addon: Option<&Path>,
     ) -> Result<Self, SidecarError> {
         let spawn_time = Instant::now();
         let SidecarProcess {
@@ -4232,7 +4145,7 @@ impl TypeSidecar {
             stdin,
             responses,
             evidence,
-        } = SidecarProcess::spawn(sidecar_path, heap_cap_mb, tsrs_addon)?;
+        } = SidecarProcess::spawn(sidecar_path, heap_cap_mb)?;
 
         debug!(
             "[type_sidecar] Sidecar spawned in {:?}",
@@ -4265,15 +4178,7 @@ impl TypeSidecar {
             workspace_source: false,
             heap_cap_mb,
             memory_death_note: None,
-            type_engine: Mutex::new(None),
         })
-    }
-
-    /// Whether the sidecar process has the tsrs addon, as its last `init`
-    /// answered. `None` until an init has been answered (or when the sidecar
-    /// predates the field).
-    pub fn type_engine_status(&self) -> Option<TypeEngineStatus> {
-        self.type_engine.lock().unwrap().clone()
     }
 
     /// How far the last request got, by its own account: its most recent
@@ -4575,16 +4480,6 @@ impl TypeSidecar {
                         let mut state = self.state.lock().unwrap();
                         if response.status == "ready" {
                             *state = SidecarState::Ready;
-                            *self.type_engine.lock().unwrap() = match (
-                                response.type_engine_available,
-                                response.type_engine_signal.clone(),
-                            ) {
-                                (Some(true), _) => Some(TypeEngineStatus::Present),
-                                (Some(false), Some(signal)) => {
-                                    Some(TypeEngineStatus::Unavailable { signal })
-                                }
-                                _ => None,
-                            };
                             debug!(
                                 "[type_sidecar] Sidecar ready (init_time: {:?}ms, total: {:?})",
                                 response.init_time_ms,
@@ -4729,11 +4624,7 @@ impl TypeSidecar {
             Err(SidecarError::NotReady(reason))
         };
 
-        let process = match SidecarProcess::spawn(
-            &self.sidecar_path,
-            self.heap_cap_mb,
-            tsrs_addon_for_this_process().as_deref(),
-        ) {
+        let process = match SidecarProcess::spawn(&self.sidecar_path, self.heap_cap_mb) {
             Ok(process) => process,
             Err(e) => return failed(e.to_string()),
         };
@@ -4833,8 +4724,6 @@ impl TypeSidecar {
                 request_id: "empty".to_string(),
                 status: "success".to_string(),
                 init_time_ms: None,
-                type_engine_available: None,
-                type_engine_signal: None,
                 dts_content: Some(String::new()),
                 manifest: Some(vec![]),
                 symbol_failures: None,
@@ -4907,8 +4796,6 @@ impl TypeSidecar {
                 request_id: "empty".to_string(),
                 status: "success".to_string(),
                 init_time_ms: None,
-                type_engine_available: None,
-                type_engine_signal: None,
                 dts_content: None,
                 manifest: None,
                 symbol_failures: None,
@@ -6821,26 +6708,6 @@ fn answered_in_order(
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
-
-    #[test]
-    fn the_addon_beside_the_binary_is_named_when_the_variable_is_not_set() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(tsrs_addon_path(None, Some(dir.path())), None);
-        let addon = dir.path().join(TSRS_ADDON_FILE);
-        std::fs::write(&addon, b"not a real addon").unwrap();
-        assert_eq!(tsrs_addon_path(None, Some(dir.path())), Some(addon));
-    }
-
-    #[test]
-    fn the_variable_wins_over_the_file_beside_the_binary() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(TSRS_ADDON_FILE), b"x").unwrap();
-        let chosen = tsrs_addon_path(Some(OsString::from("/elsewhere/a.node")), Some(dir.path()));
-        assert_eq!(chosen, Some(PathBuf::from("/elsewhere/a.node")));
-        // An empty variable is not a choice.
-        assert!(tsrs_addon_path(Some(OsString::new()), None).is_none());
-    }
     /// A failure kind a newer sidecar states must not break the response.
     #[test]
     fn an_unknown_symbol_failure_kind_still_parses() {
@@ -7067,19 +6934,20 @@ mod tests {
     #[test]
     fn engine_choice_lines_reach_info_and_plain_lines_do_not() {
         for line in [
-            "[sidecar:project-loader] infer engine: tsrs (12 bridge call(s), 0 TypeScript 6 program build(s) in the unwidened pass)",
-            "infer engine: ts6 (not_deno)",
-            "[sidecar] implementations engine: tsrs (12 bridge call(s))",
-            "infer engine: fall-back response saved to /tmp/carrick-tsrs-fallback-1.json",
-            "tsrs shadow written: /tmp/carrick-tsrs-shadow-1-x (3 own file(s), 40ms)",
-            "[sidecar] tsrs shadow failed: boom",
+            "[sidecar] compiler layer: tsrs 7.1.0 at /x/node_modules/@tsrs/linux-arm64-gnu/tsrs",
+            "[sidecar] compiler layer: 7.1.2, 1 start(s), 40 request(s), 0 refused",
+            "[sidecar] compiler layer: The TypeScript compiler for this platform is not installed.",
         ] {
             assert!(is_engine_choice_line(line), "{line}");
         }
         assert!(!is_engine_choice_line(
             "[sidecar:project-loader] Initialization complete in 3ms"
         ));
-        assert!(!is_engine_choice_line("see infer engine: in the docs"));
+        assert!(!is_engine_choice_line("see compiler layer: in the docs"));
+        // The bridge's lines are gone with it (L9).
+        assert!(!is_engine_choice_line(
+            "[sidecar:project-loader] infer engine: tsrs (12 bridge call(s))"
+        ));
         assert!(is_program_built_line(
             "[sidecar:project-loader] program built in 4210 ms (1830 files)"
         ));

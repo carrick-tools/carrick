@@ -18,8 +18,8 @@
  * the bundle's place as node finds a package: the sidecar's own `node_modules`
  * for the default folder.
  *
- * Nothing ships this yet: the `carrick` package still copies the unbundled
- * engine (npm/carrick/scripts/copy-sidecar.mjs). Every Rust test and every
+ * Both packages ship it (npm/carrick/scripts/copy-sidecar.mjs, npm/cloud/build.mjs)
+ * and the Action tarball (scripts/action-tarball.sh). Every Rust test and every
  * scan from a source checkout runs it (`src/engine_stamp.rs`).
  */
 import { build } from 'esbuild';

@@ -42,6 +42,7 @@ import { scrubPaths, type ScrubContext } from './check-scrub.js';
 import { toolEnv } from './tool-env.js';
 import {
   JUDGE_COMPILER_PACKAGE,
+  NO_NATIVE_COMPILER,
   executableVersion,
   manifestIn,
   nativeCompiler,
@@ -301,9 +302,9 @@ function binPath(name: string): string {
 }
 
 /**
- * The judge's compiler: the native one where it is installed, else
- * TypeScript 6's own `tsc`, which ships for ts-morph anyway and is then the
- * whole judge.
+ * The judge's compiler: the native one the package installed. There is no
+ * other (no TypeScript 6 ships): where none is installed the judge throws the
+ * compiler layer's own error, which names the fix.
  */
 export function judgeCompiler(
   from: string = sidecarRoot(),
@@ -312,12 +313,7 @@ export function judgeCompiler(
 ): JudgeCompiler {
   const native = nativeCompiler(from, platform, arch);
   if (native) return native;
-  return {
-    name: 'typescript-6',
-    executable: resolveVendored(path.join('typescript', 'bin', 'tsc'), from),
-    api: null,
-    version: ts.version,
-  };
+  throw new Error(NO_NATIVE_COMPILER);
 }
 
 /** The judge's tsc path. */
@@ -336,8 +332,8 @@ export function judgeTscPath(
  * then the installed one.
  */
 export function compilerAt(tscPath: string, from: string = sidecarRoot()): JudgeCompiler {
-  const own = judgeCompiler(from);
-  if (own.executable === tscPath) return own;
+  const own = nativeCompiler(from);
+  if (own?.executable === tscPath) return own;
   const dir = path.dirname(tscPath);
   const parts = tscPath.split(/[\\/]/);
   const tsrs = manifestIn(dir)?.name?.startsWith('@tsrs/') === true;
@@ -351,9 +347,6 @@ export function compilerAt(tscPath: string, from: string = sidecarRoot()): Judge
       version: executableVersion(tscPath) ?? ts.version,
     };
   }
-  if (parts.includes('typescript') && parts[parts.length - 2] === 'bin') {
-    return { name: 'typescript-6', executable: tscPath, api: null, version: ts.version };
-  }
   return { name: 'stand-in', executable: tscPath, api: null, version: ts.version };
 }
 
@@ -364,8 +357,6 @@ export function judgeLabel(compiler: JudgeCompiler): string {
       return `TypeScript ${compiler.version} (native)`;
     case 'tsrs':
       return `tsrs ${compiler.version} (native)`;
-    case 'typescript-6':
-      return `TypeScript ${compiler.version} (native compiler not installed)`;
     case 'stand-in':
       return `a stand-in compiler at ${compiler.executable}`;
   }

@@ -99,45 +99,19 @@ jobs:
       - name: The binary starts on older glibc
         run: bash scripts/glibc-floor-start.sh target/x86_64-unknown-linux-gnu/release/carrick
 
-      - name: Build sidecar
-        run: cd src/sidecar && npm ci && npm run build
+      # The compiler engine, built once for this workflow (L9-4): the archive
+      # and the packed CLI below both carry it.
+      - uses: ./.github/actions/build-engine
+        with:
+          sha: ${{ github.sha }}
 
+      # What the Action unpacks and then runs (L9-7): the scanner and the
+      # engine with its compiler and pnpm installed, so the Action installs
+      # nothing. A tarball missing the engine produces a scan with no type
+      # layer at all, a silent loss rather than a failure (carrick#748): the
+      # script checks its members.
       - name: Create release archive
-        run: |
-          mkdir -p release/sidecar
-          cp target/x86_64-unknown-linux-gnu/release/carrick release/
-          cp -r src/sidecar/dist release/sidecar/dist
-          # The engine bundle (dist/engine) is what a checkout runs; the archive
-          # carries it from the switch on (L9 P4), not before.
-          rm -rf release/sidecar/dist/engine
-          cp src/sidecar/package.json release/sidecar/
-          cp src/sidecar/package-lock.json release/sidecar/
-          # The compiler the rows walk with, named for the scanner (carrick#3245):
-          # the Action installs the TypeScript 6 this manifest pins.
-          node --input-type=module -e "
-            import fs from 'node:fs';
-            import { typescriptSix, writeWalkCompiler } from './src/sidecar/scripts/lay-library.mjs';
-            const { dependencies } = JSON.parse(fs.readFileSync('src/sidecar/package.json', 'utf8'));
-            writeWalkCompiler('release/sidecar', typescriptSix(dependencies.typescript));
-          "
-          cd release
-          tar -czf carrick-action-linux.tar.gz carrick sidecar
-
-      # What the Action unpacks and then runs. A tarball that builds but is
-      # missing the sidecar entry point produces a scan with no type layer at
-      # all, which is a silent loss rather than a failure (carrick#748).
-      - name: The archive holds what the Action needs
-        run: |
-          set -euo pipefail
-          tar -tzf release/carrick-action-linux.tar.gz > members.txt
-          cat members.txt
-          for member in carrick sidecar/package.json sidecar/package-lock.json \
-            sidecar/walk-compiler.json sidecar/dist/src/index.js; do
-            grep -qx "$member" members.txt || {
-              echo "::error::the release archive is missing $member"
-              exit 1
-            }
-          done
+        run: bash scripts/action-tarball.sh target/x86_64-unknown-linux-gnu/release/carrick src/sidecar/dist/engine release
 
       - name: The binary in the archive runs
         run: |
@@ -160,16 +134,17 @@ jobs:
       #
       # `--omit=optional` installs no platform package: on a release pull
       # request the pinned version is not published yet, so there is nothing to
-      # resolve. That is why `CARRICK_BIN` names the binary below. The type
-      # sidecar is the one `npm pack` bundled, and the CLI resolves it from the
+      # resolve. That is why `CARRICK_BIN` names the binary below. The engine
+      # is the one `npm pack` copied in, and the CLI resolves it from the
       # install itself (`npm/carrick/src/native.ts`), not from a platform
-      # package.
+      # package. Its compiler's platform package is optional too, so it is
+      # added by hand, where the engine finds it.
       - name: Pack the CLI and install it into a temp prefix
         run: |
           set -euo pipefail
           # `npm install`, not `npm ci`, for the reason plugin.yml's `pack` job
-          # gives. `npm pack` runs prepack, which builds the emit and bundles
-          # the sidecar built above.
+          # gives. `npm pack` runs prepack, which builds the emit and copies in
+          # the engine built above.
           (cd npm/carrick && npm install --ignore-scripts --no-audit --no-fund)
           mkdir -p pack
           (cd npm/carrick && npm pack --pack-destination "$GITHUB_WORKSPACE/pack")
@@ -178,6 +153,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cli/lib" "$RUNNER_TEMP/cli/bin"
           npm install -g --prefix "$RUNNER_TEMP/cli" --ignore-scripts \
             --omit=optional "./$(ls pack/carrick-*.tgz)"
+          CARRICK_HOME="$RUNNER_TEMP/cli/lib/node_modules/carrick"
+          VERSION=$(node -p "require('$CARRICK_HOME/package.json').dependencies['typescript-native'].split('@').pop()")
+          npm install --prefix "$RUNNER_TEMP/ts7" --ignore-scripts --no-audit --no-fund "@typescript/typescript-linux-x64@$VERSION"
+          mkdir -p "$CARRICK_HOME/node_modules/@typescript"
+          cp -R "$RUNNER_TEMP/ts7/node_modules/@typescript/typescript-linux-x64" "$CARRICK_HOME/node_modules/@typescript/"
+          node scripts/installed-tree.mjs "$RUNNER_TEMP/cli/lib/node_modules"
           "$RUNNER_TEMP/cli/bin/carrick" --version
           echo "$RUNNER_TEMP/cli/bin" >> "$GITHUB_PATH"
 

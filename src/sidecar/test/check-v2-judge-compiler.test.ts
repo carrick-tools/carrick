@@ -15,9 +15,9 @@ import {
   judgeLabel,
   judgeTscPath,
 } from '../src/capture/check.js';
-import { nativeCompiler } from '../src/native-compiler.js';
+import { NO_NATIVE_COMPILER, nativeCompiler } from '../src/native-compiler.js';
 
-/** A node_modules tree: the alias, its platform package, and TypeScript 6's tsc. */
+/** A node_modules tree: the alias, its platform package, and TypeScript 6's tsc, which the judge must never take. */
 function layout(opts: {
   alias?: 'typescript' | 'tsrs';
   platformPackage?: string;
@@ -92,23 +92,22 @@ describe('the judge finds its compiler from the package the alias names', () => 
     }
   });
 
-  it('a musl host finds no tsrs and is judged by TypeScript 6', () => {
+  it('a musl host finds no tsrs and gets the error that names the fix, though TypeScript 6 is beside it', () => {
     const l = layout({ alias: 'tsrs', platformPackage: '@tsrs/linux-x64-musl', executable: 'tsrs' });
     try {
       assert.strictEqual(nativeCompiler(l.from, 'linux', 'x64'), null);
-      assert.strictEqual(judgeTscPath(l.from, 'linux', 'x64'), l.six);
-      assert.strictEqual(judgeLabel(judgeCompiler(l.from, 'linux', 'x64')), 'TypeScript 6.0.2 (native compiler not installed)');
+      assert.throws(() => judgeCompiler(l.from, 'linux', 'x64'), { message: NO_NATIVE_COMPILER });
     } finally {
       fs.rmSync(l.root, { recursive: true, force: true });
     }
   });
 
-  it('a missing executable, or an alias that names neither package, is judged by TypeScript 6', () => {
+  it('a missing executable, or no typescript-native, gets the error that names the fix, never a TypeScript 6 judge', () => {
     const noExe = layout({ alias: 'tsrs' });
     const odd = layout({ platformPackage: '@tsrs/linux-x64-gnu', executable: 'tsrs' });
     try {
-      assert.strictEqual(judgeTscPath(noExe.from, 'linux', 'x64'), noExe.six);
-      assert.strictEqual(judgeTscPath(odd.from, 'linux', 'x64'), odd.six, 'no alias, no API');
+      assert.throws(() => judgeTscPath(noExe.from, 'linux', 'x64'), { message: NO_NATIVE_COMPILER });
+      assert.throws(() => judgeTscPath(odd.from, 'linux', 'x64'), { message: NO_NATIVE_COMPILER }, 'no alias, no API');
     } finally {
       fs.rmSync(noExe.root, { recursive: true, force: true });
       fs.rmSync(odd.root, { recursive: true, force: true });

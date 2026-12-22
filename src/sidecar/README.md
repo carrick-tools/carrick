@@ -21,7 +21,7 @@ The TypeSidecar is a warm-standby Node.js process that gives the Carrick analysi
 
 ### The compiler and the options every program carries
 
-The sidecar runs TypeScript 6.0.2: the version `ts-morph` 28 bundles, and the version of its own `typescript` dependency, pinned to match. Every program it builds (ts-morph projects, `ts.createProgram`, and the `tsconfig.json` the check hands to `tsc`) goes through `sidecarCompilerOptions` in `src/capture/compiler-options.ts`, which adds:
+The engine is written against TypeScript 6.0.2's API (the version `ts-morph` 28 bundles, and its own `typescript` development dependency, pinned to match) and runs on TypeScript 7 through the compiler layer (below); the tests and the unbundled `dist/` still run on TypeScript 6. Every program it builds (ts-morph projects, `ts.createProgram`, and the `tsconfig.json` the check hands to `tsc`) goes through `sidecarCompilerOptions` in `src/capture/compiler-options.ts`, which adds:
 
 - `stableTypeOrdering`: a union's members and the properties of a mapped type print in one order whatever the process checked before, so the same request gives the same text in any process (carrick#2019).
 - TypeScript 5's value for each option whose default TypeScript 6 changed (`strict`, `types`, `target`, `module`, `moduleResolution`, the interop options, `resolveJsonModule`, `noUncheckedSideEffectImports`, `libReplacement`), where the project's options leave it unset. A value the project sets is kept.
@@ -951,8 +951,6 @@ A batch that names fewer requests than it timed left out none slower than the la
 
 `write_shadow` takes `out_dir`, which must lie outside the checkout, and writes the init'd service's program there: `w/<repo-relative path>` holds byte copies of the service's own files (under the scan root, not under `node_modules` or `.carrick/`), `v/<absolute path>` holds every other program file with each import, export, augmentation and `types` reference pinned to the copy the loader resolved it to, and `w/tsconfig.json` is generated for TypeScript 7 (`moduleResolution: bundler`, exact `paths` for the bare specifiers the own files use, every non-library program file in `files`, the library files the loader read named in `lib`). The options TypeScript 7 refuses (`baseUrl`, `moduleResolution: node`, `target: es5`, `esModuleInterop: false`) are never carried. The loader resolves `types` references from the process's working directory, so the answer does not depend on it only when the caller starts the process outside any checkout. The shadow's root also holds `edits.json`: for every vendored file (`v/<absolute path>`; an empty list when it has no edits, no entry when it is not in the shadow), the specifier and reference edits that made its copy differ from the program's text, as `{orig_start, orig_end, new_text}` in the program text's UTF-16 offsets, ascending. A position in the tree's text maps to the copy's by adding the `new_text` length less the replaced length of every edit that ends at or before it (`mapFileSpan`, `src/shadow-edits.ts`); a span that overlaps an edit, or a file with no entry, does not map (`span_unmapped`).
 
-Under `CARRICK_TYPE_ENGINE=tsrs` (unset by default) the first `infer` of a Deno project's process writes this shadow itself, into a directory under the temp folder (`carrick-tsrs-shadow-<pid>-*`) that the process deletes when it exits (a killed process leaves its directory; the next shadow-writing process removes the directories of processes that are gone), and logs `tsrs shadow written: <dir>`. The bridge (`src/tsrs-bridge.ts`) then answers the request on tsrs. A question tsrs raises a signal on (a case it does not cover) is read again on TypeScript 6 on its own, in place (an unwidened re-read under the same rewrite), and the other questions keep their tsrs answers; a signal that leaves the engine unusable (the program, the bridge or the shadow gone or out of step, a panic), or one raised outside any question, hands back the whole request at once. Each `infer` logs one line: `infer engine: tsrs (<calls> bridge call(s), <n> TypeScript 6 program build(s) in the unwidened pass) <a> question(s) on tsrs, <b> handed back to ts6, <c> unwidened reading(s) handed back; signals: <name>=<count>, ...` (signal names only: no file name or type text), or `infer engine: ts6 (<signal>) 0 question(s) on tsrs, <all> handed back to ts6, ...` for a whole hand-back. Under `tsrs` a project that is not Deno writes nothing and logs `infer engine: ts6 (not_deno) ...`: the checkers' reads differ in content there (see `src/tsrs-shadow.ts`). `CARRICK_TYPE_ENGINE=tsrs-all` is `tsrs` without that gate: the engine answers a project whether or not it is Deno, and everything else (the shadow, the per-question and whole-request hand-back, the engine line) is as above. Any other value, and unset, is TypeScript 6.
-
 ```json
 { "request_id": "13", "action": "write_shadow", "out_dir": "/home/me/.carrick/held/ab12cd/api" }
 ```
@@ -1085,11 +1083,11 @@ Response (counts only; the rows are in the file):
 {
   "request_id": "14",
   "status": "success",
-  "result": { "files": 2, "rows": 380, "resolved": 361, "any": 4, "error_type": 2, "bytes": 2411, "load_ms": 980, "walk_ms": 120, "program_files_skipped": 0, "walked_with": { "engine": "typescript-6", "lang": "6.0", "lib": "6.0.2" } }
+  "result": { "files": 2, "rows": 380, "resolved": 361, "any": 4, "error_type": 2, "bytes": 2411, "load_ms": 980, "walk_ms": 120, "program_files_skipped": 0, "walked_with": { "engine": "layer", "lang": "7.1", "lib": "6.0.2" } }
 }
 ```
 
-`walked_with` names the compiler that walked, in the words of the scanner's walk stamp (carrick#3245): `engine` is `typescript-6` or `layer` (`src/ts7`), `lang` the answering compiler's major.minor (`7.1` for TypeScript 7.1.x and tsrs 7.1.x alike), `lib` the version of the library files it read. Every package build writes the same three values to `walk-compiler.json` at the sidecar root (`scripts/lay-library.mjs`, `writeWalkCompiler`), which the scanner reads before any walk, because a service it reuses is never walked. Where a walk's reply differs from the file, the scanner keeps no record of that walk. The walk's own version is `walk` in `walk-version.json`: bump it with any change to what a walk writes, and re-bless the digests (`test/walk-version.test.ts` says how).
+`walked_with` names the compiler that walked, in the words of the scanner's walk stamp (carrick#3245): `engine` is `layer` (`src/ts7`; an index written before L9 also names `typescript-6`), `lang` the answering compiler's major.minor (`7.1` for TypeScript 7.1.x and tsrs 7.1.x alike), `lib` the version of the library files it read. Every package build writes the same three values to `walk-compiler.json` at the sidecar root (`scripts/lay-library.mjs`, `writeWalkCompiler`), which the scanner reads before any walk, because a service it reuses is never walked. Where a walk's reply differs from the file, the scanner keeps no record of that walk. The walk's own version is `walk` in `walk-version.json`: bump it with any change to what a walk writes, and re-bless the digests (`test/walk-version.test.ts` says how).
 
 The file is gzip JSON lines, written to `<out_path>.partial` and renamed into place, through the write guard: a directory inside the scanned trees is refused unless it is beneath `.carrick`. Line 1 is `{"v":7,"typescript":"<version>","service":"<name>","files":N}`. Then one line per file, in request order: `{"f":"<repo-relative path>","h":"<sha256 of the bytes on disk>","r":[row, ...]}`, or with `"skip":"unreadable"` or `"skip":"not_in_program"` and no rows.
 
@@ -1249,12 +1247,21 @@ Response, written before the process exits:
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-## The compiler layer (built and tested, not shipped)
+## The compiler layer
 
 `src/ts7/` answers the `typescript` package's calls from the native compiler
-the package installs (TypeScript 7, or tsrs), so the engine can run with no
-TypeScript 6. No engine source imports it: a build puts it in place of
-`typescript` and of the copy inside `@ts-morph/common`. Nothing ships with it yet.
+the package installs, so the engine runs with no TypeScript 6. No engine
+source imports it: the bundle puts it in place of `typescript` and of the copy
+inside `@ts-morph/common`. Both packages ship that bundle and nothing else of
+the engine: the customer package installs TypeScript 7
+(`typescript-native: npm:typescript@7.1.2`, with this platform's executable as
+an optional dependency), the cloud package installs tsrs in its place
+(`npm/cloud/build.mjs`). A session logs which it started:
+`compiler layer: <name> <version> at <executable>`. With no native compiler
+installed (an install that left optional dependencies out) the engine stops
+at its first start and logs one line, `compiler layer: The TypeScript compiler
+for this platform is not installed. ...`, which the scanner shows;
+there is no fallback.
 
 - A program never changes, so each question is put once and its answer kept. A
   file that is being walked is asked about in one request.
@@ -1290,7 +1297,10 @@ or gives goes through `src/ts7/paths.ts` (`normalized`): forward slashes, a
 capital drive letter, as the engine and TypeScript 6 name a file.
 
 `node lister/ts7-bundle.mjs` (run by `npm run build`) builds the engine on the
-layer, with its library files beside it, into `dist/engine`.
+layer, with its library files beside it, into `dist/engine`. CI builds it once
+per workflow (`.github/actions/build-engine`, artifact `carrick-engine-<sha>`),
+and every job that runs or ships it unpacks that one
+(`.github/actions/engine-bundle`).
 `tests/check_changed_layer_test.rs` checks its `check --changed` answers.
 
 ## Files

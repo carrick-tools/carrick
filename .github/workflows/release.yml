@@ -372,6 +372,37 @@ jobs:
   # One binary per platform npm can install. The names are the npm platform and
   # arch strings, because that is what `carrick`'s resolver asks for
   # (npm/carrick/src/native.ts) — a rust target triple is a detail of this job.
+  # The compiler engine, built once for every job that ships it (L9-4): the
+  # customer package, the cloud package and the Action tarball.
+  engine:
+    needs: target
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: src/sidecar/package-lock.json
+
+      - id: engine
+        uses: ./.github/actions/build-engine
+        with:
+          sha: ${{ needs.target.outputs.sha }}
+
+      - name: Upload the engine
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: carrick-engine-${{ needs.target.outputs.sha }}
+          path: ${{ steps.engine.outputs.tarball }}
+          if-no-files-found: error
+          retention-days: 1
+
   binaries:
     needs: target
     if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.publish == 'true' }}
@@ -519,23 +550,13 @@ jobs:
           path: dist/tarballs/*.tgz
           retention-days: 1
 
-      # Only the cloud package carries the tsrs addon (carrick#5701): nothing on
-      # a customer's machine loads it.
-      - name: Build the tsrs addon
-        id: addon
-        if: matrix.platform == 'linux' && matrix.arch == 'arm64'
-        uses: ./.github/actions/build-addon
-        with:
-          target: ${{ matrix.target }}
-
-      # The same binary, with that addon, for the cloud package (`publish-cloud`). Not
+      # The same binary for the cloud package (`publish-cloud`, carrick#5701). Not
       # named platform-*: the customer publish takes every artifact that is.
       - name: Stage the cloud package's parts
         if: matrix.platform == 'linux' && matrix.arch == 'arm64'
         run: |
           mkdir -p cloud-parts
           cp "target/${{ matrix.target }}/release/carrick" cloud-parts/carrick
-          cp "${{ steps.addon.outputs.path }}" cloud-parts/carrick-tsrs.node
 
       - name: Upload the cloud package's parts
         if: matrix.platform == 'linux' && matrix.arch == 'arm64'
@@ -551,8 +572,8 @@ jobs:
   # platforms out of five, must not take every customer's scan with it.
   # Its own job, so a failed publish cannot stop the asset being attached.
   action-tarball:
-    needs: target
-    if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.publish == 'true' }}
+    needs: [target, engine]
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.engine.result == 'success' && needs.target.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -610,21 +631,14 @@ jobs:
       - name: The binary starts on older glibc
         run: bash scripts/glibc-floor-start.sh target/x86_64-unknown-linux-gnu/release/carrick
 
-      - name: Build sidecar
-        run: cd src/sidecar && npm ci && npm run build
+      - uses: ./.github/actions/engine-bundle
+        with:
+          sha: ${{ needs.target.outputs.sha }}
 
+      # The scanner and the engine with its compiler and pnpm installed (L9-7):
+      # the Action installs nothing. Same script as release-build.yml.
       - name: Create release archive
-        run: |
-          mkdir -p release/sidecar
-          cp target/x86_64-unknown-linux-gnu/release/carrick release/
-          cp -r src/sidecar/dist release/sidecar/dist
-          # The engine bundle (dist/engine) is what a checkout runs; the archive
-          # carries it from the switch on (L9 P4), not before.
-          rm -rf release/sidecar/dist/engine
-          cp src/sidecar/package.json release/sidecar/
-          cp src/sidecar/package-lock.json release/sidecar/
-          cd release
-          tar -czf carrick-action-linux.tar.gz carrick sidecar
+        run: bash scripts/action-tarball.sh target/x86_64-unknown-linux-gnu/release/carrick src/sidecar/dist/engine release
 
       - name: Upload release artifact
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -659,8 +673,8 @@ jobs:
   # carrick#874 (`publish-cloud` below uses the same token). `id-token: write` stays either way — provenance is
   # generated from it, token or no token.
   publish:
-    needs: [target, binaries]
-    if: ${{ !cancelled() && needs.target.result == 'success' && needs.binaries.result == 'success' && needs.target.outputs.publish == 'true' }}
+    needs: [target, binaries, engine]
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.binaries.result == 'success' && needs.engine.result == 'success' && needs.target.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -773,11 +787,12 @@ jobs:
             echo "$pkg@$VERSION is readable"
           done < "$RUNNER_TEMP/published.txt"
 
-      - name: Build the type sidecar
-        run: cd src/sidecar && npm ci && npm run build
+      - uses: ./.github/actions/engine-bundle
+        with:
+          sha: ${{ needs.target.outputs.sha }}
 
-      # prepack builds the emit and bundles the sidecar, and fails when the
-      # sidecar imports something the package does not declare.
+      # prepack builds the emit and copies in the engine, and fails when the
+      # engine needs something the package does not declare.
       - name: Pack carrick as it is published
         env:
           SHA: ${{ needs.target.outputs.sha }}
@@ -821,8 +836,8 @@ jobs:
   # customer packages. Its own job, so a failure here leaves the customer
   # publish alone. Re-running a failed job resumes it.
   publish-cloud:
-    needs: [target, binaries]
-    if: ${{ !cancelled() && needs.target.result == 'success' && needs.binaries.result == 'success' && needs.target.outputs.publish == 'true' }}
+    needs: [target, binaries, engine]
+    if: ${{ !cancelled() && needs.target.result == 'success' && needs.binaries.result == 'success' && needs.engine.result == 'success' && needs.target.outputs.publish == 'true' }}
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: read
@@ -844,6 +859,10 @@ jobs:
         with:
           name: cloud-parts
           path: cloud-parts
+
+      - uses: ./.github/actions/engine-bundle
+        with:
+          sha: ${{ needs.target.outputs.sha }}
 
       - id: package
         uses: ./.github/actions/build-cloud-package

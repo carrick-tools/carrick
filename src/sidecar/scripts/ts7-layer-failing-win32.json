@@ -45,7 +45,6 @@
     "deno-project-package-index",
     "deno-project-resolver-cache",
     "deno-project-shadow",
-    "deno-project-tsrs-shadow",
     "deno-project-types-resolution",
     "deno-project-writes",
     "deno-project",
@@ -91,7 +90,6 @@
     "ts7-layer-rows",
     "tsconfig-nearest",
     "tsq-compiler-tools",
-    "tsrs-held-process",
     "type-users-graph",
     "untrusted-tree-bound",
     "untrusted-tree-deno"

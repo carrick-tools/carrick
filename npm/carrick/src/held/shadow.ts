@@ -54,7 +54,8 @@ const SHADOW_TIMEOUT_MS = 10 * 60_000;
 
 /** The built compiler engine's entry, or null when none is built. */
 export function engineEntry(env: NodeJS.ProcessEnv = process.env): string | null {
-  const dirs = [resolveSidecarDir({ env }), path.resolve(packageRoot(), "..", "..", "src", "sidecar")];
+  // A source checkout runs the engine bundle, the engine the packages carry (L9-3).
+  const dirs = [resolveSidecarDir({ env }), path.resolve(packageRoot(), "..", "..", "src", "sidecar", "dist", "engine")];
   for (const dir of dirs) {
     if (dir === null) continue;
     const entry = path.join(dir, "dist", "src", "index.js");

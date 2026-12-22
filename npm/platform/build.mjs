@@ -17,8 +17,7 @@
 //     --binary target/x86_64-unknown-linux-gnu/release/carrick \
 //     --out dist/platform
 //
-// A customer platform package holds the scanner alone. The tsrs addon ships
-// only in the package Carrick's cloud runner installs (npm/cloud, carrick#5701).
+// A customer platform package holds the scanner alone.
 
 import fs from "node:fs";
 import path from "node:path";

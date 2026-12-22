@@ -9,6 +9,7 @@
 set -euo pipefail
 
 tarball="$(cd "$(dirname "${1:?usage: prove-cli-tarball.sh <tarball>}")" && pwd)/$(basename "$1")"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 fail() { echo "::error::the packed carrick: $*" >&2; exit 1; }
@@ -22,6 +23,8 @@ echo '{"name":"probe","private":true}' > package.json
 npm install --no-audit --no-fund "$tarball"
 got="$(./node_modules/.bin/carrick --version)"
 [ "$got" = "$version" ] || fail "--version says '$got', want '$version'"
+# No TypeScript 6 is installed with it (L9), and what the install weighs.
+node "$repo/scripts/installed-tree.mjs" node_modules || fail "TypeScript 6 is in the installed tree"
 
 # The binary answers this, and the npm package only when there is none.
 said="$(HOME="$work" ./node_modules/.bin/carrick check nothing.ts 2>&1 || true)"

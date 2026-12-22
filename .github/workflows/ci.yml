@@ -387,7 +387,6 @@ jobs:
       - wasm-match
       - lister-artifact
       - release-artifact-steps
-      - tsrs-bridge
       - sidecar-layer-platforms
     runs-on: ubuntu-latest
     steps:
@@ -618,6 +617,11 @@ jobs:
       - name: The latest-release resolver skips a release with no asset
         run: bash scripts/latest-release-with-asset.test.sh
 
+      # What an install of either package may hold (scripts/installed-tree.mjs,
+      # L9): no TypeScript 6, and for the cloud package no TypeScript 7.
+      - name: The installed-tree check refuses TypeScript 6
+        run: bash scripts/installed-tree.test.sh
+
       # The release's glibc floor check (scripts/glibc-floor.sh, carrick#2218)
       # against stubbed objdump output: it must fail a binary above the floor.
       - name: The glibc floor check fails a binary above the floor
@@ -811,106 +815,6 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
-
-  # The tsrs bridge (crates/tsrs-bridge): the compiler engine's route to the
-  # tsrs crates. Its own workspace and lockfile (tsrs_core pins a crate the
-  # scanner's swc crates cannot share), so nothing else in this file builds it.
-  # The toolchain is pinned to 1.100, the crates' `rust-version`, and not to
-  # `stable`: a newer stable must never move what the addon is built with
-  # unseen (READY-tsrs-infer T1). One leg per platform the addon ships on.
-  tsrs-bridge:
-    name: tsrs bridge (${{ matrix.platform }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux-x64
-            runner: ubuntu-latest
-          - platform: linux-arm64
-            runner: ubuntu-24.04-arm
-          - platform: darwin-arm64
-            runner: macos-latest
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      # The job stays in `ci-result.needs` and always reports success, because
-      # a skipped job fails the gate. A change that touches none of the files
-      # below skips the steps that build, not the job. A PR is compared with
-      # its base, a merge-queue run with the main tip it was cut from.
-      - name: Does this change touch the tsrs bridge
-        id: touched
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: |
-          if [ -z "$BASE" ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git fetch --no-tags --depth=1 origin "$BASE"
-          files=$(git diff --name-only "$BASE" HEAD)
-          if echo "$files" | grep -Eq '^(crates/tsrs-bridge/|src/sidecar/src/tsrs|src/sidecar/test/.*tsrs|\.github/workflows/ci\.yml$|\.github/workflows/build\.yml$|\.github/actions/build-addon/)'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "no tsrs bridge file changed: the build steps are skipped"
-          fi
-
-      - name: Install Rust 1.100
-        if: steps.touched.outputs.run == 'true'
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          toolchain: "1.100"
-
-      - name: Cache dependencies
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        if: steps.touched.outputs.run == 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            crates/tsrs-bridge/target
-          key: ${{ runner.os }}-${{ runner.arch }}-tsrs-bridge-${{ hashFiles('crates/tsrs-bridge/Cargo.lock') }}
-
-      - name: Test the bridge
-        if: steps.touched.outputs.run == 'true'
-        working-directory: crates/tsrs-bridge
-        run: |
-          rustc --version
-          cargo test --locked
-
-      # The facade's parity test (READY-tsrs-infer T3): the sidecar answers the
-      # same infer requests on TypeScript 6 and on tsrs, through the addon
-      # built here. One leg: the facade is JavaScript, the bridge's platforms
-      # are covered above.
-      - name: Build the addon for the parity test
-        if: matrix.platform == 'linux-x64'
-        working-directory: crates/tsrs-bridge
-        run: cargo build --locked --lib --features addon && cp target/debug/libtsrs_bridge.so "$RUNNER_TEMP/carrick-tsrs.node"
-
-      - name: Install Node.js
-        if: matrix.platform == 'linux-x64'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "24"
-          cache: "npm"
-          cache-dependency-path: src/sidecar/package-lock.json
-
-      - name: Install Deno for the parity test's Deno project
-        if: matrix.platform == 'linux-x64'
-        uses: ./.github/actions/install-deno
-        with:
-          version: "2.9.4"
-          sha256: c24f955d9fbfe0ea5ae2b501c8e71ae76e31e4c9782390a54a284b3364fda725
-
-      - name: Answers on tsrs equal TypeScript 6's
-        if: matrix.platform == 'linux-x64'
-        working-directory: src/sidecar
-        env:
-          CARRICK_TSRS_ADDON: ${{ runner.temp }}/carrick-tsrs.node
-        run: |
-          npm ci && npm run build
-          node --test dist/test/deno-project-tsrs-parity.test.js dist/test/non-deno-project-tsrs-all.test.js dist/test/deno-project-tsrs-shadow.test.js dist/test/tsrs-infer-shadow.test.js dist/test/tsrs-addon.test.js dist/test/tsrs-definitions.test.js dist/test/tsrs-member-order.test.js dist/test/implementations-tsrs.test.js
 
   security:
     name: Security Audit

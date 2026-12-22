@@ -5,22 +5,21 @@
 //
 // It holds what a cloud scan runs and no more:
 //   bin/carrick                      the scanner
-//   bin/carrick-tsrs.node            the tsrs addon, found beside the scanner
-//   sidecar/                         the compiler engine, found at ../sidecar
+//   sidecar/                         the compiler engine bundle, found at ../sidecar
 //   scripts/install-scanned-deps.sh  prepares the scanned repository
-// There is no Node wrapper: `bin` is the scanner itself, which finds the other
-// two by its own path (src/main.rs `discover_sidecar_path`,
-// src/services/type_sidecar.rs `tsrs_addon_path`). So their places here are
-// fixed by that code.
+// There is no Node wrapper: `bin` is the scanner itself, which finds the
+// engine by its own path (src/engine_stamp.rs `discover_sidecar_path`). So its
+// place here is fixed by that code. The engine's compiler is tsrs, installed
+// from npm as a dependency of this package (`typescript-native`).
 //
 // The version, the cache pair, the input rule and the dependency versions are
 // read from npm/carrick/package.json, never restated: both packages come from
 // one commit and must agree.
 //
 // Usage (.github/actions/build-cloud-package):
-//   node npm/cloud/build.mjs --binary <carrick> --addon <carrick-tsrs.node> \
-//     --sha <full commit id> --out dist/cloud
-// The compiler engine must be built first (src/sidecar, `npm run build`).
+//   node npm/cloud/build.mjs --binary <carrick> --sha <full commit id> --out dist/cloud
+// The compiler engine bundle must be in src/sidecar/dist/engine first (`npm run
+// build`, or CI's `carrick-engine-<sha>` artifact unpacked there).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -31,24 +30,22 @@ import { copySidecar } from "../carrick/scripts/copy-sidecar.mjs";
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const readJson = (...parts) => JSON.parse(fs.readFileSync(path.join(repoRoot, ...parts), "utf8"));
 
-/** The addon's file name: what the scanner looks for beside itself. */
-const ADDON_FILE = "carrick-tsrs.node";
-
 export const CLOUD_PACKAGE = "@carrick-tools/cloud-linux-arm64";
 
 /** The platform package that holds tsrs's executable on the runner (linux-arm64, glibc). */
 export const TSRS_PLATFORM_PACKAGE = "@tsrs/linux-arm64-gnu";
 
 /**
- * The compiler engine's packages, at the versions the customer package
- * declares: what it imports, and `pnpm`, which it runs as a process.
+ * What the compiler engine needs installed beside it (its manifest's
+ * `dependencies`: the native compiler and `pnpm`, which it runs as processes),
+ * at the versions the customer package declares.
  *
- * The one exception is the compiler the compat judge runs. The engine looks it
- * up as `typescript-native`; here that name is tsrs (the Rust port of
- * TypeScript 7), at the one version `devDependencies.tsrs` in the engine's
- * manifest holds. The runner installs with `--omit=optional`, so tsrs's
- * platform package, which tsrs would bring as an optional dependency, is named
- * as a plain one. The customer package keeps TypeScript 7 under that name.
+ * The one exception is the compiler. The engine looks it up as
+ * `typescript-native`; here that name is tsrs (the Rust port of TypeScript 7),
+ * at the one version `devDependencies.tsrs` in the engine's manifest holds.
+ * The runner installs with `--omit=optional`, so tsrs's platform package, which
+ * tsrs would bring as an optional dependency, is named as a plain one. The
+ * customer package keeps TypeScript 7 under that name.
  */
 function engineDependencies(carrick) {
   const engine = readJson("src", "sidecar", "package.json");
@@ -56,7 +53,7 @@ function engineDependencies(carrick) {
   if (!/^\d+\.\d+\.\d+$/.test(tsrs ?? "")) {
     throw new Error(`src/sidecar/package.json devDependencies.tsrs is ${JSON.stringify(tsrs)}, not an exact version`);
   }
-  const names = [...Object.keys(engine.dependencies), "pnpm"];
+  const names = Object.keys(engine.dependencies);
   const dependencies = Object.fromEntries(
     names.sort().map((name) => {
       const version = carrick.dependencies[name];
@@ -96,15 +93,11 @@ export function manifest({ sha }) {
 }
 
 /**
- * @param {{ binary: string, addon: string, sha: string, out: string, sidecar?: string }} options
- *   `sidecar` is the built compiler engine's folder; tests pass a stand-in.
+ * @param {{ binary: string, sha: string, out: string, sidecar?: string }} options
+ *   `sidecar` is the sidecar root whose `dist/engine` is copied; tests pass a stand-in.
  */
-export function build({ binary, addon, sha, out, sidecar = path.join(repoRoot, "src", "sidecar") }) {
-  // Both are required: without the addon a scan still runs, on the slower
-  // engine, and says so only in its log.
-  for (const [name, file] of Object.entries({ binary, addon })) {
-    if (!file || !fs.existsSync(file)) throw new Error(`no ${name} at ${file}`);
-  }
+export function build({ binary, sha, out, sidecar = path.join(repoRoot, "src", "sidecar") }) {
+  if (!binary || !fs.existsSync(binary)) throw new Error(`no binary at ${binary}`);
   const pkg = manifest({ sha });
   fs.rmSync(out, { recursive: true, force: true });
   fs.mkdirSync(path.join(out, "bin"), { recursive: true });
@@ -115,7 +108,6 @@ export function build({ binary, addon, sha, out, sidecar = path.join(repoRoot, "
     fs.chmodSync(path.join(out, to), mode);
   };
   place(binary, path.join("bin", "carrick"), 0o755);
-  place(addon, path.join("bin", ADDON_FILE), 0o644);
   place(path.join(repoRoot, "scripts", "install-scanned-deps.sh"), path.join("scripts", "install-scanned-deps.sh"), 0o755);
   place(path.join(repoRoot, "LICENSE.md"), "LICENSE.md", 0o644);
   copySidecar({
@@ -131,7 +123,7 @@ export function build({ binary, addon, sha, out, sidecar = path.join(repoRoot, "
 if (pathToFileURL(process.argv[1] ?? "").href === import.meta.url) {
   try {
     const { values } = parseArgs({
-      options: Object.fromEntries(["binary", "addon", "sha", "out"].map((name) => [name, { type: "string" }])),
+      options: Object.fromEntries(["binary", "sha", "out"].map((name) => [name, { type: "string" }])),
     });
     if (!values.out) throw new Error("--out is required");
     process.stdout.write(`${CLOUD_PACKAGE} built in ${build(values)}\n`);

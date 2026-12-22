@@ -76,7 +76,7 @@ async function rig(t: { after: (fn: () => void | Promise<void>) => void }, makeR
   const init: ServiceInit = { repo: "shop", service: "orders-api", repo_path: root, sidecar_root: api, tsconfig: null, scan_root: api };
   const env = { ...process.env, CARRICK_COMPILER_LINES: "1", CARRICK_CONTRACT_LINES: "1" };
   const runtime = createRuntime({
-    root, home, env, entry: path.join(SIDECAR, "dist", "src", "index.js"),
+    root, home, env, entry: path.join(SIDECAR, "dist", "engine", "dist", "src", "index.js"),
     rows: async () => rows, commits: async () => ({ shop: commit }), stamp: () => "fixed",
     makeEngine: (command, cwd) => new Ts7Lsp(command, cwd),
   });

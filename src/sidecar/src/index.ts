@@ -23,7 +23,6 @@ import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { parseRequest } from './validators.js';
 import { ProjectLoader } from './project-loader.js';
-import { tsrsAddonPresence } from './tsrs-addon.js';
 import { TypeBundler } from './bundler.js';
 import { TypeInferrer } from './type-inferrer.js';
 import { DefinitionResolver } from './definition-resolver.js';
@@ -50,9 +49,6 @@ import { mergeInferTimings } from './infer-timing.js';
 import { addProgramFiles, listProgramFiles } from './program-files.js';
 import { changedFileRefusals, setChangedTexts } from './changed-files.js';
 import { writeShadow } from './held-shadow.js';
-import { tsrsEngine, tsrsEngineSelected } from './tsrs-shadow.js';
-import { answerOnTsrs, signalName, type TsrsFacade } from './tsrs/facade.js';
-import { bridgeStatsLines, saveFallbackResponse, type BridgeStats } from './tsrs-diagnostics.js';
 import { findSite } from './site-find.js';
 import {
   type AnswerKey,
@@ -308,13 +304,10 @@ function handleInit(request: SidecarRequest & { action: 'init' }): InitResponse 
 
     log(`Initialization complete in ${initTimeMs}ms`);
 
-    const addon = tsrsAddonPresence();
     return {
       request_id: request.request_id,
       status: 'ready',
       init_time_ms: initTimeMs,
-      type_engine_available: addon.available,
-      ...(addon.available ? {} : { type_engine_signal: addon.signal }),
     };
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
@@ -511,90 +504,6 @@ async function handleCheckV2Async(
 }
 
 /**
- * An `infer` under the tsrs engine (`CARRICK_TYPE_ENGINE=tsrs`): the request
- * answers on tsrs, and a question tsrs raises a signal on is read again on
- * TypeScript 6 alone (`answerQuestion`). A signal that leaves the engine
- * unusable, or one outside any question, hands back the whole request. The
- * first request of the process writes the shadow and opens the bridge. One
- * line per request says which engine answered, how many questions each did,
- * and the hand-back signals by name.
- */
-function inferOnTsrs<T>(groups: Map<string, readonly InferRequestItem[]>, questions: number, inferAll: () => T[]): T[] {
-  const loader = initializedLoader();
-  // The files an item makes the inferrer load join the shadow's program (only the default program has one).
-  const defaultProgram = [...groups.keys()].every((key) => key === '');
-  const used = tsrsEngine(loader, log, defaultProgram ? filesItemsLoad(loader.getRepoRoot(), [...groups.values()].flat()) : []);
-  let signal: string;
-  let engineRan = false;
-  let whereRaised: string | undefined;
-  if ('signal' in used) signal = used.signal;
-  // The shadow is the loader's default program: another project's program (a monorepo package) is not in it.
-  else if ([...groups.keys()].some((key) => key !== '')) signal = 'not_default_program';
-  else {
-    const answered = answerOnTsrs(used.facade, inferAll);
-    if (!('signal' in answered)) {
-      const { handedBack } = answered;
-      log(
-        `infer engine: tsrs (${used.facade.calls} bridge call(s), ` +
-          `${used.facade.programBuildsInPass} TypeScript 6 program build(s) in the unwidened pass) ` +
-          handBackCounts(questions - handedBack.questions.size, handedBack.questions.size, handedBack.readings, handedBack.signals)
-      );
-      logBridgeStats(used.bridge);
-      if (handedBack.signals.length > 0) keepFallbackResponse(answered.results, handedBack.signals.join('; '));
-      return answered.results;
-    }
-    signal = answered.signal;
-    engineRan = true;
-    logBridgeStats(used.bridge);
-    whereRaised = answered.where;
-  }
-  log(`infer engine: ts6 (${signalName(signal)}) ${handBackCounts(0, questions, 0, [signal])}`);
-  if (whereRaised !== undefined) log(`infer engine: the hand-back signal was raised ${whereRaised}`);
-  const results = inferAll();
-  // Only a request the engine started is worth keeping (a lossy fall-back is compared with a clean run).
-  if (engineRan) keepFallbackResponse(results, signal);
-  return results;
-}
-
-/**
- * The files the inferrer can load for these items, in item order: each item's file, then its through-call's file
- * (the two it reads by path, type-inferrer.ts `getSourceFile`). `.js`-family files are left out: the inferrer
- * never reads them.
- */
-function filesItemsLoad(repoRoot: string, items: readonly InferRequestItem[]): string[] {
-  const files = items.flatMap((item) => [item.file_path, item.through_call?.file_path]);
-  return files
-    .filter((file): file is string => file !== undefined && !/\.(js|jsx|mjs|cjs)$/.test(file))
-    .map((file) => path.resolve(repoRoot, file));
-}
-
-/**
- * The engine line's counts: questions answered on tsrs and handed back to TypeScript 6, unwidened re-reads
- * handed back, and each hand-back signal by name with its count (no file name or type text).
- */
-function handBackCounts(onTsrs: number, handedBack: number, readings: number, signals: readonly string[]): string {
-  const byName = new Map<string, number>();
-  for (const signal of signals) byName.set(signalName(signal), (byName.get(signalName(signal)) ?? 0) + 1);
-  const named = [...byName].map(([name, count]) => `${name}=${count}`).join(', ');
-  return (
-    `${onTsrs} question(s) on tsrs, ${handedBack} handed back to ts6, ${readings} unwidened reading(s) handed back; ` +
-    `signals: ${named || 'none'}`
-  );
-}
-
-/** The response a hand-back gave, kept beside the run (#5440): `signal` names what was handed back and why. */
-function keepFallbackResponse(results: unknown, signal: string): void {
-  const saved = saveFallbackResponse(results, signal, fs.realpathSync(os.tmpdir()));
-  if (saved) log(`infer engine: fall-back response saved to ${saved}`);
-}
-
-/** One log line per counter row; a session's cumulative counters (a scan sends one infer per process). */
-function logBridgeStats(bridge: { stats(): BridgeStats | undefined }): void {
-  const stats = bridge.stats();
-  if (stats) for (const line of bridgeStatsLines(stats)) log(line);
-}
-
-/**
  * Handle the 'infer' action - infer implicit types
  */
 function handleInfer(request: SidecarRequest & { action: 'infer' }): InferResponse {
@@ -645,7 +554,7 @@ function handleInfer(request: SidecarRequest & { action: 'infer' }): InferRespon
         );
       });
     };
-    const results = tsrsEngineSelected() ? inferOnTsrs(groups, request.requests.length, inferAll) : inferAll();
+    const results = inferAll();
     const result =
       results.length === 1
         ? results[0]
@@ -1246,37 +1155,6 @@ function handleApplyChangedFiles(
 }
 
 /**
- * An `implementations` under the tsrs engine: one signal hands back the whole request. The queries' files are
- * not added to the program first (as `infer`'s are): a file outside it is an answer here (`not_in_program`).
- */
-function implementationsOnTsrs(
-  loader: ProjectLoader,
-  queries: readonly ImplementationsQuery[],
-  find: (facade?: TsrsFacade) => ImplementationsAnswer[]
-): ImplementationsAnswer[] {
-  let signal: string;
-  // The shadow is the loader's default program: another project's program (a monorepo package) is not in it.
-  if (queries.some((query) => loader.projectKeyFor(path.resolve(query.file)) !== '')) signal = 'not_default_program';
-  else {
-    const used = tsrsEngine(loader, log);
-    if ('signal' in used) signal = used.signal;
-    else {
-      const answered = answerOnTsrs(used.facade, () => find(used.facade));
-      // `infer` asks the same engine next: it must read what it would have read had this not been asked.
-      used.facade.dropChecker();
-      logBridgeStats(used.bridge);
-      if (!('signal' in answered)) {
-        log(`implementations engine: tsrs (${used.facade.calls} bridge call(s))`);
-        return answered.results;
-      }
-      signal = answered.signal;
-    }
-  }
-  log(`implementations engine: ts6 (${signalName(signal)})`);
-  return find();
-}
-
-/**
  * Handle the 'implementations' action - the implementations of the bodyless
  * declaration each call goes through (carrick#2432). Asked of the analysis
  * process: it reads the programs the service's other actions read, and
@@ -1291,20 +1169,15 @@ function handleImplementations(
     const report = atMostEvery(PROGRESS_INTERVAL_MS, () =>
       writeProgress(request.request_id, 'implementations', `${done} of ${request.queries.length}`)
     );
-    const find = (facade?: TsrsFacade): ImplementationsAnswer[] => {
-      done = 0;
-      return findImplementations({
-        loader,
-        scanRoot: request.scan_root,
-        queries: request.queries,
-        onAnswer: () => {
-          done += 1;
-          report();
-        },
-        facade,
-      });
-    };
-    const answers = tsrsEngineSelected() ? implementationsOnTsrs(loader, request.queries, find) : find();
+    const answers = findImplementations({
+      loader,
+      scanRoot: request.scan_root,
+      queries: request.queries,
+      onAnswer: () => {
+        done += 1;
+        report();
+      },
+    });
     return { request_id: request.request_id, status: 'success', result: { answers } };
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);

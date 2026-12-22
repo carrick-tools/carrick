@@ -147,20 +147,24 @@ test("the sidecar's dependencies are declared here, since nothing installs insid
       name in (pkg["dependencies"] ?? {}),
       `${name} is a sidecar dependency and is not declared by npm/carrick/package.json`,
     );
-    // The same range: the sidecar pins `typescript` to the version `ts-morph`
-    // bundles, so a looser range here would install a second compiler.
+    // The same range: a looser one here would install a compiler or a pnpm the
+    // engine was not built and tested with.
     assert.equal(pkg["dependencies"][name], version, `${name} is pinned differently from the sidecar's own package.json`);
   }
 });
 
-test("the tools the sidecar spawns are dependencies too, not just the ones it imports", () => {
-  // `pnpm` and `tsc` are run as processes, so no import scan finds them, and
-  // the release tarball only ever had them because its `npm ci` installed the
-  // sidecar's devDependencies. Here they have to be real dependencies.
+test("the engine needs only the native compiler and pnpm installed beside it, and no TypeScript 6 is installed", () => {
+  // The engine ships as one bundle with the compiler layer as its `typescript`
+  // (L9): ts-morph's wrappers are inside it, and TypeScript 6 is a build tool.
+  // `pnpm` and the native compiler are run as processes, so they stay real
+  // dependencies, in the sidecar's manifest and here.
   const sidecar = readJson(path.join(repoRoot, "src", "sidecar", "package.json"));
-  const dev = sidecar["devDependencies"] ?? {};
-  assert.equal(pkg["dependencies"]["pnpm"], dev["pnpm"], "pnpm must be pinned to the version the sidecar vendors");
-  assert.ok(pkg["dependencies"]["typescript"], "typescript is spawned as tsc and imported by the capture");
+  assert.deepEqual(Object.keys(sidecar["dependencies"]).sort(), ["pnpm", "typescript-native"]);
+  for (const name of ["typescript", "ts-morph", "@ts-morph/common"]) {
+    assert.ok(!(name in pkg["dependencies"]), `${name} is installed with carrick`);
+    assert.ok(!(name in sidecar["dependencies"]), `${name} is a runtime dependency of the engine`);
+  }
+  assert.equal(pkg["devDependencies"]["typescript"], sidecar["devDependencies"]["typescript"], "the CLI builds with the engine's TypeScript 6");
 });
 
 test("a platform package declares no command of its own", () => {
@@ -251,10 +255,9 @@ test("a customer platform package holds the scanner and no tsrs addon (carrick#5
   }
 });
 
-test("the release names the tsrs addon only for the cloud package", () => {
-  const release = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
-  const customer = /- name: Build the platform package\n[\s\S]*?(?=\n      - name: )/.exec(release)?.[0];
-  assert.ok(customer, "no step builds the platform package");
-  assert.doesNotMatch(customer, /addon/i);
-  assert.match(release, /steps\.addon\.outputs\.path \}\}" cloud-parts\//);
+test("no workflow builds or ships the tsrs addon (L9)", () => {
+  for (const workflow of ["release.yml", "build.yml", "release-build.yml"]) {
+    const body = fs.readFileSync(path.join(repoRoot, ".github", "workflows", workflow), "utf8");
+    assert.ok(!/addon|carrick-tsrs/i.test(body), `${workflow} names the addon`);
+  }
 });

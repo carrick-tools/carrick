@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Copy the built type sidecar into this package, so publishing it is one step.
+// Copy the built compiler engine (src/sidecar/dist/engine) into this package,
+// so publishing it is one step.
 //
-// The sidecar is the reason a scanned repo's types are real types instead of
-// `any`, and until now shipping it meant an `npm ci` inside the release
-// tarball on every run (action.yml). Here its two dependencies are this
+// The engine is the reason a scanned repo's types are real types instead of
+// `any`. Its runtime dependencies (the native compiler and pnpm) are this
 // package's dependencies, so npm installs them once with everything else and
 // the copy under `sidecar/` needs no install of its own.
 //

@@ -965,28 +965,8 @@ export function parseRequest(json: unknown): ParseResult {
   };
 }
 
-/**
- * Validates and parses incoming JSON, throwing on error
- *
- * @param json - The raw JSON value to parse
- * @returns The typed SidecarRequest
- * @throws Error if validation fails
- */
-export function parseRequestOrThrow(json: unknown): SidecarRequest {
-  const result = parseRequest(json);
-  if (!result.success) {
-    throw new Error(result.error);
-  }
-  return result.request;
-}
-
 // ============================================================================
 // Type exports (inferred from schemas)
 // ============================================================================
 
-export type ValidatedInitRequest = z.infer<typeof InitRequestSchema>;
-export type ValidatedBundleRequest = z.infer<typeof BundleRequestSchema>;
-export type ValidatedInferRequest = z.infer<typeof InferRequestSchema>;
-export type ValidatedHealthRequest = z.infer<typeof HealthRequestSchema>;
-export type ValidatedShutdownRequest = z.infer<typeof ShutdownRequestSchema>;
 export type ValidatedSidecarRequest = z.infer<typeof SidecarRequestSchema>;

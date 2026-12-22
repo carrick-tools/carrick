@@ -104,8 +104,7 @@ describe('the compiler layer reads the declarations of a type as TypeScript 6 do
     assert.deepStrictEqual([got.box, got.holder, got.flat, got.list], [want.box, want.holder, want.flat, want.list]);
   });
 
-  it('and does not answer a tuple, whose target declares one for each element in TypeScript 6 and none in TypeScript 7', { skip: (six as unknown) === layer && 'the layer is the typescript here' }, () => {
-    assert.strictEqual(read(six).tuple().typeParameters?.length, 2);
+  it('and does not answer a tuple, whose target declares one for each element in TypeScript 6 and none in TypeScript 7', () => {
     assert.throws(() => read(layer as Compiler).tuple(), /does not answer a tuple's type parameters/);
   });
 

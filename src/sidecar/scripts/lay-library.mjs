@@ -35,9 +35,9 @@ const majorMinor = (version) => version.split(".").slice(0, 2).join(".");
  * states the same three values from the live process (`walked_with`); where
  * they differ the scanner records nothing for that walk.
  *
- * - `engine`: `typescript-6`, or `layer` (src/ts7).
- * - `lang`: the answering compiler's major.minor (`6.0`; `7.1` for TypeScript
- *   7.1.x and tsrs 7.1.x alike).
+ * - `engine`: `layer` (src/ts7), the engine's only compiler.
+ * - `lang`: the answering compiler's major.minor (`7.1` for TypeScript 7.1.x
+ *   and tsrs 7.1.x alike).
  * - `lib`: the version of the library files it reads (`6.0.2` on both engines).
  */
 export function writeWalkCompiler(root, { engine, lang, lib }) {
@@ -47,12 +47,6 @@ export function writeWalkCompiler(root, { engine, lang, lib }) {
   }
   mkdirSync(root, { recursive: true });
   writeFileSync(join(root, WALK_COMPILER_FILE), `${JSON.stringify({ engine, lang, lib })}\n`);
-}
-
-/** The identity of a package that walks on TypeScript 6 at `version`, the one its `dependencies` pin. */
-export function typescriptSix(version) {
-  if (!/^6\.\d+\.\d+$/.test(version ?? "")) throw new Error(`walk-compiler: typescript is ${JSON.stringify(version)}, not an exact 6.x.y`);
-  return { engine: "typescript-6", lang: majorMinor(version), lib: version };
 }
 
 const versionIn = (folder) => JSON.parse(readFileSync(join(folder, "package.json"), "utf8")).version;

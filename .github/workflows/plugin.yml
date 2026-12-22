@@ -171,16 +171,22 @@ jobs:
       # stubs are hand-authored and dependency-free, so the check's install is
       # local-only.
       - name: A checkout produces type verdicts
-        run: node npm/carrick/scripts/verdict-probe.mjs --sidecar src/sidecar
+        run: node npm/carrick/scripts/verdict-probe.mjs --sidecar src/sidecar/dist/engine
 
       # This install omits optional dependencies, so it has no native compiler
-      # for the judge: its verdicts come from TypeScript 6's tsc, the fallback
-      # (the install matrix below runs the native one).
-      - name: The installed package produces the same type verdicts
+      # and nothing to fall back to (L9-11): the engine stops, and says why in
+      # the one line the scanner shows. The install matrix below adds the native
+      # compiler and requires verdicts.
+      - name: The installed package without its native compiler says so
         run: |
           set -euo pipefail
-          node npm/carrick/scripts/verdict-probe.mjs \
-            --sidecar "$RUNNER_TEMP/probe/node_modules/carrick/sidecar"
+          OUT=$(node npm/carrick/scripts/verdict-probe.mjs \
+            --sidecar "$RUNNER_TEMP/probe/node_modules/carrick/sidecar" 2>&1 || true)
+          echo "$OUT"
+          echo "$OUT" | grep -q "compiler layer: The TypeScript compiler for this platform is not installed"
+          if echo "$OUT" | grep -q "verdict probe OK"; then
+            echo "::error::the engine answered without a native compiler"; exit 1
+          fi
 
   # The hooks' fact lines for a file in a subfolder, on Linux and on Windows
   # (carrick#5218). Rows hold forward-slash paths and a checkout-relative path
@@ -614,12 +620,12 @@ jobs:
       # they live somewhere else in an install than in a checkout, and a miss
       # degrades every pair to `unverifiable` rather than failing
       # (carrick#833).
-      # The judge's compiler is TypeScript 7's native executable, which ships
+      # The engine's compiler is TypeScript 7's native executable, which ships
       # in a platform package the compiler declares as an optional dependency.
-      # The install above omits optional dependencies on purpose (and so would
-      # judge on TypeScript 6, the fallback, which the plugin job proves), so
-      # add this host's platform package at the install root, where the
-      # sidecar finds it. After the missing-platform step, which needs it absent.
+      # The install above omits optional dependencies on purpose (and so has
+      # no compiler at all, which the plugin job proves), so add this host's
+      # platform package at the install root, where the engine finds it. After
+      # the missing-platform step, which needs it absent.
       - name: The judge's native compiler for this host
         working-directory: probe
         run: |

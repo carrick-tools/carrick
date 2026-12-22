@@ -18,7 +18,6 @@ import { pathToFileURL } from 'node:url';
 import { runCheck } from '../src/capture/index.js';
 import { judgeCompiler, judgeTscPath } from '../src/capture/check.js';
 import { resolveVendored } from '../src/native-compiler.js';
-import { skipWithoutTypeScriptSix } from './typescript-six-subject.js';
 import type { CheckPairSpec, CheckResult, CheckStubInput } from '../src/capture/api.js';
 
 const SURFACES: Record<string, string[]> = {
@@ -76,7 +75,6 @@ const PAIRS = [
 describe('the walks run on the compiler that judged', () => {
   let root: string;
   let stubs: CheckStubInput[];
-  const ts6 = resolveVendored(path.join('typescript', 'bin', 'tsc'));
 
   before(() => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-walk-ts7-'));
@@ -124,17 +122,13 @@ describe('the walks run on the compiler that judged', () => {
     Keyed: 'consumer:built',
   };
 
-  it('reads every shape as the TypeScript 6 walk does', async (t) => {
-    if (skipWithoutTypeScriptSix(t)) return;
+  it('reads every shape to its gate', async () => {
     const seven = await runCheck({ stubs, pairs: PAIRS });
-    const six = await runCheck({ stubs, pairs: PAIRS, tscPath: ts6 });
     assert.match(seven.judge ?? '', /^(TypeScript 7|tsrs 7)/);
-    assert.match(six.judge ?? '', /^TypeScript 6/);
     for (const [key, gate] of Object.entries(GATES)) {
       assert.strictEqual(bodies(seven)[key].gate, gate, key);
       assert.strictEqual(bodies(seven)[key].bucket, 'unverifiable', key);
     }
-    assert.deepStrictEqual(bodies(seven), bodies(six));
   });
 
   it('reads a pair the same alone as beside pairs with findings', async () => {
