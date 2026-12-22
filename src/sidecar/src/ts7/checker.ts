@@ -206,9 +206,9 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
   const linkedKnown = new Map<string, boolean>();
   const printKey = (type: LayerType, flags: unknown, at: unknown) => `${type.id} ${flags} ${at ? idOf(at) : ''}`;
   /** What a tree says of its names is worked out when one is first asked for. */
-  const keepPrint = (type: LayerType, at: any, node: any): any => {
+  const keepPrint = (type: LayerType, at: any, node: any, flags: number | undefined): any => {
     let names: ReturnType<typeof namesIn> | undefined;
-    if (node) printedFrom.set(node, () => (names ??= namesIn(node, type, at, within)));
+    if (node) printedFrom.set(node, () => (names ??= namesIn(node, type, at, within, flags)));
     return node;
   };
   const toNodes = (types: LayerType[], flags: number | undefined) => {
@@ -216,7 +216,7 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
       const part = types.slice(from, from + IN_ONE);
       try {
         const nodes = compiler().batch(...part.map((type) => native.typeToTypeNode.gen(unwrap(type), undefined, flags))) as any[];
-        nodes.forEach((node, i) => printed.set(printKey(part[i], flags, undefined), keepPrint(part[i], undefined, node)));
+        nodes.forEach((node, i) => printed.set(printKey(part[i], flags, undefined), keepPrint(part[i], undefined, node, flags)));
         printAll(nodes.filter(Boolean));
       } catch (error) {
         if (error instanceof CompilerStopped) throw error;
@@ -323,7 +323,7 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
         toNodes([...new Set([type, ...wanted])], flags);
         if (printed.has(key)) return printed.get(key);
       }
-      const node = keepPrint(type, at, inDoubleQuotes(native.typeToTypeNode(unwrap(type), unwrap(at), flags)));
+      const node = keepPrint(type, at, inDoubleQuotes(native.typeToTypeNode(unwrap(type), unwrap(at), flags)), flags);
       printed.set(key, node);
       return node;
     },

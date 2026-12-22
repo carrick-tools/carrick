@@ -77,7 +77,8 @@ export function named(symbols: readonly any[], name: string): any {
   return known.get(name);
 }
 
-export function namesIn(node: any, type: any, at: any, within: Values): Printed {
+export function namesIn(node: any, type: any, at: any, within: Values, flags = 0): Printed {
+  const root = node;
   const members: Names = new Map();
   let cut = false;
   const { checker, wrap } = within;
@@ -114,24 +115,33 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
     return meant?.declarations?.length ? meant : undefined;
   };
   /**
-   * A member the compiler printed by copying the annotation its declaration
+   * A part the compiler printed by copying the annotation its declaration
    * writes, where the type has no part to read it beside: `unknown | null` is
    * `unknown`, a union with a name that resolves to nothing is `any`,
-   * `x?: never` is `undefined`, and an alias of a type made before it leaves no
-   * trace on that type. Each name then stands for what it means where the
-   * declaration wrote it. `{ key: value as T }` writes its annotation in the
-   * assertion.
+   * `x?: never` is `undefined`, an alias of a type made before it leaves no
+   * trace on that type, and `keyof Map` is the keys it has. Each name then
+   * stands for what it means where the declaration wrote it.
    */
-  const asDeclared = (node: any, property: any): Fit | undefined => {
-    for (const declaration of property.declarations ?? []) {
+  const copied = (node: any, annotations: readonly any[]): Fit | undefined => {
+    for (const annotation of annotations) {
       const pairs: [any, any][] = [];
-      const annotation = declaration.type ?? asserted(declaration.initializer);
       if (!annotation || !alike(node, annotation, pairs)) continue;
       const referring = new Set(referencesIn(node));
       return fit(true, new Map(pairs.filter(([id]) => referring.has(id)).map(([id, at]) => [id, meaningAt(at)])));
     }
     return undefined;
   };
+  /** What a member's declarations write as its type: `{ key: value as T }` writes it in the assertion. */
+  const declaredOf = (property: any): any[] => (property.declarations ?? []).map((declaration: any) => declaration.type ?? asserted(declaration.initializer));
+  /**
+   * `written` read beside `type`, or, where that leaves a name it writes
+   * unread, as the copy of one of `annotations`: a type parameter's constraint
+   * and default are copied as a member's type is, and `http.Server` copied
+   * from a file that brings the module in as `http` names nothing the type has.
+   */
+  const readOrCopied = (written: any, type: any, annotations: readonly any[]): Fit => orCopied(written, read(written, type), annotations);
+  const orCopied = (written: any, direct: Fit, annotations: readonly any[]): Fit =>
+    direct.fits && referencesIn(written).every((id) => direct.names.has(id)) ? direct : (copied(written, annotations) ?? direct);
   /** The tree says what `declared` says: a name written as `import("…").Name` is its `Name`. Pairs each written identifier with the one it copies. */
   const alike = (written: any, declared: any, pairs: [any, any][]): boolean => {
     if (written.kind === SyntaxKind.ParenthesizedType) return alike(written.type, declared, pairs);
@@ -149,7 +159,20 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
   };
   const listsAlike = (written: readonly any[], declared: readonly any[], pairs: [any, any][]): boolean =>
     written.length === declared.length && written.every((each, i) => alike(each, declared[i], pairs));
-  const reference = (chain: any[], args: readonly any[] = [], type: any, isQuery = false): Fit => {
+  /**
+   * Of an alias and the type it names, written alike (`type Config = core.Config`):
+   * the one the compiler writes. It writes the alias, but not for the type it
+   * was asked to print as an alias's own (`InTypeAlias`), nor where the alias
+   * is out of reach and it was not told to use one from outside.
+   */
+  const writtenOf = (meant: { symbol: any; types: readonly any[] }[], type: any, node: any): { symbol: any; types: readonly any[] } | undefined => {
+    const [alias, own] = [meant.filter((each) => each.symbol === type.aliasSymbol), meant.filter((each) => each.symbol !== type.aliasSymbol)];
+    if (alias.length !== 1 || new Set(own.map((each) => each.symbol)).size !== 1) return undefined;
+    if (node === root && flags & ts.NodeBuilderFlags.InTypeAlias) return own[0];
+    const inReach = !at || flags & ts.NodeBuilderFlags.UseAliasDefinedOutsideCurrentScope || inScope(alias[0].symbol.name)?.some((each) => isSame(each.symbol, alias[0].symbol));
+    return inReach ? alias[0] : undefined;
+  };
+  const reference = (chain: any[], args: readonly any[] = [], type: any, isQuery = false, node?: any): Fit => {
     const own = type.symbol;
     const candidates: { symbol: any; types: readonly any[] }[] = [];
     if (type.aliasSymbol) candidates.push({ symbol: type.aliasSymbol, types: type.aliasTypeArguments ?? [] });
@@ -166,8 +189,9 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
     const alone = chain.length === 1 ? able.filter((each) => reached(each.symbol)) : [];
     const meant = alone.length > 0 ? alone : able.filter((each) => isWritten(each.symbol, name));
     if (meant.length === 0) return args.length === 0 ? byAnnotation(chain, type) : fit(false);
-    if (meant.some((each) => each.symbol !== meant[0].symbol)) return fit(true);
-    const [{ symbol, types }] = meant;
+    const chosen = meant.every((each) => each.symbol === meant[0].symbol) ? meant[0] : writtenOf(meant, type, node);
+    if (!chosen) return fit(true);
+    const { symbol, types } = chosen;
     // A name nothing was found for is the alias of an error type, and is written with no symbol.
     if (type.flags & TypeFlags.Any) return all([fit(true, new Map(chain.map((id) => [id, undefined]))), ...args.map((arg, i) => read(arg, types[i]))]);
     const names: Names = new Map([[chain.at(-1), symbol]]);
@@ -178,19 +202,24 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
     // `typeof Symbol.iterator`: the value's type has the member, and is no namespace it is in.
     const holder = isQuery && chain.length === 2 && !names.has(chain[0]) ? scoped?.find((each) => checker.getPropertyOfType(typeOf(each.symbol), name) === symbol) : undefined;
     if (holder) names.set(chain[0], holder.symbol);
+    // `Space.Stream` is no print of a `Stream` that no `Space` holds.
+    if (trying > 0 && !names.has(chain[0])) return fit(false);
     const start = names.get(chain[0]);
     const brings = start && reached(start);
     if (brings) first.set(chain[0], brings.named);
     return all([fit(true, names, chain.length === 1 && !!at && !brings), ...args.map((arg, i) => read(arg, types[i]))]);
   };
 
+  /** What the declarations of a type parameter write as its `constraint` or `default`. */
+  const declaredAs = (parameter: any, part: 'constraint' | 'default'): any[] =>
+    (parameter.symbol?.declarations ?? []).filter((each: any) => each.kind === SyntaxKind.TypeParameter).map((each: any) => each[part]);
   const parameters = (written: readonly any[] = [], declared: readonly any[] = []): Fit[] =>
     written.length !== declared.length
       ? []
       : written.flatMap((each, i) => [
           fit(true, each.name.text === declared[i].symbol?.name ? new Map([[each.name, declared[i].symbol]]) : undefined),
-          ...(each.constraint && checker.getConstraintOfTypeParameter(declared[i]) ? [read(each.constraint, checker.getConstraintOfTypeParameter(declared[i]))] : []),
-          ...(each.default && declared[i].getDefault() ? [read(each.default, declared[i].getDefault())] : []),
+          ...(each.constraint && checker.getConstraintOfTypeParameter(declared[i]) ? [readOrCopied(each.constraint, checker.getConstraintOfTypeParameter(declared[i]), declaredAs(declared[i], 'constraint'))] : []),
+          ...(each.default && declared[i].getDefault() ? [readOrCopied(each.default, declared[i].getDefault(), declaredAs(declared[i], 'default'))] : []),
         ]);
   const signature = (written: any, of: any): Fit => {
     if (!of) return fit(false);
@@ -201,6 +230,8 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
     let given = of.parameters.map(typeOf);
     const rest = given.at(-1);
     if (params.length !== given.length && rest?.objectFlags & ObjectFlags.Reference && rest.target.objectFlags & ObjectFlags.Tuple) given = [...given.slice(0, -1), ...checker.getTypeArguments(rest)];
+    // A function of other parameters is no print of this one.
+    if (trying > 0 && params.length !== given.length) return fit(false);
     const returned = written.type;
     const says = returned?.kind === SyntaxKind.TypePredicate ? checker.getTypePredicateOfSignature(of)?.type : of.getReturnType();
     const result = returned?.kind === SyntaxKind.TypePredicate ? returned.type : returned;
@@ -284,8 +315,7 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
         return signature(member, of.getCallSignatures()[nth(name)]);
       }
       if (!member.type) return fit(true);
-      const written = read(member.type, typeOf(property));
-      return written.fits ? written : (asDeclared(member.type, property) ?? written);
+      return orCopied(member.type, read(member.type, typeOf(property)), declaredOf(property));
     };
     const parts: Fit[] = [];
     for (const member of trying > 0 ? ordered : node.members) {
@@ -321,9 +351,9 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
     if (node.kind in KEYWORDS) return fit((type.flags & KEYWORDS[node.kind]) !== 0);
     switch (node.kind) {
       case SyntaxKind.TypeReference:
-        return reference(chainOf(node.typeName), node.typeArguments, type);
+        return reference(chainOf(node.typeName), node.typeArguments, type, false, node);
       case SyntaxKind.ImportType:
-        return node.qualifier ? reference(chainOf(node.qualifier), node.typeArguments, type) : fit(true, new Map([[node, type.symbol]]));
+        return node.qualifier ? reference(chainOf(node.qualifier), node.typeArguments, type, false, node) : fit(true, new Map([[node, type.symbol]]));
       case SyntaxKind.TypeQuery:
         return node.exprName.kind === SyntaxKind.ImportType ? one(node.exprName, type) : reference(chainOf(node.exprName), node.typeArguments, type, true);
       case SyntaxKind.LiteralType:
@@ -393,7 +423,7 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
   /** A tree that is the print of one of `types`: what every one it fits says of its names. */
   const among = (node: any, types: any[], twice = () => false): Fit => {
     trying += 1;
-    const fitting = types.map((type) => one(node, type)).filter((each) => each.fits);
+    const fitting = types.map((type) => direct(node, type)).filter((each) => each.fits);
     trying -= 1;
     // Two parts written alike cannot be told apart by what their names mean here.
     const close = fitting.filter((each) => !each.loose);
@@ -406,11 +436,25 @@ export function namesIn(node: any, type: any, at: any, within: Values): Printed 
   const read = (node: any, type: any): Fit => {
     if (!type) return fit(false);
     if (node.kind === SyntaxKind.ParenthesizedType) return read(node.type, type);
-    // What a conditional type's branch is known to be besides: written as the type alone.
-    if (type.flags & TypeFlags.Substitution) return read(node, native(type, 'getBaseType'));
-    const direct = one(node, type);
+    if (type.flags & TypeFlags.Substitution) return substituted(node, type, read);
+    const written = one(node, type);
     // `x?: T` is written without the `undefined` its type has.
-    return direct.fits || !type.isUnion() ? direct : among(node, partsOf(type));
+    return written.fits || !type.isUnion() ? written : among(node, partsOf(type));
+  };
+  /** One type beside one tree, as a part of a union is: with no look inside a union of its own. */
+  const direct = (node: any, type: any): Fit => (type.flags & TypeFlags.Substitution ? substituted(node, type, direct) : one(node, type));
+  /**
+   * What a conditional type's branch is known to be besides is written as the
+   * type alone. `NoInfer<T>` is one too, of nothing besides, and is written as
+   * the global `NoInfer` around the type.
+   */
+  const substituted = (node: any, type: any, then: (node: any, type: any) => Fit): Fit => {
+    const base = native(type, 'getBaseType');
+    const isNoInfer = native(type, 'getConstraint')?.flags & TypeFlags.Unknown;
+    const name = node.kind === SyntaxKind.TypeReference && node.typeName.kind === SyntaxKind.Identifier && node.typeArguments?.length === 1 ? node.typeName : undefined;
+    if (!isNoInfer || name?.text !== 'NoInfer') return then(node, base);
+    const global = checker.resolveName('NoInfer', undefined, SymbolFlags.Type, false);
+    return global ? all([fit(true, new Map([[name, global]])), read(node.typeArguments[0], base)]) : fit(false);
   };
   const { names: known, loose } = read(node, type);
   const names = new Map([...known].flatMap(([id, symbol]) => (symbol && id.kind !== SyntaxKind.ImportType && !isEnumMember(id, symbol) ? [[id, first.get(id) ?? symbol]] : [])));

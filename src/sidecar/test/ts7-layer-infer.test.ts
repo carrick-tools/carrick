@@ -425,6 +425,75 @@ export const named = made();
       });
     }
   });
+  describe('a type printed with no place to print it for, as the library lister prints it', () => {
+    // Each member's names, as a tracker hears them from TypeScript 6 (measured on 6.0.2, 22 Dec 2026, carrick#5836).
+    // Printed with no enclosing node, so no name is read from a scope: each comes from the type, or from the annotation the compiler copied.
+    const lister = folder({
+      'mod.ts': 'export interface Server { s: 1 }\nexport interface Core<R = string> { r: R }\nexport interface Writable<W = any> { w: W }\nexport interface Transform<I = any, O = any> { i: I; o: O }\n',
+      'main.ts': `import * as http from './mod';
+import * as core from './mod';
+declare global { namespace NodeLike { interface Stream { n: 1 } interface Writable { n: 1 } } interface Stream<T = any> { g: T } }
+interface Client { c: 1 }
+interface Fields { f: 1 }
+type Single = { abort: Event };
+interface Empty {}
+type Ident = keyof Empty;
+export type Core = core.Core;
+export interface Held {
+  make<Mos extends [Ident, unknown][] = []>(m: Mos): Mos;
+  same<P>(value: unknown): value is NoInfer<P>;
+  cond<T>(x: T): [T] extends [object] ? T & Fields : T;
+  callback(done: ((err: Error) => void) | ((err: null, c: Client) => void)): void;
+  pipe(stream: NodeLike.Stream | Stream<any>): void;
+  single<K extends keyof Single>(type: K): void;
+  listen<K extends keyof AbortSignalEventMap>(type: K): void;
+  config: Core[];
+  serve<S extends http.Server = http.Server>(s?: S): S;
+  compose(stream: NodeLike.Writable | core.Writable | core.Transform | ((source: any) => void)): void;
+}
+export declare const held: Held;
+`,
+    });
+    // The lister's flags (library-claims.ts PRINT_FLAGS).
+    const told = (opened: Opened, name: string) => {
+      const { ts, checker, source } = opened;
+      const type = checker.getTypeOfSymbol(checker.getPropertyOfType(checker.getTypeAtLocation(opened.find('held')), name));
+      const { AllowUniqueESSymbolType, UseAliasDefinedOutsideCurrentScope, IgnoreErrors, NoTruncation } = ts.NodeBuilderFlags;
+      const heard: string[] = [];
+      checker.typeToTypeNode(type, undefined, AllowUniqueESSymbolType | UseAliasDefinedOutsideCurrentScope | IgnoreErrors | NoTruncation, undefined, {
+        trackSymbol(symbol: six.Symbol) {
+          const meant = symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
+          const file = meant.declarations?.[0]?.getSourceFile();
+          heard.push(`${meant.flags & ts.SymbolFlags.ValueModule ? 'module' : meant.name} in ${file ? path.basename(file.fileName) : 'none'}`);
+          return false;
+        },
+      });
+      void source;
+      return [...new Set(heard)].sort();
+    };
+    const cases: [string, string[], string][] = [
+      // An alias of `never` leaves nothing of itself on the type: the constraint is copied.
+      ['make', ['Ident in main.ts', 'Mos in main.ts'], 'a constraint copied from its declaration'],
+      ['same', ['NoInfer in lib.es5.d.ts', 'P in main.ts'], 'the global NoInfer'],
+      ['cond', ['Fields in main.ts', 'T in main.ts'], 'a type parameter in a conditional branch'],
+      ['callback', ['Client in main.ts', 'Error in lib.es5.d.ts'], 'functions of other parameter counts in a union'],
+      ['pipe', ['Stream in main.ts'], 'a namespace and a global of one name'],
+      ['single', ['K in main.ts', 'Single in main.ts'], 'keyof a type of one key, copied'],
+      ['listen', ['AbortSignalEventMap in lib.dom.d.ts', 'K in main.ts'], 'keyof a library global, copied'],
+      ['config', ['Core in main.ts'], 'an alias and the interface it names, written alike'],
+      // TypeScript 6 tells of a copied `http.Server` by the module it starts with; the layer of the name it ends in. The count is the same.
+      ['serve', ['S in main.ts', 'Server in mod.ts'], 'a module brought in under a name of its own'],
+      // `NodeLike.Writable` is no print of the module's `Writable`: no `NodeLike` holds that one.
+      ['compose', ['Transform in mod.ts', 'Writable in main.ts', 'Writable in mod.ts'], 'a namespace and a module of one name'],
+    ];
+    for (const [name, expected, what] of cases) {
+      it(`${name}: ${what}`, () => {
+        const ours = told(open(layer, lister), name);
+        if (name !== 'serve') assert.deepStrictEqual(ours, told(open(six, lister), name));
+        assert.deepStrictEqual(ours, expected);
+      });
+    }
+  });
 });
 
 describe('the compiler layer says whether a symbol can be reached', () => {
