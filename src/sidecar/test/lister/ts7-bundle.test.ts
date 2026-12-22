@@ -23,6 +23,11 @@ const SIX_CODE = /\bfunction (createTypeChecker|createBinder|createEmitHelperFac
 describe('the engine bundle on the native compiler', () => {
   let out: string;
   const entry = () => path.join(out, 'dist', 'src', 'index.js');
+  /** The bundle's code: its two entries and the chunk they share. */
+  const code = () => {
+    const dir = path.join(out, 'dist', 'src');
+    return fs.readdirSync(dir).filter((name) => name.endsWith('.js')).map((name) => fs.readFileSync(path.join(dir, name), 'utf8')).join('\n');
+  };
   before(() => {
     out = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-ts7-bundle-'));
     // Installed beside the engine by the package that carries it.
@@ -33,14 +38,16 @@ describe('the engine bundle on the native compiler', () => {
   it('is found to hold TypeScript 6 when the layer is not put in its place', async () => {
     const inputs: string[] = await buildTs7Bundle({ outDir: out, plugins: [ownPlace] });
     assert.ok(inputs.some((file) => SIX_FILES.test(file)));
-    assert.strictEqual(new Set(fs.readFileSync(entry(), 'utf8').match(SIX_CODE)).size, 4);
+    assert.strictEqual(new Set(code().match(SIX_CODE)).size, 4);
   });
 
   it('holds none of it, by its files or its code', async () => {
     const inputs: string[] = await buildTs7Bundle({ outDir: out });
     assert.deepStrictEqual(inputs.filter((file) => SIX_FILES.test(file)), []);
-    assert.deepStrictEqual(fs.readFileSync(entry(), 'utf8').match(SIX_CODE), null);
+    assert.deepStrictEqual(code().match(SIX_CODE), null);
     assert.ok(inputs.some((file) => file.endsWith('src/ts7/index.js')));
+    // `carrick __tsq` starts the second entry beside the engine's (src/tsq.rs).
+    assert.ok(fs.existsSync(path.join(out, 'dist', 'src', 'tsq-main.js')));
     assert.ok(fs.existsSync(path.join(out, 'LICENSE-ts-morph')));
     // The library files the compiler reads, and the walk identity they give, beside the engine; no compiler is laid.
     assert.strictEqual(JSON.parse(fs.readFileSync(path.join(out, 'lib', 'package.json'), 'utf8')).version, '6.0.2');

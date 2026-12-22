@@ -3,9 +3,9 @@
  * native compiler. What it says is compared with TypeScript 6 over one small
  * program, and what it asks is counted.
  *
- * In the `tsrs-judge` shard the same tests run on tsrs. In the `ts7-layer`
- * shards `typescript` is the layer itself, so the comparison is of the layer
- * with itself there and proves nothing; the other shards hold it.
+ * In the `tsrs` shard the same tests run on tsrs. Every shard runs with the
+ * layer as `typescript` (L9 P3), so the comparison is of the layer with itself
+ * and holds only in a run in place, as on TypeScript 6 until then.
  */
 
 import { describe, it, before, after } from 'node:test';

@@ -619,14 +619,19 @@ impl WalkCompiler {
 }
 
 /// The compiler this run's rows walk with: the identity file beside the
-/// sidecar the run resolves, read once (a source checkout's bundle has one,
-/// `npm run build`). `None` for a package that wrote none (an older one) or a
-/// file that names no usable compiler: the stamp then keeps its build form.
+/// sidecar the run resolves, read once. `None` for a package that wrote none
+/// (an older one), a source checkout, or a file that names no usable compiler:
+/// the stamp then keeps its build form. A checkout's bundle holds the file its
+/// build wrote, but a checkout's own walks are held to their build alone, as
+/// any engine a test puts in place of it is.
 fn walk_compiler() -> Option<&'static WalkCompiler> {
     static COMPILER: std::sync::OnceLock<Option<WalkCompiler>> = std::sync::OnceLock::new();
     COMPILER
         .get_or_init(|| {
-            let entry = crate::engine_stamp::discover_sidecar_path()?.0;
+            let (entry, origin) = crate::engine_stamp::discover_sidecar_path()?;
+            if origin == crate::engine_stamp::EngineOrigin::SourceCheckout {
+                return None;
+            }
             // `<root>/dist/src/index.js`
             let root = entry.parent()?.parent()?.parent()?;
             let text = std::fs::read_to_string(root.join(WALK_COMPILER_FILE)).ok()?;

@@ -4,8 +4,8 @@
  * Each case asks at a member's name and walks from implementer to implementer,
  * as the engine does (`implementations.ts`). The answers are written out: they
  * are TypeScript 6's, and where `typescript` is TypeScript 6 the same walk over
- * it is held to them too. In the `ts7-layer` shards it is the layer itself.
- * In the `tsrs-judge` shard the layer runs on tsrs.
+ * it is held to them too. In every shard it is the layer itself (L9 P3).
+ * In the `tsrs` shard the layer runs on tsrs.
  */
 
 import { after, before, describe, it } from 'node:test';
