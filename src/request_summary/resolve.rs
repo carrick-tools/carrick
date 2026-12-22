@@ -105,6 +105,9 @@ pub(super) struct ModuleBinding {
     /// whose reader is the labelled maker the entry is read for.
     pub(super) entries_handed: bool,
     pub(super) handed: Vec<u32>,
+    /// The module may change an entry of the object the binding holds
+    /// (`R.a = x`, [`WriteCensus::entry_escapes`]).
+    pub(super) entries_written: bool,
     /// The module exports the declaration inline (`export const x`).
     pub(super) exported: bool,
     /// The binding is in the table for the text reader alone: a function's
@@ -1182,6 +1185,7 @@ pub(super) fn module_bindings(
                         entries_kept: false,
                         entries_handed: false,
                         handed: Vec::new(),
+                        entries_written: census.entry_escapes.contains(&key),
                         exported: false,
                         text_only: true,
                         object_kept: false,
@@ -1217,6 +1221,7 @@ pub(super) fn module_bindings(
                 entries_kept: census.entries_kept(&key, exported),
                 entries_handed: census.entries_handed(&key, exported),
                 handed: census.handed.get(&key).cloned().unwrap_or_default(),
+                entries_written: census.entry_escapes.contains(&key),
                 exported,
                 text_only: false,
                 object_kept: census.object_held(&key),
@@ -1277,6 +1282,7 @@ pub(super) fn module_bindings(
                 entries_kept: census.entries_kept(&local.key, false),
                 entries_handed: census.entries_handed(&local.key, false),
                 handed: census.handed.get(&local.key).cloned().unwrap_or_default(),
+                entries_written: census.entry_escapes.contains(&local.key),
                 exported: false,
                 // The scope holds a body's own locals, not a function declared
                 // in it: the value readers read that one here (carrick#3794).

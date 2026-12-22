@@ -10636,7 +10636,7 @@ fn site_records_of(
         .map(|placed| decided.yield_to_summaries(root, placed))
         .unwrap_or_default();
     let based = context.library.map(|library| {
-        decided.carry_instance_bases(root, library, claims, inputs, context.siblings)
+        decided.carry_instance_bases(root, library, claims, inputs, context.siblings, &yielded)
     });
     let unbased = based.map_or(0, |based| based.left_out);
     let bases_options_unread = based.map_or(0, |based| based.options_unread);

@@ -185,8 +185,9 @@ pub(in crate::request_summary) enum ArgTexts {
     Values(Vec<TextValue>),
     /// An options object the resolver cannot read: a spread that may write
     /// the key with none written, an exported object, one handed to more than
-    /// one call. It keeps today's host-free reading and is counted (carrick
-    /// #3504 S5a, R3), with why it is unread (carrick#3688 U2).
+    /// one call. What it holds is unread, never absent (carrick#5825), and it
+    /// is counted (carrick#3504 S5a, R3), with why it is unread
+    /// (carrick#3688 U2).
     Unread(Stop),
 }
 
@@ -2081,9 +2082,18 @@ impl Resolver<'_> {
             || (binding.entries_handed && binding.handed.iter().all(|at| *at == call));
         // A closed object whose entries are not kept (exported, handed to
         // more than one call, or written by the module) is an object the
-        // resolver does not read (R3).
+        // resolver does not read (R3): the value of its entry is not the
+        // literal's to state. A literal that writes no such key, and that its
+        // module never writes, holds none whoever else reads it
+        // (carrick#5825).
         if closed && !kept {
-            return Some(ArgTexts::Unread(Stop::UnreadExpression));
+            let no_key = !binding.entries_written
+                && matches!(self.entry_of(at.0, entries, key, true), Ok(None));
+            return Some(if no_key {
+                ArgTexts::Values(Vec::new())
+            } else {
+                ArgTexts::Unread(Stop::UnreadExpression)
+            });
         }
         if closed && kept {
             return Some(ArgTexts::Values(
