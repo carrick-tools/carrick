@@ -1170,16 +1170,56 @@ impl PositionIndex {
     /// in the call's own file. That is the row an unresolved import's call
     /// reads as (`RequestSummaryInputs::row_names`), whose callee the scan
     /// then reads from the call graph instead (carrick#2557), into any
-    /// service. Without the file's IR the row cannot tell an import from a
-    /// definition, so a call to a definition of the same file whose type
-    /// did not resolve answers yes too.
+    /// service.
+    ///
+    /// The file's IR is not read here (the walk's rows are asked before
+    /// discovery), so the symbol's own `ident` rows tell the two apart: an
+    /// import that did not resolve has the error type wherever its name is
+    /// read, while a definition of the file keeps its own type and only the
+    /// call's result is the error type (a JavaScript untyped-key access the
+    /// native compiler types so, L10-E5). A definition is told from a local
+    /// that shadows an import by the `published` flag: a module's export or a
+    /// global is no local, and an import of the same name cannot sit beside
+    /// it in the file, so the call graph (which names by name and ignores
+    /// shadowing) never reads it as that import. A call whose symbol has no
+    /// `ident` row in the file, or one of the error type, where the checker
+    /// threw or that is no published declaration, still answers yes.
     pub fn may_call_through_an_unresolved_import(&self) -> bool {
         self.files.iter().any(|(file, indexed)| {
-            indexed.rows.values().any(|row| {
-                row.kind() == Kind::Call
-                    && row.flags() & FLAG_ERROR_TYPE != 0
-                    && row.symbol().is_some()
-                    && row.decl_file() == Some(file.as_str())
+            let mut calls = indexed
+                .rows
+                .values()
+                .filter(|row| {
+                    row.kind() == Kind::Call
+                        && row.flags() & FLAG_ERROR_TYPE != 0
+                        && row.symbol().is_some()
+                        && row.decl_file() == Some(file.as_str())
+                })
+                .peekable();
+            if calls.peek().is_none() {
+                return false;
+            }
+            // Per symbol of the file (name, declaring line): whether every
+            // `ident` row naming it resolved and names a published
+            // declaration.
+            let mut typed: HashMap<(&str, Option<u32>), bool> = HashMap::new();
+            for row in indexed.rows.values() {
+                let Some(symbol) = row.symbol() else {
+                    continue;
+                };
+                if row.kind() != Kind::Ident || row.decl_file() != Some(file.as_str()) {
+                    continue;
+                }
+                let resolved = row.flags() & (FLAG_ERROR_TYPE | FLAG_CHECKER_THREW) == 0
+                    && row.flags() & FLAG_PUBLISHED != 0;
+                *typed.entry((symbol, row.decl_line())).or_insert(true) &= resolved;
+            }
+            calls.any(|row| {
+                let symbol = row.symbol().unwrap_or_default();
+                !typed
+                    .get(&(symbol, row.decl_line()))
+                    .copied()
+                    .unwrap_or(false)
             })
         })
     }
@@ -1679,6 +1719,55 @@ mod tests {
         assert!(
             !PositionIndex::missing(Path::new("/repo")).may_call_through_an_unresolved_import()
         );
+    }
+
+    /// L10-E5: an error-typed call to a definition of its own file, whose
+    /// name keeps its own type, is no import; one whose name has the error
+    /// type is, and so is one whose name has no `ident` row or one where the
+    /// checker threw.
+    #[test]
+    fn an_error_typed_call_to_a_typed_definition_of_its_own_file_is_no_unresolved_import() {
+        let rows_of = |rows: Vec<Row>| {
+            PositionIndex::of(
+                Path::new("/repo"),
+                RowsFile {
+                    header: Header {
+                        v: FORMAT_VERSION,
+                        typescript: "7.1.2".to_string(),
+                        service: "api".to_string(),
+                        files: 1,
+                    },
+                    files: vec![file_rows("src/a.ts", Some("f(); f();\n"), None, rows)],
+                },
+            )
+        };
+        let call = row(Kind::Call, 0, 3, Some("f"), FLAG_ERROR_TYPE);
+        let name = |flags: u16| row(Kind::Ident, 0, 1, Some("f"), flags | FLAG_PUBLISHED);
+        let other_name = |flags: u16| row(Kind::Ident, 5, 6, Some("f"), flags | FLAG_PUBLISHED);
+        assert!(!rows_of(vec![call.clone(), name(0)]).may_call_through_an_unresolved_import());
+        assert!(
+            !rows_of(vec![call.clone(), name(FLAG_ANY), other_name(0)])
+                .may_call_through_an_unresolved_import()
+        );
+        assert!(
+            rows_of(vec![call.clone(), name(FLAG_ERROR_TYPE)])
+                .may_call_through_an_unresolved_import()
+        );
+        assert!(
+            rows_of(vec![call.clone(), name(0), other_name(FLAG_ERROR_TYPE)])
+                .may_call_through_an_unresolved_import()
+        );
+        assert!(rows_of(vec![call.clone()]).may_call_through_an_unresolved_import());
+        // A typed name that is no published declaration may be a local that
+        // shadows an import of another service's function.
+        let local = row(Kind::Ident, 0, 1, Some("f"), 0);
+        assert!(rows_of(vec![call.clone(), local]).may_call_through_an_unresolved_import());
+        let threw = row(Kind::Ident, 0, 1, None, FLAG_CHECKER_THREW);
+        assert!(rows_of(vec![call.clone(), threw]).may_call_through_an_unresolved_import());
+        // A name of another declaration of the same name says nothing.
+        let mut elsewhere = name(0);
+        elsewhere.5 = Some(9);
+        assert!(rows_of(vec![call, elsewhere]).may_call_through_an_unresolved_import());
     }
 
     /// Every case of carrick#2413 §3 reads its reason, and a usable row

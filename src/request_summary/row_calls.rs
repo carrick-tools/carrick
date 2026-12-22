@@ -1669,4 +1669,74 @@ mod tests {
         }
         assert_eq!(positions.lookups(), before);
     }
+
+    /// L10-E5: a service whose calls of its own file's definition are of the
+    /// error type does not wait for every other service's walk; one whose
+    /// call goes through an import that did not resolve still does.
+    #[test]
+    fn only_a_call_through_an_unresolved_import_waits_for_every_walk() {
+        let fixture = "position-rows-own-calls";
+        let Some(own) = walked(fixture, "services/own", "own", &[], true) else {
+            return;
+        };
+        let positions = own.inputs.positions.as_ref().unwrap();
+        let own_file_errors = positions
+            .call_rows()
+            .filter(|row| {
+                row.flags() & FLAG_ERROR_TYPE != 0
+                    && row.symbol() == Some("lookup")
+                    && row.decl_file() == Some("services/own/src/lookup.ts")
+            })
+            .count();
+        assert_eq!(
+            own_file_errors, 2,
+            "both calls of lookup are of the error type"
+        );
+        assert!(!positions.may_call_through_an_unresolved_import());
+
+        let imports = walked(fixture, "services/imports", "imports", &[], true).unwrap();
+        assert!(
+            imports
+                .inputs
+                .positions
+                .as_ref()
+                .unwrap()
+                .may_call_through_an_unresolved_import()
+        );
+    }
+
+    /// L10-E5: a local that shadows an import of another service's function,
+    /// holding a typed function whose result is of the error type, is a call
+    /// the rule leaves unheld; the call graph, which names the import, must
+    /// not be what such a call reaches.
+    #[test]
+    fn a_shadowing_local_is_not_read_as_the_import_it_shadows() {
+        let Some(shadow) = walked(
+            "position-rows-own-calls",
+            "services/shadow",
+            "shadow",
+            &[],
+            true,
+        ) else {
+            return;
+        };
+        let positions = shadow.inputs.positions.as_ref().unwrap();
+        let held = positions.may_call_through_an_unresolved_import();
+        let file = shadow.path("services/shadow/src/shadow.ts");
+        let reaches: Vec<Reach> = every_call(&shadow.inputs.files)
+            .into_iter()
+            .filter(|(f, call, _)| **f == file && call.callee == "fetchRecord")
+            .map(|(f, call, _)| shadow.inputs.reach(f, call.site.lo, call.site.hi))
+            .collect();
+        assert!(
+            reaches
+                .iter()
+                .any(|r| matches!(r, Reach::OutsideService(..))),
+            "the shadowing call reaches the import by name: {reaches:?}"
+        );
+        assert!(
+            held,
+            "a read that may enter another service's walk waits for it"
+        );
+    }
 }
