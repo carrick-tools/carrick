@@ -27,10 +27,12 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { copySidecar } from "../carrick/scripts/copy-sidecar.mjs";
-import { ADDON_FILE } from "../platform/build.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const readJson = (...parts) => JSON.parse(fs.readFileSync(path.join(repoRoot, ...parts), "utf8"));
+
+/** The addon's file name: what the scanner looks for beside itself. */
+const ADDON_FILE = "carrick-tsrs.node";
 
 export const CLOUD_PACKAGE = "@carrick-tools/cloud-linux-arm64";
 

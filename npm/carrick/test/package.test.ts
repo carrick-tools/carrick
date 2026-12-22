@@ -13,8 +13,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { PLUGIN_LAUNCHER_CALL } from "../src/init/launcher.ts";
 import { carrickHooks, flattenHooks } from "../src/init/settings.ts";
-import { PLATFORMS, platformPackage } from "../src/native.ts";
-import { ADDON_FILE, build, manifest } from "../../platform/build.mjs";
+import { PLATFORMS, binaryName, platformPackage } from "../src/native.ts";
+import { build, manifest } from "../../platform/build.mjs";
 import { PLATFORM_PACKAGES, stamp } from "../../platform/stamp-optional-dependencies.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -233,21 +233,28 @@ test("the tarball carries the dependency-install script, executable (carrick#221
   );
 });
 
-test("the platform package carries the tsrs addon beside the binary only when given one", () => {
+test("a customer platform package holds the scanner and no tsrs addon (carrick#5701)", () => {
+  // Nothing on a customer's machine loads the addon, and it is 17 MB. An addon
+  // beside the binary it was built with, or named to the builder, stays out.
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(process.env["TMPDIR"] ?? "/tmp"), "platform-"));
   try {
     const binary = path.join(dir, "carrick");
-    const addon = path.join(dir, "built.node");
+    const addon = path.join(dir, "carrick-tsrs.node");
     fs.writeFileSync(binary, "binary");
     fs.writeFileSync(addon, "addon");
-    const options = { platform: "linux", arch: "x64", version: "0.0.0", binary, out: dir };
-    const withAddon = build({ ...options, addon });
-    assert.equal(ADDON_FILE, "carrick-tsrs.node");
-    assert.equal(fs.readFileSync(path.join(withAddon, "bin", ADDON_FILE), "utf8"), "addon");
-    const without = build(options);
-    assert.equal(fs.existsSync(path.join(without, "bin", ADDON_FILE)), false);
-    assert.throws(() => build({ ...options, addon: path.join(dir, "absent.node") }), /no addon at/);
+    for (const { platform, arch } of PLATFORMS) {
+      const options = { platform, arch, version: "0.0.0", binary, addon, out: path.join(dir, "out") };
+      assert.deepEqual(fs.readdirSync(path.join(build(options), "bin")), [binaryName(platform)], `${platform}-${arch}`);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the release names the tsrs addon only for the cloud package", () => {
+  const release = fs.readFileSync(path.join(repoRoot, ".github", "workflows", "release.yml"), "utf8");
+  const customer = /- name: Build the platform package\n[\s\S]*?(?=\n      - name: )/.exec(release)?.[0];
+  assert.ok(customer, "no step builds the platform package");
+  assert.doesNotMatch(customer, /addon/i);
+  assert.match(release, /steps\.addon\.outputs\.path \}\}" cloud-parts\//);
 });
