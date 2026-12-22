@@ -1609,6 +1609,12 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     // A pull request run that writes nothing takes the implementations
     // answers main's index saved for calls its change cannot move.
     register_saved_answers_reuse(repo_path, pr_carries_main_changed(pr_run, should_upload));
+    let this_run = crate::change_scope::ThisRun {
+        scanner_version: env!("CARGO_PKG_VERSION"),
+        cache_version: CACHE_VERSION,
+        asks_model: !crate::local_mode::no_model(),
+        pr_run,
+    };
     let planned = changes
         .as_deref()
         .filter(|_| crate::change_scope::requested())
@@ -1618,11 +1624,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                 &services,
                 changes,
                 |service| previous_generation(previous_generations, &repo_name, service),
-                crate::change_scope::ThisRun {
-                    scanner_version: env!("CARGO_PKG_VERSION"),
-                    cache_version: CACHE_VERSION,
-                    asks_model: !crate::local_mode::no_model(),
-                },
+                this_run,
                 // The comparison with main reads the base whatever the run
                 // writes; carrying for it is for a run that writes nothing.
                 pr_base
@@ -2136,6 +2138,21 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     // only with a compiler to walk on; a pull request run writes no index. No
     // model is asked. Chosen here, by declared position (the lane's), before
     // the services left out are dropped from `services`.
+    // The services this run analysed again for a stored passing loss: a
+    // fresh copy that loses again is marked as tried at this build
+    // (carrick#5784), by service name, as each run's blob names it.
+    let passing_retried: HashSet<Option<String>> = services
+        .iter()
+        .zip(&scopes)
+        .filter(|(service, scope)| {
+            crate::change_scope::analysed_for_passing_loss(
+                scope,
+                previous_generation(previous_generations, &repo_name, service),
+            )
+        })
+        .map(|(service, _)| service.service_name.clone())
+        .collect();
+    let walk_stamp = crate::position_rows::walk_stamp();
     let late_walks: Vec<(usize, u64)> = if late_walks_due(
         should_upload && !upload_blocked && uploads_to_hosted_index(),
         pr_run,
@@ -2151,7 +2168,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             &scopes,
             &stored,
             &git_state.commit,
-            &crate::position_rows::walk_stamp(),
+            &walk_stamp,
         )
         .into_iter()
         // Reached by an analysed service's rows: walked or filled already.
@@ -2161,6 +2178,11 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     } else {
         Vec::new()
     };
+    // By service name, for the carrier to mark a late walk that sent no rows.
+    let late_walked: HashSet<Option<String>> = late_walks
+        .iter()
+        .map(|(index, _)| services[*index].service_name.clone())
+        .collect();
     // The services left out take no further part: everything below reads
     // `services`, `scan_index` and `runs` position for position.
     let label_of = |index: &usize| {
@@ -2662,6 +2684,10 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
     //    analysis below still runs locally regardless. `None` = do not upload
     //    (PR/branch mode, or an unsupported multi-service repo).
     enter_stage(crate::scan_stage::Stage::BlobBuild)?;
+    for run in runs.iter_mut().filter(|run| !run.carried) {
+        let retried = passing_retried.contains(&run.data.service_name);
+        crate::change_scope::mark_passing_retry(&mut run.data, retried, this_run);
+    }
     let upload_payloads: Option<Vec<CloudRepoData>> = if should_upload {
         if upload_blocked {
             warn!(
@@ -3358,6 +3384,9 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
                         run.data.service_name.as_deref(),
                         build.as_ref(),
                     ),
+                    late_walk_stamp: late_walked
+                        .contains(&run.data.service_name)
+                        .then_some(walk_stamp.as_str()),
                 }
             })
             .collect();
@@ -4870,6 +4899,12 @@ struct CarriedWrite<'a> {
     /// The rows of this run's own walk of the service, when it walked or
     /// reused one: sent in place of the stored object (carrick#3086).
     walked: Option<crate::cloud_storage::PositionRowsObject>,
+    /// This run's walk stamp, when it walked the service after its analyses
+    /// because its stored rows were none or another walk's
+    /// ([`carried_walks_owed`]): a walk that sends no rows is marked as tried
+    /// at this stamp, so the next run on it does not walk it again
+    /// (carrick#3245 L10 S3b).
+    late_walk_stamp: Option<&'a str>,
 }
 
 /// The carried services this run writes, each stamped at `head`
@@ -4923,6 +4958,10 @@ async fn written_carried<T: CloudStorage + Sync>(
         }
         if hosted && carry.stored.type_reach.is_some() {
             with_record.push(carry.stored.clone());
+        }
+        let mut refreshed = refreshed;
+        if let Some(stamp) = carry.late_walk_stamp.filter(|_| hosted && restamp) {
+            mark_late_walk(&mut refreshed, carry.walked.is_some(), stamp);
         }
         if hosted && restamp {
             with_rows.push((carry.stored.clone(), carry.walked));
@@ -5058,6 +5097,18 @@ fn rows_to_fetch(
         .collect()
 }
 
+/// carrick#3245 L10 S3b: a carried service walked late at `stamp` is marked
+/// as tried there when its walk sent no rows (`sent` false), so the next run
+/// on the same stamp carries it without walking; rows sent clear the mark.
+fn mark_late_walk(blob: &mut CloudRepoData, sent: bool, stamp: &str) {
+    use crate::cloud_storage::TriedOutcome::RowsNotSent;
+    if sent {
+        blob.clear_tried(RowsNotSent);
+    } else {
+        blob.mark_tried(RowsNotSent, stamp);
+    }
+}
+
 /// Whether a run walks its owed carried services after its analyses
 /// ([`carried_walks_owed`]): only a run that writes the hosted index
 /// (`writes_hosted`), which is where the carrier sends their rows; never a
@@ -5108,6 +5159,12 @@ fn carried_walks_owed(
                             .position_rows
                             .as_ref()
                             .is_none_or(|rows| rows.walked_by != stamp)
+                        // Walked at this stamp already, and it sent no rows:
+                        // once per stamp (L10 S3b).
+                        && !stored.tried_at(
+                            crate::cloud_storage::TriedOutcome::RowsNotSent,
+                            stamp,
+                        )
                 })
         })
         .map(|(index, _)| index)
@@ -14277,6 +14334,7 @@ fn build_cloud_data_from_mount_graph(
     CloudRepoData {
         implementation_answers: None,
         library_verdicts: None,
+        tried: Vec::new(),
         repo_name: repo_name.to_string(),
         service_name,
         endpoints,
@@ -21680,6 +21738,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: repo.to_string(),
             service_name: service.map(str::to_string),
             endpoints: vec![],
@@ -21844,6 +21903,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                     sdk_unresolved: Vec::new(),
                     head_manifest: None,
                     walked: None,
+                    late_walk_stamp: None,
                 })
                 .collect()
         };
@@ -21980,6 +22040,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 sdk_unresolved: Vec::new(),
                 head_manifest: None,
                 walked: None,
+                late_walk_stamp: None,
             }],
             &y,
             false,
@@ -22059,6 +22120,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 sdk_unresolved: Vec::new(),
                 head_manifest: None,
                 walked: Some(walk.clone()),
+                late_walk_stamp: None,
             }],
             &y,
             false,
@@ -22111,6 +22173,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
                 sdk_unresolved: Vec::new(),
                 head_manifest: None,
                 walked: None,
+                late_walk_stamp: None,
             }],
             &y,
             false,
@@ -22153,6 +22216,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             sdk_unresolved: Vec::new(),
             head_manifest: None,
             walked,
+            late_walk_stamp: None,
         };
         written_carried(
             &storage,
@@ -23048,7 +23112,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
         );
 
         let mut data = CloudRepoData {
-            implementation_answers: None, library_verdicts: None,
+            implementation_answers: None, library_verdicts: None, tried: Vec::new(),
             repo_name: "acme-app".to_string(),
             service_name: None,
             endpoints: vec![op("src/routes/orders.ts:18")],
@@ -23388,6 +23452,7 @@ unfollowed_member_calls_total: 0,
         let test_data = CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![endpoint.clone()],
@@ -23468,6 +23533,7 @@ unfollowed_member_calls_total: 0,
         let test_data = vec![CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -23580,6 +23646,7 @@ unfollowed_member_calls_total: 0,
         let test_data = vec![CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![endpoint.clone()],
@@ -24584,6 +24651,7 @@ unfollowed_member_calls_total: 0,
         let data = CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -24669,6 +24737,7 @@ unfollowed_member_calls_total: 0,
         let data = CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -24760,6 +24829,7 @@ unfollowed_member_calls_total: 0,
             CloudRepoData {
                 implementation_answers: None,
                 library_verdicts: None,
+                tried: Vec::new(),
                 repo_name: "orders-svc".to_string(),
                 service_name: None,
                 endpoints: vec![],
@@ -24874,6 +24944,7 @@ unfollowed_member_calls_total: 0,
         let base = CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: "consumer-svc".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -25123,6 +25194,7 @@ unfollowed_member_calls_total: 0,
         let data = CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: "express-single".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -25384,6 +25456,7 @@ unfollowed_member_calls_total: 0,
         let mut data = CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: "svc".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -25550,6 +25623,7 @@ unfollowed_member_calls_total: 0,
         let mut data = CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: "svc".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -25697,6 +25771,7 @@ unfollowed_member_calls_total: 0,
         let data = CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: "svc".to_string(),
             service_name: None,
             endpoints: vec![],
@@ -43195,6 +43270,7 @@ io.on("bare:in", (event) => {});
         CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: repo_name.to_string(),
             service_name: service_name.map(str::to_string),
             endpoints: vec![],
@@ -43694,6 +43770,84 @@ mod rows_to_fetch_tests {
             carried_walks_owed(&scan_index, &scopes, &stored, &head, stamp),
             vec![1, 2, 3]
         );
+    }
+
+    /// carrick#3245 L10 S3b: two index scans at one stamp on a carried
+    /// service whose late walk sends no rows (the walk failed, its rows were
+    /// over the record cap, or it left no record): the first walks it and
+    /// marks the copy it writes; the second, on the same stamp, does not walk
+    /// it. A new stamp walks it once more, and rows sent clear the mark.
+    #[tokio::test]
+    async fn a_late_walk_that_sends_no_rows_is_not_walked_again_at_its_stamp() {
+        let (old, head_1, head_2) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let stamp = "walk 1 rows 7 engine typescript-6 lang 6.0 lib 6.0.2";
+        let carried = [Scope::Carried {
+            commit: old.clone(),
+            main_changed: false,
+        }];
+        let scan_index = [None];
+        let owed = |blob: &CloudRepoData, head: &str, stamp: &str| {
+            carried_walks_owed(&scan_index, &carried, &[Some(blob)], head, stamp)
+        };
+        let storage = crate::cloud_storage::MockStorage::new();
+        let write = |stored: CloudRepoData, head: String, walked| {
+            let storage = &storage;
+            async move {
+                let mut reach = TypeReachObjects::new();
+                let mut rows = PositionRowsObjects::new();
+                written_carried(
+                    storage,
+                    vec![CarriedWrite {
+                        payload: stored.clone(),
+                        stored: &stored,
+                        label: "s",
+                        sdk_unresolved: Vec::new(),
+                        head_manifest: None,
+                        walked,
+                        late_walk_stamp: Some(stamp),
+                    }],
+                    &head,
+                    false,
+                    true,
+                    &mut reach,
+                    &mut rows,
+                    &HashMap::new(),
+                )
+                .await
+                .remove(0)
+            }
+        };
+        // Scan 1: rows another walk wrote: walked; the walk sends none.
+        let first = stored_at(
+            &old,
+            Some("0.3.230 c4c3de87c1f2a2ee28ad78e60e6b684aeae0bd3b"),
+        );
+        assert_eq!(owed(&first, &head_1, stamp), vec![0]);
+        let written = write(first, head_1.clone(), None).await;
+        assert_eq!(
+            written.tried,
+            vec![crate::cloud_storage::TriedMark {
+                outcome: crate::cloud_storage::TriedOutcome::RowsNotSent,
+                at: stamp.to_string(),
+            }]
+        );
+        // Scan 2, the next push on the same stamp: not walked.
+        assert!(owed(&written, &head_2, stamp).is_empty());
+        // A new stamp walks it once more.
+        let next = "walk 2 rows 7 engine typescript-6 lang 6.0 lib 6.0.2";
+        assert_eq!(owed(&written, &head_2, next), vec![0]);
+        // A walk that sends rows clears the mark.
+        let sent = crate::cloud_storage::PositionRowsObject::from_stored(
+            b"rows".to_vec(),
+            &crate::cloud_storage::PositionRowsRef {
+                sha256: String::new(),
+                bytes: 0,
+                walked_by: stamp.to_string(),
+                walked_at: old.clone(),
+            },
+        );
+        let cleared = write(written, head_2.clone(), Some(sent)).await;
+        assert!(cleared.tried.is_empty());
     }
 
     /// Only a hosted, non-pull-request run with a compiler, on a clean and

@@ -1618,6 +1618,7 @@ mod tests {
         crate::cloud_storage::CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: repo.to_string(),
             service_name: service.map(|s| s.to_string()),
             endpoints: vec![],

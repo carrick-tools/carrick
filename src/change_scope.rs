@@ -168,6 +168,33 @@ pub struct ThisRun<'a> {
     /// Whether this run asks the model: only such a run can ask for an
     /// extraction config a stored blob went without.
     pub asks_model: bool,
+    /// A pull request run: it reads what it always read, so a stored
+    /// "already tried" mark ([`crate::cloud_storage::TriedMark`]) never
+    /// carries a service for it.
+    pub pr_run: bool,
+}
+
+impl ThisRun<'_> {
+    /// The build an analysis mark names ([`crate::cloud_storage::TriedOutcome::PassingLoss`]):
+    /// the scanner release and cache format, the two things [`stored_gate`]
+    /// compares before it carries a stored blob.
+    pub fn tried_key(&self) -> String {
+        format!(
+            "carrick {} cache {}",
+            self.scanner_version, self.cache_version
+        )
+    }
+
+    /// Whether `stored` says this build already analysed its unchanged inputs
+    /// for a stored passing loss and lost again, so the loss is carried
+    /// (carrick#5784). Never on a pull request run.
+    fn already_retried(&self, stored: &CloudRepoData) -> bool {
+        !self.pr_run
+            && stored.tried_at(
+                crate::cloud_storage::TriedOutcome::PassingLoss,
+                &self.tried_key(),
+            )
+    }
 }
 
 /// One root a service's walk reads: a directory relative to the repository's
@@ -1148,8 +1175,11 @@ fn owed_work(stored: &CloudRepoData, this_run: ThisRun<'_>) -> Option<String> {
     // its result owes it: a run that asks no model (`check --changed` on a
     // machine) cannot repair the stored copy, so it would pay for the re-read
     // on every check and keep the loss; it shows the stored reason instead.
+    // Once per build: a stored copy this build wrote when it tried again
+    // for the loss, and lost again, is carried (carrick#5784); a new build,
+    // or a change to what the service reads, tries once more.
     let passing = crate::passing_loss::held(stored);
-    if passing.any() {
+    if passing.any() && !this_run.already_retried(stored) {
         return Some(format!(
             "the stored index has {} site(s) and {} type(s) the compiler stopped on, or a lost walk",
             passing.sites, passing.types
@@ -1171,6 +1201,34 @@ fn owed_work(stored: &CloudRepoData, this_run: ThisRun<'_>) -> Option<String> {
             "the stored index has {waiting} candidate(s) no model was asked about"
         )),
         _ => None,
+    }
+}
+
+/// Whether `scope` analyses a service again for a passing loss its stored
+/// copy holds (carrick#5773): the passing-loss branch of [`owed_work`],
+/// which names its reason `stored_incomplete`.
+pub fn analysed_for_passing_loss(scope: &Scope, stored: Option<&CloudRepoData>) -> bool {
+    matches!(
+        scope,
+        Scope::Analysed {
+            reason: Reason::StoredIncomplete,
+            ..
+        }
+    ) && stored.is_some_and(|stored| crate::passing_loss::held(stored).any())
+}
+
+/// carrick#5784: mark a fresh blob as tried at this build
+/// ([`ThisRun::tried_key`]) when this run analysed it again for a stored
+/// passing loss (`retried`, [`analysed_for_passing_loss`]) and it holds a
+/// passing loss again, so the next run of this build carries it
+/// ([`owed_work`]). Any other fresh blob holds no such mark: its loss, if
+/// any, is tried once more. A pull request run writes no blob.
+pub fn mark_passing_retry(blob: &mut CloudRepoData, retried: bool, this_run: ThisRun<'_>) {
+    use crate::cloud_storage::TriedOutcome::PassingLoss;
+    if retried && crate::passing_loss::held(blob).any() {
+        blob.mark_tried(PassingLoss, &this_run.tried_key());
+    } else {
+        blob.clear_tried(PassingLoss);
     }
 }
 
@@ -3091,6 +3149,7 @@ mod tests {
         scanner_version: "1.0.0",
         cache_version: 7,
         asks_model: true,
+        pr_run: false,
     };
 
     fn stored(commit: &str) -> CloudRepoData {
@@ -3462,6 +3521,118 @@ mod tests {
         ]);
         assert_eq!(scope(&lasting, THIS), None);
         assert_eq!(scope(&lasting, no_model), None);
+    }
+
+    /// carrick#5784: two pushes in a row on a service whose walk is always
+    /// lost. The first analyses it again for its stored loss and stores the
+    /// loss with a mark; the second carries it. A new build, or an edit to
+    /// the service, tries once more; a pull request run reads what it read.
+    #[test]
+    fn a_passing_loss_lost_again_on_its_retry_is_carried_until_the_build_or_the_service_changes() {
+        use crate::request_summary::Stop;
+        let unchanged: Vec<ChangedPath> = Vec::new();
+        let edited = changed(&[('M', "apps/api/src/app.ts")]);
+        let scope_of = |blob: &CloudRepoData, run: ThisRun<'_>, changes: &[ChangedPath]| {
+            decide(
+                Some(blob),
+                run,
+                Some("{\"serviceName\":\"api\"}"),
+                Ok(changes),
+                |_| false,
+                |_, _| false,
+                |_| false,
+                |_| DependencyReach::Unread,
+                api_inputs,
+            )
+        };
+        // What a scan of the service writes: its walk lost again.
+        let lost = || {
+            let mut blob = stored("abcdef1234");
+            blob.unread_sites_by_reason = Some([(Stop::WalkLost, 1)].into_iter().collect());
+            blob
+        };
+        // Push 1: the stored copy holds the loss, unmarked: analysed again.
+        let first = lost();
+        let push_1 = scope_of(&first, THIS, &unchanged);
+        assert_eq!(reason(&push_1), Some(Reason::StoredIncomplete));
+        assert!(analysed_for_passing_loss(&push_1, Some(&first)));
+        let mut written = lost();
+        mark_passing_retry(
+            &mut written,
+            analysed_for_passing_loss(&push_1, Some(&first)),
+            THIS,
+        );
+        assert_eq!(
+            written.tried,
+            vec![crate::cloud_storage::TriedMark {
+                outcome: crate::cloud_storage::TriedOutcome::PassingLoss,
+                at: "carrick 1.0.0 cache 7".to_string(),
+            }]
+        );
+        // Push 2: the same build on the same inputs carries it.
+        assert_eq!(reason(&scope_of(&written, THIS, &unchanged)), None);
+        // A pull request run still reads it again.
+        let pr = ThisRun {
+            pr_run: true,
+            ..THIS
+        };
+        assert_eq!(
+            reason(&scope_of(&written, pr, &unchanged)),
+            Some(Reason::StoredIncomplete)
+        );
+        // A new build tries once more: its gate compares the mark's build.
+        let mut other_build = written.clone();
+        other_build.tried[0].at = "carrick 0.9.0 cache 7".to_string();
+        assert_eq!(
+            reason(&scope_of(&other_build, THIS, &unchanged)),
+            Some(Reason::StoredIncomplete)
+        );
+        // An edit analyses it for the edit; the fresh copy is not marked, so
+        // its loss is tried once more on the next push.
+        let push_edit = scope_of(&written, THIS, &edited);
+        assert_eq!(reason(&push_edit), Some(Reason::InputsChanged));
+        let mut after_edit = lost();
+        after_edit.tried = written.tried.clone();
+        mark_passing_retry(
+            &mut after_edit,
+            analysed_for_passing_loss(&push_edit, Some(&written)),
+            THIS,
+        );
+        assert!(after_edit.tried.is_empty());
+        assert_eq!(
+            reason(&scope_of(&after_edit, THIS, &unchanged)),
+            Some(Reason::StoredIncomplete)
+        );
+        // A retry that reads the site is stored clean and unmarked.
+        let mut read = stored("abcdef1234");
+        mark_passing_retry(&mut read, true, THIS);
+        assert!(read.tried.is_empty());
+    }
+
+    /// A stored mark this build cannot read is no mark; a blob written
+    /// before the field has none, and writes none.
+    #[test]
+    fn a_tried_mark_is_read_leniently_and_absent_on_old_blobs() {
+        let old = stored("abcdef1234");
+        assert!(old.tried.is_empty());
+        assert!(
+            !serde_json::to_value(&old)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("tried")
+        );
+        let mut value = serde_json::to_value(&old).unwrap();
+        value["tried"] = serde_json::json!([
+            {"outcome": "passing_loss", "at": "carrick 1.0.0 cache 7"},
+            {"outcome": "a_later_word", "at": "x"},
+            "not a mark"
+        ]);
+        let read: CloudRepoData = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(read.tried.len(), 1);
+        value["tried"] = serde_json::json!({"outcome": "passing_loss"});
+        let read: CloudRepoData = serde_json::from_value(value).unwrap();
+        assert!(read.tried.is_empty());
     }
 
     #[test]
@@ -4501,6 +4672,7 @@ mod tests {
             scanner_version: env!("CARGO_PKG_VERSION"),
             cache_version: 7,
             asks_model: true,
+            pr_run: false,
         }
     }
 

@@ -2409,6 +2409,7 @@ impl CloudStorage for AwsStorage {
                 let repo_data = CloudRepoData {
                     implementation_answers: None,
                     library_verdicts: None,
+                    tried: Vec::new(),
                     repo_name: adjacent.repo.clone(),
                     service_name: None,
                     endpoints: Vec::new(),

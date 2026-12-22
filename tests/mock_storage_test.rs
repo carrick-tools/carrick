@@ -27,6 +27,7 @@ fn create_test_repo_data(repo_name: &str, commit_hash: &str) -> CloudRepoData {
     CloudRepoData {
         implementation_answers: None,
         library_verdicts: None,
+        tried: Vec::new(),
         repo_name: repo_name.to_string(),
         service_name: None,
         endpoints: vec![],

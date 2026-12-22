@@ -5324,6 +5324,7 @@ mod tests {
         CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
+            tried: Vec::new(),
             repo_name: repo_name.to_string(),
             service_name: service_name.map(str::to_string),
             endpoints: Vec::new(),
