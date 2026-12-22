@@ -638,6 +638,10 @@ jobs:
             yarn) yarn add --ignore-scripts --ignore-optional "$PACKAGE" ;;
           esac
 
+      # No TypeScript 6 in the install, whichever manager laid it out (L9).
+      - name: The install holds no TypeScript 6
+        run: node scripts/installed-tree.mjs probe/node_modules
+
       - name: The installed package produces type verdicts
         if: runner.os != 'Windows'
         run: node npm/carrick/scripts/verdict-probe.mjs --sidecar probe/node_modules/carrick/sidecar

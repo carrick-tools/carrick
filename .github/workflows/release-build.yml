@@ -24,6 +24,9 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "npm/**"
+      - "scripts/action-tarball.sh"
+      - "scripts/installed-tree.mjs"
+      - ".github/actions/build-engine/**"
   # On demand, so this workflow can be run against a branch before the pull
   # request that would trigger it exists. A trigger only has to exist at the
   # ref being dispatched, not on the default branch.
@@ -119,6 +122,21 @@ jobs:
           mkdir -p unpacked
           tar -xzf release/carrick-action-linux.tar.gz -C unpacked
           ./unpacked/carrick --help > /dev/null
+
+      # The archive's engine answers with nothing installed for it, as the
+      # Action runs it (L9-7): unpacked outside the checkout, so no
+      # node_modules above it, and a scan that must start TypeScript 7.
+      - name: The archive scans on its own TypeScript 7
+        env:
+          CARRICK_MOCK_ALL: "true"
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/action"
+          tar -xzf release/carrick-action-linux.tar.gz -C "$RUNNER_TEMP/action"
+          out="$RUNNER_TEMP/action-scan.txt"
+          "$RUNNER_TEMP/action/carrick" ./examples/express-single/ > "$out" 2>&1 || { cat "$out"; exit 1; }
+          grep -q "Indexed \*\*3 endpoints\*\*" "$out" || { cat "$out"; echo "::error::the archive's scan did not index 3 endpoints"; exit 1; }
+          grep -q "compiler layer: typescript 7\." "$out" || { cat "$out"; echo "::error::the archive's engine did not start TypeScript 7"; exit 1; }
 
       # The four commands a person runs, end to end, on the release this pull
       # request would cut (carrick#1450).
