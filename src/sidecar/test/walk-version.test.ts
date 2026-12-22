@@ -9,9 +9,9 @@
  *
  * It walks the `position-rows-*` fixtures, hashes the rows, and compares the
  * hash with the `digests` entry for the compiler that walked, keyed
- * `<engine> <lang>` as the walk's own reply states them. It runs on TypeScript
- * 6 (the `rest-*` shards) and on the compiler layer over each executable: over
- * TypeScript 7.1.2 (`ts7-layer-*`) and over tsrs (the `tsrs-layer` shard). The
+ * `<engine> <lang>` as the walk's own reply states them. It runs on the
+ * compiler layer over each executable: over TypeScript 7.1.2 (the `layer-*`
+ * shards) and over tsrs (the `tsrs` shard), and on TypeScript 6 in place. The
  * two layers share one key, so a compiler bump that changes a row fails it. The
  * key cannot say which executable walked, so the tsrs shard names the compiler
  * it must have run (`CARRICK_EXPECT_LAYER_COMPILER`, `<name> <version>`) and the

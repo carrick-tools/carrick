@@ -561,7 +561,7 @@ fn copy_tree(from: &Path, to: &Path) {
 #[test]
 fn the_reader_answers_each_lookup_or_says_why_not() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let script = manifest.join("src/sidecar/dist/src/index.js");
+    let script = manifest.join("src/sidecar/dist/engine/dist/src/index.js");
     if !script.exists()
         || std::process::Command::new("node")
             .arg("--version")

@@ -19,7 +19,8 @@ fn sidecar_path() -> Option<PathBuf> {
         .arg("--version")
         .output()
         .is_ok_and(|output| output.status.success());
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     let runnable = node && path.exists();
     assert!(
         runnable || std::env::var("CI").is_err(),

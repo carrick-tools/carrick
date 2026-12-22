@@ -1,15 +1,13 @@
 //! carrick#5815: a call on an element access by an untyped key
 //! (`channels[kind].send(…)`, `kind` an untyped parameter, in JavaScript)
-//! is read as an untyped receiver on both compilers. TypeScript 6 types the
-//! access `any`; the compiler layer (TypeScript 7.1, `src/sidecar/src/ts7`)
-//! gives the error type, which on its own reads as an unresolved name. The
-//! receiver is untyped and nothing is unresolved, so the unread site's
-//! reason must be the same on both. The fixture is
+//! is read as an untyped receiver. The compiler layer (TypeScript 7.1,
+//! `src/sidecar/src/ts7`) gives the access the error type, which on its own
+//! reads as an unresolved name. The receiver is untyped and nothing is
+//! unresolved. The fixture is
 //! `tests/fixtures/untyped-key-receiver/`.
 //!
-//! Scanned as the Action scans it, once on today's engine and once on the
-//! engine bundle that runs on the layer (`node lister/ts7-bundle.mjs` in
-//! `src/sidecar` builds it; CI's `ts7-layer` lane does).
+//! Scanned as the Action scans it, on the engine bundle a checkout runs
+//! (`npm run build` in `src/sidecar` makes it).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -88,23 +86,14 @@ fn reason_of(sites: &[serde_json::Value], callee: &str) -> String {
 }
 
 #[test]
-fn an_untyped_key_receiver_reads_the_same_on_both_compilers() {
-    let Some(today) = sidecar(&repo_file("src/sidecar"), "the sidecar") else {
-        return;
-    };
+fn an_untyped_key_receiver_reads_as_untyped_on_the_layer() {
     let Some(layer) = sidecar(
-        &repo_file("src/sidecar/dist/ts7-bundle"),
+        &repo_file("src/sidecar/dist/engine"),
         "the engine bundle on the compiler layer",
     ) else {
         return;
     };
-    let on_today = unread_sites(&today);
     let on_layer = unread_sites(&layer);
-    assert_eq!(
-        reason_of(&on_today, "channels[kind].send"),
-        "untyped_receiver",
-        "{on_today:#?}"
-    );
     assert_eq!(
         reason_of(&on_layer, "channels[kind].send"),
         "untyped_receiver",

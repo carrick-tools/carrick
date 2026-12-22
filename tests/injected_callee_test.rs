@@ -70,7 +70,7 @@ fn scan() -> serde_json::Value {
         .env("CARRICK_SKIP_INTENTS", "1")
         .env(
             "CARRICK_SIDECAR_DIR",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine"),
         );
     for var in [
         "GITHUB_REPOSITORY",
@@ -140,7 +140,8 @@ fn possible_calls(blob: &serde_json::Value) -> Vec<String> {
 
 #[test]
 fn a_callee_that_is_a_value_is_followed_to_its_request() {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !script.exists() {
         assert!(
             std::env::var("CI").is_err(),

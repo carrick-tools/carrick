@@ -1085,7 +1085,7 @@ mod tests {
         static ROWS: std::sync::OnceLock<Option<Run>> = std::sync::OnceLock::new();
         ROWS.get_or_init(|| {
             let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+            let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
             if !sidecar_built(&sidecar_path) {
                 return None;
             }
@@ -1412,7 +1412,7 @@ mod tests {
             std::sync::OnceLock::new();
         ROWS.get_or_init(|| {
             let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-            let sidecar_path = manifest_dir.join("src/sidecar/dist/src/index.js");
+            let sidecar_path = manifest_dir.join("src/sidecar/dist/engine/dist/src/index.js");
             if !sidecar_built(&sidecar_path) {
                 return None;
             }
@@ -1799,8 +1799,8 @@ mod tests {
         with_schema: bool,
         only_http: bool,
     ) -> Option<HashMap<String, MatchedPairTypes>> {
-        let sidecar_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+        let sidecar_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/sidecar/dist/engine/dist/src/index.js");
         if !sidecar_built(&sidecar_path) {
             return None;
         }

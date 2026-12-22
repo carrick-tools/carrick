@@ -338,7 +338,9 @@ fn sidecar_available() -> bool {
     let node = Command::new("node").arg("--version").output().is_ok();
     let built = std::env::var_os("CARRICK_SIDECAR_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"))
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine")
+        })
         .join("dist/src/index.js")
         .exists();
     assert!(

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// An engine folder as a checkout holds it: inputs, a test the stamp ignores,
-/// and a build output with no stamp yet.
+/// and a build output and the bundle made from it, with no stamp yet.
 fn fixture() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
@@ -25,6 +25,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
         ("src/zeta.ts", "export const c = 3;\n"),
         ("test/index.test.ts", "// ignored by the stamp\n"),
         ("dist/src/index.js", "// built\n"),
+        ("dist/engine/dist/src/index.js", "// bundled\n"),
     ] {
         let path = root.join(rel);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -33,12 +34,24 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
     (dir, root)
 }
 
+/// The engine a checkout runs: the bundle.
 fn entry(root: &Path) -> PathBuf {
-    root.join("dist/src/index.js")
+    root.join("dist/engine/dist/src/index.js")
 }
 
-/// Run the build's stamp writer on `root`, as `npm run build` does.
+/// Run the build's stamp writer on `root` and copy the stamp into the bundle,
+/// as `npm run build` does.
 fn write_stamp(root: &Path) {
+    write_unbundled_stamp(root);
+    fs::copy(
+        root.join("dist/src/engine-stamp.json"),
+        root.join("dist/engine/dist/src/engine-stamp.json"),
+    )
+    .unwrap();
+}
+
+/// Run the stamp writer alone: the build the bundle is made from.
+fn write_unbundled_stamp(root: &Path) {
     let script =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/scripts/write-engine-stamp.mjs");
     let status = Command::new("node")
@@ -91,6 +104,47 @@ fn a_source_checkout_refuses_a_build_older_than_its_sources() {
         }
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+/// The bundle is what runs, so its copy of the stamp is what is checked: a
+/// build of current sources the bundle was not made again from is stale.
+#[test]
+fn a_source_checkout_refuses_a_bundle_made_before_its_sources() {
+    let (_dir, root) = fixture();
+    write_stamp(&root);
+    fs::write(root.join("src/zeta.ts"), "export const c = 4;\n").unwrap();
+    write_unbundled_stamp(&root);
+    match engine_stamp::check(&entry(&root), EngineOrigin::SourceCheckout) {
+        StampVerdict::Refuse(message) => assert!(message.contains("does not match"), "{message}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// A checkout runs the engine bundle the packages carry, not the build it is
+/// made from, which still reads TypeScript 6 (L9-3).
+#[test]
+fn a_checkout_runs_the_engine_bundle() {
+    if std::env::var_os("CARRICK_SIDECAR_DIR").is_some() {
+        eprintln!("Skipping: CARRICK_SIDECAR_DIR names the engine");
+        return;
+    }
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bundle = manifest.join("src/sidecar/dist/engine/dist/src/index.js");
+    if !bundle.exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI did not build the engine bundle"
+        );
+        eprintln!("Skipping: run `npm run build` in src/sidecar first");
+        return;
+    }
+    let (found, origin) = engine_stamp::discover_sidecar_path().expect("an engine is found");
+    assert_eq!(origin, EngineOrigin::SourceCheckout);
+    assert_eq!(found, bundle);
+    assert!(
+        matches!(engine_stamp::check(&found, origin), StampVerdict::Ok { .. }),
+        "the bundle's stamp does not match the sources: run `npm run build` in src/sidecar"
+    );
 }
 
 #[test]
@@ -157,4 +211,52 @@ fn the_build_script_runs_the_stamp_writer() {
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/package.json"))
             .unwrap();
     assert!(package.contains("scripts/write-engine-stamp.mjs"));
+}
+
+/// Every Rust test runs the engine bundle (L9-3): no Rust file names the
+/// build the bundle is made from as the engine to run. That build still
+/// reads TypeScript 6, so a test that named it would pass on the wrong
+/// compiler.
+#[test]
+fn no_rust_code_names_the_unbundled_engine() {
+    // Reads two of the build's modules and TypeScript 6 as its answer key, and
+    // runs no engine.
+    let modules_not_engine = ["tests/module_resolution_parity_test.rs"];
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let unbundled = ["src/sidecar", "/dist/src"].concat();
+    let names = [
+        format!("\"{unbundled}/index.js\""),
+        format!("\"{unbundled}/tsq-main.js\""),
+        format!("\"{unbundled}\""),
+        "(\"src/sidecar\")".to_string(),
+    ];
+    let mut found = Vec::new();
+    let mut stack = vec![manifest.join("src"), manifest.join("tests")];
+    while let Some(dir) = stack.pop() {
+        if dir == manifest.join("src").join("sidecar") {
+            continue;
+        }
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && !modules_not_engine
+                    .iter()
+                    .any(|allowed| path.ends_with(allowed))
+            {
+                let text = fs::read_to_string(&path).unwrap();
+                for (n, line) in text.lines().enumerate() {
+                    if names.iter().any(|name| line.contains(name.as_str())) {
+                        found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "name the bundle (src/sidecar/dist/engine) instead:\n{}",
+        found.join("\n")
+    );
 }

@@ -6,6 +6,8 @@
 //! and `src/**`. Tests are not inputs, so editing one never makes a good build
 //! look stale. [`hash_inputs`] computes the same hash and must stay
 //! byte-identical with the writer; `tests/engine_stamp_test.rs` pins that.
+//! The engine bundle (`dist/engine`, [`SOURCE_CHECKOUT_ENGINE`]) copies that
+//! stamp, and a checkout runs the bundle.
 //!
 //! The scanner logs the stamp on every spawn. Only an engine found in a source
 //! checkout is re-hashed and refused when stale, because only there can the
@@ -19,6 +21,10 @@ use std::path::{Path, PathBuf};
 
 /// Where the stamp sits, relative to the engine's `dist/src/index.js` folder.
 pub const STAMP_FILE: &str = "engine-stamp.json";
+
+/// The engine a source checkout runs, below the repository root: the bundle
+/// `npm run build` makes from `src/sidecar` (`lister/ts7-bundle.mjs`).
+pub const SOURCE_CHECKOUT_ENGINE: &str = "src/sidecar/dist/engine";
 
 /// Where `discover_sidecar_path` found the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,10 +68,12 @@ pub fn discover_sidecar_path() -> Option<(PathBuf, EngineOrigin)> {
     );
 
     // 2. For development builds, use CARGO_MANIFEST_DIR (set at compile time)
-    //    This ensures we find the sidecar regardless of the current working directory
+    //    This ensures we find the sidecar regardless of the current working
+    //    directory. A checkout runs the engine bundle (`npm run build` makes
+    //    it), the engine the packages carry, not the build it is made from.
     if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
         candidates.push((
-            PathBuf::from(manifest_dir).join("src/sidecar"),
+            PathBuf::from(manifest_dir).join(SOURCE_CHECKOUT_ENGINE),
             EngineOrigin::SourceCheckout,
         ));
     }
@@ -73,8 +81,7 @@ pub fn discover_sidecar_path() -> Option<(PathBuf, EngineOrigin)> {
     // 3. Fallback to relative paths (in case running from project root)
     candidates.extend(
         [
-            PathBuf::from("src/sidecar"),
-            PathBuf::from("./src/sidecar"),
+            PathBuf::from(SOURCE_CHECKOUT_ENGINE),
             PathBuf::from("sidecar"),
         ]
         .map(|path| (path, EngineOrigin::SourceCheckout)),
@@ -170,6 +177,13 @@ fn engine_root(entry: &Path) -> Option<PathBuf> {
     Some(entry.parent()?.parent()?.parent()?.to_path_buf())
 }
 
+/// The sources a checkout's engine is built from: the bundle sits at
+/// `<sources>/dist/engine`, and copies the stamp `npm run build` wrote for
+/// them.
+fn sources_root(entry: &Path) -> Option<PathBuf> {
+    Some(engine_root(entry)?.parent()?.parent()?.to_path_buf())
+}
+
 /// The stamp the build wrote beside `entry`, if it wrote one.
 pub fn read_stamp(entry: &Path) -> Option<String> {
     let text = std::fs::read_to_string(entry.parent()?.join(STAMP_FILE)).ok()?;
@@ -197,7 +211,7 @@ pub fn check(entry: &Path, origin: EngineOrigin) -> StampVerdict {
     // No sources beside the build (a packaged layout reached by a relative
     // path) or sources that cannot be read: nothing to compare, so do not
     // refuse an engine over a folder this process cannot see.
-    let Some(now) = engine_root(entry)
+    let Some(now) = sources_root(entry)
         .filter(|root| root.join("src").is_dir())
         .and_then(|root| hash_inputs(&root).ok())
     else {

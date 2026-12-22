@@ -1145,7 +1145,8 @@ async fn a_blob_read_back_from_its_bytes_writes_the_same_bytes() {
 /// The real type sidecar, built from `src/sidecar` and initialised on `repo`.
 /// A fresh one for each scan, as every scan starts its own.
 fn real_sidecar(repo: &Path) -> carrick::services::type_sidecar::TypeSidecar {
-    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let entry =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     assert!(
         entry.exists(),
         "build the sidecar first: cd src/sidecar && npm ci && npm run build"

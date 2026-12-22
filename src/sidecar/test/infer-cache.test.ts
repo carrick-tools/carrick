@@ -17,8 +17,10 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { InferRequestItem } from '../src/types.js';
-import { INFER_CACHE_ENV } from '../src/infer-cache.js';
+import { INFER_CACHE_ENV, identityOf, sidecarIdentity } from '../src/infer-cache.js';
+import { nativeCompiler } from '../src/native-compiler.js';
 import { ENGINE_WAIT_MS, SidecarClient } from './helpers.js';
 
 interface Frame {
@@ -161,5 +163,27 @@ describe('a kept infer answer (carrick#2843)', () => {
     await scan({}, off);
     await scan({}, off);
     assert.strictEqual(fs.existsSync(cache), false);
+  });
+});
+
+describe("the kept answers' engine identity names the native compiler (L9-10)", () => {
+  const seven = (version: string) => ({ name: 'typescript', version });
+
+  it('changes with the native compiler alone, for a bundled engine', () => {
+    // A bundle: one file holding the layer, no `infer-cache.js` and no TypeScript 6 beside it.
+    const bundled = fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-infer-identity-'));
+    try {
+      fs.writeFileSync(path.join(bundled, 'index.js'), 'export {};\n');
+      assert.strictEqual(identityOf(bundled, seven('7.1.2')), identityOf(bundled, seven('7.1.2')));
+      assert.notStrictEqual(identityOf(bundled, seven('7.1.2')), identityOf(bundled, seven('7.1.3')));
+      assert.notStrictEqual(identityOf(bundled, seven('7.1.0')), identityOf(bundled, { name: 'tsrs', version: '7.1.0' }));
+    } finally {
+      fs.rmSync(bundled, { recursive: true, force: true });
+    }
+  });
+
+  it('is the identity of the compiler this engine runs', () => {
+    const here = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
+    assert.strictEqual(sidecarIdentity(), identityOf(here, nativeCompiler()));
   });
 });

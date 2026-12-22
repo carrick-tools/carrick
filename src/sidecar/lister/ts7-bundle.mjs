@@ -7,8 +7,11 @@
  *   npm ci --prefix lister   # once: esbuild, kept out of the sidecar's own install
  *   node lister/ts7-bundle.mjs [--out <dir>]
  *
- * Writes a folder shaped like the sidecar's own (default `dist/ts7-bundle`),
- * which `CARRICK_SIDECAR_DIR` can name: `dist/src/index.js`, a `package.json`,
+ * Writes a folder shaped like the sidecar's own (default `dist/engine`, which
+ * `npm run build` makes and a source checkout runs), which `CARRICK_SIDECAR_DIR`
+ * can name: two entries in `dist/src`, the engine (`index.js`) and the compiler
+ * tools a model reads source with (`tsq-main.js`, `carrick __tsq`), with the
+ * code they share in one chunk, a `package.json`,
  * the library files the compiler reads in `lib/` (`scripts/lay-library.mjs`),
  * and `walk-compiler.json`, the compiler the rows walk with (carrick#3245). The
  * native compiler is the one npm installed (`typescript-native`), found from
@@ -16,7 +19,8 @@
  * for the default folder.
  *
  * Nothing ships this yet: the `carrick` package still copies the unbundled
- * engine (npm/carrick/scripts/copy-sidecar.mjs).
+ * engine (npm/carrick/scripts/copy-sidecar.mjs). Every Rust test and every
+ * scan from a source checkout runs it (`src/engine_stamp.rs`).
  */
 import { build } from 'esbuild';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -58,19 +62,28 @@ export const ownPlace = {
   },
 };
 
+/** The entries a package starts, by their name in `dist/src`. */
+export const ENTRIES = ['index', 'tsq-main'];
+
+/** The engine folder a source checkout runs, below the sidecar. */
+export const ENGINE_FOLDER = join('dist', 'engine');
+
 /** Build the bundle, with its library files and walk identity, into `outDir`; returns the files it was made from. */
 export async function buildTs7Bundle({ outDir, plugins = [layerAsTypescript, ownPlace] }) {
   if (!existsSync(LAYER)) throw new Error(`lister/ts7-bundle.mjs: ${LAYER} is missing; run npm run build first`);
-  const outfile = join(outDir, 'dist', 'src', 'index.js');
-  mkdirSync(dirname(outfile), { recursive: true });
+  const outdir = join(outDir, 'dist', 'src');
+  rmSync(outdir, { recursive: true, force: true });
+  mkdirSync(outdir, { recursive: true });
   const { metafile } = await build({
-    entryPoints: [join(built, 'index.js')],
+    entryPoints: Object.fromEntries(ENTRIES.map((name) => [name, join(built, `${name}.js`)])),
     absWorkingDir: sidecarRoot,
     bundle: true,
+    splitting: true,
+    chunkNames: 'chunk-[hash]',
     platform: 'node',
     format: 'esm',
     target: 'node24',
-    outfile,
+    outdir,
     external: ['*.node'],
     banner: { js: BANNER },
     charset: 'utf8',
@@ -88,7 +101,7 @@ export async function buildTs7Bundle({ outDir, plugins = [layerAsTypescript, own
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const { values } = parseArgs({ options: { out: { type: 'string', default: join(sidecarRoot, 'dist', 'ts7-bundle') } } });
+  const { values } = parseArgs({ options: { out: { type: 'string', default: join(sidecarRoot, ENGINE_FOLDER) } } });
   const outDir = resolve(values.out);
   for (const made of ['dist', 'node_modules']) rmSync(join(outDir, made), { recursive: true, force: true });
   const inputs = await buildTs7Bundle({ outDir });

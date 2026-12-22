@@ -2,8 +2,13 @@
 // read it (carrick#4310). A shell glob in package.json missed every top-level
 // file, so the list lives here, expanded by node, not by sh.
 //
-//   node scripts/test-files.mjs [all|heavy|rest-1|rest-2|rest-3]   print files
-//   node scripts/test-files.mjs run [shard] [-- node --test args]  run them
+//   node scripts/test-files.mjs [all|heavy|layer-1|layer-2|layer-3|tsrs]   print files
+//   node scripts/test-files.mjs run [shard] [-- node --test args]            run them
+//
+// Every shard runs on the compiler layer (src/ts7) with no TypeScript 6 in
+// reach, as the engine bundle does: `tsrs` over tsrs as the cloud package
+// installs it, every other shard over TypeScript 7 as a customer's machine
+// does (L9-3).
 //
 // `run` gives every file its own `node --test` process and a time limit, so a
 // file that never finishes is killed and named instead of stalling the job
@@ -34,10 +39,8 @@ export function allTestFiles(dir = join(root, "dist", "test")) {
 
 // The judge's test files that run the compiler end to end (the seven `check-v2`
 // files) and the compiler layer's own, run a second time with `typescript-native`
-// pointing at tsrs, the compiler the cloud package installs (carrick#5701). The
-// rest shards run them on TypeScript 7. The walk-version guard is not here: the
-// judge's engine does not walk rows, so it would walk on TypeScript 6; it runs on
-// tsrs in the `tsrs-layer` shard.
+// pointing at tsrs, the compiler the cloud package installs (carrick#5701), in
+// the `tsrs` shard. The layer shards run them on TypeScript 7.
 export const TSRS_JUDGE_FILES = [
   "check-v2",
   "check-v2-abnormal-tsc",
@@ -59,14 +62,13 @@ export const TSRS_JUDGE_FILES = [
 ].map((n) => `dist/test/${n}.test.js`);
 
 /**
- * What runs on the layer over tsrs in the cloud package's layout: the
- * walk-version guard, which states what compiler walked, and the library files
- * the compiler reads.
+ * Also on tsrs: the walk-version guard, which states what compiler walked, and
+ * the library files the compiler reads, with their pin.
  */
-export const TSRS_LAYER_FILES = ["walk-version", "ts7-layer-library"].map((n) => `dist/test/${n}.test.js`);
+export const TSRS_LAYER_FILES = ["walk-version", "ts7-layer-library", "lay-library"].map((n) => `dist/test/${n}.test.js`);
 
 /** The compiler a shard's files must run on: `<name> <version>`, as the layer logs it. A test reads it from `CARRICK_EXPECT_LAYER_COMPILER`. */
-export const EXPECTED_LAYER_COMPILER = { "tsrs-layer": "tsrs 7.1.0" };
+export const EXPECTED_LAYER_COMPILER = { tsrs: "tsrs 7.1.0" };
 
 /**
  * A copy of the built engine whose `node_modules` is the real one, except for
@@ -97,16 +99,6 @@ export async function engineLayout(prefix, replace) {
   return { dir, remove: () => rmSync(top, { recursive: true, force: true }) };
 }
 
-/** The engine with tsrs under `typescript-native`, as the cloud package installs it. */
-const onTsrs = {
-  "typescript-native": (at, nm) => {
-    if (!existsSync(join(nm, "tsrs", "package.json")) || !existsSync(join(nm, "@tsrs"))) {
-      throw new Error("tsrs is not installed in src/sidecar/node_modules (devDependencies.tsrs)");
-    }
-    symlinkSync(join(nm, "tsrs"), at);
-  },
-};
-
 /**
  * The engine with the compiler layer (src/ts7) as its `typescript`, and as the
  * copy inside `@ts-morph/common`: what the customer bundle does, over the
@@ -135,17 +127,23 @@ const onLayer = {
  */
 const onLayerTsrs = {
   ...onLayer,
-  "typescript-native": onTsrs["typescript-native"],
+  "typescript-native": (at, nm) => {
+    if (!existsSync(join(nm, "tsrs", "package.json")) || !existsSync(join(nm, "@tsrs"))) {
+      throw new Error("tsrs is not installed in src/sidecar/node_modules (devDependencies.tsrs)");
+    }
+    symlinkSync(join(nm, "tsrs"), at);
+  },
   "@typescript": (at) => mkdirSync(at),
 };
 
-/** The packages each shard's run replaces; a shard not named runs in place. */
+/** The packages each shard's run replaces. `all` is `npm test`; the rest are CI's shards. */
 export const LAYOUTS = {
-  "tsrs-judge": onTsrs,
-  "tsrs-layer": onLayerTsrs,
-  "ts7-layer-1": onLayer,
-  "ts7-layer-2": onLayer,
-  "ts7-layer-3": onLayer,
+  all: onLayer,
+  heavy: onLayer,
+  "layer-1": onLayer,
+  "layer-2": onLayer,
+  "layer-3": onLayer,
+  tsrs: onLayerTsrs,
 };
 
 /**
@@ -190,13 +188,9 @@ export function againstList(files, failed, listed, unsteady = []) {
 export function shardFiles(shard, files = allTestFiles()) {
   const name = (f) => f.slice("dist/test/".length);
   if (shard === "all") return files;
-  if (shard === "tsrs-judge") return TSRS_JUDGE_FILES;
-  if (shard === "tsrs-layer") return TSRS_LAYER_FILES;
-  // Every file again on the compiler layer (src/ts7), in three parts.
-  const layer = /^ts7-layer-([123])$/.exec(shard);
-  if (layer) return files.filter((_, i) => i % 3 === Number(layer[1]) - 1);
+  if (shard === "tsrs") return [...TSRS_JUDGE_FILES, ...TSRS_LAYER_FILES];
   if (shard === "heavy") return files.filter((f) => HEAVY.test(name(f)));
-  const m = /^rest-([123])$/.exec(shard);
+  const m = /^layer-([123])$/.exec(shard);
   if (!m) throw new Error(`unknown shard: ${shard}`);
   const n = Number(m[1]);
   // Every third file by position, so a new file lands in a shard with no edit.
@@ -260,11 +254,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       layout?.remove();
     }
     if (failed.length) console.error(`${failed.length} file(s) failed: ${failed.join(", ")}`);
-    if (shard.startsWith("ts7-layer")) {
-      const wrong = againstList(files, failed, listedFailing(), listedUnsteady());
-      for (const line of wrong) console.error(line);
-      process.exit(wrong.length ? 1 : 0);
-    }
-    process.exit(failed.length ? 1 : 0);
+    const wrong = againstList(files, failed, listedFailing(), listedUnsteady());
+    for (const line of wrong) console.error(line);
+    process.exit(wrong.length ? 1 : 0);
   }
 }

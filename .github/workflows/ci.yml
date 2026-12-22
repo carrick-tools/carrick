@@ -54,9 +54,6 @@ jobs:
   # a machine with no other test binary on it, and carrick-match flips features
   # the other targets are built with (carrick#2150).
   #
-  # `ts7-layer` also builds the engine bundle that runs on the compiler layer
-  # (src/sidecar/src/ts7), which its tests compare with today's engine.
-  #
   # To rebalance: sum each binary's per-test durations from a recent main
   # run (the log parser in the first comment of #2149), read
   # `finished in` per scan binary (cargo test sometimes prints a binary's
@@ -148,7 +145,7 @@ jobs:
           - shard: scan-1
             runner: cargo
             targets: >-
-              --test hosted_enrichment_test --test hosted_refresh_test --test internal_scan_gate_test --test wrapper_fixed_verb_test --test wrapper_call_route_test --test spread_options_verb_test --test scan_leaves_repo_unedited_test --test dispatch_dto_enum_test --test sibling_sites_test --test call_through_fact_helper_test --test new_url_from_parameter_test --test builder_side_statements_test --test call_through_site_rows_test --test site_result_label_test --test expression_path_segment_test --test socket_listener_handler_anchor_test
+              --test hosted_enrichment_test --test hosted_refresh_test --test internal_scan_gate_test --test wrapper_fixed_verb_test --test wrapper_call_route_test --test spread_options_verb_test --test scan_leaves_repo_unedited_test --test dispatch_dto_enum_test --test sibling_sites_test --test call_through_fact_helper_test --test new_url_from_parameter_test --test builder_side_statements_test --test call_through_site_rows_test --test site_result_label_test --test expression_path_segment_test --test socket_listener_handler_anchor_test --test untyped_key_receiver_test
           - shard: scan-2
             runner: cargo
             targets: >-
@@ -156,7 +153,7 @@ jobs:
           - shard: scan-5
             runner: cargo
             targets: >-
-              --test method_per_site_test --test payload_without_method_test --test unprepared_refusal_test --test runner_flags_test --test changed_only_test --test check_changed_retype_reach_test --test recheck_one_graphql_item_test --test optional_calls_test --test declared_dispatch_handlers_test --test hook_row_over_leaf_test --test wrapper_request_line_module_test
+              --test method_per_site_test --test payload_without_method_test --test unprepared_refusal_test --test runner_flags_test --test changed_only_test --test check_changed_retype_reach_test --test recheck_one_graphql_item_test --test optional_calls_test --test declared_dispatch_handlers_test --test hook_row_over_leaf_test --test wrapper_request_line_module_test --test check_changed_layer_test
           - shard: scan-3
             runner: cargo
             targets: >-
@@ -165,10 +162,6 @@ jobs:
             runner: cargo
             targets: >-
               --test integration_test --test inline_handler_response_test --test xrepo_harness_test --test sibling_declared_host_test --test env_var_whole_url_test --test exclude_patterns_test --test stated_generic_body_anchor_test --test site_payloads_test --test caller_built_body_test --test llm_cassette_hard_gate_test --test response_init_bag_test --test one_row_per_request_test --test deno_npm_specifier_test --test route_request_object_test --test type_homes_test --test summary_method_from_label_test --test url_local_branches_test --test request_summary_test
-          - shard: ts7-layer
-            runner: cargo
-            targets: >-
-              --test check_changed_layer_test --test untyped_key_receiver_test
           - shard: steps
             runner: steps
             targets: >-
@@ -238,14 +231,6 @@ jobs:
             bins="$bins $version=$dir/carrick"
           done
           echo "CARRICK_PREVIOUS_RELEASE_BINS=$bins" >> "$GITHUB_ENV"
-
-      - name: Build and test the engine bundle on the compiler layer
-        if: matrix.shard == 'ts7-layer'
-        working-directory: src/sidecar
-        run: |
-          npm ci --prefix lister
-          node lister/ts7-bundle.mjs
-          node --test dist/test/lister/ts7-bundle.test.js
 
       # One build of every target this shard runs, before any of it runs, so
       # the test steps find their binaries Fresh.
@@ -451,25 +436,22 @@ jobs:
           echo "::error::a job CI result needs did not succeed (failure, cancelled or skipped)"
           exit 1
 
-  # The type sidecar's own unit tests, no Rust. Four shards: four files run
-  # real package managers, Deno and tsc over fixture projects (the Deno
-  # resolution test alone is two minutes), `heavy`; the other fifty-odd are
-  # quick and are dealt out to `rest-1` to `rest-3` by position in the sorted
-  # list (every third file), so a new test file lands in a shard with no
-  # workflow edit (carrick#2173).
+  # The type sidecar's own unit tests, no Rust, every shard on the compiler
+  # layer (src/sidecar/src/ts7) with no TypeScript 6 in reach, as the engine
+  # bundle runs (scripts/test-files.mjs, L9-3). Four files run real package
+  # managers, Deno and tsc over fixture projects (the Deno resolution test
+  # alone is two minutes), `heavy`; the other files are quick and are dealt
+  # out to `layer-1` to `layer-3` by position in the sorted list (every third
+  # file), so a new test file lands in a shard with no workflow edit
+  # (carrick#2173). `tsrs` runs the files that judge end to end, the walk
+  # guard and the library files again over tsrs as the cloud package installs
+  # it (tsrs from npm, the engine's own lib/, TypeScript 7 unreachable), and
+  # checks the layer's log names tsrs 7.1.0. A file that still fails on the
+  # layer is listed in scripts/ts7-layer-failing.json, which may only shrink.
   # Without `--experimental-test-coverage`: the coverage report went to the
   # job log where nobody read it, and instrumenting every file made the
   # suite three times slower (349 s against 114 s, measured on the same
   # machine). `npm run test:coverage` still produces it on demand.
-  # `tsrs-judge` runs the files that judge end to end a second time with the
-  # compiler the cloud package installs (tsrs) in place of TypeScript 7's.
-  # `tsrs-layer` runs the walk-version guard and the library-file test on the
-  # compiler layer over tsrs as the cloud package installs it (tsrs from npm,
-  # the engine's own lib/, TypeScript 7 unreachable), and checks the layer's
-  # log names tsrs 7.1.0.
-  # `ts7-layer-1` to `-3` run every file a second time with the compiler layer
-  # (src/ts7) in place of TypeScript 6, against the checked-in list of files
-  # that still fail (scripts/ts7-layer-failing.json), which may only shrink.
   sidecar:
     name: Sidecar tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -479,7 +461,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [heavy, rest-1, rest-2, rest-3, tsrs-judge, tsrs-layer, ts7-layer-1, ts7-layer-2, ts7-layer-3]
+        shard: [heavy, layer-1, layer-2, layer-3, tsrs]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -506,8 +488,15 @@ jobs:
           # `npm test` reads (carrick#4310).
           node scripts/test-files.mjs run "${{ matrix.shard }}"
 
+      # The bundle itself (dist/test/lister/, outside the shards' glob): no
+      # TypeScript 6 in it, and the answer of the build it is made from.
+      - name: Test the engine bundle
+        if: matrix.shard == 'heavy'
+        working-directory: src/sidecar
+        run: node --test dist/test/lister/ts7-bundle.test.js
+
   # The compiler layer's tests on the other platforms customers run it on: the
-  # `ts7-layer-N` shards again on macOS arm64 and on Windows x64, on TypeScript
+  # `heavy` and `layer-N` shards again on macOS arm64 and on Windows x64, on TypeScript
   # 7.1.2. A file that fails on one platform only goes on
   # scripts/ts7-layer-failing-<process.platform>.json (darwin, win32) with its
   # cause; the list may only shrink, as the Linux one does. The Windows list
@@ -524,7 +513,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: [darwin-arm64, win32-x64]
-        shard: [ts7-layer-1, ts7-layer-2, ts7-layer-3]
+        shard: [heavy, layer-1, layer-2, layer-3]
         include:
           - platform: darwin-arm64
             runner: macos-latest
@@ -532,7 +521,7 @@ jobs:
             runner: windows-latest
           # The cloud package runs on linux-arm64: the walk guard and the library files on tsrs's own build there.
           - platform: linux-arm64
-            shard: tsrs-layer
+            shard: tsrs
             runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -566,7 +555,7 @@ jobs:
 
   # The surface lister carrick-cloud's library store runs (carrick#1660): the
   # sidecar bundled into one file, on the store's Node 22 runtime. The listing
-  # tests also run on Node 24 in the `rest-*` shards above; the artifact test
+  # tests also run on Node 24 in the `layer-*` shards above; the artifact test
   # (dist/test/lister/, outside the shards' glob) needs the bundler's own
   # install. The release builds the artifact and runs both again on the bytes
   # it attaches (wasm-artifact.yml).

@@ -543,7 +543,7 @@ describe('check_v2 core: four buckets + determinism (real pnpm + tsc)', () => {
   it('the native judge reads every pair as TypeScript 6 does', async (t) => {
     if (skipWithoutTypeScriptSix(t)) return;
     // The native compiler the alias installs: TypeScript 7 here, tsrs in the
-    // cloud package (the tsrs-judge shard runs this file on it).
+    // cloud package (the tsrs shard runs this file on it).
     const native = judgeCompiler();
     assert.ok(['typescript', 'tsrs'].includes(native.name), `not the fallback: ${native.name}`);
     const ts6 = resolveVendored(path.join('typescript', 'bin', 'tsc'));

@@ -85,8 +85,9 @@ runs:
 
     # Built sidecar. The key covers every input of `npm run build`: the
     # lockfile, package.json, tsconfig.json, everything tsc's `include` names
-    # (src/**, test/**) and the scripts it runs, so a sidecar source edit
-    # misses and rebuilds. `lib/` is the library files the build lays.
+    # (src/**, test/**), the scripts it runs and the bundler's own install,
+    # so a sidecar source edit misses and rebuilds. `lib/` is the library
+    # files the build lays; `dist/engine` is the bundle every test runs.
     - name: Restore built sidecar
       id: sidecar
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -95,7 +96,7 @@ runs:
           src/sidecar/node_modules
           src/sidecar/dist
           src/sidecar/lib
-        key: ${{ runner.os }}-sidecar-build-node24-${{ hashFiles('src/sidecar/package-lock.json', 'src/sidecar/package.json', 'src/sidecar/tsconfig.json', 'src/sidecar/src/**', 'src/sidecar/test/**', 'src/sidecar/scripts/write-engine-stamp.mjs', 'src/sidecar/scripts/lay-library.mjs') }}
+        key: ${{ runner.os }}-sidecar-build-node24-${{ hashFiles('src/sidecar/package-lock.json', 'src/sidecar/package.json', 'src/sidecar/tsconfig.json', 'src/sidecar/src/**', 'src/sidecar/test/**', 'src/sidecar/scripts/write-engine-stamp.mjs', 'src/sidecar/scripts/lay-library.mjs', 'src/sidecar/lister/package.json', 'src/sidecar/lister/package-lock.json', 'src/sidecar/lister/build.mjs', 'src/sidecar/lister/ts7-bundle.mjs') }}
 
     - name: Build sidecar
       if: steps.sidecar.outputs.cache-hit != 'true'

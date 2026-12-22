@@ -67,7 +67,7 @@ fn scan() -> Vec<serde_json::Value> {
         .env("CARRICK_SKIP_INTENTS", "1")
         .env(
             "CARRICK_SIDECAR_DIR",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine"),
         );
     for var in [
         "GITHUB_REPOSITORY",
@@ -163,7 +163,8 @@ fn unfollowed_member_calls(blobs: &[serde_json::Value]) -> Vec<String> {
 /// sends and no unfollowed member call at the call.
 #[test]
 fn a_generated_style_client_call_is_a_site_at_its_own_line() {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !script.exists() {
         assert!(
             std::env::var("CI").is_err(),

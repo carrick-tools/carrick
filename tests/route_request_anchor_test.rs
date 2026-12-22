@@ -309,7 +309,8 @@ fn is_node_available() -> bool {
 }
 
 fn sidecar_path() -> Option<PathBuf> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     path.exists().then_some(path)
 }
 

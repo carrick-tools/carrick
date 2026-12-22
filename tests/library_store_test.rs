@@ -170,7 +170,8 @@ fn mock_env(cassette: &Path) {
 
 /// The real type sidecar, built from `src/sidecar`, initialised on `repo`.
 fn real_sidecar(repo: &Path) -> TypeSidecar {
-    let entry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let entry =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     assert!(
         entry.exists(),
         "build the sidecar first: cd src/sidecar && npm ci && npm run build"

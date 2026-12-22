@@ -23,7 +23,8 @@ fn copy_tree(from: &Path, to: &Path) {
 /// The sidecar script, when node and the built sidecar are here. CI builds
 /// it before the Rust tests, so a skip there would mean nothing.
 pub(crate) fn sidecar() -> Option<PathBuf> {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     let node = std::process::Command::new("node")
         .arg("--version")
         .output()

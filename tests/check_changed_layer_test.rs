@@ -1,11 +1,11 @@
-//! Does `carrick check --changed` answer the same on the engine bundle that
-//! holds no TypeScript 6 (`src/sidecar/lister/ts7-bundle.mjs`) as on the
-//! engine that ships today? ($0, no model, no cloud.)
+//! `carrick check --changed` on the engine bundle a checkout runs, which
+//! holds no TypeScript 6 (`src/sidecar/lister/ts7-bundle.mjs`, made by
+//! `npm run build`). ($0, no model, no cloud.)
 //!
-//! Six edits, each run on two copies of one workspace indexed by today's
-//! engine: once with the check on today's engine, once with it on the bundle.
-//! The whole JSON answer is compared, less the time it took. Each edit also
-//! states what today's engine must find, so two empty answers never pass.
+//! Six edits, each on a copy of one workspace indexed on the bundle. Each edit
+//! states what the check must find, so an empty answer never passes, and the
+//! check must run on the compiler layer. The answers equalled TypeScript 6's
+//! before TypeScript 6 left the checkout (L9 R0).
 
 use serde_json::Value;
 use serial_test::serial;
@@ -126,12 +126,12 @@ struct Checked {
     log: String,
 }
 
-/// Index the fixture on today's engine, make `edit`, and check it on `engine`.
+/// Index the fixture on the bundle, make `edit`, and check it on `engine`.
 fn check(edit: Edit, engine: &Path, env: &[(&str, &str)]) -> Checked {
     let dir = workspace();
     let root = dir.path();
-    let today = repo_file("src/sidecar");
-    let indexed = hosted_index::hosted_index_inferred(root, &|| command(root, &today));
+    let indexed_on = repo_file("src/sidecar/dist/engine");
+    let indexed = hosted_index::hosted_index_inferred(root, &|| command(root, &indexed_on));
     assert!(
         indexed.status.success(),
         "refresh: {}",
@@ -172,10 +172,10 @@ fn check(edit: Edit, engine: &Path, env: &[(&str, &str)]) -> Checked {
     Checked { answer, log }
 }
 
-/// The bundle, or `None` where neither it nor the engine it is made of is
-/// built. In CI its absence is a failure: the job builds it.
+/// The bundle, or `None` where it is not built. In CI its absence is a
+/// failure: the job builds it.
 fn bundle() -> Option<PathBuf> {
-    let bundle = repo_file("src/sidecar/dist/ts7-bundle");
+    let bundle = repo_file("src/sidecar/dist/engine");
     if bundle.join("dist/src/index.js").exists() {
         return Some(bundle);
     }
@@ -183,41 +183,29 @@ fn bundle() -> Option<PathBuf> {
         std::env::var_os("CI").is_none(),
         "CI did not build the engine bundle"
     );
-    eprintln!("Skipping: run `node lister/ts7-bundle.mjs` in src/sidecar first");
+    eprintln!("Skipping: run `npm run build` in src/sidecar first");
     None
 }
 
-/// `found` is what each problem's reason must hold, on today's engine, or
-/// `None` where the edit breaks nothing. The workspace is one repo with both
-/// ends in it, so a break is listed at each.
-fn same_answer(edit: Edit, found: Option<&str>) {
+/// `found` is what each problem's reason must hold, or `None` where the edit
+/// breaks nothing. The workspace is one repo with both ends in it, so a break
+/// is listed at each.
+fn finds(edit: Edit, found: Option<&str>) {
     let Some(bundle) = bundle() else { return };
-    let today = check(edit, &repo_file("src/sidecar"), &[]);
-    let problems = today.answer["problems"].as_array().expect("problems");
+    let checked = check(edit, &bundle, &[]);
+    assert!(
+        checked.log.contains("compiler layer: "),
+        "the check did not run on the layer:\n{}",
+        checked.log
+    );
+    let problems = checked.answer["problems"].as_array().expect("problems");
     let expected = if found.is_some() { 2 } else { 0 };
-    assert_eq!(problems.len(), expected, "{:#}", today.answer);
+    assert_eq!(problems.len(), expected, "{:#}", checked.answer);
     for problem in problems {
         assert_eq!(problem["kind"], "incompatible");
         let reason = problem["reason"].as_str().unwrap_or_default();
         assert!(reason.contains(found.unwrap_or_default()), "{reason}");
     }
-    let ran_on_layer = |checked: &Checked| checked.log.contains("compiler layer: ");
-    assert!(
-        !ran_on_layer(&today),
-        "today's engine runs no compiler layer"
-    );
-
-    let layer = check(edit, &bundle, &[]);
-    assert!(
-        ran_on_layer(&layer),
-        "the check did not run on the layer:\n{}",
-        layer.log
-    );
-    assert_eq!(
-        format!("{:#}", layer.answer),
-        format!("{:#}", today.answer),
-        "the bundle's answer is not today's"
-    );
 }
 
 /// A: the route's response declares one field with another type.
@@ -328,19 +316,19 @@ const FETCH_ASSERTED: Edit = &[
 #[test]
 #[serial]
 fn edit_a_route_type() {
-    same_answer(ROUTE_TYPE, Some("'count' is string on the producer"));
+    finds(ROUTE_TYPE, Some("'count' is string on the producer"));
 }
 
 #[test]
 #[serial]
 fn edit_b_call_type() {
-    same_answer(CALL_TYPE, Some("'count' is number on the producer"));
+    finds(CALL_TYPE, Some("'count' is number on the producer"));
 }
 
 #[test]
 #[serial]
 fn edit_c_untyped_call() {
-    same_answer(
+    finds(
         UNTYPED_CALL,
         Some("'toUpperCase' does not exist on type 'number"),
     );
@@ -349,19 +337,19 @@ fn edit_c_untyped_call() {
 #[test]
 #[serial]
 fn edit_d_client_instance() {
-    same_answer(CLIENT_INSTANCE, Some("'count' is number on the producer"));
+    finds(CLIENT_INSTANCE, Some("'count' is number on the producer"));
 }
 
 #[test]
 #[serial]
 fn edit_e_port() {
-    same_answer(PORT, None);
+    finds(PORT, None);
 }
 
 #[test]
 #[serial]
 fn edit_f_fetch_asserted() {
-    same_answer(FETCH_ASSERTED, Some("'count' is number on the producer"));
+    finds(FETCH_ASSERTED, Some("'count' is number on the producer"));
 }
 
 /// The bundle with a compiler that dies part way through the first `cuts`
@@ -423,7 +411,7 @@ fn bundle_on_dying_compiler(cuts: u32) -> Option<tempfile::TempDir> {
 }
 
 /// One crash costs time and nothing else: the request is asked again of a new
-/// compiler, and the answer is today's.
+/// compiler, and the answer is the one with no crash.
 #[test]
 #[serial]
 #[cfg(unix)]
@@ -431,14 +419,17 @@ fn a_compiler_that_dies_once_changes_no_answer() {
     let Some(engine) = bundle_on_dying_compiler(1) else {
         return;
     };
-    let today = check(CALL_TYPE, &repo_file("src/sidecar"), &[]);
+    let steady = check(CALL_TYPE, &repo_file("src/sidecar/dist/engine"), &[]);
     let layer = check(CALL_TYPE, engine.path(), &[]);
     assert!(
         layer.log.contains("asking this request once more"),
         "{}",
         layer.log
     );
-    assert_eq!(format!("{:#}", layer.answer), format!("{:#}", today.answer));
+    assert_eq!(
+        format!("{:#}", layer.answer),
+        format!("{:#}", steady.answer)
+    );
 }
 
 /// A compiler that always dies: the check finishes, states no break, and lists

@@ -452,7 +452,7 @@ fn run_scan() -> Scan {
         .env("CARRICK_SKIP_INTENTS", "1")
         .env(
             "CARRICK_SIDECAR_DIR",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine"),
         )
         .env("CARRICK_OUTPUT_JSON", "1");
     for var in [

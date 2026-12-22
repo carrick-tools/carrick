@@ -52,7 +52,7 @@ describe('a compiler that stops while the engine asks it', { timeout: 120_000 },
   let root: string;
   before(async () => {
     const api = (at: string) => fs.symlinkSync(real.api!, at);
-    layout = await engineLayout('carrick-ts7-crash-', { ...LAYOUTS['ts7-layer-1'], '@typescript': standIn, 'typescript-native': api });
+    layout = await engineLayout('carrick-ts7-crash-', { ...LAYOUTS['layer-1'], '@typescript': standIn, 'typescript-native': api });
     root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-ts7-crash-repo-')));
     for (const [rel, text] of Object.entries(FILES)) {
       fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });

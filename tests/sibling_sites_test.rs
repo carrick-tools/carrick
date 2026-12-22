@@ -43,7 +43,8 @@ fn run_git(dir: &Path, args: &[&str]) {
 }
 
 fn sidecar_built() -> bool {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !script.exists() {
         assert!(
             std::env::var("CI").is_err(),
@@ -115,7 +116,7 @@ fn scan_with(
         .env("CARRICK_NO_UPDATE_CHECK", "1")
         .env(
             "CARRICK_SIDECAR_DIR",
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine"),
         );
     if isolated {
         cmd.env("CARRICK_LOCAL_STORAGE_ISOLATE", "1");
@@ -858,7 +859,8 @@ fn each_operation_through_a_client_wrapper_keeps_one_fact_row() {
 /// runs, into a file under `dir`, so the answer's counts are real
 /// (carrick#4344).
 fn late_walks(dir: &Path, delays: &str, fails: &str, unreadable: &str) -> PathBuf {
-    let real = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let real =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     let entry = dir.join("dist/src/index.js");
     let real_rows = dir.join("real-rows");
     fs::create_dir_all(entry.parent().unwrap()).unwrap();
@@ -1746,8 +1748,8 @@ fn records_in(store: &Path) -> Vec<PathBuf> {
 }
 
 /// A scan on an engine whose root holds `walk-compiler.json` saying `file`
-/// (the real engine behind it walks on TypeScript 6): the log and the
-/// records the walks left.
+/// (the real engine behind it is the bundle, which walks on the compiler
+/// layer): the log and the records the walks left.
 fn scan_on_an_engine_that_says(file: &str) -> (String, Vec<PathBuf>) {
     let tmp = tempfile::tempdir().unwrap();
     let repo = unresolved_copy(tmp.path());
@@ -1773,17 +1775,13 @@ fn a_walk_the_identity_file_describes_leaves_its_record() {
     if !sidecar_built() {
         return;
     }
-    let six = fs::read_to_string(
+    // What the bundle's own build wrote: the compiler its walks run on.
+    let written = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src/sidecar/node_modules/typescript/package.json"),
+            .join("src/sidecar/dist/engine/walk-compiler.json"),
     )
     .unwrap();
-    let six: serde_json::Value = serde_json::from_str(&six).unwrap();
-    let lib = six["version"].as_str().unwrap();
-    let lang = lib.split('.').take(2).collect::<Vec<_>>().join(".");
-    let (printed, records) = scan_on_an_engine_that_says(
-        &serde_json::json!({"engine": "typescript-6", "lang": lang, "lib": lib}).to_string(),
-    );
+    let (printed, records) = scan_on_an_engine_that_says(&written);
     assert!(
         line_of(&printed, "no record of this walk is kept").is_none(),
         "{printed}"
@@ -1800,7 +1798,7 @@ fn a_walk_the_identity_file_does_not_describe_leaves_no_record() {
         return;
     }
     let (printed, records) =
-        scan_on_an_engine_that_says(r#"{"engine":"layer","lang":"7.1","lib":"6.0.2"}"#);
+        scan_on_an_engine_that_says(r#"{"engine":"typescript-6","lang":"6.0","lib":"6.0.2"}"#);
     assert!(
         line_of(&printed, "no record of this walk is kept").is_some(),
         "{printed}"

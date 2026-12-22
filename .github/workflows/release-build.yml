@@ -107,6 +107,9 @@ jobs:
           mkdir -p release/sidecar
           cp target/x86_64-unknown-linux-gnu/release/carrick release/
           cp -r src/sidecar/dist release/sidecar/dist
+          # The engine bundle (dist/engine) is what a checkout runs; the archive
+          # carries it from the switch on (L9 P4), not before.
+          rm -rf release/sidecar/dist/engine
           cp src/sidecar/package.json release/sidecar/
           cp src/sidecar/package-lock.json release/sidecar/
           # The compiler the rows walk with, named for the scanner (carrick#3245):

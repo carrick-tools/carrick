@@ -247,7 +247,8 @@ const HTTP_CLAIMS: &str = r#"{
 /// The built sidecar. CI builds it before the Rust tests; without it these
 /// tests prove nothing, so its absence fails them rather than skipping.
 pub fn sidecar_script() -> PathBuf {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     assert!(
         script.exists(),
         "the fact layer needs the built sidecar at {}",

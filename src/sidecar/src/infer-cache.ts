@@ -10,8 +10,9 @@
  * program it was read in is the same program.
  *
  * What keys an answer, all of it compared before one is served:
- * - the sidecar itself: its compiled code, the TypeScript and ts-morph
- *   versions it runs and the Node version (`sidecarIdentity`);
+ * - the sidecar itself: its compiled code, the native compiler it runs, the
+ *   TypeScript and ts-morph versions beside an unbundled engine, and the Node
+ *   version (`sidecarIdentity`);
  * - the `init` request the process was scoped with, less its id;
  * - the `infer` request, less its id: every item, the extraction config, the
  *   model symbols and the server claims;
@@ -45,6 +46,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Project } from 'ts-morph';
 import { WriteGuard } from './capture/index.js';
+import { nativeCompiler } from './native-compiler.js';
 import { listProgramFiles } from './program-files.js';
 import type { InferredType } from './types.js';
 
@@ -96,11 +98,21 @@ let identity: string | undefined;
 
 /**
  * The sidecar that reads the answers: every compiled file of its own, the
- * compiler and ts-morph versions it loads, and the Node version.
+ * native compiler it runs, the compiler and ts-morph versions it loads, and
+ * the Node version.
  */
 export function sidecarIdentity(): string {
-  if (identity !== undefined) return identity;
-  const here = path.dirname(fileURLToPath(import.meta.url));
+  identity ??= identityOf(path.dirname(fileURLToPath(import.meta.url)), nativeCompiler());
+  return identity;
+}
+
+/**
+ * `sidecarIdentity` for the engine whose compiled files are in `here`, running
+ * `compiler`. The native compiler is named whether or not the engine is
+ * bundled: a bundle holds the layer but not the compiler it starts, so an
+ * upgrade of that compiler alone must not serve answers the old one gave.
+ */
+export function identityOf(here: string, compiler: { name: string; version: string } | null): string {
   const files: string[] = [];
   const walk = (dir: string): void => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
@@ -114,9 +126,10 @@ export function sidecarIdentity(): string {
   for (const file of files) {
     hash.update(path.relative(here, file)).update('\0').update(fs.readFileSync(file)).update('\0');
   }
-  const require = createRequire(import.meta.url);
+  hash.update(`native ${compiler ? `${compiler.name}@${compiler.version}` : 'none'}\0`);
+  const require = createRequire(path.join(here, 'infer-cache.js'));
   for (const pkg of ['typescript', 'ts-morph']) {
-    // A bundled engine has both in the file hashed above, and neither beside it.
+    // A bundled engine has both in the files hashed above, and neither beside it.
     if (!fs.existsSync(path.join(here, 'infer-cache.js'))) break;
     const manifest = JSON.parse(fs.readFileSync(require.resolve(`${pkg}/package.json`), 'utf8')) as {
       version?: string;
@@ -124,8 +137,7 @@ export function sidecarIdentity(): string {
     hash.update(`${pkg}@${manifest.version ?? ''}\0`);
   }
   hash.update(process.version);
-  identity = hash.digest('hex');
-  return identity;
+  return hash.digest('hex');
 }
 
 /** A request's digest, less the id every request carries. */

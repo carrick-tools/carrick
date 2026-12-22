@@ -94,7 +94,8 @@ fn sidecar_path() -> Option<PathBuf> {
         eprintln!("Skipping test: Node.js not available");
         return None;
     }
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/src/index.js");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/sidecar/dist/engine/dist/src/index.js");
     if !path.exists() {
         eprintln!("Skipping test: sidecar not built (run: cd src/sidecar && npm run build)");
         return None;
