@@ -581,7 +581,7 @@ fn walk_version_in(text: &str) -> Option<u32> {
 }
 
 /// The file at a sidecar's root that names the compiler its rows walk with,
-/// written by every package build (`src/sidecar/scripts/lay-compiler.mjs`).
+/// written by every package build (`src/sidecar/scripts/lay-library.mjs`).
 pub const WALK_COMPILER_FILE: &str = "walk-compiler.json";
 
 /// The compiler a rows walk runs on, as far as it decides the walk's answer:

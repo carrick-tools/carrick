@@ -42,6 +42,10 @@ describe('the engine bundle on the native compiler', () => {
     assert.deepStrictEqual(fs.readFileSync(entry(), 'utf8').match(SIX_CODE), null);
     assert.ok(inputs.some((file) => file.endsWith('src/ts7/index.js')));
     assert.ok(fs.existsSync(path.join(out, 'LICENSE-ts-morph')));
+    // The library files the compiler reads, and the walk identity they give, beside the engine; no compiler is laid.
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(out, 'lib', 'package.json'), 'utf8')).version, '6.0.2');
+    assert.ok(fs.existsSync(path.join(out, 'lib', 'lib.es5.d.ts')));
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(out, 'walk-compiler.json'), 'utf8')), { engine: 'layer', lang: '7.1', lib: '6.0.2' });
   });
 
   it('answers from its one file as the engine does', async () => {

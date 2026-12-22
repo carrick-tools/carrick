@@ -8,9 +8,12 @@
  *   node lister/ts7-bundle.mjs [--out <dir>]
  *
  * Writes a folder shaped like the sidecar's own (default `dist/ts7-bundle`),
- * which `CARRICK_SIDECAR_DIR` can name: `dist/src/index.js`, a `package.json`
- * and the compiler it runs (`scripts/lay-compiler.mjs`) in `node_modules`, and
- * `walk-compiler.json`, the compiler the rows walk with (carrick#3245).
+ * which `CARRICK_SIDECAR_DIR` can name: `dist/src/index.js`, a `package.json`,
+ * the library files the compiler reads in `lib/` (`scripts/lay-library.mjs`),
+ * and `walk-compiler.json`, the compiler the rows walk with (carrick#3245). The
+ * native compiler is the one npm installed (`typescript-native`), found from
+ * the bundle's place as node finds a package: the sidecar's own `node_modules`
+ * for the default folder.
  *
  * Nothing ships this yet: the `carrick` package still copies the unbundled
  * engine (npm/carrick/scripts/copy-sidecar.mjs).
@@ -21,7 +24,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { BANNER } from './build.mjs';
-import { layCompiler, writeWalkCompiler } from '../scripts/lay-compiler.mjs';
+import { LIBRARY_FOLDER, layLibrary, writeWalkCompiler } from '../scripts/lay-library.mjs';
 
 const sidecarRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const built = join(sidecarRoot, 'dist', 'src');
@@ -55,7 +58,7 @@ export const ownPlace = {
   },
 };
 
-/** Build the bundle into `outDir`; returns the files it was made from. */
+/** Build the bundle, with its library files and walk identity, into `outDir`; returns the files it was made from. */
 export async function buildTs7Bundle({ outDir, plugins = [layerAsTypescript, ownPlace] }) {
   if (!existsSync(LAYER)) throw new Error(`lister/ts7-bundle.mjs: ${LAYER} is missing; run npm run build first`);
   const outfile = join(outDir, 'dist', 'src', 'index.js');
@@ -80,6 +83,7 @@ export async function buildTs7Bundle({ outDir, plugins = [layerAsTypescript, own
   const stamp = join(built, 'engine-stamp.json');
   if (existsSync(stamp)) copyFileSync(stamp, join(outDir, 'dist', 'src', 'engine-stamp.json'));
   copyFileSync(join(sidecarRoot, 'node_modules', 'ts-morph', 'LICENSE'), join(outDir, 'LICENSE-ts-morph'));
+  writeWalkCompiler(outDir, await layLibrary(join(sidecarRoot, 'node_modules'), join(outDir, LIBRARY_FOLDER)));
   return Object.keys(metafile.inputs);
 }
 
@@ -88,6 +92,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const outDir = resolve(values.out);
   for (const made of ['dist', 'node_modules']) rmSync(join(outDir, made), { recursive: true, force: true });
   const inputs = await buildTs7Bundle({ outDir });
-  writeWalkCompiler(outDir, await layCompiler(join(sidecarRoot, 'node_modules'), join(outDir, 'node_modules')));
   console.log(`lister/ts7-bundle.mjs: ${outDir} (${inputs.length} files)`);
 }

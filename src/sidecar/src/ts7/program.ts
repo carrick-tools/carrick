@@ -15,12 +15,13 @@ import { boundBy } from './nodes.js';
 import { normalized } from './paths.js';
 import { asGiven, isAside, LIBRARY, ProgramFiles, sameHost } from './program-files.js';
 import { defaultModeOf } from './resolution.js';
-import { compiler, CompilerStopped, libraryFolder, readingThrough } from './session.js';
+import { compiler, CompilerStopped, libraryLink, ownLibrary, readingThrough } from './session.js';
 import { named } from './printed-symbols.js';
 import { NotAnswered, ts } from './syntax.js';
 import { isNode, LayerSignature, LayerSymbol, LayerType, nativeOf, type Values } from './values.js';
 
-const onDisk = (file: string): string => (file.startsWith(`${LIBRARY}/`) ? libraryFolder + file.slice(LIBRARY.length) : file);
+/** Where this process reads a file the engine names: the library files are the engine's own (`session.ts`). */
+const onDisk = (file: string): string => (file.startsWith(`${LIBRARY}/`) ? ownLibrary + file.slice(LIBRARY.length) : file);
 
 /** "Cannot find type definition file for '{0}'." */
 const NO_TYPES = 2688;
@@ -218,7 +219,7 @@ function nativeProgram(files: ProgramFiles, before: Built | undefined): Built {
   files.separate();
   const { compilerOptions } = given(files, line, added);
   line.resolver = compiler().createModuleResolver(compilerOptions, { resolveModuleName: (name, folder, mode) => line.files!.resolve(name, folder, mode as number) });
-  const first: any = readingThrough(files, () => compiler().createSnapshot({ createPrograms: [given(files, line, added)] } as any));
+  const first: any = readingThrough(files, () => compiler().createSnapshot({ createPrograms: [given(files, line, added)], fileSystem: libraryLink } as any));
   check(files, first);
   programsBuilt.whole += 1;
   let built: ReturnType<typeof settled> | undefined;
@@ -597,7 +598,7 @@ ts.createProgram = (first: any, options: any, host: any, before?: LayerProgram) 
 };
 ts.getPreEmitDiagnostics = (program: any, file?: any) => program.getSemanticDiagnostics(file);
 
-ts.getDefaultLibFilePath = () => `${libraryFolder}/lib.d.ts`;
+ts.getDefaultLibFilePath = () => `${ownLibrary}/lib.d.ts`;
 ts.getDefaultLibFileName = () => 'lib.d.ts';
 ts.createCompilerHost = () => {
   const host = {

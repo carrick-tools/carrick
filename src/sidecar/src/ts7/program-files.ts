@@ -24,7 +24,9 @@ const { serverFS } = apiModule('api/fs.js');
 
 /**
  * Where the engine reads the default library (`default-library.ts`): a folder
- * on no disk. The compiler reads the same files beside its executable.
+ * on no disk. The compiler names the same files beside its executable, and
+ * reads them from the engine's own folder (`libraryLink`, `session.ts`): no
+ * question about them reaches a program's host.
  */
 export const LIBRARY = '/node_modules/typescript/lib';
 /** The folder of a file that shares an import's name with its neighbour and not its meaning. */
@@ -156,7 +158,6 @@ export class ProgramFiles implements FileCallbacks {
       const name = normalized(given);
       if (isAside(name)) return `export {};\n// ${this.#turns}\n`;
       const file = this.fromDisk(name);
-      if (isLibrary(name)) return serverFS.useOS;
       if (path.basename(name) === 'package.json') return packageIn(path.dirname(name), this.host, this.#packages)?.text;
       this.#lastIn.set(path.dirname(name), file);
       if (!isInstalled(name)) {
@@ -170,7 +171,7 @@ export class ProgramFiles implements FileCallbacks {
     this.#ask(() => {
       const name = normalized(given);
       if (isAside(name)) return name === this.aside;
-      if (isLibrary(name) || !this.host.fileExists) return serverFS.useOS;
+      if (!this.host.fileExists) return serverFS.useOS;
       if (path.basename(name) === 'package.json') return packageIn(path.dirname(name), this.host, this.#packages) !== undefined;
       // TypeScript 6 does not ask for a file it was named: a host may have its text and not say it exists.
       const file = this.fromDisk(name);
@@ -185,7 +186,7 @@ export class ProgramFiles implements FileCallbacks {
     this.#ask(() => {
       const name = normalized(given);
       if (isAside(name) || this.#byOwn.has(name)) return name;
-      return isLibrary(name) || !this.host.realpath ? serverFS.useOS : normalized(this.host.realpath(name));
+      return !this.host.realpath ? serverFS.useOS : normalized(this.host.realpath(name));
     }, given);
 
   /** The layer's own file gets a text it did not have. */

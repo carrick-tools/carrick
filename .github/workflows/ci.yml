@@ -463,8 +463,10 @@ jobs:
   # machine). `npm run test:coverage` still produces it on demand.
   # `tsrs-judge` runs the files that judge end to end a second time with the
   # compiler the cloud package installs (tsrs) in place of TypeScript 7's.
-  # `tsrs-layer` runs the walk-version guard on the compiler layer over tsrs
-  # (TypeScript 7 unreachable), and checks the layer's log names tsrs 7.1.0.
+  # `tsrs-layer` runs the walk-version guard and the library-file test on the
+  # compiler layer over tsrs as the cloud package installs it (tsrs from npm,
+  # the engine's own lib/, TypeScript 7 unreachable), and checks the layer's
+  # log names tsrs 7.1.0.
   # `ts7-layer-1` to `-3` run every file a second time with the compiler layer
   # (src/ts7) in place of TypeScript 6, against the checked-in list of files
   # that still fail (scripts/ts7-layer-failing.json), which may only shrink.
@@ -528,7 +530,7 @@ jobs:
             runner: macos-latest
           - platform: win32-x64
             runner: windows-latest
-          # The cloud package runs on linux-arm64: the walk guard on tsrs's own build there.
+          # The cloud package runs on linux-arm64: the walk guard and the library files on tsrs's own build there.
           - platform: linux-arm64
             shard: tsrs-layer
             runner: ubuntu-24.04-arm

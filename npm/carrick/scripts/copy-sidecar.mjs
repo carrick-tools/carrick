@@ -3,7 +3,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { typescriptSix, writeWalkCompiler } from "../../../src/sidecar/scripts/lay-compiler.mjs";
+import { typescriptSix, writeWalkCompiler } from "../../../src/sidecar/scripts/lay-library.mjs";
 
 const ENTRY = path.join("dist", "src", "index.js");
 
