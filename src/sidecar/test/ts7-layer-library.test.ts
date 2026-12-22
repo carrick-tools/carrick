@@ -115,12 +115,14 @@ describe('the compiler layer reads the engine\'s own library files', () => {
     let text = 'export const items = [1, 2, 3];';
     const disk = layer.createCompilerHost(options);
     const held = new Map<string, six.SourceFile>();
+    // The layer names a file with forward slashes on Windows too.
+    const isFile = (name: string) => path.resolve(name) === file;
     const host = {
       ...disk,
-      readFile: (name: string) => (name === file ? text : disk.readFile(name)),
-      fileExists: (name: string) => name === file || disk.fileExists(name),
+      readFile: (name: string) => (isFile(name) ? text : disk.readFile(name)),
+      fileExists: (name: string) => isFile(name) || disk.fileExists(name),
       getSourceFile: (name: string, target: any) => {
-        if (name !== file) return disk.getSourceFile(name, target);
+        if (!isFile(name)) return disk.getSourceFile(name, target);
         if (held.get(name)?.text !== text) held.set(name, layer.createSourceFile(name, text, target, true));
         return held.get(name);
       },

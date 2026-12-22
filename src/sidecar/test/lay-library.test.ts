@@ -9,13 +9,13 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { nativeCompiler } from '../src/native-compiler.js';
 
 const SIDECAR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const FROM = path.join(SIDECAR, 'node_modules');
 // @ts-ignore plain .mjs beside the package, no declaration file
-const lib = await import(path.join(SIDECAR, 'scripts', 'lay-library.mjs'));
+const lib = await import(pathToFileURL(path.join(SIDECAR, 'scripts', 'lay-library.mjs')).href);
 
 // The layer's shards replace `typescript` with the layer's own folder, which has no library files to lay.
 const hasTypescriptSix = fs.existsSync(path.join(FROM, 'typescript', 'lib', 'lib.d.ts'));
