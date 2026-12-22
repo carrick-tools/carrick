@@ -18,8 +18,6 @@ import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import six from 'typescript';
-import ours from '../src/ts7/index.js';
 import { captureStub } from '../src/capture/index.js';
 import type { CaptureAnchorRequest, CaptureStubResult } from '../src/capture/api.js';
 
@@ -70,11 +68,7 @@ const anchor = (alias: string, expression: string): CaptureAnchorRequest => ({
   line_number: lineOf(`= ${expression};`),
 });
 
-// Plain TypeScript 6 prints the dangling package specifier on this fixture too (ruled 22 Dec,
-// carrick#5803): it leaves at L9, so the fix and its test are the compiler layer's only.
-const onLayer = (six as unknown) === (ours as unknown);
-
-describe('a linked workspace package is printed as its declaring file', { skip: !onLayer && 'plain TypeScript 6 dangles here too; layer-only fix (carrick#5803, ruled 22 Dec)' }, () => {
+describe('a linked workspace package is printed as its declaring file', () => {
   let outer: string;
   let scratch: string;
   let result: CaptureStubResult;
@@ -164,7 +158,6 @@ const MODULE_INDEX = [
   '',
 ].join('\n');
 
-// TypeScript 6 writes this path too, so both compilers run it.
 describe('a linked workspace package an ES module reads under NodeNext is written as a path with its ending', () => {
   let outer: string;
   let result: CaptureStubResult;
