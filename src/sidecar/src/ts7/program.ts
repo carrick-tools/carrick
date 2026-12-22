@@ -14,7 +14,7 @@ import { optionsFor } from './modules.js';
 import { boundBy } from './nodes.js';
 import { normalized } from './paths.js';
 import { asGiven, isAside, LIBRARY, ProgramFiles, sameHost } from './program-files.js';
-import { defaultModeOf } from './resolution.js';
+import { defaultModeOf, isNodeNative } from './resolution.js';
 import { compiler, CompilerStopped, libraryLink, ownLibrary, readingThrough } from './session.js';
 import { named } from './printed-symbols.js';
 import { NotAnswered, ts } from './syntax.js';
@@ -278,7 +278,11 @@ export class LayerProgram implements Values {
     this.checker = createChecker(this.nativeChecker, this, {
       roots,
       fileId: (file) => this.#given.toDisk(file.fileName),
-      declaringFile: (specifier, from, name) => this.#declaringFile(specifier, from, name),
+      declaringFile: (specifier, from, name) => {
+        const file = this.#declaringSource(specifier, from, name);
+        return file && asModule(file);
+      },
+      fileSpecifier: (specifier, from, name, declared) => this.#fileSpecifier(specifier, from, name, declared),
       successor: () => (this.#next ? this.#now : undefined),
       withText: (added) => new LayerProgram(roots, options, host, this, added),
     });
@@ -325,7 +329,7 @@ export class LayerProgram implements Values {
    * itself can go where the project's resolver does not: through the folder an
    * install is linked in. That is followed here, from the file's place there.
    */
-  #declaringFile(specifier: string, from: any, name: string | undefined): string | undefined {
+  #declaringSource(specifier: string, from: any, name: string | undefined): string | undefined {
     const behindLinks = () => {
       const file = this.#given.behindLinks(normalized(path.resolve(path.dirname(this.#given.toDisk(from.fileName)), specifier)));
       return ts.resolveModuleName(file, from.fileName, this.#options, ts.sys).resolvedModule?.resolvedFileName;
@@ -338,7 +342,25 @@ export class LayerProgram implements Values {
     const found = exported && name && named(this.checker.getExportsOfModule(exported), name);
     const symbol = found && found.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(found) : found;
     const file = symbol?.declarations?.[0]?.getSourceFile() ?? module;
-    return asModule(file.fileName);
+    return file.fileName;
+  }
+
+  /**
+   * The specifier TypeScript 6 writes for a module of the project's own source
+   * that `from` reaches through a link: the path from `from`'s folder, with the
+   * ending `from`'s format needs (an ES module under Node16 or NodeNext loads
+   * nothing without one). Absent where that module is a declaration file: the
+   * emit carries no declaration from outside the project, so a path to one
+   * would lead nowhere. `declared` is the file the printed name's symbol is
+   * declared in, for a specifier the project's resolver does not take.
+   */
+  #fileSpecifier(specifier: string, from: any, name: string | undefined, declared: string | undefined): string | undefined {
+    const file = this.#declaringSource(specifier, from, name) ?? declared;
+    if (!file || /\.d\.([^/]+\.)?[cm]?ts$/.test(file) || !/\.[cm]?tsx?$/.test(file)) return undefined;
+    const needsEnding = isNodeNative(this.#options) && defaultModeOf(from, this.#options) === ts.ModuleKind.ESNext;
+    const ending = needsEnding ? (/\.mts$/.test(file) ? '.mjs' : /\.cts$/.test(file) ? '.cjs' : '.js') : '';
+    const written = path.posix.relative(path.posix.dirname(normalized(from.fileName)), asModule(normalized(file))) + ending;
+    return written.startsWith('.') ? written : `./${written}`;
   }
 
   // ---- the two trees of one file

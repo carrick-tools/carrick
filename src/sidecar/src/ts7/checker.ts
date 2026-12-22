@@ -8,6 +8,8 @@
  *   then asked for in one request. Nothing in it depends on an earlier answer.
  */
 
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { MadeSymbol, ownerOf, typeMaker, type AddedText } from './added-text.js';
 import { compiler, CompilerStopped } from './session.js';
 import { printAll } from './printer.js';
@@ -157,18 +159,51 @@ interface Tracker {
 const leftmost = (name: any): any => (name?.left ? leftmost(name.left) : name);
 /** A file as a printed type names it: without its extension. */
 export const asModule = (file: string): string => file.replace(/(\.d)?\.[cm]?tsx?$/, '');
+/**
+ * Whether a bare specifier names a workspace package: the nearest `node_modules/<name>` above `from`
+ * is a link whose real folder lies outside every `node_modules` folder. An installed package is not
+ * one, even where the install links it (pnpm links each into its store under `node_modules/.pnpm`).
+ * `known` keeps the answer for each package and starting folder.
+ */
+const isLinkedPackage = (specifier: string, from: string, known: Map<string, boolean>): boolean => {
+  if (/^(\.|\/|[A-Za-z]:)/.test(specifier)) return false;
+  const parts = specifier.split('/');
+  const name = specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
+  const start = path.dirname(from);
+  const key = `${name}\0${start}`;
+  const kept = known.get(key);
+  if (kept !== undefined) return kept;
+  let answer = false;
+  for (let dir = start; ; dir = path.dirname(dir)) {
+    const place = path.join(dir, 'node_modules', name);
+    const found = fs.lstatSync(place, { throwIfNoEntry: false });
+    if (found) {
+      try {
+        answer = found.isSymbolicLink() && !/(^|[\\/])node_modules[\\/]/.test(fs.realpathSync(place));
+      } catch {
+        // A link that leads nowhere is no package.
+      }
+      break;
+    }
+    if (path.dirname(dir) === dir) break;
+  }
+  known.set(key, answer);
+  return answer;
+};
+
 /** The file a symbol is declared in, as a module. Absent for what an ambient module declares. */
 const fileOf = (symbol: any): string | undefined => {
   const file = symbol?.declarations?.[0]?.getSourceFile();
   return file?.externalModuleIndicator ? asModule(file.fileName) : undefined;
 };
 
-export function createChecker(native: any, within: Values, program: { fileId(file: any): string; roots: readonly string[]; declaringFile(specifier: string, from: any, name: string | undefined): string | undefined; withText(added: AddedText): any; successor(): Values | undefined }): any {
+export function createChecker(native: any, within: Values, program: { fileId(file: any): string; roots: readonly string[]; declaringFile(specifier: string, from: any, name: string | undefined): string | undefined; fileSpecifier(specifier: string, from: any, name: string | undefined, declared: string | undefined): string | undefined; withText(added: AddedText): any; successor(): Values | undefined }): any {
   const { wrap, unwrap } = within;
   /** Types a walk was just given and has not printed: the next print asks for all of them. */
   let unprinted: LayerType[] = [];
   let prints = 0;
   const printed = new Map<string, any>();
+  const linkedKnown = new Map<string, boolean>();
   const printKey = (type: LayerType, flags: unknown, at: unknown) => `${type.id} ${flags} ${at ? idOf(at) : ''}`;
   /** What a tree says of its names is worked out when one is first asked for. */
   const keepPrint = (type: LayerType, at: any, node: any): any => {
@@ -204,6 +239,27 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
       const file = specifier && (program.declaringFile(specifier, from, leftmost(visited.qualifier)?.text) ?? fileOf(printedFrom.get(node)?.().known.get(leftmost(at.qualifier) ?? at)));
       if (!file) return visited;
       const argument = ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(file));
+      return ts.factory.updateImportTypeNode(visited, argument, visited.attributes, visited.qualifier, visited.typeArguments);
+    };
+    return node && visit(node);
+  };
+  /**
+   * A built node with each workspace package it names through an install's link
+   * written as TypeScript 6 writes it: the path from `from` to the file that
+   * declares it. The stub pins installed packages only, so the package's own
+   * specifier would dangle there; the path brings that file into the emit. A
+   * module with no such path keeps the compiler's specifier, which the
+   * capture's self-check then reports.
+   */
+  const linkedByPath = (node: any, from: any): any => {
+    const visit = (at: any): any => {
+      const visited = ts.visitEachChild(at, visit);
+      const specifier = visited.kind === SyntaxKind.ImportType && visited.argument?.literal?.text;
+      if (!specifier || !isLinkedPackage(specifier, program.fileId(from), linkedKnown)) return visited;
+      const declared = printedFrom.get(node)?.().known.get(leftmost(at.qualifier) ?? at)?.declarations?.[0]?.getSourceFile();
+      const written = program.fileSpecifier(specifier, from, leftmost(visited.qualifier)?.text, declared?.externalModuleIndicator ? declared.fileName : undefined);
+      if (!written) return visited;
+      const argument = ts.factory.createLiteralTypeNode(ts.factory.createStringLiteral(written));
       return ts.factory.updateImportTypeNode(visited, argument, visited.attributes, visited.qualifier, visited.typeArguments);
     };
     return node && visit(node);
@@ -247,7 +303,8 @@ export function createChecker(native: any, within: Values, program: { fileId(fil
     typeToTypeNode: (type: LayerType, at?: any, flags?: number, internal?: number, tracker?: Tracker) => {
       if (tracker?.trackSymbol) {
         const { moduleResolverHost } = tracker;
-        const node = answered.typeToTypeNode(type, at, flags, internal, { moduleResolverHost });
+        const printed = answered.typeToTypeNode(type, at, flags, internal, { moduleResolverHost });
+        const node = at?.getSourceFile && printed ? linkedByPath(printed, at.getSourceFile()) : printed;
         const own = answered.typeToTypeNode(type, at, flags);
         for (const { symbol, meaning } of own ? trackedIn(own, printedFrom.get(own)!()) : []) tracker.trackSymbol(symbol, at, meaning);
         return node;
