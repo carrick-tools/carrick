@@ -21,7 +21,7 @@ import * as path from 'node:path';
 import type * as native from 'typescript-native/sync';
 import { channelOf, watchAnswers, type AnswerWatch } from '../answer-watch.js';
 import { registerCompilerProcess } from '../compiler-process.js';
-import { manifestIn, nativeCompiler } from '../native-compiler.js';
+import { manifestIn, nativeCompiler, sidecarRoot } from '../native-compiler.js';
 import { normalized } from './paths.js';
 
 const installed = nativeCompiler();
@@ -35,23 +35,38 @@ if (!installed?.api) {
 export const version: string = installed.version;
 
 /**
- * The folder of the `lib.*.d.ts` files the compiler reads: the ones beside its
- * executable, under the name it gives them. It finds itself by its real path,
- * and an install may link to that.
+ * The folder the compiler names its library files (`lib.*.d.ts`) by: beside its
+ * executable, where it looks for them. It finds itself by its real path, and an
+ * install may link to that. Every program names them there, and reads them from
+ * the engine's own folder (`libraryLink`), not from the files it came with.
  */
 export const libraryFolder: string = normalized(path.dirname(fs.realpathSync.native(installed.executable)));
 
 /**
- * The version those files have, which is what the engine states as the
- * compiler's: the library store keys its answers by it. A package that lays
- * other files there names their version beside them: `libraryVersion` in the
- * folder's `package.json` (tsrs's own manifest carries it), or `version` when
- * the folder is a library folder of its own (`scripts/lay-compiler.mjs`).
+ * The library files the compiler reads: the engine's own `lib/`
+ * (`scripts/lay-library.mjs`), whichever compiler runs. A row names a library
+ * declaration by its line, the library check returns that line, and the
+ * library store keys its answers by the files' version, so every compiler the
+ * engine runs reads one set. The folder's `package.json` names that version.
  */
+export const ownLibrary: string = normalized(path.join(sidecarRoot(), 'lib'));
+
+/** The version of those files, which is what the engine states as the compiler's: the library store keys its answers by it. */
 export const libraryVersion: string = (() => {
-  const manifest = manifestIn(libraryFolder);
-  return manifest?.libraryVersion ?? manifest?.version ?? version;
+  const stated = manifestIn(ownLibrary)?.version;
+  if (!stated || !fs.existsSync(path.join(ownLibrary, 'lib.d.ts'))) {
+    throw new Error(`The engine's library files are missing from ${ownLibrary}. Build the engine again.`);
+  }
+  return stated;
 })();
+
+/**
+ * What every snapshot is made over: the compiler's library folder linked to
+ * the engine's own, which it reads from disk itself. Given as the files'
+ * texts instead, every program carries 4.8 MB through the pipe and is built
+ * about twice as slowly (30 small programs: 520 ms against 200 ms).
+ */
+export const libraryLink = { kind: 'layer', files: {}, symlinks: { [libraryFolder]: { target: ownLibrary, host: true } } } as const;
 
 /** A module of the compiler's own JavaScript API, loaded from the installed package. */
 export function apiModule<T = any>(file: string): T {
@@ -88,11 +103,26 @@ export function readingThrough<T>(files: FileCallbacks, ask: () => T): T {
   }
 }
 const through = (name: keyof FileCallbacks) => (file: string) => (reading ? reading[name](file) : serverFS.useOS);
+
+/** A name in the compiler's own library folder, which no program made over `libraryLink` reads. */
+const inCompilerLibrary = (name: string): boolean => path.posix.dirname(name) === libraryFolder && /^lib(\..+)?\.d\.ts$/.test(path.posix.basename(name));
+/**
+ * A file of the engine's library folder is read from disk by the compiler. One
+ * of the compiler's own is an error: its text is not the one every row names.
+ */
+const library =
+  (name: keyof FileCallbacks) =>
+  (given: string): any => {
+    const file = normalized(given);
+    if (file.startsWith(`${ownLibrary}/`)) return serverFS.useOS;
+    if (inCompilerLibrary(file)) return serverFS.error;
+    return through(name)(given);
+  };
 const callbacks = {
-  readFile: through('readFile'),
-  fileExists: through('fileExists'),
+  readFile: library('readFile'),
+  fileExists: library('fileExists'),
   directoryExists: through('directoryExists'),
-  realpath: through('realpath'),
+  realpath: library('realpath'),
   getAccessibleEntries: serverFS.useOS,
   stat: serverFS.useOS,
   writeFile: serverFS.useOS,

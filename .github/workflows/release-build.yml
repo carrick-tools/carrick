@@ -113,7 +113,7 @@ jobs:
           # the Action installs the TypeScript 6 this manifest pins.
           node --input-type=module -e "
             import fs from 'node:fs';
-            import { typescriptSix, writeWalkCompiler } from './src/sidecar/scripts/lay-compiler.mjs';
+            import { typescriptSix, writeWalkCompiler } from './src/sidecar/scripts/lay-library.mjs';
             const { dependencies } = JSON.parse(fs.readFileSync('src/sidecar/package.json', 'utf8'));
             writeWalkCompiler('release/sidecar', typescriptSix(dependencies.typescript));
           "

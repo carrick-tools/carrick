@@ -1090,7 +1090,7 @@ Response (counts only; the rows are in the file):
 }
 ```
 
-`walked_with` names the compiler that walked, in the words of the scanner's walk stamp (carrick#3245): `engine` is `typescript-6` or `layer` (`src/ts7`), `lang` the answering compiler's major.minor (`7.1` for TypeScript 7.1.x and tsrs 7.1.x alike), `lib` the version of the library files it read. Every package build writes the same three values to `walk-compiler.json` at the sidecar root (`scripts/lay-compiler.mjs`, `writeWalkCompiler`), which the scanner reads before any walk, because a service it reuses is never walked. Where a walk's reply differs from the file, the scanner keeps no record of that walk. The walk's own version is `walk` in `walk-version.json`: bump it with any change to what a walk writes, and re-bless the digests (`test/walk-version.test.ts` says how).
+`walked_with` names the compiler that walked, in the words of the scanner's walk stamp (carrick#3245): `engine` is `typescript-6` or `layer` (`src/ts7`), `lang` the answering compiler's major.minor (`7.1` for TypeScript 7.1.x and tsrs 7.1.x alike), `lib` the version of the library files it read. Every package build writes the same three values to `walk-compiler.json` at the sidecar root (`scripts/lay-library.mjs`, `writeWalkCompiler`), which the scanner reads before any walk, because a service it reuses is never walked. Where a walk's reply differs from the file, the scanner keeps no record of that walk. The walk's own version is `walk` in `walk-version.json`: bump it with any change to what a walk writes, and re-bless the digests (`test/walk-version.test.ts` says how).
 
 The file is gzip JSON lines, written to `<out_path>.partial` and renamed into place, through the write guard: a directory inside the scanned trees is refused unless it is beneath `.carrick`. Line 1 is `{"v":7,"typescript":"<version>","service":"<name>","files":N}`. Then one line per file, in request order: `{"f":"<repo-relative path>","h":"<sha256 of the bytes on disk>","r":[row, ...]}`, or with `"skip":"unreadable"` or `"skip":"not_in_program"` and no rows.
 
@@ -1269,9 +1269,16 @@ TypeScript 6. No engine source imports it: a build puts it in place of
   and reports `emitSkipped`, as TypeScript 6 does; every other file is written.
 - A program keeps the compiler's copy of itself until it is collected
   (`snapshotsHeld` counts them); a program that takes its place does not end it.
-- It states `ts.version` as the version of the library files (`lib.*.d.ts`)
-  beside the compiler, because the library store keys its answers by it.
-  `scripts/lay-compiler.mjs` lays TypeScript 6's there.
+- Every native compiler reads one set of library files (`lib.*.d.ts`): the
+  engine's own `lib/`, beside its `dist/`, which `npm run build` and the bundle
+  lay (`scripts/lay-library.mjs`): TypeScript 6.0.2's, plus the native
+  compiler's own file for a name TypeScript 6 files elsewhere (`esnext.array`
+  is `lib.es2026.array.d.ts` to it). Every snapshot links the compiler's own
+  library folder to that one, which it reads from disk; a read of its own files
+  is an error. No package lays or copies a compiler: the executable is the one
+  npm installed (`typescript-native`). The layer states `ts.version` as the
+  version `lib/package.json` names, because the library store keys its answers
+  by it.
 
 `node scripts/test-files.mjs run ts7-layer-1` (to `-3`) runs the test files on it.
 `scripts/ts7-layer-failing.json` lists the ones that still fail, by what each
@@ -1284,7 +1291,7 @@ or gives goes through `src/ts7/paths.ts` (`normalized`): forward slashes, a
 capital drive letter, as the engine and TypeScript 6 name a file.
 
 `node lister/ts7-bundle.mjs` builds the one-file engine on the layer, with its
-compiler beside it, into `dist/ts7-bundle`. `tests/check_changed_layer_test.rs`
+library files beside it, into `dist/ts7-bundle`. `tests/check_changed_layer_test.rs`
 compares its `check --changed` answers with today's engine.
 
 ## Files

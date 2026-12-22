@@ -41,3 +41,6 @@ npm-debug.log*
 # Coverage
 coverage/
 .nyc_output/
+
+# The engine's library files, laid by `npm run build` (scripts/lay-library.mjs)
+/lib/

@@ -378,12 +378,33 @@ fn bundle_on_dying_compiler(cuts: u32) -> Option<tempfile::TempDir> {
         .arg(dir.path())
         .status();
     assert!(copied.expect("run cp").success());
-    let platforms = dir.path().join("node_modules/@typescript");
-    let platform = std::fs::read_dir(platforms).expect("the compiler").next();
-    let lib = platform
+    // The engine finds the compiler npm installed from its own place, so a
+    // copy of that install beside it is the one it runs: the API package by
+    // link, the platform package copied, so the executable's own folder (the
+    // one the compiler names its library files by) holds the stand-in.
+    let installed = repo_file("src/sidecar/node_modules");
+    let modules = dir.path().join("node_modules");
+    std::fs::create_dir_all(modules.join("@typescript")).expect("node_modules");
+    std::os::unix::fs::symlink(
+        installed.join("typescript-native"),
+        modules.join("typescript-native"),
+    )
+    .expect("link the compiler's API");
+    let platform = std::fs::read_dir(installed.join("@typescript"))
+        .expect("the compiler")
+        .next()
         .expect("a platform")
         .expect("dir entry")
-        .path()
+        .path();
+    let copied = Command::new("cp")
+        .arg("-R")
+        .arg(&platform)
+        .arg(modules.join("@typescript"))
+        .status();
+    assert!(copied.expect("run cp").success());
+    let lib = modules
+        .join("@typescript")
+        .join(platform.file_name().expect("platform name"))
         .join("lib");
     let (tsc, real) = (lib.join("tsc"), lib.join("real-tsc"));
     std::fs::rename(&tsc, &real).expect("move the compiler");

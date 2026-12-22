@@ -13,7 +13,6 @@ import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
-import { layCompiler } from "./lay-compiler.mjs";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -59,8 +58,12 @@ export const TSRS_JUDGE_FILES = [
   "ts7-layer-rows",
 ].map((n) => `dist/test/${n}.test.js`);
 
-/** What runs on the layer over tsrs: the walk-version guard, which states what compiler walked. */
-export const TSRS_LAYER_FILES = ["walk-version"].map((n) => `dist/test/${n}.test.js`);
+/**
+ * What runs on the layer over tsrs in the cloud package's layout: the
+ * walk-version guard, which states what compiler walked, and the library files
+ * the compiler reads.
+ */
+export const TSRS_LAYER_FILES = ["walk-version", "ts7-layer-library"].map((n) => `dist/test/${n}.test.js`);
 
 /** The compiler a shard's files must run on: `<name> <version>`, as the layer logs it. A test reads it from `CARRICK_EXPECT_LAYER_COMPILER`. */
 export const EXPECTED_LAYER_COMPILER = { "tsrs-layer": "tsrs 7.1.0" };
@@ -107,12 +110,11 @@ const onTsrs = {
 /**
  * The engine with the compiler layer (src/ts7) as its `typescript`, and as the
  * copy inside `@ts-morph/common`: what the customer bundle does, over the
- * files the tests run. TypeScript 6 is in no folder the engine looks in.
+ * files the tests run. TypeScript 6 is in no folder the engine looks in. The
+ * native compiler is the one npm installed (`typescript-native`), and the
+ * library files are the engine's own `lib/` (`npm run build`), as in a package.
  */
 const onLayer = {
-  // Laid with the typescript-native beside it, over the library files the engine reads today.
-  "@typescript": (at, nm) => layCompiler(nm, dirname(at)),
-  "typescript-native": () => {},
   typescript: (at) => {
     mkdirSync(at);
     writeFileSync(join(at, "package.json"), JSON.stringify({ name: "typescript", version: "0.0.0-layer", main: "index.cjs" }));
@@ -127,17 +129,13 @@ const onLayer = {
 };
 
 /**
- * The engine with the compiler layer (src/ts7) over tsrs: the same layout as
- * `onLayer`, with tsrs under `typescript-native`, laid under `@tsrs` by the
- * function a package build lays it with (over TypeScript 6's library files), and
- * `@typescript` left empty so TypeScript 7 cannot be reached. Every entry the
- * layout does not name is linked, so `@tsrs` is replaced, never written through
- * into the real `node_modules`.
+ * The engine with the compiler layer (src/ts7) over tsrs, as the cloud package
+ * installs it: tsrs under `typescript-native` and its executable in `@tsrs`,
+ * both from npm, and `@typescript` left empty so TypeScript 7 cannot be reached.
  */
 const onLayerTsrs = {
   ...onLayer,
   "typescript-native": onTsrs["typescript-native"],
-  "@tsrs": (at, nm) => layCompiler(nm, dirname(at), "tsrs"),
   "@typescript": (at) => mkdirSync(at),
 };
 
