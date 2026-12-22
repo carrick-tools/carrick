@@ -10,8 +10,12 @@
  * It walks the `position-rows-*` fixtures, hashes the rows, and compares the
  * hash with the `digests` entry for the compiler that walked, keyed
  * `<engine> <lang>` as the walk's own reply states them. It runs on TypeScript
- * 6 and on both layer executables (`TSRS_JUDGE_FILES`): tsrs and TypeScript
- * 7.1.2 share one key, so a compiler bump that changes a row fails it.
+ * 6 (the `rest-*` shards) and on the compiler layer over each executable: over
+ * TypeScript 7.1.2 (`ts7-layer-*`) and over tsrs (the `tsrs-layer` shard). The
+ * two layers share one key, so a compiler bump that changes a row fails it. The
+ * key cannot say which executable walked, so the tsrs shard names the compiler
+ * it must have run (`CARRICK_EXPECT_LAYER_COMPILER`, `<name> <version>`) and the
+ * test reads it back from the layer's start line in the engine's log.
  *
  * - The rows moved and `walk` did not: bump `walk`, then re-bless.
  * - `walk` moved: the digests are of an older walk; re-bless.
@@ -80,7 +84,9 @@ function copyAsLf(from: string, to: string): void {
 describe('the walk version guards what a walk writes (carrick#3245)', { skip: process.platform === 'win32' && 'digests are blessed on Linux and macOS; Windows is unmeasured' }, () => {
   let root: string;
   let key: string;
+  let lib: string;
   let sha256: string;
+  let log = '';
 
   before(async () => {
     root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'carrick-walk-version-')));
@@ -119,9 +125,11 @@ describe('the walk version guards what a walk writes (carrick#3245)', { skip: pr
       }
     } finally {
       await client.stop();
+      log = client.stderr();
     }
     assert.ok(walkedWith, 'the walk states what it walked with');
     key = `${walkedWith.engine} ${walkedWith.lang}`;
+    lib = walkedWith.lib;
     sha256 = hash.digest('hex');
   });
 
@@ -144,6 +152,13 @@ describe('the walk version guards what a walk writes (carrick#3245)', { skip: pr
         ? `rows changed under "${key}" with walk ${pinned.walk} unchanged: bump walk and re-bless (CARRICK_BLESS_WALK=1)`
         : `walk is ${pinned.walk} and the digest for "${key}" was blessed at walk ${blessed.walk}: re-bless it (CARRICK_BLESS_WALK=1)`
     );
+  });
+
+  const expected = process.env.CARRICK_EXPECT_LAYER_COMPILER;
+  it('walked on the compiler its shard names', { skip: !expected && 'no compiler is named for this shard' }, () => {
+    assert.strictEqual(key, 'layer 7.1', 'the layer walked');
+    assert.strictEqual(lib, '6.0.2', 'over TypeScript 6.0.2 library files');
+    assert.ok(log.includes(`compiler layer: ${expected} at `), `the layer started ${expected}; the log says: ${log.split('\n').filter((l) => l.includes('compiler layer')).join(' | ')}`);
   });
 
   it('names a compiler the stamp can carry', () => {

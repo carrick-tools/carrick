@@ -13,7 +13,7 @@
  * It also holds the one writer of `walk-compiler.json`, the identity file every
  * package build puts at its sidecar root (carrick#3245).
  */
-import { constants, copyFileSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -51,27 +51,44 @@ export function typescriptSix(version) {
 
 const built = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "src", "native-compiler.js");
 
+const isLibrary = (name) => /^lib(\..+)?\.d\.ts$/.test(name);
+
 /**
- * Lay the compiler the engine finds from `from` (a `node_modules`) into `to`.
- * TypeScript 7 only: tsrs's package has its own shape. Returns the identity
- * the rows walk on the layer has (`writeWalkCompiler`), which the caller
- * writes at its sidecar root.
+ * Lay the compiler found from `from` (a `node_modules`) into `to`, with
+ * TypeScript 6's library files where the compiler reads its own. `compiler` is
+ * `typescript` (TypeScript 7, under `@typescript/`) or `tsrs` (its Rust port,
+ * under `@tsrs/<platform>` where the engine's lookup puts it, `native-compiler.ts`).
+ * Returns the identity the rows walk on the layer has (`writeWalkCompiler`),
+ * which the caller writes at its sidecar root.
  */
-export async function layCompiler(from, to) {
-  const { nativeCompiler } = await import(pathToFileURL(built).href);
-  const installed = nativeCompiler(dirname(from));
-  if (installed?.name !== "typescript") throw new Error(`lay-compiler: no TypeScript 7 is installed at ${from}`);
-  const own = dirname(dirname(installed.executable));
-  const lib = join(to, "@typescript", basename(own), "lib");
-  mkdirSync(lib, { recursive: true });
-  copyFileSync(join(own, "package.json"), join(lib, "..", "package.json"));
+export async function layCompiler(from, to, compiler = "typescript") {
+  if (compiler !== "typescript" && compiler !== "tsrs") throw new Error(`lay-compiler: unknown compiler ${JSON.stringify(compiler)}`);
+  const { nativeCompilerAt, nativeCompiler } = await import(pathToFileURL(built).href);
+  const installed = compiler === "tsrs" ? nativeCompilerAt(join(from, "tsrs")) : nativeCompiler(dirname(from));
+  if (installed?.name !== compiler) throw new Error(`lay-compiler: no ${compiler === "tsrs" ? "tsrs" : "TypeScript 7"} is installed at ${from}`);
+  const beside = dirname(installed.executable);
   const six = join(from, "typescript");
-  const isLibrary = (name) => /^lib(\..+)?\.d\.ts$/.test(name);
-  for (const [folder, kept] of [[join(own, "lib"), () => true], [join(six, "lib"), isLibrary]]) {
-    for (const name of readdirSync(folder).filter(kept)) copyFileSync(join(folder, name), join(lib, name), constants.COPYFILE_FICLONE);
-  }
   const { version } = JSON.parse(readFileSync(join(six, "package.json"), "utf8"));
-  writeFileSync(join(lib, "package.json"), JSON.stringify({ name: "typescript", version }));
-  symlinkSync(installed.api, join(to, "typescript-native"));
+  const sixLibrary = readdirSync(join(six, "lib")).filter(isLibrary);
+  const copy = (file, folder, target = file) => copyFileSync(join(folder, file), join(lay, target), constants.COPYFILE_FICLONE);
+  let lay;
+  if (compiler === "tsrs") {
+    // The executable's own folder: its manifest (which gains the library version), licence and notice.
+    lay = join(to, "@tsrs", basename(beside));
+    mkdirSync(lay, { recursive: true });
+    for (const file of [basename(installed.executable), "LICENSE", "NOTICE.txt"]) if (existsSync(join(beside, file))) copy(file, beside);
+    writeFileSync(join(lay, "package.json"), `${JSON.stringify({ ...JSON.parse(readFileSync(join(beside, "package.json"), "utf8")), libraryVersion: version }, null, 2)}\n`);
+    for (const name of sixLibrary) copy(name, join(six, "lib"));
+  } else {
+    // TypeScript 7's platform package holds `lib/tsc`: its folder is one up.
+    const own = dirname(beside);
+    lay = join(to, "@typescript", basename(own), "lib");
+    mkdirSync(lay, { recursive: true });
+    copyFileSync(join(own, "package.json"), join(lay, "..", "package.json"));
+    for (const name of readdirSync(beside)) copy(name, beside);
+    for (const name of sixLibrary) copy(name, join(six, "lib"));
+    writeFileSync(join(lay, "package.json"), JSON.stringify({ name: "typescript", version }));
+    symlinkSync(installed.api, join(to, "typescript-native"));
+  }
   return { engine: "layer", lang: majorMinor(installed.version), lib: version };
 }

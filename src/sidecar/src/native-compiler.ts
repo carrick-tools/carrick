@@ -76,12 +76,13 @@ export interface JudgeCompiler {
   version: string;
 }
 
-/** The name and version in the package.json in `dir`, or null. */
-export function manifestIn(dir: string): { name?: string; version?: string } | null {
+/** The name and version (and the version of laid library files, where a layout names one) in the package.json in `dir`, or null. */
+export function manifestIn(dir: string): { name?: string; version?: string; libraryVersion?: string } | null {
   try {
     return JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')) as {
       name?: string;
       version?: string;
+      libraryVersion?: string;
     };
   } catch {
     return null;
@@ -104,7 +105,19 @@ export function nativeCompiler(
   platform: string = process.platform,
   arch: string = process.arch
 ): JudgeCompiler | null {
-  const api = resolveVendored(JUDGE_COMPILER_PACKAGE, from);
+  return nativeCompilerAt(resolveVendored(JUDGE_COMPILER_PACKAGE, from), platform, arch);
+}
+
+/**
+ * The same lookup for the API package in `api` (a `typescript` or `tsrs`
+ * folder), wherever it sits: what `nativeCompiler` finds under its alias, and
+ * what a layout (`scripts/lay-compiler.mjs`) finds by the package's own name.
+ */
+export function nativeCompilerAt(
+  api: string,
+  platform: string = process.platform,
+  arch: string = process.arch
+): JudgeCompiler | null {
   const name = manifestIn(api)?.name;
   if (name !== 'typescript' && name !== 'tsrs') return null;
   const exe = platform === 'win32' ? '.exe' : '';

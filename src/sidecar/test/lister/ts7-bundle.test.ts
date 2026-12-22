@@ -55,7 +55,7 @@ describe('the engine bundle on the native compiler', () => {
         await client.send({ action: 'init', request_id: 'init', repo_root: root } as any);
         const requests = [{ file_path: path.join(root, 'a.ts'), line_number: 1, infer_kind: 'signature_return', alias: 'Total' }];
         const { inferred_types } = await client.send<any>({ action: 'infer', request_id: 'infer', requests } as any, 60_000);
-        return { inferred_types, onLayer: client.stderr().includes('compiler layer: 7.') };
+        return { inferred_types, onLayer: client.stderr().includes('compiler layer: typescript 7.') };
       } finally {
         await client.stop();
       }
