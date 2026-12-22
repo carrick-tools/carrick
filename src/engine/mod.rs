@@ -2129,12 +2129,14 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         }
         return Err(error);
     }
-    // A run that writes the hosted index walks, after its analyses, each
-    // carried service whose stored rows are missing or another walk's, so
-    // that the carrier sends rows of this run's walk (carrick#3245, L10 S3).
-    // Only a clean, stamped build's rows are sent, and only with a compiler
-    // to walk on; a pull request run writes no index. No model is asked.
-    if late_walks_due(
+    // A run that writes the hosted index walks, after its analyses and their
+    // retry, each carried service whose stored rows are missing or another
+    // walk's, so that the carrier sends rows of this run's walk
+    // (carrick#3245, L10 S3). Only a clean, stamped build's rows are sent, and
+    // only with a compiler to walk on; a pull request run writes no index. No
+    // model is asked. Chosen here, by declared position (the lane's), before
+    // the services left out are dropped from `services`.
+    let late_walks: Vec<(usize, u64)> = if late_walks_due(
         should_upload && !upload_blocked && uploads_to_hosted_index(),
         pr_run,
         recipe_walks,
@@ -2144,7 +2146,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             .iter()
             .map(|service| previous_generation(previous_generations, &repo_name, service))
             .collect();
-        let owed: Vec<usize> = carried_walks_owed(
+        carried_walks_owed(
             &scan_index,
             &scopes,
             &stored,
@@ -2154,29 +2156,11 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         .into_iter()
         // Reached by an analysed service's rows: walked or filled already.
         .filter(|service| walk_slots.get(*service).is_none())
-        .collect();
-        if !owed.is_empty() {
-            let started = Instant::now();
-            let walks: Vec<(usize, u64)> = owed
-                .iter()
-                .map(|service| (*service, walked_pass.lane.reservation_mb(*service)))
-                .collect();
-            service_workers::walks_only(
-                service_workers::run_ledger(),
-                &plan,
-                &walks,
-                &mut walked_pass,
-            )
-            .await;
-            debug!(
-                "Walked {} carried service(s) whose stored position rows another walk wrote or \
-                 none did, in {:.1} s",
-                owed.len(),
-                started.elapsed().as_secs_f64()
-            );
-        }
-    }
-    drop(walked_pass);
+        .map(|service| (service, walked_pass.lane.reservation_mb(service)))
+        .collect()
+    } else {
+        Vec::new()
+    };
     // The services left out take no further part: everything below reads
     // `services`, `scan_index` and `runs` position for position.
     let label_of = |index: &usize| {
@@ -2332,6 +2316,25 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
             }
         }
     }
+    // The late walks, once no analysis can read a walk any more: none reads
+    // a carried service it found unwalked as walked.
+    if !late_walks.is_empty() {
+        let started = Instant::now();
+        service_workers::walks_only(
+            service_workers::run_ledger(),
+            &plan,
+            &late_walks,
+            &mut walked_pass,
+        )
+        .await;
+        debug!(
+            "Walked {} carried service(s) whose stored position rows another walk wrote or none \
+             did, in {:.1} s",
+            late_walks.len(),
+            started.elapsed().as_secs_f64()
+        );
+    }
+    drop(walked_pass);
 
     // What the analysis actually achieved decides what the spinner is allowed
     // to claim. A run that lost files to failed analyzer calls indexed less
