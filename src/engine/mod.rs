@@ -1716,6 +1716,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         None => None,
     };
     let recipe = sidecar.map(TypeSidecar::recipe);
+    let recipe_walks = recipe.is_some();
     // Several services at once, each on a thread of its own and each started
     // in declared order (carrick#1066). A failure in one stops none of the
     // others, and each result is kept at its service's index. A carried
@@ -1836,7 +1837,7 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         &rows_to_fetch(&scan_index, &scopes, pr_run),
     )
     .await;
-    let mut outcomes = {
+    let (mut outcomes, mut walked_pass) = {
         let clean_commit =
             (!git_state.dirty && !git_state.commit.is_empty()).then(|| git_state.commit.clone());
         // Per declared service: an analysed one's walk ends for its setup,
@@ -2128,6 +2129,54 @@ async fn run_analysis_engine_inner<T: CloudStorage + Sync>(
         }
         return Err(error);
     }
+    // A run that writes the hosted index walks, after its analyses, each
+    // carried service whose stored rows are missing or another walk's, so
+    // that the carrier sends rows of this run's walk (carrick#3245, L10 S3).
+    // Only a clean, stamped build's rows are sent, and only with a compiler
+    // to walk on; a pull request run writes no index. No model is asked.
+    if late_walks_due(
+        should_upload && !upload_blocked && uploads_to_hosted_index(),
+        pr_run,
+        recipe_walks,
+        crate::cloud_storage::ScannerBuild::current().as_ref(),
+    ) {
+        let stored: Vec<Option<&CloudRepoData>> = services
+            .iter()
+            .map(|service| previous_generation(previous_generations, &repo_name, service))
+            .collect();
+        let owed: Vec<usize> = carried_walks_owed(
+            &scan_index,
+            &scopes,
+            &stored,
+            &git_state.commit,
+            &crate::position_rows::walk_stamp(),
+        )
+        .into_iter()
+        // Reached by an analysed service's rows: walked or filled already.
+        .filter(|service| walk_slots.get(*service).is_none())
+        .collect();
+        if !owed.is_empty() {
+            let started = Instant::now();
+            let walks: Vec<(usize, u64)> = owed
+                .iter()
+                .map(|service| (*service, walked_pass.lane.reservation_mb(*service)))
+                .collect();
+            service_workers::walks_only(
+                service_workers::run_ledger(),
+                &plan,
+                &walks,
+                &mut walked_pass,
+            )
+            .await;
+            debug!(
+                "Walked {} carried service(s) whose stored position rows another walk wrote or \
+                 none did, in {:.1} s",
+                owed.len(),
+                started.elapsed().as_secs_f64()
+            );
+        }
+    }
+    drop(walked_pass);
     // The services left out take no further part: everything below reads
     // `services`, `scan_index` and `runs` position for position.
     let label_of = |index: &usize| {
@@ -3950,12 +3999,14 @@ impl ServiceScan {
     /// [`Self::analyze_all`] with each job's service walked first: its walk
     /// and the analyses are admitted together against the run's ledger, and
     /// each analysis starts once the walks it reads have ended (carrick#3085).
+    /// The pass comes back with them, for walks after it
+    /// ([`service_workers::walks_only`]).
     async fn walk_and_analyze(
         self: &std::sync::Arc<Self>,
         jobs: Vec<ServiceJob>,
         plan: &service_workers::Plan,
         lane: walk_lane::Lane,
-    ) -> Vec<ServiceOutcome> {
+    ) -> (Vec<ServiceOutcome>, WalkThenAnalyze) {
         let declared: Vec<usize> = jobs
             .iter()
             .map(|job| {
@@ -3978,14 +4029,15 @@ impl ServiceScan {
             scan: std::sync::Arc::clone(self),
             jobs: jobs.into_iter().map(Some).collect(),
         };
-        service_workers::walks_and_analyses(
+        let outcomes = service_workers::walks_and_analyses(
             service_workers::run_ledger(),
             plan,
             &walks,
             &analyses,
             &mut pass,
         )
-        .await
+        .await;
+        (outcomes, pass)
     }
 
     /// Start `job`'s analysis on a thread of its own, once its reservation
@@ -4998,6 +5050,62 @@ fn rows_to_fetch(
                             ..
                         })
                     )
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Whether a run walks its owed carried services after its analyses
+/// ([`carried_walks_owed`]): only a run that writes the hosted index
+/// (`writes_hosted`), which is where the carrier sends their rows; never a
+/// pull request run; only with a compiler to walk on; and only on a clean,
+/// stamped build, the one build whose rows are sent
+/// ([`crate::cloud_storage::PositionRowsObject::from_walk`]). A machine's
+/// re-check writes a local store, so it never walks them.
+fn late_walks_due(
+    writes_hosted: bool,
+    pr_run: bool,
+    walks: bool,
+    build: Option<&crate::cloud_storage::ScannerBuild>,
+) -> bool {
+    writes_hosted && !pr_run && walks && build.is_some_and(|build| !build.dirty)
+}
+
+/// Which carried services a run that writes the hosted index walks after
+/// its analyses (carrick#3245, L10 S3): each one carried at its stored
+/// commit (`main_changed: false`) whose stored copy is at another commit than
+/// `head`, so the carrier re-sends its rows with its write
+/// ([`written_carried`]), and whose stored blob names no rows or rows another
+/// walk wrote (`walked_by` is not `stamp`, this run's walk stamp). Its rows
+/// then carry this run's stamp, and a machine on the same walk reads them
+/// instead of walking. Once per stamp change: the next run finds the stamp
+/// equal and walks nothing. In declared order.
+fn carried_walks_owed(
+    scan_index: &[Option<usize>],
+    scopes: &[crate::change_scope::Scope],
+    stored: &[Option<&CloudRepoData>],
+    head: &str,
+    stamp: &str,
+) -> Vec<usize> {
+    scan_index
+        .iter()
+        .enumerate()
+        .filter(|(index, analysed)| {
+            analysed.is_none()
+                && matches!(
+                    scopes.get(*index),
+                    Some(crate::change_scope::Scope::Carried {
+                        main_changed: false,
+                        ..
+                    })
+                )
+                && stored.get(*index).copied().flatten().is_some_and(|stored| {
+                    stored.commit_hash != head
+                        && stored
+                            .position_rows
+                            .as_ref()
+                            .is_none_or(|rows| rows.walked_by != stamp)
+                })
         })
         .map(|(index, _)| index)
         .collect()
@@ -21565,7 +21673,7 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
     }
 
     /// A blank service payload, named, with nothing resolved.
-    fn service_data(repo: &str, service: Option<&str>) -> CloudRepoData {
+    pub(super) fn service_data(repo: &str, service: Option<&str>) -> CloudRepoData {
         CloudRepoData {
             implementation_answers: None,
             library_verdicts: None,
@@ -21906,6 +22014,65 @@ require('readline').createInterface({ input: process.stdin, terminal: false }).o
             crate::position_rows::kept_rows(&kept, &x, &tree, &files),
             Ok(())
         );
+    }
+
+    /// carrick#3245, L10 S3: a carried service this run walked after its
+    /// analyses, because its stored rows were another walk's, is restamped
+    /// with the rows of this run's walk, never the stored ones: the blob at
+    /// HEAD then names this walk's stamp, at the commit it was carried at.
+    #[tokio::test]
+    async fn a_carried_service_walked_this_run_is_restamped_with_this_walk_s_rows() {
+        let (x, y) = ("a".repeat(40), "b".repeat(40));
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::write(tree.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        let storage = crate::cloud_storage::MockStorage::new();
+        let foreign = crate::cloud_storage::PositionRowsObject::from_stored(
+            b"rows another walk wrote".to_vec(),
+            &crate::cloud_storage::PositionRowsRef {
+                sha256: String::new(),
+                bytes: 0,
+                walked_by: "0.3.230 c4c3de87c1f2a2ee28ad78e60e6b684aeae0bd3b".to_string(),
+                walked_at: x.clone(),
+            },
+        );
+        let mut stored = service_data("mono", Some("api"));
+        stored.commit_hash = x.clone();
+        storage
+            .upload_repo_data_with_records(&stored, None, Some(&foreign), true)
+            .await
+            .unwrap();
+        stored.position_rows = Some(foreign.reference().clone());
+        let walk = walked_rows(dir.path(), &tree, &x);
+        let mut rows = PositionRowsObjects::new();
+        let mut reach = TypeReachObjects::new();
+        let written = written_carried(
+            &storage,
+            vec![CarriedWrite {
+                payload: stored.clone(),
+                stored: &stored,
+                label: "api",
+                sdk_unresolved: Vec::new(),
+                head_manifest: None,
+                walked: Some(walk.clone()),
+            }],
+            &y,
+            false,
+            true,
+            &mut reach,
+            &mut rows,
+            &HashMap::new(),
+        )
+        .await;
+        assert_eq!(written[0].commit_hash, y);
+        let sent = rows
+            .get(&key_of(&written[0]))
+            .expect("the rows ride the write");
+        assert_eq!(sent.reference(), walk.reference());
+        assert_ne!(sent.reference().walked_by, foreign.reference().walked_by);
+        assert_eq!(sent.reference().walked_at, x);
+        assert_eq!(sent.gz(), walk.gz());
     }
 
     /// carrick#3086: the restamp's own re-read of a stored object is under
@@ -43449,5 +43616,101 @@ mod rows_to_fetch_tests {
         let scan_index = [Some(0), None, None];
         assert_eq!(rows_to_fetch(&scan_index, &scopes, true), vec![0, 1]);
         assert_eq!(rows_to_fetch(&scan_index, &scopes, false), vec![1]);
+    }
+
+    /// A stored blob at `commit`, with rows walked by `walked_by` or none.
+    fn stored_at(commit: &str, walked_by: Option<&str>) -> CloudRepoData {
+        let mut blob = super::tests::service_data("mono", Some("s"));
+        blob.commit_hash = commit.to_string();
+        blob.position_rows = walked_by.map(|walked_by| crate::cloud_storage::PositionRowsRef {
+            sha256: "0".repeat(64),
+            bytes: 1,
+            walked_by: walked_by.to_string(),
+            walked_at: commit.to_string(),
+        });
+        blob
+    }
+
+    /// carrick#3245, L10 S3: after a change of the walk stamp, a run that
+    /// writes the hosted index walks each carried service whose stored rows
+    /// are none or another walk's, and that the carrier re-sends at this
+    /// commit. Not one whose rows are this walk's (once per stamp change),
+    /// not an analysed one, not one main changed since its copy, and not one
+    /// stored at this commit already (no write, so its walk would be lost).
+    #[test]
+    fn a_hosted_run_walks_the_carried_services_whose_stored_rows_another_walk_wrote() {
+        let (old, head) = ("a".repeat(40), "b".repeat(40));
+        let stamp = "walk 1 rows 7 engine typescript-6 lang 6.0 lib 6.0.2";
+        let carried = |main_changed| Scope::Carried {
+            commit: old.clone(),
+            main_changed,
+        };
+        let analysed = Scope::Analysed {
+            reason: Reason::InputsChanged,
+            detail: "an input changed".to_string(),
+            ruled_out: Default::default(),
+        };
+        // Per declared service: its stored blob, its scope, whether analysed.
+        let blobs = [
+            // 0: rows of this walk: walked nothing.
+            stored_at(&old, Some(stamp)),
+            // 1: another layer's walk: walked.
+            stored_at(&old, Some("walk 1 rows 7 engine layer lang 7.1 lib 6.0.2")),
+            // 2: a stamp of the old grammar: walked.
+            stored_at(
+                &old,
+                Some("0.3.230 c4c3de87c1f2a2ee28ad78e60e6b684aeae0bd3b"),
+            ),
+            // 3: no rows stored: walked.
+            stored_at(&old, None),
+            // 4: analysed: its walk is the pass's.
+            stored_at(&old, None),
+            // 5: main changed it since its copy (a pull request's carry).
+            stored_at(&old, None),
+            // 6: stored at this commit: not written, so not walked.
+            stored_at(&head, None),
+        ];
+        let scopes = [
+            carried(false),
+            carried(false),
+            carried(false),
+            carried(false),
+            analysed,
+            carried(true),
+            carried(false),
+            // 7: carried with nothing stored.
+            carried(false),
+        ];
+        let scan_index = [None, None, None, None, Some(0), None, None, None];
+        let stored: Vec<Option<&CloudRepoData>> = blobs
+            .iter()
+            .map(Some)
+            .chain(std::iter::once(None))
+            .collect();
+        assert_eq!(
+            carried_walks_owed(&scan_index, &scopes, &stored, &head, stamp),
+            vec![1, 2, 3]
+        );
+    }
+
+    /// Only a hosted, non-pull-request run with a compiler, on a clean and
+    /// stamped build, walks them: a machine's re-check (a local store) and
+    /// a debug build never do.
+    #[test]
+    fn only_a_clean_stamped_build_writing_the_hosted_index_walks_them_late() {
+        let clean = crate::cloud_storage::ScannerBuild {
+            commit: "c".repeat(40),
+            dirty: false,
+        };
+        let dirty = crate::cloud_storage::ScannerBuild {
+            dirty: true,
+            ..clean.clone()
+        };
+        assert!(late_walks_due(true, false, true, Some(&clean)));
+        assert!(!late_walks_due(false, false, true, Some(&clean)));
+        assert!(!late_walks_due(true, true, true, Some(&clean)));
+        assert!(!late_walks_due(true, false, false, Some(&clean)));
+        assert!(!late_walks_due(true, false, true, Some(&dirty)));
+        assert!(!late_walks_due(true, false, true, None));
     }
 }

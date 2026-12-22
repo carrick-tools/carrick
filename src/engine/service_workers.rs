@@ -727,6 +727,60 @@ pub(super) async fn walks_and_analyses<P: WalkedPass>(
         .collect()
 }
 
+/// Walk `walks` and nothing else, admitted as [`walks_and_analyses`] admits
+/// walks (in the order given, on `ledger` under `plan`, a memory death
+/// walked again once alone), after a pass has ended (carrick#3245, L10 S3).
+/// No analysis reads them, so what their rows reach is not followed: a
+/// service they name is never reached, and so never walked or filled, from
+/// here.
+pub(super) async fn walks_only<P: WalkedPass>(
+    ledger: &Ledger,
+    plan: &Plan,
+    walks: &[(usize, u64)],
+    pass: &mut P,
+) {
+    walks_and_analyses(ledger, plan, walks, &[], &mut ReachingNothing(pass)).await;
+}
+
+/// A pass whose walks are told to reach nothing ([`walks_only`]).
+struct ReachingNothing<'a, P>(&'a mut P);
+
+impl<P: WalkedPass> WalkedPass for ReachingNothing<'_, P> {
+    type Walk = P::Walk;
+    type Analysed = P::Analysed;
+
+    fn start_walk(
+        &mut self,
+        service: usize,
+        again: bool,
+    ) -> futures::future::BoxFuture<'static, Self::Walk> {
+        self.0.start_walk(service, again)
+    }
+
+    fn walk_ended(&mut self, service: usize, again: bool, walk: Self::Walk) -> WalkEnd {
+        match self.0.walk_ended(service, again, walk) {
+            WalkEnd::Walked { .. } => WalkEnd::Walked {
+                reaches: BTreeSet::new(),
+            },
+            again => again,
+        }
+    }
+
+    /// Never asked: every walk here reaches nothing ([`Self::walk_ended`]).
+    fn reached(&mut self, service: usize, by: usize) -> Reached {
+        self.0.reached(service, by)
+    }
+
+    fn start_analysis(
+        &mut self,
+        position: usize,
+        _: &BTreeSet<usize>,
+    ) -> futures::future::BoxFuture<'static, Self::Analysed> {
+        // `walks_only` hands the pass no analyses.
+        unreachable!("a pass of walks only started analysis {position}")
+    }
+}
+
 /// Record that `by`'s rows reach `reached`, and reach every service among
 /// them the pass has not met yet: queue its walk, or record the rows it was
 /// filled with, and reach on from those in turn.
@@ -1226,6 +1280,33 @@ mod tests {
         assert!(pass.one("analysis 1").started >= again.ended);
         assert!(pass.one("analysis 1").started >= pass.one("walk 5").ended);
         take_schedules();
+    }
+
+    /// carrick#3245, L10 S3: the walks a run makes after its pass walk the
+    /// services given and nothing else: what their rows reach is not
+    /// reached (a service the pass walked or filled is never walked again),
+    /// several run at once within the width, a memory death is walked again
+    /// once alone, and every reservation is given back.
+    #[tokio::test(start_paused = true)]
+    async fn walks_only_walk_the_services_given_and_reach_nothing() {
+        let plan = Plan::count(2, "the test's");
+        let mut pass = stand_in(5);
+        pass.walk_secs = vec![1, 4, 4, 4, 1];
+        pass.reaches[1] = BTreeSet::from([0, 4]);
+        pass.reaches[2] = BTreeSet::from([3]);
+        pass.dies_once = BTreeSet::from([3]);
+        let ledger = Ledger::new();
+        walks_only(&ledger, &plan, &[(1, 0), (2, 0), (3, 0)], &mut pass).await;
+        assert_eq!(ledger.in_flight(), 0, "every reservation is given back");
+        assert!(pass.reached_by.is_empty(), "{:?}", pass.reached_by);
+        let mut walked: Vec<String> = pass.ran().into_iter().map(|ran| ran.what).collect();
+        walked.sort();
+        assert_eq!(walked, ["walk 1", "walk 2", "walk 3", "walk 3 again"]);
+        let secs = Duration::from_secs;
+        assert_eq!(pass.one("walk 1").started, secs(0));
+        assert_eq!(pass.one("walk 2").started, secs(0));
+        assert_eq!(pass.one("walk 3").started, secs(4));
+        assert_eq!(pass.one("walk 3 again").started, secs(8));
     }
 
     /// Jobs start in declared order, no more than the width at once, and
