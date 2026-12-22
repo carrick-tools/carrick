@@ -1,6 +1,8 @@
 {
   "services": [
     { "name": "own", "directory": "services/own", "tsconfig": "tsconfig.json" },
-    { "name": "imports", "directory": "services/imports", "tsconfig": "tsconfig.json" }
+    { "name": "imports", "directory": "services/imports", "tsconfig": "tsconfig.json" },
+    { "name": "shadow", "directory": "services/shadow", "tsconfig": "tsconfig.json" },
+    { "name": "shared", "directory": "services/shared", "tsconfig": "tsconfig.json" }
   ]
 }
