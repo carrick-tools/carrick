@@ -6083,7 +6083,7 @@ class DeclarationReader {
         const visit = (child: ts.Node): ts.Node => {
           const next = ts.visitEachChild(child, visit, context);
           if (!ts.isUnionTypeNode(next)) return next;
-          const keyed = next.types.map(member => ({ member, key: this.scrubbed(printTypeNode(member)) }));
+          const keyed = next.types.map(member => ({ member, key: this.scrubbed(printTypeNode(member, ON_COMPILER_LAYER && UNION_MEMBER_IN_PARENTHESES.has(member.kind))) }));
           keyed.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
           return ts.factory.updateUnionTypeNode(next, ts.factory.createNodeArray(keyed.map(({ member }) => member)));
         };
@@ -6723,9 +6723,24 @@ const TYPE_PRINTER = ts.createPrinter({ removeComments: true });
  * no source file, so a node the builder reused from a declaration prints its
  * own text.
  */
-function printTypeNode(node: ts.Node): string {
-  return TYPE_PRINTER.printNode(ts.EmitHint.Unspecified, node, undefined as unknown as ts.SourceFile);
+function printTypeNode(node: ts.Node, inParentheses = false): string {
+  const text = TYPE_PRINTER.printNode(ts.EmitHint.Unspecified, node, undefined as unknown as ts.SourceFile);
+  return inParentheses ? `(${text})` : text;
 }
+/**
+ * The members of a union TypeScript 6 builds in parentheses
+ * (`parenthesizeConstituentTypeOfUnionType`). The compiler layer leaves them
+ * bare and its printer adds the parentheses, so there a member's own print is
+ * written with them to sort as TypeScript 6 sorts it. TypeScript 6's own
+ * order is left as it is: a member it copied from a declaration can be bare.
+ */
+const UNION_MEMBER_IN_PARENTHESES = new Set([
+  ts.SyntaxKind.UnionType,
+  ts.SyntaxKind.IntersectionType,
+  ts.SyntaxKind.FunctionType,
+  ts.SyntaxKind.ConstructorType,
+  ts.SyntaxKind.ConditionalType,
+]);
 
 /** The type exports a listing builds with the probe: the type-only ones, and with `types: true` the exported classes (carrick#3050). */
 function typeNamesOf(read: { types: readonly string[]; classes: readonly string[] }, options: SurfaceOptions): string[] {

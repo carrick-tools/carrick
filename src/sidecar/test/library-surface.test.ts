@@ -1128,6 +1128,28 @@ export declare function job(): Job;
     assert.strictEqual(b.surface_sha256, a.surface_sha256);
   });
 
+  it('orders a union by the print of each member as a union writes it, parenthesized', async () => {
+    // TypeScript 6 builds a union's intersection, function and constructor
+    // members in parentheses; the compiler layer leaves them bare and its
+    // printer adds them. The order is the one TypeScript 6 listed (carrick#5836).
+    const installed = await sidecarOn({
+      'tsconfig.json': TSCONFIG,
+      'node_modules/fixture-union-order/package.json': packageJson('fixture-union-order', '1.0.0'),
+      'node_modules/fixture-union-order/index.d.ts': `export type ErrorCode = 'expired' | 'missing';
+export interface Failure {
+  code(): (string & {}) | ErrorCode | undefined;
+  maker(): (new () => object) | Function;
+}
+export declare function failure(): Failure;
+`,
+    });
+    const listed = await lister(installed.client, installed.root)(['fixture-union-order']);
+    const members = listed.surfaces[0].exports[0].receivers.find(r => r.receiver === 'instance:()')!.members;
+    const returns = (name: string) => members.find(m => m.name === name)!.signatures[0].returns;
+    assert.strictEqual(returns('code'), '(string & {}) | ErrorCode | undefined');
+    assert.strictEqual(returns('maker'), '(new () => object) | Function');
+  });
+
   it('lists members and keys by name, so a mapped type lists the same in any declaration order', async () => {
     // A client typed by a mapped type over a key map, and an options type
     // mapped over another: their properties come in key order.
