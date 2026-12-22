@@ -1170,6 +1170,24 @@ export declare function configure(options: Omit<A | B, 'conf'>): void;
     assert.strictEqual(configure.receivers[0].call![0].params[0].type, 'Omit<Options | Options, "conf">');
   });
 
+  it('lists no prototype key for a parameter typed by a class instantiated as an expression', async () => {
+    // \`typeof Base<E>\` has the \`prototype\` every class has, which no
+    // declaration in the package writes (carrick#5836).
+    const installed = await sidecarOn({
+      'tsconfig.json': TSCONFIG,
+      'node_modules/fixture-class-expression/package.json': packageJson('fixture-class-expression', '1.0.0'),
+      'node_modules/fixture-class-expression/index.d.ts': `export declare class Base<E extends object = {}> {
+  events?: E;
+  static create(): Base;
+}
+export declare function register<E extends object, M extends typeof Base<E>>(implementation: M, name: string): M;
+`,
+    });
+    const listed = await lister(installed.client, installed.root)(['fixture-class-expression']);
+    const register = listed.surfaces[0].exports.find(e => e.export === 'register')!;
+    assert.deepStrictEqual(register.receivers[0].call![0].params[0].keys?.map(k => k.name), ['create']);
+  });
+
   it('lists members and keys by name, so a mapped type lists the same in any declaration order', async () => {
     // A client typed by a mapped type over a key map, and an options type
     // mapped over another: their properties come in key order.
