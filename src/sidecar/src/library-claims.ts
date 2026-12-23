@@ -6039,23 +6039,26 @@ class DeclarationReader {
 
   /**
    * The print of `type`, or `NOT_PRINTED` when building it reaches more than
-   * `PRINT_SYMBOL_BUDGET` symbol references. The compiler reports each one to
-   * the tracker, so counting there stops the print wherever it is.
+   * `PRINT_SYMBOL_BUDGET` symbol references. TypeScript 6 reports each one to
+   * the tracker, so counting there stops the print wherever it is. The
+   * compiler layer's builder cannot be stopped part way: it is given no
+   * tracker, and a finished print over the guard is listed as not printed
+   * (carrick#5836).
    */
   private printedWithinBudget(type: ts.Type): string {
     const stop = {};
     let references = 0;
-    const tracker = {
-      trackSymbol: () => {
-        if (++references > PRINT_SYMBOL_BUDGET) throw stop;
-        return false;
-      },
-    };
+    const tracker = ON_COMPILER_LAYER
+      ? undefined
+      : {
+          trackSymbol: () => {
+            if (++references > PRINT_SYMBOL_BUDGET) throw stop;
+            return false;
+          },
+        };
     try {
       const node = (this.checker as InternalTypeChecker).typeToTypeNode(type, undefined, PRINT_FLAGS, undefined, tracker);
       const text = node === undefined ? this.checker.typeToString(type) : printTypeNode(this.orderUnions(node));
-      // The compiler layer's builder takes no tracker, so it cannot be stopped
-      // part way; a finished print over the guard is listed as not printed.
       if (printOverGuard(text.length, ON_COMPILER_LAYER)) return NOT_PRINTED;
       return truncate(this.scrubbed(text));
     } catch (err) {
@@ -6083,7 +6086,7 @@ class DeclarationReader {
         const visit = (child: ts.Node): ts.Node => {
           const next = ts.visitEachChild(child, visit, context);
           if (!ts.isUnionTypeNode(next)) return next;
-          const keyed = next.types.map(member => ({ member, key: this.scrubbed(printTypeNode(member)) }));
+          const keyed = next.types.map(member => ({ member, key: this.scrubbed(printTypeNode(member, ON_COMPILER_LAYER && UNION_MEMBER_IN_PARENTHESES.has(member.kind))) }));
           keyed.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
           return ts.factory.updateUnionTypeNode(next, ts.factory.createNodeArray(keyed.map(({ member }) => member)));
         };
@@ -6723,9 +6726,24 @@ const TYPE_PRINTER = ts.createPrinter({ removeComments: true });
  * no source file, so a node the builder reused from a declaration prints its
  * own text.
  */
-function printTypeNode(node: ts.Node): string {
-  return TYPE_PRINTER.printNode(ts.EmitHint.Unspecified, node, undefined as unknown as ts.SourceFile);
+function printTypeNode(node: ts.Node, inParentheses = false): string {
+  const text = TYPE_PRINTER.printNode(ts.EmitHint.Unspecified, node, undefined as unknown as ts.SourceFile);
+  return inParentheses ? `(${text})` : text;
 }
+/**
+ * The members of a union TypeScript 6 builds in parentheses
+ * (`parenthesizeConstituentTypeOfUnionType`). The compiler layer leaves them
+ * bare and its printer adds the parentheses, so there a member's own print is
+ * written with them to sort as TypeScript 6 sorts it. TypeScript 6's own
+ * order is left as it is: a member it copied from a declaration can be bare.
+ */
+const UNION_MEMBER_IN_PARENTHESES = new Set([
+  ts.SyntaxKind.UnionType,
+  ts.SyntaxKind.IntersectionType,
+  ts.SyntaxKind.FunctionType,
+  ts.SyntaxKind.ConstructorType,
+  ts.SyntaxKind.ConditionalType,
+]);
 
 /** The type exports a listing builds with the probe: the type-only ones, and with `types: true` the exported classes (carrick#3050). */
 function typeNamesOf(read: { types: readonly string[]; classes: readonly string[] }, options: SurfaceOptions): string[] {

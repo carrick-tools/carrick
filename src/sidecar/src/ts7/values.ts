@@ -39,6 +39,8 @@ class Asked {
 
 /** TypeScript 6 says "none" with undefined where TypeScript 7 says it with an empty list. */
 const orNone = <T>(list: T[] | undefined): T[] | undefined => (list?.length ? list : undefined);
+/** The name both compilers give the symbol of an instantiation expression's type. */
+const INSTANTIATION_EXPRESSION = '__instantiationExpression';
 
 export class LayerType extends Asked {
   readonly id: number;
@@ -283,10 +285,18 @@ export class LayerSymbol extends Asked {
       return new Map([...entries].map(([name, symbol]) => [name, this.#in.wrap(symbol)]));
     });
   }
+  /**
+   * TypeScript 7 gives the symbol of an instantiation expression's type
+   * (`typeof Base<E>`) the class's declaration; TypeScript 6 makes it with
+   * none, and the library lister reads that as a type no library wrote
+   * (carrick#5836).
+   */
   get declarations(): any[] | undefined {
+    if (this.name === INSTANTIATION_EXPRESSION) return undefined;
     return this.ask('declarations', () => orNone(this.#in.wrap(this.#symbol.declarations)?.filter(Boolean)));
   }
   get valueDeclaration() {
+    if (this.name === INSTANTIATION_EXPRESSION) return undefined;
     return this.ask('valueDeclaration', () => this.#in.wrap(this.#symbol.valueDeclaration));
   }
   get parent() {

@@ -115,14 +115,22 @@ onNode('locals', () => undefined);
 
 // ---- places
 
-// What the checker built has no place: -1. A pattern's elements, or its list,
-// come as -2, and a list that ends apart from its last element is printed with
-// a comma after it.
+/**
+ * Built patterns whose declaration ends its names with a comma. TypeScript 7
+ * prints a parameter's pattern as its declaration writes it, but its built
+ * nodes come with no sign of the comma (`commas` in checker.ts finds it).
+ */
+export const commaAfter = new WeakSet<object>();
+// What the checker built has no place: -1. A pattern's elements (TypeScript
+// 7) or its list's end (tsrs) come as -2, and a list that ends apart from its
+// last element is printed with a comma after it: so only where `commaAfter`
+// holds the pattern.
 for (const prototype of [RemoteNode.prototype, RemoteNodeList.prototype]) {
   for (const name of ['pos', 'end']) {
     const own = nativeGetter(prototype, name);
     answer(prototype, name, function () {
-      return Math.max(own.call(this), -1);
+      const at = own.call(this);
+      return at < -1 && commaAfter.has(this.parent) ? at : Math.max(at, -1);
     });
   }
 }
