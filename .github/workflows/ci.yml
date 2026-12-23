@@ -577,9 +577,26 @@ jobs:
       - name: Build sidecar
         run: cd src/sidecar && npm ci && npm run build
 
+      # The artifact is built once here and tested as built; the tarball is kept
+      # a day so the replay box can list with these exact bytes (L11b P-3).
+      - name: Build the lister artifact
+        run: node src/sidecar/lister/build.mjs --tag "ci-${{ github.sha }}" --source-sha "${{ github.sha }}" --out lister-artifact
+
       - name: Run the lister tests
         working-directory: src/sidecar
+        env:
+          CARRICK_LISTER_ARTIFACT: ${{ github.workspace }}/lister-artifact
         run: node --test dist/test/lister/lister-artifact.test.js dist/test/lister/lister-install.test.js
+
+      - name: Keep the lister artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: carrick-lister-${{ github.sha }}
+          path: |
+            lister-artifact/carrick-lister-linux-arm64.tar.gz
+            lister-artifact/carrick-lister.manifest.json
+          if-no-files-found: error
+          retention-days: 1
 
   # The release steps that decide what a release attaches and announces
   # (scripts/release-artifacts.sh), dry-run with `gh` stubbed: a surface
