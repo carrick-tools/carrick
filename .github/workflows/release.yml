@@ -884,7 +884,7 @@ jobs:
   # which never fires `release:`-triggered workflows.
   wasm-artifact:
     needs: [target, engine]
-    if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.publish == 'true' }}
+    if: ${{ !cancelled() && needs.target.result == 'success' && (needs.engine.result == 'success' || needs.engine.result == 'failure' || needs.engine.result == 'skipped') && needs.target.outputs.publish == 'true' }}
     uses: ./.github/workflows/wasm-artifact.yml
     with:
       tag: ${{ needs.target.outputs.tag_name }}
