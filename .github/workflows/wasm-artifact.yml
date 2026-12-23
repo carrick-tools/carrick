@@ -1,12 +1,16 @@
 name: Release Artifacts
 
 # Builds the two artifacts carrick-cloud pins from a release, attaches them to
-# the GitHub release, and dispatches the pin bumps in carrick-cloud:
-#   - the carrick-match wasm artifact, the query-time matcher that
-#     carrick-cloud's mcp-server runs (see crates/carrick-match, #325);
-#   - the surface lister, the type sidecar bundled into one file that the
-#     library store runs to list a package (carrick-lister.mjs and its
-#     manifest, carrick#1660).
+# the GitHub release, and dispatches the pin bumps in carrick-cloud, each from
+# a job of its own so neither holds the other:
+#   - `wasm-artifact`: the carrick-match wasm artifact, the query-time matcher
+#     that carrick-cloud's mcp-server runs (see crates/carrick-match, #325);
+#     announced as `carrick-match-release`;
+#   - `lister`: the surface lister, the compiler engine and tsrs in one
+#     tarball that the library store runs to list a package
+#     (carrick-lister-linux-arm64.tar.gz and its manifest, carrick#1660, L11b),
+#     built on linux-arm64 from the release's own engine artifact; announced
+#     as `carrick-lister-release`.
 #
 # Two entry points:
 #   - workflow_call from release.yml, on every release-please release
@@ -19,6 +23,11 @@ on:
         description: "Release tag to build from and attach assets to"
         required: true
         type: string
+      engine_artifact:
+        description: "Name of the run's compiler engine artifact (carrick-engine-<sha>, release.yml `engine`), which the lister is built from. Empty: build the engine at the tag."
+        required: false
+        type: string
+        default: ""
     secrets:
       CARRICK_CLOUD_DISPATCH_TOKEN:
         description: "Fine-grained PAT able to fire repository_dispatch on carrick-tools/carrick-cloud (contents:write + pull-requests:write there). Optional: without it assets still attach; only the notify step fails."
@@ -126,38 +135,113 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: bash release-tools/scripts/release-artifacts.sh upload-matcher "$TAG"
 
-      # The surface lister (carrick#1660): the sidecar at this tag in one
-      # self-contained file, and the manifest the library store's pin copies.
-      # Its steps never stop the job: a failure is a warning here, the lister
-      # is neither attached nor announced, and the last step fails the job so
-      # it is seen. A tag from before the lister has no build script, and its
-      # release carries the matcher only.
+      # Fires .github/workflows/wasm-pin-bump.yml in carrick-cloud, which
+      # opens the pin-bump PR against the freshly attached assets. The lister
+      # is announced by its own job: this event never waits on it. The default
+      # GITHUB_TOKEN cannot dispatch cross-repo: CARRICK_CLOUD_DISPATCH_TOKEN
+      # is a fine-grained PAT with contents:write + pull-requests:write on
+      # carrick-tools/carrick-cloud. Assets are already attached by this point,
+      # so a failure here means notify-only is what's missing — re-run via
+      # workflow_dispatch with the same tag once the secret exists.
+      - name: Dispatch pin bump to carrick-cloud
+        env:
+          GH_TOKEN: ${{ secrets.CARRICK_CLOUD_DISPATCH_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "CARRICK_CLOUD_DISPATCH_TOKEN is not set; assets are attached but carrick-cloud was not notified." >&2
+            exit 1
+          fi
+          SOURCE_SHA="$(git rev-parse HEAD)" bash release-tools/scripts/release-artifacts.sh dispatch "$TAG"
+
+  # The surface lister (carrick#1660, L11b), after the matcher job so the
+  # matcher is attached and announced first, and in a job of its own so an arm
+  # runner stuck in the queue never holds the matcher's pin bump, which every
+  # cloud deploy waits on. It runs even when the matcher job failed. Its steps
+  # never stop the job: a failure is a warning, the lister is neither attached
+  # nor announced, and the last step fails the job so it is seen. A tag from
+  # before this build form carries the matcher only.
+  lister:
+    name: Surface lister (linux-arm64)
+    needs: wasm-artifact
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      # The release steps' script from this workflow's own commit, not the
+      # tag's: a backfill of a tag from before the script still runs it.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          path: release-tools
+          sparse-checkout: scripts/release-artifacts.sh
+          sparse-checkout-cone-mode: false
+
+      # The library lambdas run Node 24 on arm64: the lister is built and
+      # tested on both.
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      # The release's own engine (release.yml `engine`), built once for every
+      # job that ships it (L9-4). A backfill has none and builds it below.
+      - name: Download the release's engine
+        id: engine_download
+        if: ${{ inputs.engine_artifact != '' }}
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ inputs.engine_artifact }}
+          path: ${{ runner.temp }}/engine-download
+
       - name: Build the surface lister
         id: lister_build
         continue-on-error: true
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           TAG: ${{ inputs.tag }}
+          ENGINE_ARTIFACT: ${{ inputs.engine_artifact }}
+          ENGINE_DOWNLOAD: ${{ steps.engine_download.outcome }}
         run: |
-          if [ ! -f src/sidecar/lister/build.mjs ]; then
+          set -euo pipefail
+          if ! grep -q -- "--engine" src/sidecar/lister/build.mjs 2>/dev/null; then
             echo "built=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          (cd src/sidecar && npm ci && npm run build && npm ci --prefix lister)
-          node src/sidecar/lister/build.mjs --tag "$TAG" --source-sha "$(git rev-parse HEAD)" --out lister-artifact
+          sha="$(git rev-parse HEAD)"
+          # The test files compile with the sidecar's own install.
+          (cd src/sidecar && npm ci)
+          if [ -n "$ENGINE_ARTIFACT" ]; then
+            [ "$ENGINE_DOWNLOAD" = "success" ] || { echo "::error::the engine artifact $ENGINE_ARTIFACT was not downloaded"; exit 1; }
+            engine="$RUNNER_TEMP/engine"
+            mkdir -p "$engine"
+            tar -xzf "$RUNNER_TEMP/engine-download/carrick-engine-$sha.tar.gz" -C "$engine"
+            (cd src/sidecar && node node_modules/typescript/bin/tsc)
+          else
+            # A backfill: the engine job's own command.
+            (cd src/sidecar && npm run build)
+            engine="$PWD/src/sidecar/dist/engine"
+          fi
+          node src/sidecar/lister/build.mjs --tag "$TAG" --source-sha "$sha" --engine "$engine" --out lister-artifact
+          echo "engine=$engine" >> "$GITHUB_OUTPUT"
           echo "built=true" >> "$GITHUB_OUTPUT"
 
-      # On the store's Node 22 (set up above), against the exact bytes
-      # attached below.
-      - name: Test the surface lister on Node 22
+      # On Node 24 arm64, against the exact bytes attached below: the test
+      # extracts the tarball as the store does and starts its entry.
+      - name: Test the surface lister on Node 24 arm64
         id: lister_test
         if: steps.lister_build.outputs.built == 'true'
         continue-on-error: true
         timeout-minutes: 15
         working-directory: src/sidecar
         env:
-          CARRICK_LISTER_ARTIFACT: ${{ github.workspace }}/lister-artifact/carrick-lister.mjs
-        run: node --test dist/test/lister/lister-artifact.test.js dist/test/library-surface.test.js
+          CARRICK_LISTER_ARTIFACT: ${{ github.workspace }}/lister-artifact
+          CARRICK_LISTER_ENGINE: ${{ steps.lister_build.outputs.engine }}
+        run: node --test dist/test/lister/lister-artifact.test.js dist/test/lister/lister-install.test.js
 
       - name: Decide whether the surface lister ships
         id: lister
@@ -168,7 +252,8 @@ jobs:
         run: bash release-tools/scripts/release-artifacts.sh lister-status
 
       # Continues on error too: an upload that fails (the network, an asset a
-      # backfill finds already there) must not stop the matcher's dispatch.
+      # backfill finds already there) must not stop the announcement step's
+      # own decision.
       - name: Attach the surface lister to the release
         id: lister_attach
         continue-on-error: true
@@ -179,31 +264,26 @@ jobs:
           LISTER_OK: ${{ steps.lister.outputs.ok }}
         run: bash release-tools/scripts/release-artifacts.sh upload-lister "$TAG"
 
-      # Fires .github/workflows/wasm-pin-bump.yml in carrick-cloud, which
-      # opens the pin-bump PR against the freshly attached assets. The same
-      # event carries the lister manifest's sha256 when the lister passed and
-      # is attached, so the cloud can verify the manifest it downloads before
-      # it copies the lister pin from it (carrick-cloud#1579). The default
-      # GITHUB_TOKEN cannot dispatch cross-repo: CARRICK_CLOUD_DISPATCH_TOKEN
-      # is a fine-grained PAT with contents:write + pull-requests:write on
-      # carrick-tools/carrick-cloud. Assets are already attached by this point,
-      # so a failure here means notify-only is what's missing — re-run via
-      # workflow_dispatch with the same tag once the secret exists.
-      - name: Dispatch pin bump to carrick-cloud
+      # Fires the lister pin bump in carrick-cloud (lister-pin-bump.yml). The
+      # event carries the manifest's sha256, so the cloud verifies the manifest
+      # it downloads before it copies the pin from it (carrick-cloud#1579). It
+      # goes out only when the lister is attached, from this job, so a stuck
+      # arm runner never holds the matcher's event.
+      - name: Announce the surface lister to carrick-cloud
         env:
           GH_TOKEN: ${{ secrets.CARRICK_CLOUD_DISPATCH_TOKEN }}
           TAG: ${{ inputs.tag }}
           LISTER_OK: ${{ steps.lister.outputs.ok }}
           LISTER_ATTACHED: ${{ steps.lister_attach.outcome }}
         run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "CARRICK_CLOUD_DISPATCH_TOKEN is not set; assets are attached but carrick-cloud was not notified." >&2
+          if [ "$LISTER_OK" = "true" ] && [ -z "$GH_TOKEN" ]; then
+            echo "CARRICK_CLOUD_DISPATCH_TOKEN is not set; the lister is attached but carrick-cloud was not notified." >&2
             exit 1
           fi
-          SOURCE_SHA="$(git rev-parse HEAD)" bash release-tools/scripts/release-artifacts.sh dispatch "$TAG"
+          SOURCE_SHA="$(git rev-parse HEAD)" bash release-tools/scripts/release-artifacts.sh dispatch-lister "$TAG"
 
-      # Last, so the matcher is attached and announced first: a lister that
-      # failed to build, test or attach fails the job here, where it is seen.
+      # Last, so the lister's decision and announcement come first: a lister
+      # that failed to build, test or attach fails the job here, where it is seen.
       - name: Surface lister failed
         if: always() && (steps.lister.outputs.status == 'failed' || steps.lister_attach.outcome == 'failure')
         env:
@@ -211,5 +291,5 @@ jobs:
           STATUS: ${{ steps.lister.outputs.status }}
           ATTACHED: ${{ steps.lister_attach.outcome }}
         run: |
-          echo "::error title=Surface lister not released::The surface lister was not released at ${TAG} (build and tests: ${STATUS}; attach: ${ATTACHED}). The matcher was attached and announced; the lister was not. Fix it and re-run this workflow with workflow_dispatch for this tag."
+          echo "::error title=Surface lister not released::The surface lister was not released at ${TAG} (build and tests: ${STATUS}; attach: ${ATTACHED}). The matcher was attached and announced by its own job; the lister was not. Fix it and re-run this workflow with workflow_dispatch for this tag."
           exit 1

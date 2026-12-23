@@ -2,7 +2,9 @@
 # Dry run of the release steps in .github/workflows/wasm-artifact.yml
 # (scripts/release-artifacts.sh), with `gh` stubbed: a release whose surface
 # lister fails to build or test still attaches and announces the matcher, and
-# attaches and announces no lister. Run by CI (ci.yml, "Release artifact
+# attaches and announces no lister. The matcher and the lister are two jobs and
+# two announcements (`carrick-match-release`, `carrick-lister-release`), so a
+# lister stuck on its arm runner never holds the matcher. Run by CI (ci.yml, "Release artifact
 # steps"); a tag is the only other place these steps ever run.
 set -euo pipefail
 
@@ -20,7 +22,7 @@ cd "$work"
 mkdir -p wasm-artifact lister-artifact
 for f in carrick_match.js carrick_match.d.ts carrick_match_bg.wasm; do echo "$f" > "wasm-artifact/$f"; done
 (cd wasm-artifact && sha256sum carrick_match.js carrick_match.d.ts carrick_match_bg.wasm > carrick_match.sha256)
-echo "bundle" > lister-artifact/carrick-lister.mjs
+echo "tarball" > lister-artifact/carrick-lister-linux-arm64.tar.gz
 echo '{"tag":"carrick-v0.0.0"}' > lister-artifact/carrick-lister.manifest.json
 manifest_sha="$(sha256sum lister-artifact/carrick-lister.manifest.json | awk '{print $1}')"
 
@@ -59,14 +61,16 @@ check_status success false skipped "false absent"
 status_of failure "" skipped > /dev/null
 if grep -q '::warning' "$work/log"; then pass "a failed lister warns"; else fail "a failed lister prints no warning"; fi
 
-# A release step sequence, as the workflow runs it, for one lister state. The
-# attach step continues on error; its outcome goes to the dispatch.
+# A release step sequence, as the workflow runs it, for one lister state: the
+# matcher job's steps, then the lister job's. The attach step continues on
+# error; its outcome goes to the lister's dispatch.
 release() {
   : > "$calls"
   "$script" upload-matcher carrick-v0.0.0 > /dev/null
+  "$script" dispatch carrick-v0.0.0 > /dev/null
   local attached=success
   LISTER_OK="$1" "$script" upload-lister carrick-v0.0.0 > /dev/null 2>&1 || attached=failure
-  LISTER_OK="$1" LISTER_ATTACHED="$attached" "$script" dispatch carrick-v0.0.0 > /dev/null
+  LISTER_OK="$1" LISTER_ATTACHED="$attached" "$script" dispatch-lister carrick-v0.0.0 > /dev/null
 }
 matcher_upload='release upload carrick-v0.0.0 wasm-artifact/carrick_match.js wasm-artifact/carrick_match.d.ts wasm-artifact/carrick_match_bg.wasm wasm-artifact/carrick_match.sha256'
 expect_call() { if grep -qF -- "$1" "$calls"; then pass "$2"; else fail "$2: no call with '$1' in: $(cat "$calls")"; fi; }
@@ -79,6 +83,7 @@ expect_call "client_payload[wasm_sha256]=" "failed lister: matcher announced"
 expect_call "client_payload[tag]=carrick-v0.0.0" "failed lister: the dispatch names the tag"
 refuse_call "carrick-lister" "failed lister: lister not attached"
 refuse_call "lister_manifest_sha256" "failed lister: lister not announced"
+refuse_call "carrick-lister-release" "failed lister: no lister event"
 
 # A tag with no lister: the matcher alone.
 release "$(status_of success false skipped | cut -d' ' -f1)"
@@ -88,8 +93,16 @@ refuse_call "lister_manifest_sha256" "no lister: lister not announced"
 # The lister passed: both are attached and announced, the manifest by its sha.
 release "$(status_of success true success | cut -d' ' -f1)"
 expect_call "$matcher_upload" "passed lister: matcher attached"
-expect_call "release upload carrick-v0.0.0 lister-artifact/carrick-lister.mjs lister-artifact/carrick-lister.manifest.json" "passed lister: lister attached"
+expect_call "release upload carrick-v0.0.0 lister-artifact/carrick-lister-linux-arm64.tar.gz lister-artifact/carrick-lister.manifest.json" "passed lister: tarball and manifest attached"
+expect_call "event_type=carrick-lister-release" "passed lister: announced on its own event"
 expect_call "client_payload[lister_manifest_sha256]=$manifest_sha" "passed lister: manifest sha announced"
+expect_call "client_payload[source_sha]=abc123" "passed lister: the event names the source sha"
+# The matcher's event carries no lister field, so its pin bump never waits on the lister.
+if grep -F "event_type=carrick-match-release" "$calls" | grep -qF "lister"; then
+  fail "passed lister: the matcher event carries a lister field"
+else
+  pass "passed lister: the matcher event carries no lister field"
+fi
 
 # The lister passed but its upload failed: the matcher is still announced,
 # and the cloud is not told to fetch a lister that is not attached.
@@ -99,7 +112,7 @@ expect_call "client_payload[wasm_sha256]=" "lister upload failed: matcher announ
 refuse_call "lister_manifest_sha256" "lister upload failed: lister not announced"
 
 # Told it passed, but its files are missing: nothing of it ships.
-rm lister-artifact/carrick-lister.mjs
+rm lister-artifact/carrick-lister-linux-arm64.tar.gz
 release true
 refuse_call "carrick-lister" "missing lister files: not attached"
 refuse_call "lister_manifest_sha256" "missing lister files: not announced"
@@ -156,54 +169,85 @@ refuse_call "type-reasons" "no reasons list: nothing of it attached"
 refuse_call "type_reasons_sha256" "no reasons list: nothing of it announced"
 expect_call "client_payload[wasm_sha256]=" "no reasons list: the matcher announced"
 
-# The workflow runs the steps in that order, and no lister step can stop it.
+# The workflow runs the steps in that order, in two jobs: no lister step can
+# stop the matcher job, and the lister job (arm64, Node 24) cannot hold it.
 if python3 - "$workflow" <<'PY'
 import re, sys
 text = open(sys.argv[1]).read()
-steps = re.split(r"\n      - (?=name: |uses: )", text)
-by_name = {}
-for i, step in enumerate(steps):
-    m = re.match(r"name: (.+)", step)
-    if m:
-        by_name[m.group(1).strip()] = (i, step)
+jobs = re.search(r"\n  wasm-artifact:\n(.*?)\n  lister:\n(.*)\Z", text, re.S)
 problems = []
-def step(name):
+if not jobs:
+    print("the workflow has no wasm-artifact job followed by a lister job")
+    sys.exit(1)
+matcher_job, lister_job = jobs.group(1), jobs.group(2)
+
+def steps_of(job):
+    steps = re.split(r"\n      - (?=name: |uses: )", job)
+    by_name = {}
+    for i, step in enumerate(steps):
+        m = re.match(r"name: (.+)", step)
+        if m:
+            by_name[m.group(1).strip()] = (i, step)
+    return steps, by_name
+
+def step(by_name, name):
     if name not in by_name:
         problems.append(f"no step named {name!r}")
         return (None, "")
     return by_name[name]
-checksums = step("Write checksums")
-matcher = step("Attach the matcher to the release")
-build = step("Build the surface lister")
-test = step("Test the surface lister on Node 22")
-decide = step("Decide whether the surface lister ships")
-attach = step("Attach the surface lister to the release")
-dispatch = step("Dispatch pin bump to carrick-cloud")
-failed = step("Surface lister failed")
+
+# The matcher job: checksums, upload, dispatch; nothing of the lister.
+msteps, mby = steps_of(matcher_job)
+checksums = step(mby, "Write checksums")
+matcher = step(mby, "Attach the matcher to the release")
+dispatch = step(mby, "Dispatch pin bump to carrick-cloud")
 if not problems:
-    if not checksums[0] < matcher[0]:
-        problems.append("the checksums are not written before the matcher is attached")
+    if not checksums[0] < matcher[0] < dispatch[0]:
+        problems.append("matcher job: steps out of order: checksums, matcher upload, dispatch")
     if "release-artifacts.sh checksums" not in checksums[1] or re.search(r"^\s+if:", checksums[1], re.M):
         problems.append("the checksums step does not run the checksums arm unconditionally")
-    if not matcher[0] < build[0] < test[0] < decide[0] < attach[0] < dispatch[0] < failed[0]:
-        problems.append("steps out of order: matcher upload, lister build, test, decide, lister upload, dispatch, lister failure")
+    for name, (_, body) in (("matcher upload", matcher), ("dispatch", dispatch)):
+        if re.search(r"^\s+if:", body, re.M):
+            problems.append(f"the {name} step is conditional")
+    if re.search(r"lister[-_ ]?(status|attach|build|test)|LISTER_|dispatch-lister|build\.mjs", "\n".join(re.sub(r"^\s*#.*$", "", st, flags=re.M) for st in msteps)):
+        problems.append("the matcher job runs a lister step")
+
+# The lister job: its own runner, after the matcher job, matcher never waits on it.
+if "needs: wasm-artifact" not in lister_job or "if: ${{ !cancelled() }}" not in lister_job:
+    problems.append("the lister job does not run after the matcher job whatever its result")
+if "runs-on: ubuntu-24.04-arm" not in lister_job:
+    problems.append("the lister job does not run on ubuntu-24.04-arm")
+lsteps, lby = steps_of(lister_job)
+if 'node-version: "24"' not in lister_job or 'node-version: "22"' in lister_job:
+    problems.append("the lister job is not on Node 24")
+build = step(lby, "Build the surface lister")
+test = step(lby, "Test the surface lister on Node 24 arm64")
+decide = step(lby, "Decide whether the surface lister ships")
+attach = step(lby, "Attach the surface lister to the release")
+announce = step(lby, "Announce the surface lister to carrick-cloud")
+failed = step(lby, "Surface lister failed")
+if not problems:
+    if not build[0] < test[0] < decide[0] < attach[0] < announce[0] < failed[0]:
+        problems.append("lister job: steps out of order: build, test, decide, upload, announce, lister failure")
     for name, (_, body) in (("build", build), ("test", test), ("upload", attach)):
         if "continue-on-error: true" not in body:
             problems.append(f"the lister {name} step can stop the job")
-    for name, (_, body) in (("matcher upload", matcher), ("decision", decide), ("lister upload", attach), ("dispatch", dispatch)):
+    for name, (_, body) in (("decision", decide), ("lister upload", attach), ("announcement", announce)):
         if re.search(r"^\s+if:", body, re.M):
             problems.append(f"the {name} step is conditional")
-    if "LISTER_ATTACHED: ${{ steps.lister_attach.outcome }}" not in dispatch[1] or "id: lister_attach" not in attach[1]:
-        problems.append("the dispatch does not read whether the lister was attached")
+    if "LISTER_ATTACHED: ${{ steps.lister_attach.outcome }}" not in announce[1] or "id: lister_attach" not in attach[1]:
+        problems.append("the announcement does not read whether the lister was attached")
+    if "release-artifacts.sh dispatch-lister" not in announce[1]:
+        problems.append("the announcement does not run the dispatch-lister arm")
     if "if: always() && (steps.lister.outputs.status == 'failed' || steps.lister_attach.outcome == 'failure')" not in failed[1]:
         problems.append("the lister failure step does not report every failure")
-    if failed[0] != len(steps) - 1:
+    if failed[0] != len(lsteps) - 1:
         problems.append("the lister failure step is not the last")
 for p in problems:
     print(p)
 sys.exit(1 if problems else 0)
 PY
-then pass "workflow: matcher first, lister steps (attach too) continue on error, failure reported last"
+then pass "workflow: matcher job first and alone on its event, lister job after it on arm64 with its own event, lister failure reported last"
 else fail "workflow step order or guards"
 fi
 

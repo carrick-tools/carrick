@@ -66,7 +66,7 @@ describe('a synthesised member prints its real type (carrick#1433)', () => {
     const printed = expand('Projection');
     // The same three members either way. TypeScript 7 sorts the union a mapped
     // type runs over, so it lists them in that order; TypeScript 6 keeps the
-    // declared order. The file still runs on TypeScript 6 in the lister's lanes.
+    // declared order.
     const expected = onCompilerLayer ? '{ createdAt: Date; id: string; name: string; }' : '{ id: string; name: string; createdAt: Date; }';
     assert.strictEqual(printed, expected, printed);
   });

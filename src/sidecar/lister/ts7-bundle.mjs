@@ -27,12 +27,24 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSyn
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { BANNER } from './build.mjs';
 import { LIBRARY_FOLDER, layLibrary, writeWalkCompiler } from '../scripts/lay-library.mjs';
 
 const sidecarRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const built = join(sidecarRoot, 'dist', 'src');
 const LAYER = join(built, 'ts7', 'index.js');
+
+// The compiled sidecar is ESM; TypeScript and ts-morph are CommonJS and read
+// `require`, `__filename` and `__dirname` when they load. An ESM file has none
+// of the three, so the bundle defines them from its own location. The names
+// are only ever read by the CommonJS modules esbuild wraps.
+export const BANNER = [
+  "import { createRequire as __carrickCreateRequire } from 'node:module';",
+  "import { fileURLToPath as __carrickFileURLToPath } from 'node:url';",
+  "import { dirname as __carrickDirname } from 'node:path';",
+  'const require = __carrickCreateRequire(import.meta.url);',
+  'const __filename = __carrickFileURLToPath(import.meta.url);',
+  'const __dirname = __carrickDirname(__filename);',
+].join('\n');
 
 /** The layer for `import ts from 'typescript'`, and for CommonJS code that requires it. */
 const layerAsTypescript = {

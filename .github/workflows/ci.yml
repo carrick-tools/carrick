@@ -552,33 +552,51 @@ jobs:
         continue-on-error: ${{ matrix.platform == 'win32-x64' }}
         run: node scripts/test-files.mjs run "${{ matrix.shard }}"
 
-  # The surface lister carrick-cloud's library store runs (carrick#1660): the
-  # sidecar bundled into one file, on the store's Node 22 runtime. The listing
-  # tests also run on Node 24 in the `layer-*` shards above; the artifact test
-  # (dist/test/lister/, outside the shards' glob) needs the bundler's own
-  # install. The release builds the artifact and runs both again on the bytes
-  # it attaches (wasm-artifact.yml).
+  # The surface lister carrick-cloud's library store runs (carrick#1660, L11b):
+  # the compiler engine and tsrs in one tarball, on the store's runtime, Node 24
+  # on arm64 (the binary it installs is tsrs's linux-arm64 build). The build
+  # makes the engine bundle (dist/engine, as the release's `engine` job does),
+  # and the test builds the tarball from it, extracts it as the store does and
+  # starts the extracted entry with a bare environment. The listing tests also
+  # run on the compiler layer in the `layer-*` shards above. The release builds
+  # the artifact from its own engine and runs both again on the bytes it
+  # attaches (wasm-artifact.yml).
   lister-artifact:
-    name: Surface lister on Node 22
-    runs-on: ubuntu-latest
+    name: Surface lister on Node 24 arm64
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "npm"
-          cache-dependency-path: |
-            src/sidecar/package-lock.json
-            src/sidecar/lister/package-lock.json
+          cache-dependency-path: src/sidecar/package-lock.json
 
       - name: Build sidecar
-        run: cd src/sidecar && npm ci && npm run build && npm ci --prefix lister
+        run: cd src/sidecar && npm ci && npm run build
+
+      # The artifact is built once here and tested as built; the tarball is kept
+      # a day so the replay box can list with these exact bytes (L11b P-3).
+      - name: Build the lister artifact
+        run: node src/sidecar/lister/build.mjs --tag "ci-${{ github.sha }}" --source-sha "${{ github.sha }}" --out lister-artifact
 
       - name: Run the lister tests
         working-directory: src/sidecar
-        run: node --test dist/test/lister/lister-artifact.test.js dist/test/library-surface.test.js
+        env:
+          CARRICK_LISTER_ARTIFACT: ${{ github.workspace }}/lister-artifact
+        run: node --test dist/test/lister/lister-artifact.test.js dist/test/lister/lister-install.test.js
+
+      - name: Keep the lister artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: carrick-lister-${{ github.sha }}
+          path: |
+            lister-artifact/carrick-lister-linux-arm64.tar.gz
+            lister-artifact/carrick-lister.manifest.json
+          if-no-files-found: error
+          retention-days: 1
 
   # The release steps that decide what a release attaches and announces
   # (scripts/release-artifacts.sh), dry-run with `gh` stubbed: a surface

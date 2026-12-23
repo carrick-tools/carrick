@@ -66,7 +66,7 @@ export const TSRS_JUDGE_FILES = [
  * the library files the compiler reads, with their pin, and a linked workspace
  * package's print.
  */
-export const TSRS_LAYER_FILES = ["walk-version", "ts7-layer-library", "lay-library", "capture-v2-linked-workspace-print"].map((n) => `dist/test/${n}.test.js`);
+export const TSRS_LAYER_FILES = ["walk-version", "ts7-layer-library", "lay-library", "capture-v2-linked-workspace-print", "library-surface"].map((n) => `dist/test/${n}.test.js`);
 
 /** The compiler a shard's files must run on: `<name> <version>`, as the layer logs it. A test reads it from `CARRICK_EXPECT_LAYER_COMPILER`. */
 export const EXPECTED_LAYER_COMPILER = { tsrs: "tsrs 7.1.0" };

@@ -14,7 +14,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { SidecarClient, onCompilerLayer } from './helpers.js';
+import { SidecarClient } from './helpers.js';
 
 const TSCONFIG = JSON.stringify({
   compilerOptions: {
@@ -817,8 +817,7 @@ describe('list_library_surface (carrick#1660)', () => {
     // TypeScript 6. TypeScript 7 removed \`esModuleInterop: false\` (TS5108), so on
     // the compiler layer the default import of a CommonJS \`export =\` module
     // always resolves and the module lists \`default\` (carrick L-11: TypeScript 7's
-    // own rule, accepted). The expectation is keyed by the compiler under test
-    // because the lister's lanes still run this file on TypeScript 6.
+    // own rule, accepted). Every lane runs this file on the compiler layer.
     const noInterop = JSON.stringify({
       compilerOptions: { target: 'es2020', module: 'commonjs', moduleResolution: 'node', strict: true, skipLibCheck: true },
       include: ['src/**/*.ts'],
@@ -832,7 +831,7 @@ describe('list_library_surface (carrick#1660)', () => {
     assert.strictEqual(events.reason, undefined, JSON.stringify(events));
     assert.deepStrictEqual(
       events.exports.map(e => e.export),
-      onCompilerLayer ? ['EventEmitter', 'default', 'from'] : ['EventEmitter', 'from']
+      ['EventEmitter', 'default', 'from']
     );
     const verdicts = await bare.client.send<VerdictResponse>(
       {
@@ -845,7 +844,7 @@ describe('list_library_surface (carrick#1660)', () => {
       },
       60_000
     );
-    assert.deepStrictEqual(verdicts.verdicts.map(v => [v.verdict, v.reason]), onCompilerLayer ? [['verified', undefined]] : [['unchecked', 'export_missing']]);
+    assert.deepStrictEqual(verdicts.verdicts.map(v => [v.verdict, v.reason]), [['verified', undefined]]);
   });
 
   it('lists no member or key keyed by a symbol, and such a key never blocks a name', async () => {
