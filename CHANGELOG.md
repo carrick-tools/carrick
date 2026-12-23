@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.3.238](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.237...carrick-v0.3.238) (2026-12-23)
+
+
+### Features
+
+* **compiler engine:** every test runs the engine bundle (L9 P3) ([#5822](https://github.com/carrick-tools/carrick/issues/5822)) ([45d9a82](https://github.com/carrick-tools/carrick/commit/45d9a82b61e6e713bd6ff83010021da4d0128dfc))
+* **compiler engine:** the compiler layer writes a linked workspace package as its declaring file ([#5816](https://github.com/carrick-tools/carrick/issues/5816)) ([2bd1e07](https://github.com/carrick-tools/carrick/commit/2bd1e079cd23df409171780aca7325f1bed1e26c))
+* **engine:** ship TypeScript 7 only to customers and tsrs only to the cloud (L9 P4) ([#5827](https://github.com/carrick-tools/carrick/issues/5827)) ([5ef0248](https://github.com/carrick-tools/carrick/commit/5ef0248691508a040a8e2412163473dbc3823121))
+* **scan:** an index scan walks carried services whose stored rows another walk wrote (L10 S3) ([#5814](https://github.com/carrick-tools/carrick/issues/5814)) ([3cb1278](https://github.com/carrick-tools/carrick/commit/3cb12789ab0365a6ecbe68974dd692d0013ae5d1))
+* **scan:** one "already tried at this build" mark bounds both retries (L10 S3b) ([#5818](https://github.com/carrick-tools/carrick/issues/5818)) ([2556a61](https://github.com/carrick-tools/carrick/commit/2556a61b1baf23fe879015a07eea9e14ecade299))
+* **scan:** the index states the component files a scan did not open ([#5824](https://github.com/carrick-tools/carrick/issues/5824), part 1) ([#5833](https://github.com/carrick-tools/carrick/issues/5833)) ([67023ff](https://github.com/carrick-tools/carrick/commit/67023ffef79c218a11db5d0a56628d569e43f816))
+
+
+### Bug Fixes
+
+* **capture:** a text locator skips member and key names ([#5832](https://github.com/carrick-tools/carrick/issues/5832)) ([9bd4402](https://github.com/carrick-tools/carrick/commit/9bd44029e81d15e9a3345f22439d4dbe8b5a1f9c))
+* **compiler engine:** the layer answers which symbol a printed name names where the library lister prints ([#5837](https://github.com/carrick-tools/carrick/issues/5837)) ([2d3dd92](https://github.com/carrick-tools/carrick/commit/2d3dd92e9a73cfedf23da741382723ec8ba405c1))
+* **scan:** a call through a client whose base was not read states an unread base ([#5825](https://github.com/carrick-tools/carrick/issues/5825)) ([#5835](https://github.com/carrick-tools/carrick/issues/5835)) ([c2d6f19](https://github.com/carrick-tools/carrick/commit/c2d6f19d0c2440cb6ef4b62104a4689550e94a4c))
+* **scanner:** a typed same-file definition no longer holds a service's analysis back ([#5829](https://github.com/carrick-tools/carrick/issues/5829)) ([ab431e9](https://github.com/carrick-tools/carrick/commit/ab431e9242917cad962c9b9cb97a6f605de5eea1))
+
 ## [0.3.237](https://github.com/carrick-tools/carrick/compare/carrick-v0.3.236...carrick-v0.3.237) (2026-12-22)
 
 
