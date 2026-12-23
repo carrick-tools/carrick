@@ -1,11 +1,11 @@
 {
   "name": "@carrick/surface-lister-build",
   "version": "0.0.0",
-  "description": "Bundles the type sidecar into the surface lister artifact (carrick#1660)",
+  "description": "Bundles the compiler engine (lister/ts7-bundle.mjs)",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node ts7-bundle.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.2"

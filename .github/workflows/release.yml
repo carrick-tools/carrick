@@ -878,16 +878,21 @@ jobs:
         run: bash scripts/publish-tarball.sh "$TARBALL"
 
   # Builds the carrick-match wasm artifact and the surface lister
-  # (carrick#1660), attaches them to the release, and dispatches the pin
+  # (carrick#1660, in a job of its own on linux-arm64), attaches them to the release, and dispatches the pin
   # bumps in carrick-cloud (#325). Lives in the same
   # workflow because release-please creates the release with GITHUB_TOKEN,
   # which never fires `release:`-triggered workflows.
   wasm-artifact:
-    needs: target
+    needs: [target, engine]
     if: ${{ !cancelled() && needs.target.result == 'success' && needs.target.outputs.publish == 'true' }}
     uses: ./.github/workflows/wasm-artifact.yml
     with:
       tag: ${{ needs.target.outputs.tag_name }}
+      # The surface lister is built from this release's own engine (L11b). The
+      # matcher job now starts when the engine job ends (a build of minutes on
+      # x64); a failed engine leaves this empty, the lister builds its own, and
+      # the matcher still goes out.
+      engine_artifact: ${{ needs.engine.result == 'success' && format('carrick-engine-{0}', needs.target.outputs.sha) || '' }}
     secrets: inherit
 
   # Tells carrick-cloud this version is installable, for the runner's scanner

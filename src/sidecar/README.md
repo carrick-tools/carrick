@@ -47,12 +47,11 @@ npm test        # node --test over dist/test, on the compiler layer
 ### The surface lister artifact
 
 ```bash
-npm run build
-npm ci --prefix lister
-node lister/build.mjs --tag <release tag> --source-sha <commit>   # default --out dist/lister
+npm run build                                                      # makes dist/engine
+node lister/build.mjs --tag <release tag> --source-sha <commit>   # linux-arm64 only; default --engine dist/engine --out dist/lister
 ```
 
-Bundles `dist/src/index.js` into one self-contained ESM file, `carrick-lister.mjs`, with every dependency inlined, the TypeScript default library included. Beside it, `carrick-lister.manifest.json` holds `tag`, `source_sha`, `entry`, `node_floor` (`22`), `protocol` (`sidecar-stdio`, this README's protocol) and `files` (each file's sha256). Every release attaches both files (`.github/workflows/wasm-artifact.yml`), and carrick-cloud's library store pins them to run `list_library_surface` on packages as published (carrick#1660). The artifact runs on Node 22, the store's runtime; `test/lister/lister-artifact.test.ts` checks that it reads nothing outside its own file and the package directory it is given. The bundler has its own manifest in `lister/`, so the sidecar's install, which every Action run repeats, does not carry it.
+Packs the engine bundle (`dist/engine`, the compiler layer as its `typescript`) with `node_modules/typescript-native` (tsrs) and `node_modules/@tsrs/linux-arm64-gnu` installed beside it, both from this sidecar's `package-lock.json`, as one tarball: `carrick-lister-linux-arm64.tar.gz`. Beside it, `carrick-lister.manifest.json` holds `tag`, `source_sha`, `entry` (`dist/src/index.js`, a path inside the extracted folder), `layout` (`tarball`), `node_floor` (`24`), `protocol` (`sidecar-stdio`, this README's protocol), `compiler` (`tsrs` and its version) and `files` (the tarball's sha256). Every release attaches both (the `lister` job of `.github/workflows/wasm-artifact.yml`, on `ubuntu-24.04-arm`, built from the release's own engine artifact), and carrick-cloud's library store pins them to run `list_library_surface` on packages as published (carrick#1660, L11b). The artifact runs on Node 24 on arm64, the store's runtime, with the same engine and the same tsrs build the cloud runner reads with; `test/lister/lister-artifact.test.ts` extracts the tarball as the store does and checks that the entry reads nothing outside its folder and the package directory it is given, and that no TypeScript 6, ts-morph or TypeScript 7 is in it. `test/lister/lister-install.test.ts` checks that the two packages and their hashes come from the lockfile. The bundler for the engine has its own manifest in `lister/`, so the sidecar's install, which every Action run repeats, does not carry it.
 
 ## Usage
 
@@ -1317,7 +1316,7 @@ and every job that runs or ships it unpacks that one
 | `src/type-inferrer.ts` | Inference at a locator, with extraction-config unwrapping |
 | `src/definition-resolver.ts` | Alias resolution out of a capture stub tree |
 | `src/library-claims.ts` | `verify_library_claims`, `verify_client_semantics` and `list_library_surface`: library claims against a package's own declarations, and the surface they are read from |
-| `lister/build.mjs` | Bundles the sidecar into the surface lister artifact and writes its manifest; esbuild is installed by `lister/package.json`, not the sidecar's own |
+| `lister/build.mjs` | Packs the engine bundle and tsrs into the surface lister tarball and writes its manifest (linux-arm64 only) |
 | `src/type-structural-expander.ts` | Shared structural rendering of a resolved type |
 | `src/capture/` | capture_v2 and check_v2; contract in `capture/api.ts` |
 | `src/capture/guarded-fs.ts` | The write guard: every file the sidecar writes or deletes goes through it, held to the request's own roots |

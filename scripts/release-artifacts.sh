@@ -3,10 +3,12 @@
 # release attaches and announces, kept here so CI can run them without a tag
 # (scripts/release-artifacts.test.sh).
 #
-# The matcher (carrick-match wasm) is always attached and always announced.
-# The surface lister (carrick#1660) is attached, and its manifest's sha256
-# sent, only when it built and passed its tests: a lister failure must never
-# stop the matcher, whose pin bump every cloud deploy waits on.
+# The matcher (carrick-match wasm) is always attached and always announced, by
+# the matcher job (`carrick-match-release`). The surface lister (carrick#1660,
+# L11b) is its own job on linux-arm64: it is attached, and announced with its
+# manifest's sha256 (`carrick-lister-release`), only when it built and passed
+# its tests. A lister failure, or an arm runner stuck in the queue, must never
+# hold the matcher, whose pin bump every cloud deploy waits on.
 #
 # The one list of type reasons (src/sidecar/src/capture/type-reasons.json,
 # carrick#4231) rides with the matcher: copied byte for byte beside it, listed
@@ -21,26 +23,30 @@
 #   release-artifacts.sh lister-status         reads BUILD_OUTCOME, BUILT, TEST_OUTCOME;
 #                                              writes ok= and status= to $GITHUB_OUTPUT
 #   release-artifacts.sh upload-lister <tag>   reads LISTER_OK; uploads nothing unless it passed
-#   release-artifacts.sh dispatch <tag>        reads LISTER_OK, LISTER_ATTACHED (the attach step's
-#                                              outcome), SOURCE_SHA; runs `gh api`
+#   release-artifacts.sh dispatch <tag>        reads SOURCE_SHA; announces the matcher
+#                                              (carrick-match-release); runs `gh api`
+#   release-artifacts.sh dispatch-lister <tag> reads LISTER_OK, LISTER_ATTACHED (the attach step's
+#                                              outcome), SOURCE_SHA; announces the lister
+#                                              (carrick-lister-release) only when it is attached
 #   release-artifacts.sh main-check <sha> <key>  tells carrick-cloud main's scanner key changed
 #                                              (carrick-main-check); runs `gh api`
 #   release-artifacts.sh announce-cli <tag>    reads SOURCE_SHA; tells carrick-cloud npm now serves
 #                                              this version (carrick-cli-published); runs `gh api`
 #
 # Paths are relative to the working directory: wasm-artifact/ (matcher) and
-# lister-artifact/ (lister). GH names the gh binary (a stub in the test).
+# lister-artifact/ (lister: the tarball and its manifest, src/sidecar/lister/build.mjs).
+# GH names the gh binary (a stub in the test).
 set -euo pipefail
 
 GH="${GH:-gh}"
-LISTER_ENTRY="lister-artifact/carrick-lister.mjs"
+LISTER_TARBALL="lister-artifact/carrick-lister-linux-arm64.tar.gz"
 LISTER_MANIFEST="lister-artifact/carrick-lister.manifest.json"
 REASONS_SOURCE="src/sidecar/src/capture/type-reasons.json"
 REASONS_ASSET="type-reasons.json"
 
 # The lister ships when the caller says it passed and both files are there.
 lister_ships() {
-  [ "${LISTER_OK:-false}" = "true" ] && [ -f "$LISTER_ENTRY" ] && [ -f "$LISTER_MANIFEST" ]
+  [ "${LISTER_OK:-false}" = "true" ] && [ -f "$LISTER_TARBALL" ] && [ -f "$LISTER_MANIFEST" ]
 }
 
 case "${1:-}" in
@@ -89,7 +95,7 @@ case "${1:-}" in
       echo "surface lister not attached"
       exit 0
     fi
-    "$GH" release upload "$tag" "$LISTER_ENTRY" "$LISTER_MANIFEST" \
+    "$GH" release upload "$tag" "$LISTER_TARBALL" "$LISTER_MANIFEST" \
       --clobber --repo "${GITHUB_REPOSITORY:-carrick-tools/carrick}"
     ;;
   dispatch)
@@ -102,12 +108,6 @@ case "${1:-}" in
     if [ -n "$reasons_sha" ]; then
       reasons=(-f "client_payload[type_reasons_sha256]=$reasons_sha")
     fi
-    lister=()
-    # Announced only when it is attached: the cloud fetches what it is told.
-    if lister_ships && [ "${LISTER_ATTACHED:-}" = "success" ]; then
-      manifest_sha="$(sha256sum "$LISTER_MANIFEST" | awk '{print $1}')"
-      lister=(-f "client_payload[lister_manifest_sha256]=$manifest_sha")
-    fi
     "$GH" api "repos/carrick-tools/carrick-cloud/dispatches" \
       -f event_type=carrick-match-release \
       -f "client_payload[tag]=$tag" \
@@ -115,8 +115,21 @@ case "${1:-}" in
       -f "client_payload[js_sha256]=$js_sha" \
       -f "client_payload[dts_sha256]=$dts_sha" \
       -f "client_payload[wasm_sha256]=$wasm_sha" \
-      ${reasons[@]+"${reasons[@]}"} \
-      ${lister[@]+"${lister[@]}"}
+      ${reasons[@]+"${reasons[@]}"}
+    ;;
+  dispatch-lister)
+    tag="${2:?usage: release-artifacts.sh dispatch-lister <tag>}"
+    # Announced only when it is attached: the cloud fetches what it is told.
+    if ! { lister_ships && [ "${LISTER_ATTACHED:-}" = "success" ]; }; then
+      echo "surface lister not announced"
+      exit 0
+    fi
+    manifest_sha="$(sha256sum "$LISTER_MANIFEST" | awk '{print $1}')"
+    "$GH" api "repos/carrick-tools/carrick-cloud/dispatches" \
+      -f event_type=carrick-lister-release \
+      -f "client_payload[tag]=$tag" \
+      -f "client_payload[source_sha]=${SOURCE_SHA:?SOURCE_SHA is required}" \
+      -f "client_payload[lister_manifest_sha256]=$manifest_sha"
     ;;
   announce-cli)
     tag="${2:?usage: release-artifacts.sh announce-cli <tag>}"
@@ -138,7 +151,7 @@ case "${1:-}" in
       -f "client_payload[key]=$key"
     ;;
   *)
-    echo "usage: release-artifacts.sh checksums | upload-matcher <tag> | lister-status | upload-lister <tag> | dispatch <tag> | announce-cli <tag> | main-check <sha> <key>" >&2
+    echo "usage: release-artifacts.sh checksums | upload-matcher <tag> | lister-status | upload-lister <tag> | dispatch <tag> | dispatch-lister <tag> | announce-cli <tag> | main-check <sha> <key>" >&2
     exit 2
     ;;
 esac

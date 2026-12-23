@@ -1,44 +1,63 @@
 /**
- * carrick#1660: the surface lister as a released artifact. `carrick-lister.mjs`
- * is the built sidecar in one file, run by the cloud's library store on its
- * Node 22 runtime with a bare environment, against a directory holding one
- * package and its installed type closure.
+ * carrick#1660, L11b: the surface lister as a released artifact. One tarball,
+ * `carrick-lister-linux-arm64.tar.gz`: the engine bundle (the compiler layer as
+ * its `typescript`) with tsrs installed beside it, run by the cloud's library
+ * store on its `nodejs24.x` arm64 runtime with a bare environment, against a
+ * directory holding one package and its installed type closure.
  *
- * By default the test builds the artifact itself, which needs the build's
- * own install (`npm ci --prefix lister`); it sits outside `dist/test/*.test.js`
- * so the sidecar suite does not need it. The release workflow sets
- * CARRICK_LISTER_ARTIFACT to the entry it is about to attach, so the bytes
- * tested are the bytes released.
+ * By default the test builds the artifact itself from the engine bundle
+ * (`dist/engine`, which `npm run build` makes, or the folder
+ * CARRICK_LISTER_ENGINE names), on linux-arm64 only. The release workflow sets
+ * CARRICK_LISTER_ARTIFACT to the folder holding the tarball and
+ * its manifest it is about to attach, so the bytes tested are the bytes
+ * released. The test extracts the tarball itself, as the store does, and starts
+ * the extracted entry. It sits outside `dist/test/*.test.js` so the sidecar
+ * suite does not run it.
  */
 
 import { describe, it, before, after } from 'node:test';
 import * as assert from 'node:assert';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { SIDECAR_PATH } from '../helpers.js';
 import { writeDeepPrintProject } from '../deep-print-fixture.js';
 import { writeSchemaValuesProject } from '../schema-values-fixture.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 // dist/test/lister/ -> the sidecar root.
-const BUILD_SCRIPT = path.join(here, '..', '..', '..', 'lister', 'build.mjs');
+const SIDECAR_ROOT = path.join(here, '..', '..', '..');
+const BUILD_SCRIPT = path.join(SIDECAR_ROOT, 'lister', 'build.mjs');
+// The release names the engine folder the tarball was built from; a checkout's own build is the default.
+const ENGINE_DIR = process.env.CARRICK_LISTER_ENGINE ?? path.join(SIDECAR_ROOT, 'dist', 'engine');
+const INSTALLED_TREE = path.join(SIDECAR_ROOT, '..', '..', 'scripts', 'installed-tree.mjs');
+
+/**
+ * The `surface_sha256` of the fixture package below (with `node:events` and
+ * `lib:lib.es5.d.ts`) as the lister lists it on tsrs. It moves only when the
+ * listing's content does: the compiler, the library files or the lister's own
+ * rules. A move is a decision the library store re-asks models for, not noise.
+ */
+const FIXTURE_SURFACE_SHA256 = 'f614f6cd3f956763801ffae7bb0bf860e290a6515cc93c95dace40851766a053';
 
 interface Manifest {
   tag: string;
   source_sha: string;
   entry: string;
+  layout: string;
   node_floor: string;
   protocol: string;
+  compiler: { name: string; version: string };
   files: Record<string, string>;
 }
 
 interface BuildLister {
-  buildLister(options: { tag: string; sourceSha: string; outDir: string }): Promise<Manifest>;
+  buildLister(options: { tag: string; sourceSha: string; engineDir: string; outDir: string }): Manifest;
+  TARBALL: string;
+  MANIFEST: string;
 }
 
 const sha256 = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -148,7 +167,7 @@ async function runLister(
   }
 }
 
-describe('the surface lister artifact (carrick#1660)', () => {
+describe('the surface lister artifact (carrick#1660, L11b)', () => {
   const scratch: string[] = [];
   const temp = (prefix: string) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -158,6 +177,8 @@ describe('the surface lister artifact (carrick#1660)', () => {
   let builder: BuildLister;
   let manifest: Manifest;
   let artifactDir: string;
+  /** The tarball extracted as the store extracts it: the folder the entry sits in. */
+  let extracted: string;
   let entry: string;
   let pkgDir: string;
 
@@ -165,20 +186,19 @@ describe('the surface lister artifact (carrick#1660)', () => {
     try {
       builder = (await import(pathToFileURL(BUILD_SCRIPT).href)) as BuildLister;
     } catch (err) {
-      throw new Error(`cannot load ${BUILD_SCRIPT}; install the bundler with \`npm ci --prefix lister\`: ${String(err)}`);
+      throw new Error(`cannot load ${BUILD_SCRIPT}: ${String(err)}`);
     }
     const released = process.env.CARRICK_LISTER_ARTIFACT;
     if (released) {
-      artifactDir = path.dirname(path.resolve(released));
-      manifest = JSON.parse(fs.readFileSync(path.join(artifactDir, 'carrick-lister.manifest.json'), 'utf8')) as Manifest;
+      artifactDir = path.resolve(released);
+      manifest = JSON.parse(fs.readFileSync(path.join(artifactDir, builder.MANIFEST), 'utf8')) as Manifest;
     } else {
       artifactDir = temp('carrick-lister-build-');
-      manifest = await builder.buildLister({ tag: 'carrick-v0.0.0-test', sourceSha: 'test-sha', outDir: artifactDir });
+      manifest = builder.buildLister({ tag: 'carrick-v0.0.0-test', sourceSha: 'test-sha', engineDir: ENGINE_DIR, outDir: artifactDir });
     }
-    // The entry alone, in a directory with nothing else in it.
-    const isolated = temp('carrick-lister-alone-');
-    entry = path.join(isolated, manifest.entry);
-    fs.copyFileSync(path.join(artifactDir, manifest.entry), entry);
+    extracted = temp('carrick-lister-extracted-');
+    execFileSync('tar', ['-xzf', path.join(artifactDir, builder.TARBALL), '-C', extracted]);
+    entry = path.join(extracted, manifest.entry);
     pkgDir = packageDirectory();
     scratch.push(pkgDir);
   });
@@ -187,39 +207,53 @@ describe('the surface lister artifact (carrick#1660)', () => {
     for (const dir of scratch) fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('writes a manifest naming the entry, its source and every file by sha256', () => {
-    assert.deepStrictEqual(Object.keys(manifest).sort(), ['entry', 'files', 'node_floor', 'protocol', 'source_sha', 'tag']);
-    assert.strictEqual(manifest.entry, 'carrick-lister.mjs');
-    assert.strictEqual(manifest.node_floor, '22');
+  it('writes a manifest naming the tarball, its source, its compiler and its entry inside the folder', () => {
+    assert.deepStrictEqual(Object.keys(manifest).sort(), ['compiler', 'entry', 'files', 'layout', 'node_floor', 'protocol', 'source_sha', 'tag']);
+    assert.strictEqual(manifest.entry, 'dist/src/index.js');
+    assert.strictEqual(manifest.layout, 'tarball');
+    assert.strictEqual(manifest.node_floor, '24');
     assert.strictEqual(manifest.protocol, 'sidecar-stdio');
     assert.ok(manifest.tag.length > 0 && manifest.source_sha.length > 0);
     if (!process.env.CARRICK_LISTER_ARTIFACT) {
       assert.strictEqual(manifest.tag, 'carrick-v0.0.0-test');
       assert.strictEqual(manifest.source_sha, 'test-sha');
     }
-    // Flat: one file, the entry, hashed as the release serves it.
-    assert.deepStrictEqual(Object.keys(manifest.files), [manifest.entry]);
-    assert.strictEqual(manifest.files[manifest.entry], sha256(path.join(artifactDir, manifest.entry)));
+    // The compiler is the version this sidecar's lockfile pins, read from it.
+    const lock = JSON.parse(fs.readFileSync(path.join(SIDECAR_ROOT, 'package-lock.json'), 'utf8')) as { packages: Record<string, { version: string }> };
+    assert.deepStrictEqual(manifest.compiler, { name: 'tsrs', version: lock.packages['node_modules/tsrs'].version });
+    // One file, the tarball, hashed as the release serves it.
+    assert.deepStrictEqual(Object.keys(manifest.files), [builder.TARBALL]);
+    assert.strictEqual(manifest.files[builder.TARBALL], sha256(path.join(artifactDir, builder.TARBALL)));
   });
 
-  it('builds the same bytes again, from any working directory', async () => {
+  it('builds the same bytes again, from any working directory', () => {
     // The release builds in a fresh checkout; the command line, run from elsewhere, must agree.
     const outDir = temp('carrick-lister-again-');
-    const cli = spawn(
+    const cli = spawnSync(
       process.execPath,
-      [BUILD_SCRIPT, '--tag', manifest.tag, '--source-sha', manifest.source_sha, '--out', outDir],
-      { cwd: os.tmpdir(), stdio: ['ignore', 'pipe', 'pipe'] }
+      [BUILD_SCRIPT, '--tag', manifest.tag, '--source-sha', manifest.source_sha, '--engine', ENGINE_DIR, '--out', outDir],
+      { cwd: os.tmpdir(), encoding: 'utf8' }
     );
-    let output = '';
-    cli.stdout.on('data', (data: Buffer) => (output += data.toString()));
-    cli.stderr.on('data', (data: Buffer) => (output += data.toString()));
-    const code = await new Promise<number | null>(resolve => cli.on('exit', resolve));
-    assert.strictEqual(code, 0, output);
-    const again = JSON.parse(fs.readFileSync(path.join(outDir, 'carrick-lister.manifest.json'), 'utf8')) as Manifest;
+    assert.strictEqual(cli.status, 0, cli.stdout + cli.stderr);
+    const again = JSON.parse(fs.readFileSync(path.join(outDir, builder.MANIFEST), 'utf8')) as Manifest;
     assert.deepStrictEqual(again, manifest);
   });
 
-  it('answers init with ready and lists a package with the default library, alone and with a bare environment', async () => {
+  it('holds the layer on tsrs and no TypeScript 6, ts-morph or TypeScript 7', () => {
+    const walk = JSON.parse(fs.readFileSync(path.join(extracted, 'walk-compiler.json'), 'utf8')) as { engine: string };
+    assert.strictEqual(walk.engine, 'layer');
+    const tsrs = JSON.parse(fs.readFileSync(path.join(extracted, 'node_modules', 'typescript-native', 'package.json'), 'utf8')) as { name: string; version: string };
+    assert.deepStrictEqual({ name: tsrs.name, version: tsrs.version }, manifest.compiler);
+    const checked = spawnSync(process.execPath, [INSTALLED_TREE, path.join(extracted, 'node_modules'), '--no-typescript-7'], { encoding: 'utf8' });
+    assert.strictEqual(checked.status, 0, checked.stdout + checked.stderr);
+    // The compiler's executable keeps its mode through the tarball.
+    fs.accessSync(path.join(extracted, 'node_modules', '@tsrs', 'linux-arm64-gnu', 'tsrs'), fs.constants.X_OK);
+    for (const name of ['typescript', 'ts-morph', '@ts-morph']) {
+      assert.ok(!fs.existsSync(path.join(extracted, 'node_modules', name)), `${name} is in the tarball`);
+    }
+  });
+
+  it('answers init with ready and lists a package with the default library, with a bare environment', async () => {
     const run = await runLister(entry, pkgDir);
     assert.strictEqual(run.init.status, 'ready', run.stderr);
     assert.strictEqual(run.listed.status, 'success', run.stderr);
@@ -233,10 +267,11 @@ describe('the surface lister artifact (carrick#1660)', () => {
     assert.strictEqual(publish.signatures[0].returns, 'Promise<Message>');
     // No runtime types package is installed, so the runtime module lists nothing.
     assert.strictEqual(run.listed.surfaces[1].reason, 'module_unresolved');
-    // The default library's globals, from the copy the artifact carries (carrick#2445).
+    // The default library's globals, from the library files the engine carries (carrick#2445).
     const language = run.listed.surfaces[2];
     assert.strictEqual(language.reason, undefined);
     assert.ok(language.exports.some(e => e.export === 'parseInt'));
+    assert.strictEqual(run.listed.surface_sha256, FIXTURE_SURFACE_SHA256);
   });
 
   it('lists a print that doubles at every level as not printed, at the builder heap (carrick#3744)', async () => {
@@ -261,14 +296,7 @@ describe('the surface lister artifact (carrick#1660)', () => {
     );
   });
 
-  it('lists exactly what the unbundled sidecar lists', async () => {
-    const bundled = await runLister(entry, pkgDir);
-    const unbundled = await runLister(SIDECAR_PATH, pkgDir);
-    assert.deepStrictEqual(bundled.listed.surfaces, unbundled.listed.surfaces);
-    assert.strictEqual(bundled.listed.surface_sha256, unbundled.listed.surface_sha256);
-  });
-
-  it('reads no file outside its own and the package directory', async () => {
+  it('reads no file outside its own folder and the package directory', async () => {
     const traceDir = temp('carrick-lister-trace-');
     const tracer = path.join(traceDir, 'trace.mjs');
     const out = path.join(traceDir, 'reads.json');
@@ -295,12 +323,11 @@ process.on('exit', () => fs.writeFileSync(${JSON.stringify(out)}, JSON.stringify
     assert.strictEqual(run.listed.status, 'success', run.stderr);
     const reads = JSON.parse(fs.readFileSync(out, 'utf8')) as string[];
     assert.ok(reads.some(read => read.endsWith(path.join('fixture-queue', 'index.d.ts'))), 'the trace saw no read');
-    // Node's loader reads the entry itself through the same module.
-    const own = new Set([entry, fs.realpathSync(entry)]);
-    const roots = [pkgDir, fs.realpathSync(pkgDir)];
+    // Its own folder (the engine, its library files, the compiler it installs) and the package directory.
+    const roots = [pkgDir, fs.realpathSync(pkgDir), extracted, fs.realpathSync(extracted)];
     const outside = reads
       .map(read => path.resolve(read))
-      .filter(read => !own.has(read) && !roots.some(root => read === root || read.startsWith(root + path.sep)));
+      .filter(read => !roots.some(root => read === root || read.startsWith(root + path.sep)));
     assert.deepStrictEqual(outside, []);
   });
 });
