@@ -170,18 +170,18 @@ interface FileLine {
 
 /**
  * The compiler this process walks with, in the words of the rows' stamp
- * (carrick#3245). The compiler layer (`src/ts7`) states its executable's
- * version as `nativeVersion` and the library files' as `ts.version`;
- * TypeScript 6 states its own as `ts.version`. The scanner compares this with
- * the identity file the package build wrote (`walk-compiler.json`), so a file
- * that lies costs reuse and never gives a wrong row.
+ * (carrick#3245). The compiler layer (`src/ts7`), the engine's only compiler,
+ * states its executable's version as `nativeVersion` and the library files'
+ * as `ts.version`. The scanner compares this with the identity file the
+ * package build wrote (`walk-compiler.json`), so a file that lies costs reuse
+ * and never gives a wrong row.
  */
 export function walkedWith(compiler: { version: string; nativeVersion?: string } = ts as never): WalkedWith {
   const majorMinor = (version: string) => version.split('.').slice(0, 2).join('.');
-  if (compiler.nativeVersion !== undefined) {
-    return { engine: 'layer', lang: majorMinor(compiler.nativeVersion), lib: compiler.version };
+  if (compiler.nativeVersion === undefined) {
+    throw new Error(`walkedWith: TypeScript ${compiler.version} is not the compiler layer, and only the layer walks`);
   }
-  return { engine: 'typescript-6', lang: majorMinor(compiler.version), lib: compiler.version };
+  return { engine: 'layer', lang: majorMinor(compiler.nativeVersion), lib: compiler.version };
 }
 
 /**

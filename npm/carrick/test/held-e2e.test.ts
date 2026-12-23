@@ -121,7 +121,7 @@ async function rig(
     root,
     home,
     env,
-    entry: path.join(SIDECAR, "dist", "src", "index.js"),
+    entry: path.join(SIDECAR, "dist", "engine", "dist", "src", "index.js"),
     rows: async () => rows,
     commits: async () => ({ shop: commit }),
     stamp: () => stamp,

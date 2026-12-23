@@ -162,6 +162,6 @@ describe('the walk version guards what a walk writes (carrick#3245)', { skip: pr
   });
 
   it('names a compiler the stamp can carry', () => {
-    assert.match(key, /^(typescript-6|layer) \d+\.\d+$/);
+    assert.match(key, /^layer \d+\.\d+$/);
   });
 });

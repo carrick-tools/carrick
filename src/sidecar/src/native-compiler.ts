@@ -61,16 +61,25 @@ export function resolveVendored(rel: string, from: string = sidecarRoot()): stri
 export const JUDGE_COMPILER_PACKAGE = 'typescript-native';
 
 /**
+ * What the engine says when no native compiler is installed for this machine,
+ * the one cause: an install that left out optional dependencies, where the
+ * compiler's platform package is one. The compiler layer refuses to start with
+ * it and the judge throws it; nothing falls back to another compiler.
+ */
+export const NO_NATIVE_COMPILER =
+  'The TypeScript compiler for this platform is not installed. Reinstall carrick without omitting optional dependencies (no --omit=optional).';
+
+/**
  * The compiler that judges a check, whole: the one answer the executable, the
  * API the walk reads, the name in the log and the version in the result all
  * come from, so they cannot name different compilers.
  */
 export interface JudgeCompiler {
-  /** `typescript`: TypeScript 7. `tsrs`: its Rust port. `typescript-6`: the fallback. `stand-in`: a test's own executable. */
-  name: 'typescript' | 'tsrs' | 'typescript-6' | 'stand-in';
+  /** `typescript`: TypeScript 7. `tsrs`: its Rust port. `stand-in`: a test's own executable. */
+  name: 'typescript' | 'tsrs' | 'stand-in';
   /** The executable the judge runs. */
   executable: string;
-  /** The package folder whose API the walk reads, or null when the walk runs in this process (TypeScript 6). */
+  /** The package folder whose API the walk reads, or null when the walk runs in this process (a stand-in). */
   api: string | null;
   /** The version of the package that holds the executable. */
   version: string;

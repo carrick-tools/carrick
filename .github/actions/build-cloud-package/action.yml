@@ -1,15 +1,16 @@
 name: Build the cloud package
 description: >-
   Packs @carrick-tools/cloud-linux-arm64, the npm package Carrick's cloud
-  runner installs (carrick#5701), from a built linux-arm64 scanner and tsrs
-  addon and this commit's compiler engine, then installs it and scans with it
+  runner installs (carrick#5701), from a built linux-arm64 scanner and this
+  commit's compiler engine (unpacked in src/sidecar/dist/engine by
+  ./.github/actions/engine-bundle), then installs it and scans with it
   (npm/cloud/prove.sh). Used by build.yml (every PR head and merge-queue
   commit) and release.yml, so the two cannot drift. Run it on a linux-arm64
   runner with Node 24 set up.
 
 inputs:
   parts:
-    description: "a folder holding the built carrick and carrick-tsrs.node"
+    description: "a folder holding the built carrick"
     required: true
   sha:
     description: "the full commit id the parts were built from"
@@ -23,10 +24,6 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Build sidecar
-      shell: bash
-      run: cd src/sidecar && npm ci && npm run build
-
     - name: Pack the cloud package
       id: pack
       shell: bash
@@ -35,14 +32,14 @@ runs:
         SHA: ${{ inputs.sha }}
       run: |
         set -euo pipefail
-        node npm/cloud/build.mjs --binary "$PARTS/carrick" --addon "$PARTS/carrick-tsrs.node" --sha "$SHA" --out dist/cloud
+        node npm/cloud/build.mjs --binary "$PARTS/carrick" --sha "$SHA" --out dist/cloud
         mkdir -p dist/cloud-tarball
         (cd dist/cloud && npm pack --silent --pack-destination ../cloud-tarball)
         tarball=$(ls dist/cloud-tarball/*.tgz)
         ls -l "$tarball"
         echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
 
-    - name: The installed package scans on tsrs
+    - name: The installed package scans on tsrs through the compiler layer
       shell: bash
       env:
         TARBALL: ${{ steps.pack.outputs.tarball }}

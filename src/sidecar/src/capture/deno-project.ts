@@ -76,7 +76,7 @@ function jsrPackageName(specifier: string): string | undefined {
  * from the service folder with its config, and nothing is written there. A
  * name Deno cannot resolve is kept as written, so the graph reports it.
  */
-export function resolveTypeRoots(types: string[], configPath: string, serviceRoot: string): string[] {
+function resolveTypeRoots(types: string[], configPath: string, serviceRoot: string): string[] {
   const bare = types.filter(spec => !/^[a-z][a-z0-9+.-]*:/i.test(spec));
   if (!bare.length) return types;
   let resolved: Record<string, string | null> = {};

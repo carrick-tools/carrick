@@ -21,14 +21,14 @@ import * as path from 'node:path';
 import type * as native from 'typescript-native/sync';
 import { channelOf, watchAnswers, type AnswerWatch } from '../answer-watch.js';
 import { registerCompilerProcess } from '../compiler-process.js';
-import { manifestIn, nativeCompiler, sidecarRoot } from '../native-compiler.js';
+import { NO_NATIVE_COMPILER, manifestIn, nativeCompiler, sidecarRoot } from '../native-compiler.js';
 import { normalized } from './paths.js';
 
 const installed = nativeCompiler();
 if (!installed?.api) {
-  throw new Error(
-    'The native TypeScript compiler is not installed for this platform. Install again without omitting optional dependencies.'
-  );
+  // The one line the scanner shows for it (`compiler layer:` lines reach its log at info); the throw stops the engine.
+  console.error(`[sidecar] compiler layer: ${NO_NATIVE_COMPILER}`);
+  throw new Error(NO_NATIVE_COMPILER);
 }
 
 /** The compiler's version: the executable's, which is also its API's. */

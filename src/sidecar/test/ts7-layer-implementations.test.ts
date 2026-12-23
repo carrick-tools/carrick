@@ -3,12 +3,11 @@
  *
  * Each case asks at a member's name and walks from implementer to implementer,
  * as the engine does (`implementations.ts`). The answers are written out: they
- * are TypeScript 6's, and where `typescript` is TypeScript 6 the same walk over
- * it is held to them too. In every shard it is the layer itself (L9 P3).
- * In the `tsrs` shard the layer runs on tsrs.
+ * are what TypeScript 6 named, which the layer is held to. In the `tsrs` shard
+ * the layer runs on tsrs.
  */
 
-import { after, before, describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import * as assert from 'node:assert';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -18,7 +17,6 @@ import ours from '../src/ts7/index.js';
 
 type Compiler = typeof six;
 const layer = ours as unknown as Compiler;
-const isLayer = six === layer;
 
 interface Case {
   what: string;
@@ -267,7 +265,7 @@ function folder(files: Record<string, string>): string[] {
 after(() => {
   for (const root of folders) fs.rmSync(root, { recursive: true, force: true });
 });
-const compilers: [string, Compiler][] = isLayer ? [['the layer', layer]] : [['TypeScript 6', six], ['the layer', layer]];
+const compilers: [string, Compiler][] = [['the layer', layer]];
 
 /** What each compiler names for `asked`. */
 function ask(files: Record<string, string>, after: string): Record<string, string[]> {
@@ -309,7 +307,6 @@ describe('the compiler layer names the implementations TypeScript 6 names', () =
       { 'open.ts': `${PORT}export function open<R extends Port | undefined>(): R { return {\n  send() {} }; }\nexport function none<R extends Port | null>(): R { return {\n  send() {} }; }\nexport const plain: Port = {\n  send() {} };\n` },
       '{\n  '
     );
-    if (!isLayer) assert.deepStrictEqual(answers['TypeScript 6'], ['open.ts:5 send', 'open.ts:7 send', 'open.ts:9 send']);
     assert.deepStrictEqual(answers['the layer'], ['open.ts:9 send']);
   });
 
@@ -337,97 +334,6 @@ describe('the compiler layer names the implementations TypeScript 6 names', () =
     }
   });
 });
-
-describe('one search of the layer, beside TypeScript 6', { skip: isLayer && 'the layer is the typescript here' }, () => {
-  let names: string[];
-  before(() => {
-    const files: Record<string, string> = {};
-    // A folder for each case, so two files of one name stay apart.
-    CASES.forEach((each, i) => Object.entries(each.files).forEach(([name, text]) => (files[`${i}/${name}`] = text)));
-    Object.assign(files, MORE);
-    names = folder(files);
-  });
-
-  it('names the same nodes in the same order at every name, text and `this` of the cases', () => {
-    const programs = compilers.map(([, ts]) => {
-      const program = ts.createProgram(names, OPTIONS(ts));
-      program.getTypeChecker();
-      return { ts, program };
-    });
-    const [asSix, asLayer] = programs.map(({ ts, program }) => (file: string, position: number) =>
-      // A library file by its name: each compiler has its own copy.
-      search(ts, program, touching(ts, program.getSourceFile(file)!, position)).map(({ node }) =>
-        program.isSourceFileDefaultLibrary(node.getSourceFile()) ? path.basename(node.getSourceFile().fileName) : `${node.getSourceFile().fileName}:${node.getStart()}:${node.getEnd()}`
-      )
-    );
-    let asked = 0;
-    let named = 0;
-    for (const name of names) {
-      const file = programs[0].program.getSourceFile(name)!;
-      const visit = (node: six.Node): void => {
-        if (six.isIdentifier(node) || six.isStringLiteralLike(node) || six.isNumericLiteral(node) || six.isPrivateIdentifier(node) || node.kind === six.SyntaxKind.ThisKeyword) {
-          const expected = asSix(name, node.getStart(file));
-          assert.deepStrictEqual(asLayer(name, node.getStart(file)), expected, `${path.basename(name)} ${placeOf(node)}`);
-          asked += 1;
-          if (expected.length > 0) named += 1;
-        }
-        six.forEachChild(node, visit);
-      };
-      visit(file);
-    }
-    assert.ok(asked > 300 && named > 150, `${asked} asked, ${named} named`);
-  });
-});
-
-/** Shapes that only a comparison at each of their names reads. */
-const MORE: Record<string, string> = {
-  'more/ab.ts': `export interface A { m(): void } export interface B { m(): void } export interface AB extends A, B {}
-export class C implements A, B { m() {} } export class D implements B { m() {} } export class E extends C { m() {} }
-export class F implements AB { m() {} } export class G extends D implements A {}
-export const both: A & B = { m() {} }; export const either: A | B = { m() {} }; export const maybe: A | undefined = { m() {} };
-export function viaU(u: A | D) { u.m(); } export function viaI(u: A & D) { u.m(); } export function viaE(e: E, g: G) { e.m(); g.m(); e?.m?.(); }
-export class Stat { static m() { return this.m; } } export class Stat2 extends Stat { static m() { return this.m; } }
-let x: A; ({ m: x.m } = { m() {} }); const { m } = new C(); m(); const { m: mm, ...rest } = new C(); let taken: () => void; ({ m: taken } = new C());
-export const twice: A & (A | B) = { m() {} }; export const partial: Partial<A> = { m() {} }; export const mapped: { [K in keyof A]: A[K] } = { m() {} };
-export const f = (): A | null => { try { if (x) return null; for (;;) { return { m() {} }; } } finally {} };
-export class Field { private a: A = { m() {} }; b?: B; constructor() { this.b = { m() {} }; } }
-export const asserted = <A>{ m() {} }; export const made: new () => A = class { m() {} };
-type Ev = { type: 'x'; cb(): void } | { type: 'y'; cb: () => void } | { type: 'z' }; export const evs: Ev[] = [{ type: 'x', cb() {} }, { type: 'y', cb: () => {} }];
-interface Go { go(): void } interface Open extends Go { kind: 'open'; go(): void } interface Close extends Go { kind: 'close'; go(): void } interface Shut extends Go { kind: 'shut' }
-export const opened: Open | Close = { kind: 'open', go() {} }; export const closed: Open | Close | Shut = { kind: 'close', go() {} }; export const shut: Open | Close | Shut | undefined = { kind: 'shut', go() {} }; export const go: Go = { go() {} };
-export const neither: Open | Close = { kind: 'none', go() {} }; export const unsaid: Open | Close = { go() {} } as any; export class Opened implements Open { kind = 'open' as const; go() {} } export class Closed implements Close { kind = 'close' as const; go() {} }
-let t: { ping(): void } | { ping(): void; more: 1 }; t = { ping() {} }; t.ping();
-`,
-  'more/names.ts': `export const K = 'kk'; export interface Comp { [K](): void; ['lit'](): void; 12(): void; 'quoted-name'(): void }
-export class Comp1 implements Comp { [K]() {} ['lit']() {} 12() {} 'quoted-name'() {} } declare const cc: Comp; cc[K](); cc['lit'](); cc[12](); cc.lit();
-export class Priv { #p() {} q() { this.#p(); } private z() {} w() { this.z(); } get acc() { return 1; } set acc(v) {} static s() { return this.s; } }
-export interface HasAcc { acc: number; w(): void } export class Acc2 implements HasAcc { get acc() { return 1; } set acc(v: number) {} w() {} }
-export class PV implements HasAcc { constructor(public acc: number, readonly w: () => void) { acc; this.acc; w(); } }
-export class PV2 implements HasAcc { constructor(public acc: number = 1, public w = () => {}) { acc; this.acc; w(); } } export class PV3 extends PV2 { acc = 2; w = () => {}; }
-`,
-  'more/modules.ts': `export const viaType: import('./ab').A = { m() {} }; export function useT(a: import('./ab').A) { a.m(); }
-import * as all from './ab'; export const viaNs: all.A = { m() {} }; export class ViaNs implements all.A { m() {} } export class ViaNs2 extends all.C { m() {} }
-export type { A as A9, B } from './ab'; export { all as everything }; import def, { handler2 as h9 } from './default'; export const table = { def, h9 }; table.def(); table.h9();
-import Anon from './unnamed'; new Anon().m();
-`,
-  'more/default.ts': `export default class Known { static who() { return this; } static other() { return new this(); } m() {} }
-const handler2 = () => {}; export { handler2 }; export { handler2 as h3 };
-export namespace Merged { export interface Only { y(): void } } export function Merged() {} export const mg = { Merged }; mg.Merged();
-export enum En { A = 1 } export const en = { En }; en.En; export function param(send: () => void) { const p = { send }; p.send(); return { send }; }
-`,
-  'more/unnamed.ts': "import type { A } from './ab';\nexport default class implements A { m() {} }\n",
-  'more/global.d.ts': `interface GPort { gsend(x: string): void } declare class GImpl implements GPort { gsend(x: string): void }
-declare module 'ext' { export interface ExtP { e(): void } export const ext: ExtP; export default ext; } declare var gvar: GPort;
-declare namespace GNs { class Q { q(): void } } declare class GQ extends GNs.Q { q(): void } declare const gq: GNs.Q;
-declare module 'whole' { function whole(): void; export = whole; }
-`,
-  'more/commented.js': `/** @implements {GPort} */ export class JsPort { gsend(x) {} }
-/** @type {GPort} */ export const jsPort = { gsend(x) {} }; /** @param {GPort} p */ export function jsUse(p) { p.gsend(''); }
-`,
-  'more/global.ts': `import ext, { type ExtP } from 'ext'; export const g: GPort = { gsend() {} }; export class XG extends GImpl { gsend() {} }
-export const e1: ExtP = { e() {} }; ext.e(); gvar.gsend(''); export type Whole = typeof import('whole');
-`,
-};
 
 describe('what the layer does not answer about implementations, it says', () => {
   const at = (text: string, word: string, options: object = { implementations: true, use: 1 }, name = 'a.ts') => {

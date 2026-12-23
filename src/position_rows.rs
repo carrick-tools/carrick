@@ -585,7 +585,7 @@ fn walk_version_in(text: &str) -> Option<u32> {
 pub const WALK_COMPILER_FILE: &str = "walk-compiler.json";
 
 /// The compiler a rows walk runs on, as far as it decides the walk's answer:
-/// the engine (`typescript-6`, or `layer`), the answering compiler's
+/// the engine (`layer`; an index written before L9 names `typescript-6`), the answering compiler's
 /// major.minor, and the version of the library files it reads. Read from
 /// [`WALK_COMPILER_FILE`] before any walk, and stated again by the walk's own
 /// reply ([`PositionRowsCounts::walked_with`]).

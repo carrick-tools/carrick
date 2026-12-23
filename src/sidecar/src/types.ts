@@ -1296,10 +1296,6 @@ export interface InitResponse extends BaseResponse {
   status: 'ready' | 'error';
   init_time_ms?: number;
   errors?: string[];
-  /** `CARRICK_TSRS_ADDON` names a readable file. The addon is not loaded at init. */
-  type_engine_available?: boolean;
-  /** Why the addon is not in use (`addon_missing`); only when not available. */
-  type_engine_signal?: string;
 }
 
 /**
@@ -1470,9 +1466,9 @@ export interface PositionRowsCounts {
 
 /** What decides a walk's answer beyond the walk's own code: `walk-compiler.json` states it before the walk, this states it after. */
 export interface WalkedWith {
-  /** `typescript-6`, or `layer` (the compiler layer, src/ts7). */
+  /** `layer`: the compiler layer (src/ts7), the engine's only compiler. */
   engine: string;
-  /** The answering compiler's major.minor: `6.0` for TypeScript 6, `7.1` for TypeScript 7.1.x and tsrs 7.1.x alike. */
+  /** The answering compiler's major.minor: `7.1` for TypeScript 7.1.x and tsrs 7.1.x alike. */
   lang: string;
   /** The version of the library files the compiler read. */
   lib: string;

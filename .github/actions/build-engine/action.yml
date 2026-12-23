@@ -1,0 +1,47 @@
+name: Build the compiler engine
+description: >-
+  Builds this commit's compiler engine once (L9-4): `npm run build` in
+  src/sidecar makes the engine bundle in src/sidecar/dist/engine (two entries
+  and their chunk, the library files, the stamp, the licences; no TypeScript 6
+  and no compiler), which is packed as carrick-engine-<sha>.tar.gz for every job
+  that ships it. Run it on a runner with Node 24 set up. The jobs that take it
+  unpack it with ./.github/actions/engine-bundle.
+
+inputs:
+  sha:
+    description: "the full commit id being built"
+    required: true
+
+outputs:
+  tarball:
+    description: "the packed engine's path"
+    value: ${{ steps.pack.outputs.tarball }}
+
+runs:
+  using: composite
+  steps:
+    - name: Build the engine
+      shell: bash
+      run: cd src/sidecar && npm ci && npm run build
+
+    - name: Pack the engine
+      id: pack
+      shell: bash
+      env:
+        SHA: ${{ inputs.sha }}
+      run: |
+        set -euo pipefail
+        tarball="$RUNNER_TEMP/carrick-engine-$SHA.tar.gz"
+        tar -czf "$tarball" -C src/sidecar/dist/engine .
+        ls -l "$tarball"
+        # List once: `grep -q` stops reading early, and under pipefail the
+        # writer's SIGPIPE would fail the step.
+        members=$(tar -tzf "$tarball")
+        for member in dist/src/index.js dist/src/tsq-main.js dist/src/engine-stamp.json lib/package.json walk-compiler.json LICENSE-ts-morph; do
+          grep -qx "./$member" <<< "$members" || { echo "::error::the engine is missing $member"; exit 1; }
+        done
+        # The packages carry the engine and install its compiler; the engine carries none.
+        if grep -q "node_modules/" <<< "$members"; then
+          echo "::error::the engine holds a node_modules folder"; exit 1
+        fi
+        echo "tarball=$tarball" >> "$GITHUB_OUTPUT"

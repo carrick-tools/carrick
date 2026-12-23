@@ -17,7 +17,7 @@ trap 'rm -rf "$work"' EXIT
 fail() { echo "::error::cloud package: $*" >&2; exit 1; }
 
 # What the npm wrapper or a caller could set, and the runner never does.
-unset CARRICK_BIN CARRICK_SIDECAR_DIR CARRICK_TSRS_ADDON
+unset CARRICK_BIN CARRICK_SIDECAR_DIR
 
 tsrs="$(node -p "require('$repo/src/sidecar/package.json').devDependencies.tsrs")"
 version="$(node -p "require('$repo/npm/carrick/package.json').version")"
@@ -28,23 +28,10 @@ carrick="$work/home/node_modules/.bin/carrick"
 home="$work/home/node_modules/@carrick-tools/cloud-linux-arm64"
 
 [ ! -e "$work/home/node_modules/carrick" ] || fail "it installs the customer package"
-# No TypeScript 7 anywhere in the installed tree: the judge runs on tsrs.
-node -e '
-const fs = require("fs"), path = require("path");
-const bad = [];
-const packagesIn = (nm) => fs.readdirSync(nm).flatMap((n) => (n.startsWith("@") ? fs.readdirSync(path.join(nm, n)).map((m) => path.join(nm, n, m)) : n.startsWith(".") ? [] : [path.join(nm, n)]));
-const walk = (nm) => {
-  for (const dir of packagesIn(nm)) {
-    try {
-      const p = JSON.parse(fs.readFileSync(path.join(dir, "package.json"), "utf8"));
-      if ((p.name === "typescript" || p.name.startsWith("@typescript/typescript-")) && /^7\./.test(p.version)) bad.push(p.name + "@" + p.version + " at " + dir);
-    } catch {}
-    if (fs.existsSync(path.join(dir, "node_modules"))) walk(path.join(dir, "node_modules"));
-  }
-};
-walk(process.argv[1]);
-if (bad.length) { console.error(bad.join("\n")); process.exit(1); }
-' "$work/home/node_modules" || fail "TypeScript 7 is in the installed tree"
+# No TypeScript 6 (the engine is one bundle on the compiler layer) and no
+# TypeScript 7 (the compiler is tsrs) anywhere in the installed tree, and its size.
+node "$repo/scripts/installed-tree.mjs" "$work/home/node_modules" --no-typescript-7 \
+  || fail "TypeScript 6 or 7 is in the installed tree"
 [ "$(node -p "require('$work/home/node_modules/typescript-native/package.json').name")" = tsrs ] \
   || fail "typescript-native is not tsrs"
 got="$("$carrick" --version)"
@@ -55,14 +42,26 @@ cp -R "$repo/examples/express-single" "$work/repo"
 CARRICK_CLI="$carrick" CARRICK_INSTALL_UNTRUSTED=1 bash "$home/scripts/install-scanned-deps.sh" detect "$work/repo" \
   || fail "the install script cannot ask the scanner for its plan"
 
-CARRICK_INTERNAL_SCAN=1 CARRICK_MOCK_ALL=1 CARRICK_ALLOW_UNPREPARED=1 CARRICK_TYPE_ENGINE=tsrs-all \
+CARRICK_INTERNAL_SCAN=1 CARRICK_MOCK_ALL=1 CARRICK_ALLOW_UNPREPARED=1 \
   "$carrick" "$work/repo" --verbose >"$work/scan.log" 2>&1 || { cat "$work/scan.log"; fail "the scan failed"; }
 engine="$home/sidecar/dist/src/index.js"
-grep -E "Found sidecar at|infer engine:" "$work/scan.log" || true
+grep -E "Found sidecar at|compiler layer:" "$work/scan.log" || true
 found="$(sed -n 's/.*Found sidecar at: //p' "$work/scan.log" | head -1)"
 [ -n "$found" ] && [ "$(realpath "$found")" = "$(realpath "$engine")" ] \
   || { cat "$work/scan.log"; fail "the scan used the compiler engine at '$found', not the installed one"; }
-grep -q "infer engine: tsrs" "$work/scan.log" || { cat "$work/scan.log"; fail "the scan log does not say tsrs answered"; }
+grep -q "compiler layer: tsrs $tsrs" "$work/scan.log" \
+  || { cat "$work/scan.log"; fail "the scan log does not say the compiler layer started tsrs $tsrs"; }
+# The walk identity the package states: the layer, over tsrs, on the engine's library files.
+[ "$(node -p "JSON.stringify(require('$home/sidecar/walk-compiler.json'))")" = '{"engine":"layer","lang":"7.1","lib":"6.0.2"}' ] \
+  || fail "sidecar/walk-compiler.json is $(cat "$home/sidecar/walk-compiler.json")"
+
+# The tools a model reads source with (`carrick __tsq`, the cloud's pair judge):
+# one definition, answered from the installed engine's second entry.
+tsq="$(printf '%s\n' '{"op":"def","file":"index.ts","quote":"res: Response<User[]>","symbol":"User"}' \
+  | "$carrick" __tsq "$work/repo" 2>"$work/tsq.log")" || { cat "$work/tsq.log"; fail "carrick __tsq failed"; }
+node -e 'const a = JSON.parse(process.argv[1]); if (!a.ok || !/interface User/.test(a.text)) process.exit(1)' "$tsq" \
+  || { cat "$work/tsq.log"; fail "carrick __tsq did not answer the definition: $tsq"; }
+grep -q "compiler layer: tsrs $tsrs" "$work/tsq.log" || { cat "$work/tsq.log"; fail "carrick __tsq did not run on tsrs $tsrs"; }
 
 # The type verdict runs pnpm and tsrs from the install, and says so.
 node "$repo/npm/carrick/scripts/verdict-probe.mjs" --sidecar "$home/sidecar" --judge "tsrs $tsrs"

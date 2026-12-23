@@ -1,0 +1,31 @@
+name: Unpack the compiler engine
+description: >-
+  Unpacks the engine ./.github/actions/build-engine built for this commit
+  (artifact carrick-engine-<sha>) into src/sidecar/dist/engine, where a source
+  checkout's scanner finds it (src/engine_stamp.rs) and where the packages copy
+  it from (npm/carrick/scripts/copy-sidecar.mjs). One build per workflow, every
+  job that ships or runs the engine takes it from here (L9-4).
+
+inputs:
+  sha:
+    description: "the full commit id the engine was built from"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      with:
+        name: carrick-engine-${{ inputs.sha }}
+        path: ${{ runner.temp }}/carrick-engine
+
+    - name: Unpack the engine
+      shell: bash
+      env:
+        SHA: ${{ inputs.sha }}
+      run: |
+        set -euo pipefail
+        rm -rf src/sidecar/dist/engine
+        mkdir -p src/sidecar/dist/engine
+        tar -xzf "$RUNNER_TEMP/carrick-engine/carrick-engine-$SHA.tar.gz" -C src/sidecar/dist/engine
+        test -f src/sidecar/dist/engine/dist/src/index.js

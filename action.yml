@@ -224,11 +224,6 @@ runs:
         chmod +x "$DIST_DIR/carrick"
         echo "dist-dir=$DIST_DIR" >> "$GITHUB_OUTPUT"
 
-    - name: Install sidecar dependencies
-      if: steps.resolve.outputs.mode == 'tarball'
-      shell: bash
-      run: cd "${{ steps.download.outputs.dist-dir }}/sidecar" && npm ci
-
     # One name for whichever copy of Carrick this run resolved, so a step that
     # asks it a question does not branch on the mode again. The installer asks
     # it which services this repo has, and `npx` is a command rather than a

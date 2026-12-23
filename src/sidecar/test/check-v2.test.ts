@@ -15,8 +15,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { runCheck } from '../src/capture/index.js';
 import { judgeCompiler, judgeLabel } from '../src/capture/check.js';
-import { resolveVendored } from '../src/native-compiler.js';
-import { skipWithoutTypeScriptSix } from './typescript-six-subject.js';
 import type { CheckPairSpec, CheckStubInput, CheckVerdict } from '../src/capture/api.js';
 
 let root: string;
@@ -534,56 +532,15 @@ describe('check_v2 core: four buckets + determinism (real pnpm + tsc)', () => {
     );
   });
 
-  // The judge is TypeScript 7's native compiler; capture and inference stay on
-  // TypeScript 6. Every pair here reads the same under both, but for the one
-  // place TypeScript 7 words an assignment differently: it names the alias
-  // (TS2322, then the missing members) where TypeScript 6 names the members
-  // at once (TS2740). That pair is decided by the bytes gate, so only its
-  // `codes` move.
-  it('the native judge reads every pair as TypeScript 6 does', async (t) => {
-    if (skipWithoutTypeScriptSix(t)) return;
-    // The native compiler the alias installs: TypeScript 7 here, tsrs in the
-    // cloud package (the tsrs shard runs this file on it).
+  // The judge is the native compiler the package installed, and says which.
+  it('the native judge names itself and its version', async () => {
+    // TypeScript 7 here, tsrs in the cloud package (the tsrs shard runs this file on it).
     const native = judgeCompiler();
-    assert.ok(['typescript', 'tsrs'].includes(native.name), `not the fallback: ${native.name}`);
-    const ts6 = resolveVendored(path.join('typescript', 'bin', 'tsc'));
-    const six = await runCheck({ stubs, pairs: PAIRS, tscPath: ts6 });
+    assert.ok(['typescript', 'tsrs'].includes(native.name), native.name);
     const seven = await runCheck({ stubs, pairs: PAIRS });
-    assert.strictEqual(six.ts_version, '6.0.2');
     assert.strictEqual(seven.ts_version, native.version);
     assert.strictEqual(seven.judge, judgeLabel(native));
     if (native.name === 'typescript') assert.strictEqual(seven.judge, 'TypeScript 7.1.2 (native)');
     else assert.strictEqual(seven.judge, 'tsrs 7.1.0 (native)');
-    const sixBy = byKey(six.verdicts);
-    const sevenBy = byKey(seven.verdicts);
-    assert.deepStrictEqual([...sevenBy.keys()].sort(), [...sixBy.keys()].sort());
-    for (const [key, v6] of sixBy) {
-      const v7 = sevenBy.get(key)!;
-      if (key === 'bytesblob') {
-        assert.deepStrictEqual(v6.codes, [2344, 2740]);
-        assert.deepStrictEqual(v7.codes, [2322, 2344]);
-        assert.deepStrictEqual({ ...v7, codes: [] }, { ...v6, codes: [] }, key);
-        continue;
-      }
-      // TypeScript 6's relation, asked by the walk, gives up at a Date three
-      // lists down and calls its declared and wire forms alike, against the
-      // TS2322 `tsc` reports for both pairs. TypeScript 7's does not, so the
-      // walk says what differs. Neither verdict moves.
-      if (key === 'wirelists') {
-        assert.deepStrictEqual(v6.notes, []);
-        assert.strictEqual(v7.notes?.length, 1);
-        assert.match(v7.notes![0], /^The producer's type is compared in the form JSON puts on the wire/);
-        assert.deepStrictEqual({ ...v7, notes: [] }, v6, key);
-        continue;
-      }
-      if (key === 'wiredeepreverse') {
-        const added =
-          " Fields that differ: 'a' is { b: { c: { at: string; }[]; }[]; }[] on the producer" +
-          ' and { b: { c: { at: Date; }[]; }[]; }[] on the consumer.';
-        assert.deepStrictEqual(v7, { ...v6, diagnostic: v6.diagnostic + added }, key);
-        continue;
-      }
-      assert.deepStrictEqual(v7, v6, key);
-    }
   });
 });

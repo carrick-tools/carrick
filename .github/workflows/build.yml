@@ -12,19 +12,23 @@ name: Build
 # that exists nowhere else. ci.yml passes `pull_request.head.sha`.
 #
 # Artifacts, kept 14 days, named by the full commit id <sha>:
+#   carrick-engine-<sha>
+#       carrick-engine-<sha>.tar.gz: the compiler engine, built once (L9-4) and
+#       taken by every job below that runs or ships it. It holds no compiler:
+#       unpack it where a `node_modules` with `typescript-native` and `pnpm` is
+#       in reach above it (as both packages install them), or point
+#       CARRICK_SIDECAR_DIR at it from such a folder
 #   carrick-linux-x64-<sha>, carrick-linux-arm64-<sha>, carrick-darwin-arm64-<sha>
 #       the binary, a file named `carrick` at the root (artifacts do not keep the executable bit: chmod +x)
-#       linux-arm64 (the replay box's platform) also holds carrick-engine-layer.tar.gz: the engine bundle on the compiler
-#       layer (src/sidecar/lister/ts7-bundle.mjs) with the TypeScript 7 files laid beside it,
-#       lib/package.json included (carrick#5766); `tar -xzf` it and point CARRICK_SIDECAR_DIR at the folder
 #   carrick-cli-<sha>
-#       the npm package tarball (`npm pack`; it bundles the type sidecar)
+#       the npm package tarball (`npm pack`; it carries the engine)
 #   cloud-package-<sha>
-#       the npm package the cloud runner installs, linux-arm64 (not in the manifest)
+#       the npm package the cloud runner installs, linux-arm64
 #   carrick-manifest-<sha>
 #       manifest.json at the artifact root: {sha, version, platforms:
 #       {<platform>: {artifact, files: {<name>: <sha256>}}}, cli: {artifact,
-#       files}}. Read by carrick-cloud's scanner-replay/fetch-build.sh.
+#       files}, cloud: {artifact, files}, engine: {artifact, files}}. Read by
+#       carrick-cloud's scanner-replay/fetch-build.sh.
 
 on:
   workflow_call:
@@ -70,9 +74,39 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+  # The compiler engine, once for every job below (L9-4).
+  engine:
+    name: Compiler engine
+    needs: resolve
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: src/sidecar/package-lock.json
+
+      - id: engine
+        uses: ./.github/actions/build-engine
+        with:
+          sha: ${{ needs.resolve.outputs.sha }}
+
+      - name: Upload the engine
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: carrick-engine-${{ needs.resolve.outputs.sha }}
+          path: ${{ steps.engine.outputs.tarball }}
+          if-no-files-found: error
+          retention-days: 14
+
   binary:
     name: Binary (${{ matrix.platform }})
-    needs: resolve
+    needs: [resolve, engine]
     strategy:
       fail-fast: false
       matrix:
@@ -128,17 +162,9 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/glibc-floor.sh "$BIN"
 
-      # The tsrs addon rides beside the binary (READY-tsrs-infer T2): same
-      # artifact, so the manifest hashes it and fetch-build.sh brings it down.
-      - name: Build the tsrs addon
-        id: addon
-        uses: ./.github/actions/build-addon
-        with:
-          target: ${{ matrix.target }}
-
-      # The type sidecar is not tracked (carrick#4066): the smoke scan below
-      # runs against a build of this commit's sidecar source, as the `cli` job
-      # packs one.
+      # The smoke scan below runs this commit's engine from the checkout
+      # (src/sidecar/dist/engine), over the compiler and pnpm the packages
+      # install with it and nothing else: no TypeScript 6 is in reach.
       - name: Install Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -146,32 +172,13 @@ jobs:
           cache: "npm"
           cache-dependency-path: src/sidecar/package-lock.json
 
-      - name: Build sidecar
-        shell: bash
-        run: cd src/sidecar && npm ci && npm run build
+      - uses: ./.github/actions/engine-bundle
+        with:
+          sha: ${{ needs.resolve.outputs.sha }}
 
-      # The engine on the compiler layer, as the box proofs run it (carrick#5766):
-      # one folder (dist/src/index.js, package.json, node_modules with the
-      # TypeScript 7 files and lib/package.json), packed as one file so the
-      # manifest hashes it. -h: node_modules/typescript-native is a link to the
-      # runner's install; the pack holds what it points at.
-      - name: Build the engine bundle on the compiler layer
-        if: matrix.platform == 'linux-arm64'
+      - name: Install the engine's compiler and pnpm
         shell: bash
-        run: |
-          set -euo pipefail
-          cd src/sidecar
-          npm ci --prefix lister
-          node lister/ts7-bundle.mjs --out "$RUNNER_TEMP/engine-layer"
-          tar -chzf "$RUNNER_TEMP/carrick-engine-layer.tar.gz" -C "$RUNNER_TEMP/engine-layer" .
-          ls -l "$RUNNER_TEMP/carrick-engine-layer.tar.gz"
-          # List once: `grep -q` stops reading early, and under pipefail the
-          # writer's SIGPIPE would fail the step.
-          members=$(tar -tzf "$RUNNER_TEMP/carrick-engine-layer.tar.gz")
-          for member in dist/src/index.js lib/package.json walk-compiler.json; do
-            grep -q "$member\$" <<< "$members" \
-              || { echo "::error::the engine bundle is missing $member"; exit 1; }
-          done
+        run: cd src/sidecar && npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 
       # Run the binary just built (carrick#2197), so a break only a release
       # build has is found here and not at the RC scan.
@@ -188,35 +195,34 @@ jobs:
             cat "$out"
             exit 1
           fi
+          # The engine answered on TypeScript 7 through the compiler layer
+          # (src/sidecar/src/ts7/session.ts says which compiler it started).
+          if ! grep -q "compiler layer: typescript 7\." "$out"; then
+            echo "::error::release binary: the scan log does not say the compiler layer started TypeScript 7"
+            cat "$out"
+            exit 1
+          fi
 
-      # Both files at the artifact's root: upload-artifact keeps the folders
-      # above a file when its paths differ, and the manifest and
-      # fetch-build.sh read the artifact's top level.
-      - name: Stage the binary and the addon side by side
+      # At the artifact's root: the manifest and fetch-build.sh read the
+      # artifact's top level.
+      - name: Stage the binary
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/artifact"
           cp "$BIN" "$RUNNER_TEMP/artifact/carrick"
-          cp "${{ steps.addon.outputs.path }}" "$RUNNER_TEMP/artifact/carrick-tsrs.node"
-          if [ "${{ matrix.platform }}" = linux-arm64 ]; then
-            cp "$RUNNER_TEMP/carrick-engine-layer.tar.gz" "$RUNNER_TEMP/artifact/"
-          fi
 
       - name: Upload the binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: carrick-${{ matrix.platform }}-${{ needs.resolve.outputs.sha }}
-          path: |
-            ${{ runner.temp }}/artifact/carrick
-            ${{ runner.temp }}/artifact/carrick-tsrs.node
-            ${{ runner.temp }}/artifact/carrick-engine-layer.tar.gz
+          path: ${{ runner.temp }}/artifact/carrick
           if-no-files-found: error
           retention-days: 14
 
   cli:
     name: CLI package
-    needs: resolve
+    needs: [resolve, engine]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -230,12 +236,13 @@ jobs:
           cache: "npm"
           cache-dependency-path: src/sidecar/package-lock.json
 
-      - name: Build sidecar
-        run: cd src/sidecar && npm ci && npm run build
+      - uses: ./.github/actions/engine-bundle
+        with:
+          sha: ${{ needs.resolve.outputs.sha }}
 
       # The package as it is published: the five platform packages are named
       # by the same step the publish job runs (carrick#5116). `npm pack` runs
-      # prepack, which builds the emit and bundles the sidecar built above.
+      # prepack, which builds the emit and copies in the engine unpacked above.
       - name: Pack the CLI
         run: |
           set -euo pipefail
@@ -244,6 +251,19 @@ jobs:
           mkdir -p pack
           (cd npm/carrick && npm pack --pack-destination "$GITHUB_WORKSPACE/pack")
           ls -l pack
+
+      # What a customer's install holds: no TypeScript 6 (L9), and its size by
+      # package. Optional dependencies are left out, so the platform packages
+      # (the binary and TypeScript 7's executable) are not in the count; the
+      # release counts them on each platform it installs on.
+      - name: The installed package holds no TypeScript 6
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/probe"
+          cd "$RUNNER_TEMP/probe"
+          echo '{"name":"probe","private":true}' > package.json
+          npm install --ignore-scripts --omit=optional --no-audit --no-fund "$GITHUB_WORKSPACE"/pack/carrick-*.tgz
+          node "$GITHUB_WORKSPACE/scripts/installed-tree.mjs" node_modules
 
       - name: Upload the CLI package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -254,10 +274,10 @@ jobs:
           retention-days: 14
 
   # The package release.yml publishes for the cloud runner (carrick#5701), built
-  # from the binary and addon above and proved by installing it and scanning.
+  # from the binary and the engine above and proved by installing it and scanning.
   cloud:
     name: Cloud package
-    needs: [resolve, binary]
+    needs: [resolve, binary, engine]
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -276,6 +296,10 @@ jobs:
           cache: "npm"
           cache-dependency-path: src/sidecar/package-lock.json
 
+      - uses: ./.github/actions/engine-bundle
+        with:
+          sha: ${{ needs.resolve.outputs.sha }}
+
       - id: package
         uses: ./.github/actions/build-cloud-package
         with:
@@ -292,7 +316,7 @@ jobs:
 
   manifest:
     name: Manifest
-    needs: [resolve, binary, cli]
+    needs: [resolve, engine, binary, cli, cloud]
     runs-on: ubuntu-latest
     env:
       SHA: ${{ needs.resolve.outputs.sha }}
@@ -304,13 +328,18 @@ jobs:
           pattern: carrick-*-${{ needs.resolve.outputs.sha }}
           path: artifacts
 
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cloud-package-${{ needs.resolve.outputs.sha }}
+          path: artifacts/cloud-package-${{ needs.resolve.outputs.sha }}
+
       - name: Write the manifest
         run: |
           set -euo pipefail
           cd artifacts
           ls -R .
-          for platform in linux-x64 linux-arm64 darwin-arm64 cli; do
-            test -d "carrick-$platform-$SHA" || { echo "::error::missing artifact carrick-$platform-$SHA"; exit 1; }
+          for name in carrick-linux-x64 carrick-linux-arm64 carrick-darwin-arm64 carrick-cli carrick-engine cloud-package; do
+            test -d "$name-$SHA" || { echo "::error::missing artifact $name-$SHA"; exit 1; }
           done
           # {"<filename>": "<sha256>"} for one artifact directory
           files_of() { (cd "$1" && for f in *; do printf '%s\t%s\n' "$f" "$(sha256sum "$f" | cut -d' ' -f1)"; done) \
@@ -323,7 +352,10 @@ jobs:
           mkdir -p ../out
           jq -n --arg sha "$SHA" --arg version "$VERSION" --argjson platforms "$platforms" \
             --arg cli "carrick-cli-$SHA" --argjson cf "$(files_of "carrick-cli-$SHA")" \
-            '{sha: $sha, version: $version, platforms: $platforms, cli: {artifact: $cli, files: $cf}}' \
+            --arg cloud "cloud-package-$SHA" --argjson cloudf "$(files_of "cloud-package-$SHA")" \
+            --arg engine "carrick-engine-$SHA" --argjson ef "$(files_of "carrick-engine-$SHA")" \
+            '{sha: $sha, version: $version, platforms: $platforms, cli: {artifact: $cli, files: $cf},
+              cloud: {artifact: $cloud, files: $cloudf}, engine: {artifact: $engine, files: $ef}}' \
             > ../out/manifest.json
           cat ../out/manifest.json
 
